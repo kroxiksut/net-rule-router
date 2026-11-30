@@ -7,6 +7,7 @@
 //! teardown, cache flush — is unit-testable with a fake redirect + an ephemeral
 //! socket, independent of a live Windows DNS client or a privileged `:53` bind.
 
+use std::cell::{Cell, OnceCell};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,14 +46,112 @@ pub enum DnsResolverRunOutcome {
     /// applied part of itself before failing (fail-open — general DNS keeps
     /// working once that rollback lands).
     RedirectFailed,
-    /// Redirected, served until stop, and the OS DNS was restored.
+    /// Entered the serve loop and the port accepted the final restore.
     ServedAndRestored,
+    /// Entered the serve loop but the final restore did not succeed.
+    RestoreFailed,
     /// a disarm (mode set A, or shutdown) fired while this
     /// arm was still binding, i.e. BEFORE the NRPT redirect was installed. The
     /// redirect is skipped entirely, so a rapid B→A toggle no longer flaps
     /// system DNS onto the loopback listener for the redirect-install +
     /// restore round-trip. Nothing was redirected — system DNS is untouched.
     CancelledBeforeRedirect,
+}
+
+/// Where the listener lifecycle ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsResolverRunEnd {
+    Unreported,
+    BindFailed,
+    CancelledBeforeRedirect,
+    RedirectFailed,
+    ServeStopped,
+    ServeReturned,
+    ServeFailed,
+    ServePanicked,
+    Panicked,
+}
+
+/// Result of the final restore or of the backstop after a failed redirect.
+/// Port acceptance does not independently verify the OS configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsRestoreOutcome {
+    NotRequired,
+    PortAccepted,
+    PortRejected,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsResolverRunReport {
+    pub end: DnsResolverRunEnd,
+    pub restore: DnsRestoreOutcome,
+    /// A prior upstream lift or refusal withdrawal received a restore error.
+    /// The report does not await asynchronous confirmation or claim readiness.
+    pub earlier_restore_rejected: bool,
+}
+
+impl DnsResolverRunReport {
+    fn legacy_outcome(self) -> DnsResolverRunOutcome {
+        match self.end {
+            DnsResolverRunEnd::BindFailed => DnsResolverRunOutcome::BindFailed,
+            DnsResolverRunEnd::CancelledBeforeRedirect => {
+                DnsResolverRunOutcome::CancelledBeforeRedirect
+            }
+            DnsResolverRunEnd::RedirectFailed => DnsResolverRunOutcome::RedirectFailed,
+            _ if self.restore == DnsRestoreOutcome::PortAccepted => {
+                DnsResolverRunOutcome::ServedAndRestored
+            }
+            _ => DnsResolverRunOutcome::RestoreFailed,
+        }
+    }
+}
+
+struct RunEvidence {
+    restore: Cell<DnsRestoreOutcome>,
+    latch: OnceCell<Arc<RedirectLatch>>,
+}
+
+impl RunEvidence {
+    fn new() -> Self {
+        Self {
+            restore: Cell::new(DnsRestoreOutcome::NotRequired),
+            latch: OnceCell::new(),
+        }
+    }
+
+    fn report(&self, end: DnsResolverRunEnd) -> DnsResolverRunReport {
+        DnsResolverRunReport {
+            end,
+            restore: self.restore.get(),
+            earlier_restore_rejected: self
+                .latch
+                .get()
+                .is_some_and(|latch| latch.earlier_restore_rejected.load(Ordering::SeqCst)),
+        }
+    }
+
+    fn restore(
+        &self,
+        port: &dyn SystemDnsRedirectPort,
+        handle: &RedirectHandle,
+    ) -> Result<(), nrr_platform_api::PlatformError> {
+        self.restore.set(DnsRestoreOutcome::Unknown);
+        let result = port.restore(handle);
+        self.restore.set(if result.is_ok() {
+            DnsRestoreOutcome::PortAccepted
+        } else {
+            DnsRestoreOutcome::PortRejected
+        });
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsResolverCompletion {
+    /// Identity local to the resolver controller that started this thread.
+    pub instance_id: u64,
+    pub report: DnsResolverRunReport,
 }
 
 /// How often the guard re-checks that the redirect is still configured and
@@ -625,12 +724,18 @@ impl DnsResolverService {
                                 );
                             }
                         }
-                        Err(error) => tracing::warn!(
-                            target: "nrr::dns-resolver",
-                            msg_key = "dns-resolver-restore-failed",
-                            error = %error,
-                            "Mode B: no upstream answers and the redirect could not be lifted; names fail until one answers",
-                        ),
+                        Err(error) => {
+                            links
+                                .latch
+                                .earlier_restore_rejected
+                                .store(true, Ordering::SeqCst);
+                            tracing::warn!(
+                                target: "nrr::dns-resolver",
+                                msg_key = "dns-resolver-restore-failed",
+                                error = %error,
+                                "Mode B: no upstream answers and the redirect could not be lifted; names fail until one answers",
+                            );
+                        }
                     }
                     continue;
                 }
@@ -709,18 +814,34 @@ impl DnsResolverService {
     }
 
     /// Blocking lifecycle: bind → redirect → flush → serve (until `stop`) →
-    /// restore → flush. Never panics; every failure degrades to leaving the OS
-    /// DNS untouched (fail-open) — a broken resolver must never brick name
-    /// resolution.
+    /// restore → flush. A restore failure is reported separately from a stopped
+    /// resolver whose restore was accepted.
     ///
     /// Invariants:
     /// - The redirect is installed only AFTER the socket is bound, so the OS is
     ///   never pointed at a listener that does not exist.
-    /// - Once installed, the redirect is ALWAYS restored before returning —
-    ///   the restore is a drop guard, so a panic anywhere after the install,
-    ///   the serve loop included, still runs it — and at a stop it runs before
-    ///   the queued datagrams are dealt with, so a burst cannot delay it.
+    /// - The restore guard attempts cleanup both on the normal path and during
+    ///   unwinding. At a stop it runs before the queued datagrams are dealt
+    ///   with, so a burst cannot delay it.
     pub fn run(&self, stop: &AtomicBool) -> DnsResolverRunOutcome {
+        let evidence = RunEvidence::new();
+        evidence
+            .report(self.run_with_evidence(stop, &evidence))
+            .legacy_outcome()
+    }
+
+    /// Run the listener and retain the terminal result after cleanup, including
+    /// an unwind that reached this boundary.
+    pub fn run_observed(&self, stop: &AtomicBool) -> DnsResolverRunReport {
+        let evidence = RunEvidence::new();
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_with_evidence(stop, &evidence)
+        }))
+        .unwrap_or(DnsResolverRunEnd::Panicked);
+        evidence.report(end)
+    }
+
+    fn run_with_evidence(&self, stop: &AtomicBool, evidence: &RunEvidence) -> DnsResolverRunEnd {
         let lease = self.liveness.as_ref().map(|liveness| {
             liveness.lease(
                 ServiceTaskKind::DnsResolver,
@@ -728,11 +849,11 @@ impl DnsResolverService {
                 Watch::Beats(SERVE_LOOP_SILENCE),
             )
         });
-        let (outcome, exit) = self.run_leased(stop, lease.as_ref());
+        let (end, exit) = self.run_leased(stop, lease.as_ref(), evidence);
         if let Some(lease) = lease {
             lease.finish(exit);
         }
-        outcome
+        end
     }
 
     /// [`Self::run`] with the lease to beat on; says how the run ended.
@@ -740,7 +861,8 @@ impl DnsResolverService {
         &self,
         stop: &AtomicBool,
         lease: Option<&ThreadLease>,
-    ) -> (DnsResolverRunOutcome, ThreadExit) {
+        evidence: &RunEvidence,
+    ) -> (DnsResolverRunEnd, ThreadExit) {
         let socket = match UdpSocket::bind(self.listen_addr) {
             Ok(socket) => socket,
             Err(error) => {
@@ -753,7 +875,7 @@ impl DnsResolverService {
                      system DNS untouched",
                 );
                 return (
-                    DnsResolverRunOutcome::BindFailed,
+                    DnsResolverRunEnd::BindFailed,
                     ThreadExit::Ended(format!("could not bind the DNS listener: {error}")),
                 );
             }
@@ -791,11 +913,12 @@ impl DnsResolverService {
                  system DNS untouched",
             );
             return (
-                DnsResolverRunOutcome::CancelledBeforeRedirect,
+                DnsResolverRunEnd::CancelledBeforeRedirect,
                 ThreadExit::Stopped,
             );
         }
 
+        evidence.restore.set(DnsRestoreOutcome::Unknown);
         let handle = match self.redirect.redirect_to(self.listen_addr) {
             Ok(handle) => handle,
             Err(error) => {
@@ -805,7 +928,7 @@ impl DnsResolverService {
                     marker: String::new(),
                     listener: self.listen_addr,
                 };
-                match self.redirect.restore(&backstop) {
+                match evidence.restore(self.redirect.as_ref(), &backstop) {
                     Ok(()) => tracing::warn!(
                         target: "nrr::dns-resolver",
                         msg_key = "dns-resolver-redirect-failed",
@@ -826,7 +949,7 @@ impl DnsResolverService {
                     ),
                 }
                 return (
-                    DnsResolverRunOutcome::RedirectFailed,
+                    DnsResolverRunEnd::RedirectFailed,
                     ThreadExit::Ended("the system-DNS redirect could not be installed".to_owned()),
                 );
             }
@@ -837,19 +960,22 @@ impl DnsResolverService {
             pulse.handle = Some(handle.clone());
             pulse.beat = Some(BootInstant::now());
         }
-        let latch = Arc::new(RedirectLatch::default());
+        let latch = evidence
+            .latch
+            .get_or_init(|| Arc::new(RedirectLatch::default()));
         let generation = latch.next_generation();
         confirm_in_background(
             Arc::clone(&self.redirect),
             handle.clone(),
-            Arc::clone(&latch),
+            Arc::clone(latch),
             generation,
         );
         let restore = RestoreGuard {
             redirect: Arc::clone(&self.redirect),
             handle: handle.clone(),
-            latch: Arc::clone(&latch),
+            latch: Arc::clone(latch),
             outcome: Mutex::new(None),
+            evidence,
         };
         // Before the flush, so a name inside a claimed namespace is never
         // answered by us even once: the flush is what sends every cached name
@@ -900,7 +1026,7 @@ impl DnsResolverService {
                     )
                 });
                 let links = GuardLinks {
-                    latch: Arc::clone(&latch),
+                    latch: Arc::clone(latch),
                     pool: Some(Arc::clone(self.listener.upstream_pool())),
                     liveness: self.liveness.clone(),
                     lift_after_dark: self.lift_after_dark,
@@ -939,13 +1065,21 @@ impl DnsResolverService {
         let on_stop = || {
             let _ = restore.restore_now();
         };
-        let serve_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.listener
-                .serve_observed(&socket, tcp.as_ref(), stop, &beat, &on_stop)
-        })) {
-            Ok(result) => result.map_err(|e| e.to_string()),
-            Err(_) => Err("the serve loop panicked".to_owned()),
-        };
+        let (end, serve_result) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.listener
+                    .serve_observed(&socket, tcp.as_ref(), stop, &beat, &on_stop)
+            })) {
+                Ok(Ok(())) if stop.load(Ordering::SeqCst) => {
+                    (DnsResolverRunEnd::ServeStopped, Ok(()))
+                }
+                Ok(Ok(())) => (DnsResolverRunEnd::ServeReturned, Ok(())),
+                Ok(Err(error)) => (DnsResolverRunEnd::ServeFailed, Err(error.to_string())),
+                Err(_) => (
+                    DnsResolverRunEnd::ServePanicked,
+                    Err("the serve loop panicked".to_owned()),
+                ),
+            };
 
         // Fail-safe teardown: restore no matter how the serve loop ended. The
         // latch keeps the guard from re-installing what this removes.
@@ -990,7 +1124,7 @@ impl DnsResolverService {
                 ThreadExit::Ended("serve loop returned without a stop".to_owned())
             }
         };
-        (DnsResolverRunOutcome::ServedAndRestored, exit)
+        (end, exit)
     }
 }
 
@@ -1011,6 +1145,7 @@ struct RedirectLatch {
     refused: AtomicBool,
     /// The refusal was said; again only after an install is honoured.
     refusal_told: AtomicBool,
+    earlier_restore_rejected: AtomicBool,
 }
 
 impl RedirectLatch {
@@ -1067,12 +1202,15 @@ fn confirm_in_background(
                     );
                 }
             }
-            Err(error) => tracing::warn!(
-                target: "nrr::dns-resolver",
-                msg_key = "dns-resolver-restore-failed",
-                error = %error,
-                "Mode B: the system refused the DNS redirect and it could not be withdrawn",
-            ),
+            Err(error) => {
+                latch.earlier_restore_rejected.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    target: "nrr::dns-resolver",
+                    msg_key = "dns-resolver-restore-failed",
+                    error = %error,
+                    "Mode B: the system refused the DNS redirect and it could not be withdrawn",
+                );
+            }
         }
     };
     if let Err(error) = std::thread::Builder::new()
@@ -1112,17 +1250,16 @@ impl GuardLinks {
     }
 }
 
-/// Restores the system's DNS exactly once, on the first call or on drop —
-/// whichever comes first — so no exit path from an installed redirect, a
-/// panic included, leaves the OS pointed at a listener that is gone.
-struct RestoreGuard {
+/// Attempts to restore the system's DNS once, on the first call or on drop.
+struct RestoreGuard<'a> {
     redirect: Arc<dyn SystemDnsRedirectPort>,
     handle: RedirectHandle,
     latch: Arc<RedirectLatch>,
     outcome: Mutex<Option<Result<(), String>>>,
+    evidence: &'a RunEvidence,
 }
 
-impl RestoreGuard {
+impl RestoreGuard<'_> {
     /// Restore now; a later call (or the drop) answers with the first result.
     fn restore_now(&self) -> Result<(), String> {
         let _turn = self.latch.hold();
@@ -1130,22 +1267,36 @@ impl RestoreGuard {
         if let Some(done) = outcome.as_ref() {
             return done.clone();
         }
-        self.latch.restored.store(true, Ordering::SeqCst);
-        let result = match self.redirect.restore(&self.handle) {
-            Ok(()) => {
-                let _ = self.redirect.flush_cache();
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        };
+        // The port may have changed system DNS before it panicked. Keep the
+        // guard latched and the port outcome unknown instead of calling again.
+        if self.latch.restored.swap(true, Ordering::SeqCst) {
+            return Err("the system-DNS restore did not complete normally".to_owned());
+        }
+        let result = self
+            .evidence
+            .restore(self.redirect.as_ref(), &self.handle)
+            .map_err(|error| error.to_string());
         *outcome = Some(result.clone());
+        if result.is_ok() {
+            let _ = self.redirect.flush_cache();
+        }
         result
     }
 }
 
-impl Drop for RestoreGuard {
+impl Drop for RestoreGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.restore_now();
+        if std::thread::panicking() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.restore_now()))
+            {
+                // A panic payload can also panic on drop. Let the original
+                // unwind reach its boundary without another panic.
+                std::mem::forget(payload);
+            }
+        } else {
+            let _ = self.restore_now();
+        }
     }
 }
 
@@ -1195,17 +1346,183 @@ struct ResolverPulse {
 
 #[derive(Clone)]
 struct ResolverInspection {
+    instance_id: u64,
     pulse: Arc<Mutex<ResolverPulse>>,
     redirect: Arc<dyn SystemDnsRedirectPort>,
     upstream: Arc<crate::dns_upstream::UpstreamDnsPool>,
     listener: SocketAddr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsArmOutcome {
+    MissingFactory,
+    Refused(ArmRefusal),
+    InterruptedByShutdown,
+    ThreadSpawned,
+    SpawnFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsWatchdogAction {
+    Busy,
+    Shutdown,
+    Disabled,
+    WaitingForSignIn,
+    Backoff,
+    AlreadyRunning,
+    Arming(DnsArmOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsResolverStartObservation {
+    pub action: DnsWatchdogAction,
+    /// Present when this call selected a spawned resolver.
+    pub instance_id: Option<u64>,
+}
+
+impl DnsResolverStartObservation {
+    fn capture(action: DnsWatchdogAction, inner: &ControllerInner) -> Self {
+        let instance_id = inner.running.as_ref().map(|running| running.instance_id);
+        Self {
+            action,
+            instance_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsResolverApplyObservation {
+    Resolver(DnsResolverStartObservation),
+    Reactive(Option<DnsResolverCompletion>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DnsReadinessStatus {
+    NotRequired,
+    Ready,
+    Unavailable,
+    #[default]
+    Unchecked,
+}
+
+impl DnsReadinessStatus {
+    fn as_slug(self) -> &'static str {
+        match self {
+            Self::NotRequired => "not-required",
+            Self::Ready => "ready",
+            Self::Unavailable => "unavailable",
+            Self::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// Cheap observations of the instance selected by a watchdog operation.
+/// A recorded handle and a recent heartbeat do not check redirect or listener readiness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsWatchdogSnapshot {
+    /// Identity local to this controller, available for the captured live thread.
+    pub instance_id: Option<u64>,
+    pub resolver_desired: bool,
+    pub serve_thread_live: bool,
+    pub heartbeat_recent: bool,
+    pub redirect_handle_recorded: bool,
+    /// Recent answer evidence for the current upstream selection.
+    pub upstream: DnsReadinessStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsWatchdogObservation {
+    pub action: DnsWatchdogAction,
+    /// No state was read when `try_tick_observed` returned Busy.
+    pub snapshot: Option<DnsWatchdogSnapshot>,
+    /// The instance reaped by this tick, separate from the current snapshot.
+    pub completed: Option<DnsResolverCompletion>,
+}
+
+impl DnsWatchdogObservation {
+    /// Keep routine ticks quiet, including calls from the resolver itself.
+    pub fn log_arming(self, trigger: &'static str) {
+        if let DnsWatchdogAction::Arming(outcome) = self.action {
+            tracing::debug!(
+                target: "nrr::dns-resolver",
+                trigger,
+                outcome = ?outcome,
+                snapshot = ?self.snapshot,
+                "DNS watchdog arming returned",
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsReadinessSnapshot {
+    pub instance_id: Option<u64>,
+    pub listener: DnsReadinessStatus,
+    pub redirect: DnsReadinessStatus,
+    pub upstream: DnsReadinessStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsReadinessObservation {
+    Current(DnsReadinessSnapshot),
+    Superseded { instance_id: u64 },
+}
+
+impl DnsReadinessObservation {
+    pub fn listener_status(self) -> DnsReadinessStatus {
+        match self {
+            Self::Current(snapshot) => snapshot.listener,
+            Self::Superseded { .. } => DnsReadinessStatus::Unchecked,
+        }
+    }
+
+    pub fn into_dto(self) -> nrr_shared::ipc_payloads::DnsResolverReadinessDto {
+        let snapshot = match self {
+            Self::Current(snapshot) => snapshot,
+            Self::Superseded { .. } => DnsReadinessSnapshot {
+                instance_id: None,
+                listener: DnsReadinessStatus::Unchecked,
+                redirect: DnsReadinessStatus::Unchecked,
+                upstream: DnsReadinessStatus::Unchecked,
+            },
+        };
+        nrr_shared::ipc_payloads::DnsResolverReadinessDto {
+            listener: snapshot.listener.as_slug().to_owned(),
+            redirect: snapshot.redirect.as_slug().to_owned(),
+            upstream: snapshot.upstream.as_slug().to_owned(),
+        }
+    }
+}
+
+struct RunningResolver {
+    instance_id: u64,
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<DnsResolverRunReport>,
+}
+
+impl RunningResolver {
+    fn completion(self) -> DnsResolverCompletion {
+        let report = self.join.join().unwrap_or(DnsResolverRunReport {
+            end: DnsResolverRunEnd::Panicked,
+            restore: DnsRestoreOutcome::Unknown,
+            earlier_restore_rejected: false,
+        });
+        DnsResolverCompletion {
+            instance_id: self.instance_id,
+            report,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ControllerInner {
+    mode_epoch: u64,
     inspection: Option<ResolverInspection>,
+    /// Identity of each resolver built by this controller. Not a factory version.
+    last_instance_id: u64,
     factory: Option<DnsResolverFactory>,
-    running: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    running: Option<RunningResolver>,
+    last_completion: Option<DnsResolverCompletion>,
     /// Terminal latch set by [`DnsResolverController::shutdown`] on service
     /// teardown. Once set, `start` is a permanent no-op — so an IPC
     /// enforcement-mode `set` racing the shutdown can never re-arm a resolver
@@ -1235,6 +1552,34 @@ struct ControllerInner {
     /// No sign-in event will come (no observer, or it failed to register):
     /// the watchdog asks the probe instead.
     poll_sign_in: bool,
+}
+
+impl ControllerInner {
+    fn has_live_thread(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| !running.join.is_finished())
+    }
+}
+
+const RESOLVER_HEARTBEAT_WINDOW: Duration = Duration::from_secs(5);
+
+fn upstream_readiness(pool: &crate::dns_upstream::UpstreamDnsPool) -> DnsReadinessStatus {
+    use DnsReadinessStatus::{Ready, Unavailable, Unchecked};
+    let secondary = pool.recent_secondary_answer();
+    if secondary == Some(false) || pool.upstream_dark() {
+        Unavailable
+    } else if crate::dns_egress::global_dns_via_secondary().load(Ordering::Relaxed) {
+        if secondary == Some(true) {
+            Ready
+        } else {
+            Unchecked
+        }
+    } else if pool.has_recent_answer() {
+        Ready
+    } else {
+        Unchecked
+    }
 }
 
 fn listener_answers(listener: SocketAddr) -> bool {
@@ -1314,18 +1659,23 @@ impl DnsResolverController {
     /// now. For the moment an event source comes up: a sign-in that landed
     /// before it was listening would otherwise never arrive.
     pub fn arm_if_signed_in(&self) {
-        let mut inner = self.lock();
-        self.arm_on_sign_in_locked(&mut inner);
+        let _ = self.arm_if_signed_in_observed();
     }
 
-    /// Clear the sign-in wait and arm when the probe sees a user. `false`
+    pub fn arm_if_signed_in_observed(&self) -> Option<DnsResolverStartObservation> {
+        let mut inner = self.lock();
+        self.arm_on_sign_in_locked(&mut inner)
+            .map(|action| DnsResolverStartObservation::capture(action, &inner))
+    }
+
+    /// Clear the sign-in wait and arm when the probe sees a user. `None`
     /// when not waiting, or still nobody.
-    fn arm_on_sign_in_locked(&self, inner: &mut ControllerInner) -> bool {
+    fn arm_on_sign_in_locked(&self, inner: &mut ControllerInner) -> Option<DnsWatchdogAction> {
         if inner.disarmed || !inner.desired || !inner.awaiting_sign_in {
-            return false;
+            return None;
         }
         if !inner.sign_in_probe.as_ref().is_some_and(|probe| probe()) {
-            return false;
+            return None;
         }
         tracing::info!(
             target: "nrr::dns-resolver",
@@ -1334,42 +1684,77 @@ impl DnsResolverController {
         );
         inner.awaiting_sign_in = false;
         inner.restart_cooldown = 0;
-        self.start_locked(inner);
-        true
+        Some(self.start_locked(inner))
     }
 
     /// Idempotently reconcile the running resolver to `mode`: `Resolver` → ensure
     /// started; `Reactive` → ensure stopped (and system DNS restored).
     pub fn apply(&self, mode: EnforcementMode) {
+        self.apply_observed(mode);
+    }
+
+    pub fn apply_observed(&self, mode: EnforcementMode) -> DnsResolverApplyObservation {
         match mode {
-            EnforcementMode::Resolver => self.start(),
-            EnforcementMode::Reactive => self.stop(),
+            EnforcementMode::Resolver => {
+                DnsResolverApplyObservation::Resolver(self.start_observed())
+            }
+            EnforcementMode::Reactive => {
+                DnsResolverApplyObservation::Reactive(self.stop_observed())
+            }
         }
     }
 
-    /// asynchronous [`Self::apply`] for the IPC write path.
-    /// `start` runs NRPT PowerShell (seconds) and `stop` JOINS the serve loop;
-    /// doing either inline in the `settings.service-stability.set` handler
-    /// would hold the reply past the GUI's 30 s RPC deadline («Превышено время
-    /// ожидания»). Records the desired mode first, then
-    /// reconciles on a detached thread; the thread re-reads the LATEST desired
-    /// mode at execution time, so two racing writes converge on the final
-    /// value regardless of thread scheduling order (each apply is itself
-    /// idempotent and internally serialized).
+    /// Keeps slow start/stop out of the IPC reply. The queued worker selects
+    /// the desired mode at execution time; queueing does not acknowledge a restore.
     pub fn apply_async(self: &Arc<Self>, mode: EnforcementMode) {
         {
             let mut inner = self.lock();
-            inner.desired = mode == EnforcementMode::Resolver;
+            Self::record_mode(&mut inner, mode == EnforcementMode::Resolver);
         }
         let this = Arc::clone(self);
         std::thread::spawn(move || {
-            let desired = this.lock().desired;
-            this.apply(if desired {
-                EnforcementMode::Resolver
-            } else {
-                EnforcementMode::Reactive
-            });
+            let outcome = this.apply_queued_with(|| {});
+            tracing::debug!(target: "nrr::dns-resolver", outcome = ?outcome,
+                "DNS asynchronous apply returned");
         });
+    }
+
+    pub(crate) fn mode_epoch(&self) -> u64 {
+        self.lock().mode_epoch
+    }
+
+    pub(crate) fn apply_mode_snapshot(
+        &self,
+        epoch: u64,
+        mode: EnforcementMode,
+    ) -> Option<DnsResolverApplyObservation> {
+        let mut inner = self.lock();
+        if epoch != inner.mode_epoch || inner.disarmed || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        Self::record_mode(&mut inner, mode == EnforcementMode::Resolver);
+        Some(self.apply_requested_locked(&mut inner))
+    }
+
+    fn record_mode(inner: &mut ControllerInner, desired: bool) {
+        inner.mode_epoch = inner.mode_epoch.wrapping_add(1);
+        inner.desired = desired;
+    }
+
+    /// The hook models a worker delayed before committing its selected action.
+    fn apply_queued_with(&self, before_apply: impl FnOnce()) -> DnsResolverApplyObservation {
+        before_apply();
+        let mut inner = self.lock();
+        self.apply_requested_locked(&mut inner)
+    }
+
+    fn apply_requested_locked(&self, inner: &mut ControllerInner) -> DnsResolverApplyObservation {
+        if inner.desired {
+            DnsResolverApplyObservation::Resolver(self.start_requested_locked(inner))
+        } else {
+            DnsResolverApplyObservation::Reactive(Self::stop_locked(inner))
+        }
     }
 
     #[cfg(test)]
@@ -1388,9 +1773,83 @@ impl DnsResolverController {
         inner.running.is_some()
     }
 
+    /// Last resolver thread reaped or joined by this controller, if available.
+    pub fn last_completion(&self) -> Option<DnsResolverCompletion> {
+        self.lock().last_completion
+    }
+
+    pub fn application_recovery(
+        &self,
+        routes: impl FnOnce() -> nrr_shared::application_recovery::ApplicationRecoveryComponentOutcome,
+    ) -> nrr_shared::application_recovery::ApplicationRecoveryCard {
+        use nrr_shared::application_recovery::{
+            ApplicationRecoveryAction as Action, ApplicationRecoveryAttempt as Attempt,
+            ApplicationRecoveryCard, ApplicationRecoveryComponentOutcome as Component,
+            ApplicationRecoveryComponents, ApplicationRecoveryOutcome as Outcome,
+        };
+        let epoch = self.mode_epoch();
+        let routes = routes();
+        let inner = self.lock();
+        if epoch != inner.mode_epoch {
+            return ApplicationRecoveryCard {
+                outcome: Outcome::Stale,
+                components: ApplicationRecoveryComponents {
+                    routes: Component::Stale,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        }
+        let restoring = !inner.desired || inner.disarmed;
+        let completed = inner.last_completion.filter(|completion| {
+            restoring && inner.running.is_none() && completion.instance_id == inner.last_instance_id
+        });
+        // Restore acceptance does not verify the resulting OS DNS configuration.
+        let dns = match completed.map(|c| c.report.restore) {
+            Some(DnsRestoreOutcome::PortRejected | DnsRestoreOutcome::Unknown) => {
+                Component::Incomplete
+            }
+            Some(DnsRestoreOutcome::NotRequired) => Component::NotRequired,
+            _ => Component::Unknown,
+        };
+        ApplicationRecoveryCard {
+            outcome: if dns == Component::Incomplete {
+                Outcome::Incomplete
+            } else if routes == Component::Stale {
+                Outcome::Stale
+            } else if routes == Component::InProgress {
+                Outcome::InProgress
+            } else {
+                Outcome::Unknown
+            },
+            attempt: if completed.is_some() {
+                Some(Attempt::Restore)
+            } else if routes != Component::Unknown {
+                Some(Attempt::Apply)
+            } else {
+                None
+            },
+            components: ApplicationRecoveryComponents {
+                filters: Component::Unknown,
+                routes,
+                dns,
+            },
+            recovery_action: if dns == Component::Incomplete {
+                Action::RestoreNetwork
+            } else {
+                Action::None
+            },
+        }
+    }
+
     /// Observe existing mechanisms without changing the selected enforcement mode.
     pub fn inspect_readiness(&self) -> nrr_shared::ipc_payloads::DnsResolverReadinessDto {
-        use nrr_shared::ipc_payloads::DnsResolverReadinessDto;
+        self.inspect_readiness_observed().into_dto()
+    }
+
+    /// Probe the captured resolver, then check that the same instance is still current.
+    pub fn inspect_readiness_observed(&self) -> DnsReadinessObservation {
+        use DnsReadinessStatus::{NotRequired, Ready, Unavailable, Unchecked};
         let (desired, running, inspection) = {
             let mut inner = self.lock();
             Self::reap_finished(&mut inner);
@@ -1400,19 +1859,22 @@ impl DnsResolverController {
                 inner.inspection.clone(),
             )
         };
-        let same = |value: &str| DnsResolverReadinessDto {
-            listener: value.to_owned(),
-            redirect: value.to_owned(),
-            upstream: value.to_owned(),
+        let same = |status| {
+            DnsReadinessObservation::Current(DnsReadinessSnapshot {
+                instance_id: None,
+                listener: status,
+                redirect: status,
+                upstream: status,
+            })
         };
         if !desired {
-            return same("not-required");
+            return same(NotRequired);
         }
         if !running {
-            return same("unavailable");
+            return same(Unavailable);
         }
         let Some(inspection) = inspection else {
-            return same("unchecked");
+            return same(Unchecked);
         };
         let (handle, responsive) = {
             let pulse = inspection.pulse.lock().unwrap_or_else(|p| p.into_inner());
@@ -1421,45 +1883,46 @@ impl DnsResolverController {
                 pulse
                     .beat
                     .as_ref()
-                    .is_some_and(|beat| beat.elapsed() < Duration::from_secs(5)),
+                    .is_some_and(|beat| beat.elapsed() < RESOLVER_HEARTBEAT_WINDOW),
             )
         };
         let redirect = match handle {
             Some(handle) => match inspection.redirect.verify(&handle) {
                 Ok(RedirectState::Active) => match inspection.redirect.confirm(&handle) {
-                    Ok(RedirectState::Active) => "ready",
-                    Ok(RedirectState::Inactive) => "unavailable",
-                    Err(_) => "unchecked",
+                    Ok(RedirectState::Active) => Ready,
+                    Ok(RedirectState::Inactive) => Unavailable,
+                    Err(_) => Unchecked,
                 },
-                Ok(RedirectState::Inactive) => "unavailable",
-                Err(_) => "unchecked",
+                Ok(RedirectState::Inactive) => Unavailable,
+                Err(_) => Unchecked,
             },
-            None => "unchecked",
+            None => Unchecked,
         };
-        DnsResolverReadinessDto {
+        let snapshot = DnsReadinessSnapshot {
+            instance_id: Some(inspection.instance_id),
             listener: if responsive && listener_answers(inspection.listener) {
-                "ready"
+                Ready
             } else {
-                "unavailable"
+                Unavailable
+            },
+            redirect,
+            upstream: upstream_readiness(&inspection.upstream),
+        };
+        let current = self.lock();
+        if current.desired
+            && !current.disarmed
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && current.has_live_thread()
+            && current
+                .inspection
+                .as_ref()
+                .is_some_and(|active| active.instance_id == inspection.instance_id)
+        {
+            DnsReadinessObservation::Current(snapshot)
+        } else {
+            DnsReadinessObservation::Superseded {
+                instance_id: inspection.instance_id,
             }
-            .to_owned(),
-            redirect: redirect.to_owned(),
-            upstream: if inspection.upstream.recent_secondary_answer() == Some(false)
-                || inspection.upstream.upstream_dark()
-            {
-                "unavailable"
-            } else if crate::dns_egress::global_dns_via_secondary().load(Ordering::Relaxed) {
-                match inspection.upstream.recent_secondary_answer() {
-                    Some(true) => "ready",
-                    Some(false) => "unavailable",
-                    None => "unchecked",
-                }
-            } else if inspection.upstream.has_recent_answer() {
-                "ready"
-            } else {
-                "unchecked"
-            }
-            .to_owned(),
         }
     }
 
@@ -1470,10 +1933,17 @@ impl DnsResolverController {
         if inner
             .running
             .as_ref()
-            .is_some_and(|(_, join)| join.is_finished())
+            .is_some_and(|running| running.join.is_finished())
         {
-            if let Some((_, join)) = inner.running.take() {
-                let _ = join.join();
+            if let Some(running) = inner.running.take() {
+                let completed = running.completion();
+                tracing::debug!(
+                    target: "nrr::dns-resolver",
+                    instance_id = completed.instance_id,
+                    report = ?completed.report,
+                    "DNS resolver thread reaped",
+                );
+                inner.last_completion = Some(completed);
             }
         }
     }
@@ -1482,11 +1952,20 @@ impl DnsResolverController {
     /// factory (fail-open: a missing factory or a `None` build leaves the OS DNS
     /// untouched and the service reactive).
     pub fn start(&self) {
+        self.start_observed();
+    }
+
+    pub fn start_observed(&self) -> DnsResolverStartObservation {
         let mut inner = self.lock();
-        inner.desired = true;
+        Self::record_mode(&mut inner, true);
+        self.start_requested_locked(&mut inner)
+    }
+
+    fn start_requested_locked(&self, inner: &mut ControllerInner) -> DnsResolverStartObservation {
         inner.restart_cooldown = 0;
         inner.awaiting_sign_in = false;
-        self.start_locked(&mut inner);
+        let action = self.start_locked(inner);
+        DnsResolverStartObservation::capture(action, inner)
     }
 
     /// Report whether an upstream DNS server is reachable right now.
@@ -1518,35 +1997,115 @@ impl DnsResolverController {
         self.tick_locked(&mut inner);
     }
 
+    pub fn tick_observed(&self) -> DnsWatchdogObservation {
+        self.tick_observed_locked(self.lock())
+    }
+
     /// [`Self::tick`] that gives way when a start or stop holds the controller:
     /// for callers that may run on a thread such a stop is joining.
     pub fn try_tick(&self) {
-        let mut inner = match self.inner.try_lock() {
-            Ok(inner) => inner,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
-        self.tick_locked(&mut inner);
+        if let Some(mut inner) = self.try_lock() {
+            self.tick_locked(&mut inner);
+        }
     }
 
-    fn tick_locked(&self, inner: &mut ControllerInner) {
-        if inner.disarmed || !inner.desired {
-            return;
+    pub fn try_tick_observed(&self) -> DnsWatchdogObservation {
+        self.try_lock().map_or(
+            DnsWatchdogObservation {
+                action: DnsWatchdogAction::Busy,
+                snapshot: None,
+                completed: None,
+            },
+            |inner| self.tick_observed_locked(inner),
+        )
+    }
+
+    fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, ControllerInner>> {
+        match self.inner.try_lock() {
+            Ok(inner) => Some(inner),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn tick_observed_locked(
+        &self,
+        mut inner: std::sync::MutexGuard<'_, ControllerInner>,
+    ) -> DnsWatchdogObservation {
+        let previous_completion = inner.last_completion;
+        let action = self.tick_locked(&mut inner);
+        let completed = inner
+            .last_completion
+            .filter(|completed| Some(*completed) != previous_completion);
+        let resolver_desired = inner.desired;
+        let serve_thread_live = inner.has_live_thread();
+        let inspection = if serve_thread_live {
+            inner.inspection.clone()
+        } else {
+            None
+        };
+        // The chosen instance is fixed by the decision above. Do not hold the
+        // controller across its independently updated pulse and upstream facts.
+        drop(inner);
+        let (heartbeat_recent, redirect_handle_recorded) =
+            inspection.as_ref().map_or((false, false), |inspection| {
+                let pulse = inspection.pulse.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    pulse
+                        .beat
+                        .as_ref()
+                        .is_some_and(|beat| beat.elapsed() < RESOLVER_HEARTBEAT_WINDOW),
+                    pulse.handle.is_some(),
+                )
+            });
+        let upstream = if !resolver_desired {
+            DnsReadinessStatus::NotRequired
+        } else if !serve_thread_live {
+            DnsReadinessStatus::Unavailable
+        } else {
+            inspection
+                .as_ref()
+                .map_or(DnsReadinessStatus::Unchecked, |inspection| {
+                    upstream_readiness(&inspection.upstream)
+                })
+        };
+        DnsWatchdogObservation {
+            action,
+            completed,
+            snapshot: Some(DnsWatchdogSnapshot {
+                instance_id: inspection.map(|inspection| inspection.instance_id),
+                resolver_desired,
+                serve_thread_live,
+                heartbeat_recent,
+                redirect_handle_recorded,
+                upstream,
+            }),
+        }
+    }
+
+    fn tick_locked(&self, inner: &mut ControllerInner) -> DnsWatchdogAction {
+        if inner.disarmed {
+            return DnsWatchdogAction::Shutdown;
+        }
+        if !inner.desired {
+            return DnsWatchdogAction::Disabled;
         }
         if inner.awaiting_sign_in {
             if inner.poll_sign_in {
-                self.arm_on_sign_in_locked(inner);
+                if let Some(action) = self.arm_on_sign_in_locked(inner) {
+                    return action;
+                }
             }
-            return;
+            return DnsWatchdogAction::WaitingForSignIn;
         }
         Self::reap_finished(inner);
         if inner.running.is_some() {
             inner.restart_cooldown = 0; // healthy — clear any backoff
-            return;
+            return DnsWatchdogAction::AlreadyRunning;
         }
         if inner.restart_cooldown > 0 {
             inner.restart_cooldown -= 1;
-            return;
+            return DnsWatchdogAction::Backoff;
         }
         tracing::warn!(
             target: "nrr::dns-resolver",
@@ -1554,18 +2113,18 @@ impl DnsResolverController {
             "Mode B: resolver is enabled but its serve thread has exited — re-arming (watchdog)",
         );
         inner.restart_cooldown = RESOLVER_RESTART_BACKOFF_TICKS;
-        self.start_locked(inner);
+        self.start_locked(inner)
     }
 
-    fn start_locked(&self, inner: &mut ControllerInner) {
+    fn start_locked(&self, inner: &mut ControllerInner) -> DnsWatchdogAction {
         if inner.disarmed {
             // Terminally shut down (service teardown). Never re-arm — an IPC
             // set racing the shutdown must not resurrect the resolver.
-            return;
+            return DnsWatchdogAction::Shutdown;
         }
         Self::reap_finished(inner);
         if inner.running.is_some() {
-            return; // already serving — no flap
+            return DnsWatchdogAction::AlreadyRunning; // no flap
         }
         let Some(factory) = inner.factory.clone() else {
             tracing::warn!(
@@ -1573,7 +2132,7 @@ impl DnsResolverController {
                 msg_key = "dns-resolver-no-factory",
                 "Mode B: start requested but no resolver factory is wired; staying reactive",
             );
-            return;
+            return DnsWatchdogAction::Arming(DnsArmOutcome::MissingFactory);
         };
         // Re-captures the current upstream DNS (the network may have changed
         // since boot). A failure to arm is fail-open — general DNS keeps working.
@@ -1581,7 +2140,9 @@ impl DnsResolverController {
             Ok(service) => service,
             Err(ArmRefusal::AwaitingSignIn) => {
                 inner.awaiting_sign_in = true;
-                return;
+                return DnsWatchdogAction::Arming(DnsArmOutcome::Refused(
+                    ArmRefusal::AwaitingSignIn,
+                ));
             }
             Err(ArmRefusal::Unavailable) => {
                 tracing::warn!(
@@ -1589,13 +2150,17 @@ impl DnsResolverController {
                     msg_key = "dns-resolver-arm-failed",
                     "Mode B: resolver could not be armed (no upstream / deps); staying reactive",
                 );
-                return;
+                return DnsWatchdogAction::Arming(DnsArmOutcome::Refused(ArmRefusal::Unavailable));
             }
         };
         if self.shutting_down.load(Ordering::SeqCst) {
-            return; // built while teardown began: never redirected, dropped here
+            // Built while teardown began: never redirected, dropped here.
+            return DnsWatchdogAction::Arming(DnsArmOutcome::InterruptedByShutdown);
         }
+        inner.last_instance_id = inner.last_instance_id.wrapping_add(1);
+        let instance_id = inner.last_instance_id;
         inner.inspection = Some(ResolverInspection {
+            instance_id,
             pulse: Arc::clone(&service.readiness),
             redirect: Arc::clone(&service.redirect),
             upstream: Arc::clone(service.listener.upstream_pool()),
@@ -1603,18 +2168,22 @@ impl DnsResolverController {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        match std::thread::Builder::new()
+        let outcome = match std::thread::Builder::new()
             .name("nrr-dns-resolver".to_string())
-            .spawn(move || {
-                service.run(&thread_stop);
-            }) {
+            .spawn(move || service.run_observed(&thread_stop))
+        {
             Ok(join) => {
                 tracing::info!(
                     target: "nrr::dns-resolver",
                     msg_key = "dns-resolver-thread-started",
                     "Mode B: DNS resolver thread started",
                 );
-                inner.running = Some((stop, join));
+                inner.running = Some(RunningResolver {
+                    instance_id,
+                    stop,
+                    join,
+                });
+                DnsArmOutcome::ThreadSpawned
             }
             Err(e) => {
                 tracing::error!(
@@ -1623,18 +2192,23 @@ impl DnsResolverController {
                     error = %e,
                     "Mode B: failed to spawn DNS resolver thread; staying reactive",
                 );
+                DnsArmOutcome::SpawnFailed
             }
-        }
+        };
+        DnsWatchdogAction::Arming(outcome)
     }
 
-    /// Stop the resolver if running: flip the stop flag and JOIN the thread so
-    /// the NRPT redirect is restored and `:53` released before returning. Held
-    /// under the lock for the full duration so a concurrent `start` cannot bind a
-    /// fresh `:53` until this teardown has completed.
+    /// Stop the resolver if running: flip the stop flag and join the thread.
+    /// The lock keeps a concurrent start from binding until cleanup has finished.
     pub fn stop(&self) {
+        self.stop_observed();
+    }
+
+    /// Completion of the thread joined by this stop, if any.
+    pub fn stop_observed(&self) -> Option<DnsResolverCompletion> {
         let mut inner = self.lock();
-        inner.desired = false;
-        Self::stop_locked(&mut inner);
+        Self::record_mode(&mut inner, false);
+        Self::stop_locked(&mut inner)
     }
 
     /// Terminal shutdown for the service teardown path: stop the resolver AND
@@ -1648,29 +2222,31 @@ impl DnsResolverController {
     /// outlive the process, stranding system DNS at a dead listener until the next
     /// boot's `clear_orphan_redirect`.
     pub fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let mut inner = self.lock();
-        inner.disarmed = true;
-        Self::stop_locked(&mut inner);
+        self.shutdown_observed();
     }
 
-    fn stop_locked(inner: &mut ControllerInner) {
-        if let Some((stop, join)) = inner.running.take() {
-            stop.store(true, Ordering::SeqCst);
-            if join.join().is_err() {
-                tracing::warn!(
-                    target: "nrr::dns-resolver",
-                    msg_key = "dns-resolver-thread-panicked",
-                    "Mode B: DNS resolver thread panicked during stop",
-                );
-            } else {
-                tracing::info!(
-                    target: "nrr::dns-resolver",
-                    msg_key = "dns-resolver-stopped-restored",
-                    "Mode B: DNS resolver stopped (system DNS restored)",
-                );
-            }
+    /// Completion of the thread joined by this shutdown, if any.
+    pub fn shutdown_observed(&self) -> Option<DnsResolverCompletion> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let mut inner = self.lock();
+        inner.mode_epoch = inner.mode_epoch.wrapping_add(1);
+        inner.disarmed = true;
+        Self::stop_locked(&mut inner)
+    }
+
+    fn stop_locked(inner: &mut ControllerInner) -> Option<DnsResolverCompletion> {
+        let running = inner.running.take()?;
+        running.stop.store(true, Ordering::SeqCst);
+        let completed = running.completion();
+        if completed.report.end == DnsResolverRunEnd::Panicked {
+            tracing::warn!(
+                target: "nrr::dns-resolver",
+                msg_key = "dns-resolver-thread-panicked",
+                "Mode B: DNS resolver thread panicked during stop",
+            );
         }
+        inner.last_completion = Some(completed);
+        Some(completed)
     }
 }
 
@@ -1727,6 +2303,7 @@ mod tests {
     struct RecordingRedirect {
         calls: Mutex<Vec<&'static str>>,
         flip_stop: Option<Arc<AtomicBool>>,
+        fail_restore: bool,
         /// Where the listener was bound, as `redirect_to` was told.
         bound: Mutex<Option<SocketAddr>>,
         /// When the first restore ran.
@@ -1801,7 +2378,14 @@ mod tests {
                 .unwrap()
                 .get_or_insert_with(Instant::now);
             self.calls.lock().unwrap().push("restore");
-            Ok(())
+            if self.fail_restore {
+                Err(PlatformError::Transient {
+                    operation: "test",
+                    detail: "restore rejected".to_string(),
+                })
+            } else {
+                Ok(())
+            }
         }
         fn verify(&self, _handle: &RedirectHandle) -> Result<RedirectState, PlatformError> {
             Ok(RedirectState::Inactive)
@@ -1859,22 +2443,142 @@ mod tests {
     }
 
     #[test]
+    fn busy_watchdog_reports_that_it_observed_no_resolver_state() {
+        let controller = DnsResolverController::new();
+        let _held = controller.lock();
+        assert_eq!(
+            controller.try_tick_observed(),
+            DnsWatchdogObservation {
+                action: DnsWatchdogAction::Busy,
+                snapshot: None,
+                completed: None,
+            }
+        );
+    }
+
+    fn idle_resolver_thread(instance_id: u64) -> (RunningResolver, std::sync::mpsc::Sender<()>) {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let _ = stopped.recv_timeout(Duration::from_secs(5));
+            DnsResolverRunReport {
+                end: DnsResolverRunEnd::Unreported,
+                restore: DnsRestoreOutcome::Unknown,
+                earlier_restore_rejected: false,
+            }
+        });
+        let running = RunningResolver {
+            instance_id,
+            stop: Arc::new(AtomicBool::new(false)),
+            join,
+        };
+        (running, stop)
+    }
+
+    fn attach_idle_resolver_thread(
+        controller: &DnsResolverController,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (running, stop) = idle_resolver_thread(1);
+        let mut inner = controller.lock();
+        inner.desired = true;
+        inner.running = Some(running);
+        stop
+    }
+
+    #[test]
+    fn watchdog_distinguishes_factory_refusal_backoff_and_a_running_thread() {
+        let controller = DnsResolverController::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        controller.set_factory(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(ArmRefusal::Unavailable)
+        }));
+        controller.lock().desired = true;
+
+        let refusal = controller.tick_observed();
+        assert_eq!(
+            refusal.action,
+            DnsWatchdogAction::Arming(DnsArmOutcome::Refused(ArmRefusal::Unavailable))
+        );
+        assert!(!refusal.snapshot.expect("captured state").serve_thread_live);
+        assert_eq!(
+            controller.tick_observed().action,
+            DnsWatchdogAction::Backoff
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let stop = attach_idle_resolver_thread(&controller);
+        let running = controller.try_tick_observed();
+        stop.send(()).expect("stop fixture");
+        assert_eq!(running.action, DnsWatchdogAction::AlreadyRunning);
+        assert!(running.snapshot.expect("captured state").serve_thread_live);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn readiness_does_not_report_success_from_a_superseded_resolver() {
+        struct SwapOnVerify(std::sync::Weak<DnsResolverController>);
+
+        impl SystemDnsRedirectPort for SwapOnVerify {
+            fn redirect_to(&self, _: SocketAddr) -> Result<RedirectHandle, PlatformError> {
+                panic!("an inspection must not redirect DNS");
+            }
+
+            fn restore(&self, _: &RedirectHandle) -> Result<(), PlatformError> {
+                panic!("an inspection must not restore DNS");
+            }
+
+            fn verify(&self, _: &RedirectHandle) -> Result<RedirectState, PlatformError> {
+                let controller = self.0.upgrade().expect("test controller");
+                let mut inner = controller.lock();
+                let mut replacement = inner.inspection.clone().expect("old instance");
+                replacement.instance_id = 2;
+                inner.inspection = Some(replacement);
+                Ok(RedirectState::Active)
+            }
+        }
+
+        let controller = Arc::new(DnsResolverController::new());
+        let stop = attach_idle_resolver_thread(&controller);
+        let listener = "127.0.0.1:0".parse().expect("listener address");
+        controller.lock().inspection = Some(ResolverInspection {
+            instance_id: 1,
+            pulse: Arc::new(Mutex::new(ResolverPulse {
+                handle: Some(RedirectHandle {
+                    marker: "test-only".to_owned(),
+                    listener,
+                }),
+                beat: None,
+            })),
+            redirect: Arc::new(SwapOnVerify(Arc::downgrade(&controller))),
+            upstream: Arc::new(crate::dns_upstream::UpstreamDnsPool::fixed(listener)),
+            listener,
+        });
+
+        let readiness = controller.inspect_readiness_observed();
+        stop.send(()).expect("stop fixture");
+        assert_eq!(
+            readiness,
+            DnsReadinessObservation::Superseded { instance_id: 1 }
+        );
+        assert_eq!(readiness.into_dto().redirect, "unchecked");
+    }
+
+    #[test]
     fn a_working_primary_resolver_cannot_hide_a_failed_required_secondary_query() {
         let pool = Arc::new(crate::dns_upstream::UpstreamDnsPool::fixed(
             "127.0.0.1:5353".parse().expect("upstream"),
         ));
         pool.note_success();
         pool.note_secondary_answer(false);
-        let (stop, stopped) = std::sync::mpsc::channel();
-        let running = std::thread::spawn(move || {
-            let _ = stopped.recv_timeout(Duration::from_secs(5));
-        });
+        let (running, stop) = idle_resolver_thread(1);
         let controller = DnsResolverController::default();
         {
             let mut inner = controller.lock();
             inner.desired = true;
-            inner.running = Some((Arc::new(AtomicBool::new(false)), running));
+            inner.running = Some(running);
             inner.inspection = Some(ResolverInspection {
+                instance_id: 1,
                 pulse: Arc::new(Mutex::new(ResolverPulse {
                     handle: None,
                     beat: Some(BootInstant::now()),
@@ -2837,9 +3541,255 @@ mod tests {
         );
         let stop = AtomicBool::new(false);
         assert_eq!(service.run(&stop), DnsResolverRunOutcome::RedirectFailed);
+        assert_eq!(
+            service.run_observed(&stop),
+            DnsResolverRunReport {
+                end: DnsResolverRunEnd::RedirectFailed,
+                restore: DnsRestoreOutcome::PortRejected,
+                earlier_restore_rejected: false,
+            }
+        );
     }
 
     // ── DnsResolverController (live re-arm) ───────────────────────────────────
+
+    #[test]
+    fn an_old_queued_resolver_request_cannot_overwrite_a_new_reactive_mode() {
+        let controller = DnsResolverController::new();
+        let factories = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        controller.set_factory(Arc::new({
+            let factories = Arc::clone(&factories);
+            move || {
+                factories.fetch_add(1, Ordering::SeqCst);
+                Err(ArmRefusal::Unavailable)
+            }
+        }));
+        controller.lock().desired = true;
+        let outcome = controller.apply_queued_with(|| {
+            controller.apply_observed(EnforcementMode::Reactive);
+        });
+        assert_eq!(
+            controller.desired_mode(),
+            EnforcementMode::Reactive,
+            "the delayed worker must respect the newer completed mode change"
+        );
+        assert_eq!(
+            factories.load(Ordering::SeqCst),
+            0,
+            "the old request must not arm DNS"
+        );
+        assert_eq!(outcome, DnsResolverApplyObservation::Reactive(None));
+    }
+
+    #[test]
+    fn a_delayed_sign_in_snapshot_cannot_override_a_newer_mode_request() {
+        let controller = DnsResolverController::new();
+        let factories = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        controller.set_factory(Arc::new({
+            let factories = Arc::clone(&factories);
+            move || {
+                factories.fetch_add(1, Ordering::SeqCst);
+                Err(ArmRefusal::Unavailable)
+            }
+        }));
+        let initial = controller.mode_epoch();
+        assert!(
+            controller
+                .apply_mode_snapshot(initial, EnforcementMode::Resolver)
+                .is_some(),
+            "a fresh persisted-mode read must still be applied"
+        );
+        let delayed_read = controller.mode_epoch();
+        controller.apply_observed(EnforcementMode::Reactive);
+        let before = factories.load(Ordering::SeqCst);
+        let outcome = controller.apply_mode_snapshot(delayed_read, EnforcementMode::Resolver);
+        assert!(
+            outcome.is_none(),
+            "a sign-in read from before the new request is stale"
+        );
+        assert_eq!(controller.desired_mode(), EnforcementMode::Reactive);
+        assert_eq!(
+            factories.load(Ordering::SeqCst),
+            before,
+            "no stale arm may be attempted"
+        );
+    }
+
+    #[test]
+    fn an_old_queued_reactive_request_cannot_stop_a_new_resolver() {
+        let controller = DnsResolverController::new();
+        let redirect = Arc::new(RecordingRedirect::default());
+        controller.set_factory(Arc::new({
+            let redirect = Arc::clone(&redirect);
+            move || {
+                Ok(DnsResolverService::new(
+                    listener(),
+                    redirect.clone(),
+                    "127.0.0.1:0".parse().expect("loopback"),
+                ))
+            }
+        }));
+        let outcome = controller.apply_queued_with(|| {
+            controller.start_observed();
+        });
+        let desired = controller.desired_mode();
+        let running = controller.is_running();
+        controller.shutdown();
+        assert_eq!(
+            desired,
+            EnforcementMode::Resolver,
+            "the delayed stop must not overwrite a newer start"
+        );
+        assert!(
+            running,
+            "the resolver selected by the newer request must survive"
+        );
+        assert!(matches!(
+            outcome,
+            DnsResolverApplyObservation::Resolver(DnsResolverStartObservation {
+                action: DnsWatchdogAction::AlreadyRunning,
+                instance_id: Some(_),
+            })
+        ));
+    }
+
+    #[test]
+    fn controller_stop_reports_a_rejected_restore_for_the_started_instance() {
+        let redirect = Arc::new(RecordingRedirect {
+            fail_restore: true,
+            ..RecordingRedirect::default()
+        });
+        let controller = DnsResolverController::new();
+        controller.set_factory(Arc::new({
+            let redirect = Arc::clone(&redirect);
+            move || {
+                Ok(DnsResolverService::new(
+                    listener(),
+                    redirect.clone(),
+                    "127.0.0.1:0".parse().expect("loopback"),
+                ))
+            }
+        }));
+        let started = controller.start_observed();
+        assert_eq!(
+            started.action,
+            DnsWatchdogAction::Arming(DnsArmOutcome::ThreadSpawned)
+        );
+        wait_for("the resolver to install its redirect", || {
+            redirect.bound.lock().unwrap().is_some()
+        });
+        let completion = DnsResolverCompletion {
+            instance_id: started.instance_id.expect("spawned instance"),
+            report: DnsResolverRunReport {
+                end: DnsResolverRunEnd::ServeStopped,
+                restore: DnsRestoreOutcome::PortRejected,
+                earlier_restore_rejected: false,
+            },
+        };
+        assert_eq!(controller.stop_observed(), Some(completion));
+        assert_eq!(controller.stop_observed(), None);
+        assert_eq!(controller.last_completion(), Some(completion));
+    }
+
+    fn set_recovery_completion(controller: &DnsResolverController, restore: DnsRestoreOutcome) {
+        let mut inner = controller.lock();
+        inner.desired = false;
+        inner.last_instance_id = 1;
+        inner.last_completion = Some(DnsResolverCompletion {
+            instance_id: 1,
+            report: DnsResolverRunReport {
+                end: DnsResolverRunEnd::ServeStopped,
+                restore,
+                earlier_restore_rejected: false,
+            },
+        });
+    }
+
+    #[test]
+    fn recovery_card_does_not_reuse_an_old_instances_restore_failure() {
+        use nrr_shared::application_recovery::{
+            ApplicationRecoveryAction as Action, ApplicationRecoveryComponentOutcome as Component,
+        };
+        let controller = DnsResolverController::new();
+        set_recovery_completion(&controller, DnsRestoreOutcome::PortRejected);
+        controller.lock().last_instance_id = 2;
+        let card = controller.application_recovery(|| Component::Unknown);
+        assert_eq!(card.components.dns, Component::Unknown);
+        assert_eq!(card.recovery_action, Action::None);
+    }
+
+    #[test]
+    fn recovery_card_does_not_call_port_acceptance_verified_dns_recovery() {
+        use nrr_shared::application_recovery::ApplicationRecoveryComponentOutcome as Component;
+        let controller = DnsResolverController::new();
+        set_recovery_completion(&controller, DnsRestoreOutcome::PortAccepted);
+        let card = controller.application_recovery(|| Component::Unknown);
+        assert_eq!(
+            card.components.dns,
+            Component::Unknown,
+            "a port accepting restore is not a read-back of system DNS"
+        );
+    }
+
+    #[test]
+    fn recovery_card_discards_a_route_result_after_an_intervening_mode_request() {
+        use nrr_shared::application_recovery::{
+            ApplicationRecoveryAction as Action, ApplicationRecoveryComponentOutcome as Component,
+            ApplicationRecoveryOutcome as Outcome,
+        };
+        let controller = DnsResolverController::new();
+        let card = controller.application_recovery(|| {
+            controller.apply_observed(EnforcementMode::Reactive);
+            Component::Applied
+        });
+        assert_eq!(card.outcome, Outcome::Stale);
+        assert_eq!(card.recovery_action, Action::None);
+    }
+
+    #[test]
+    fn recovery_card_keeps_a_current_rejected_restore_actionable() {
+        use nrr_shared::application_recovery::{
+            ApplicationRecoveryAction as Action, ApplicationRecoveryComponentOutcome as Component,
+            ApplicationRecoveryOutcome as Outcome,
+        };
+        let controller = DnsResolverController::new();
+        set_recovery_completion(&controller, DnsRestoreOutcome::PortRejected);
+        let card = controller.application_recovery(|| Component::Unknown);
+        assert_eq!(card.outcome, Outcome::Incomplete);
+        assert_eq!(card.recovery_action, Action::RestoreNetwork);
+    }
+
+    #[test]
+    fn controller_reap_retains_the_bind_failure_for_its_instance() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").expect("occupy the listener");
+        let addr = occupied.local_addr().expect("occupied address");
+        let redirect = Arc::new(RecordingRedirect::default());
+        let controller = DnsResolverController::new();
+        controller.set_factory(Arc::new({
+            let redirect = Arc::clone(&redirect);
+            move || Ok(DnsResolverService::new(listener(), redirect.clone(), addr))
+        }));
+        let started = controller.start_observed();
+        assert_eq!(
+            started.action,
+            DnsWatchdogAction::Arming(DnsArmOutcome::ThreadSpawned)
+        );
+        wait_for("the resolver to exit after its failed bind", || {
+            !controller.is_running()
+        });
+        assert_eq!(
+            controller.last_completion(),
+            Some(DnsResolverCompletion {
+                instance_id: started.instance_id.expect("spawned instance"),
+                report: DnsResolverRunReport {
+                    end: DnsResolverRunEnd::BindFailed,
+                    restore: DnsRestoreOutcome::NotRequired,
+                    earlier_restore_rejected: false,
+                },
+            })
+        );
+        assert!(redirect.calls.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn controller_apply_is_noop_without_factory() {
@@ -3233,6 +4183,7 @@ mod tests {
     fn a_panic_after_the_redirect_still_restores_through_the_drop_guard() {
         let redirect = Arc::new(RecordingRedirect::default());
         let latch = Arc::new(RedirectLatch::default());
+        let evidence = RunEvidence::new();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = RestoreGuard {
                 redirect: redirect.clone(),
@@ -3242,6 +4193,7 @@ mod tests {
                 },
                 latch: Arc::clone(&latch),
                 outcome: Mutex::new(None),
+                evidence: &evidence,
             };
             panic!("somewhere inside the serve loop");
         }));
@@ -3254,6 +4206,72 @@ mod tests {
             latch.is_restored(),
             "and the guard thread may re-install nothing"
         );
+    }
+
+    #[test]
+    fn observed_run_retains_the_drop_guard_result_after_a_panic() {
+        let redirect = Arc::new(RecordingRedirect::default());
+        let service = DnsResolverService::new(
+            listener(),
+            redirect.clone(),
+            "127.0.0.1:0".parse().expect("loopback"),
+        )
+        .with_namespace_exemptions(Arc::new(|| panic!("namespace source panicked")));
+        let report = service.run_observed(&AtomicBool::new(false));
+        assert_eq!(
+            report,
+            DnsResolverRunReport {
+                end: DnsResolverRunEnd::Panicked,
+                restore: DnsRestoreOutcome::PortAccepted,
+                earlier_restore_rejected: false,
+            }
+        );
+        assert!(redirect.calls.lock().unwrap().contains(&"restore"));
+    }
+
+    #[test]
+    fn a_panicking_restore_during_unwind_keeps_the_original_panic_and_reports_unknown() {
+        struct PanickingRestore(std::sync::atomic::AtomicUsize);
+
+        impl SystemDnsRedirectPort for PanickingRestore {
+            fn redirect_to(&self, listener: SocketAddr) -> Result<RedirectHandle, PlatformError> {
+                Ok(RedirectHandle {
+                    marker: "test".to_owned(),
+                    listener,
+                })
+            }
+
+            fn restore(&self, _handle: &RedirectHandle) -> Result<(), PlatformError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("restore port panicked");
+            }
+
+            fn verify(&self, _handle: &RedirectHandle) -> Result<RedirectState, PlatformError> {
+                Ok(RedirectState::Active)
+            }
+        }
+
+        let redirect = Arc::new(PanickingRestore(std::sync::atomic::AtomicUsize::new(0)));
+        let service = DnsResolverService::new(
+            listener(),
+            redirect.clone(),
+            "127.0.0.1:0".parse().expect("loopback"),
+        )
+        .with_namespace_exemptions(Arc::new(|| panic!("namespace source panicked")));
+        let stop = AtomicBool::new(false);
+        let report = service.run_observed(&stop);
+        assert_eq!(report.end, DnsResolverRunEnd::Panicked);
+        assert_eq!(report.restore, DnsRestoreOutcome::Unknown);
+        assert_eq!(redirect.0.load(Ordering::SeqCst), 1);
+
+        let original =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| service.run(&stop)))
+                .expect_err("legacy run must propagate the original panic");
+        assert_eq!(
+            original.downcast_ref::<&'static str>().copied(),
+            Some("namespace source panicked")
+        );
+        assert_eq!(redirect.0.load(Ordering::SeqCst), 2);
     }
 
     // ── No upstream answers: hand DNS back until one does ────────────────────

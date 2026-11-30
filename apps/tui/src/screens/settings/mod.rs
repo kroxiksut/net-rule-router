@@ -25,6 +25,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nrr_client_logic::notice_mutes::{notice_mute_request, NOTICE_MUTE_CHOICES_MS};
 use nrr_client_logic::route_policy;
 use nrr_ipc_client::IpcClientError;
+use nrr_platform_api::browser_settings_launcher::BrowserSettingsLauncher;
 use nrr_platform_api::console_path::ConsolePathState;
 use nrr_platform_api::path_registration::PathRegistrationPort;
 use nrr_platform_api::service_control::ServiceStatusReport;
@@ -46,6 +47,84 @@ use items::{
     IpcField, Item, ItemId, Kind, LogField, PrefField, RevisionField, TrafficField, Words,
 };
 pub use prefs::TuiPrefs;
+
+/// Remember only a privacy value actually present in the old TUI file; this
+/// is an observation, not permission to overwrite the desktop's choice.
+pub(crate) fn initialise_notice_privacy(app: &mut AppState) {
+    use nrr_shared::user_settings::{UserSettingsStore, NOTICE_PRIVACY_TUI};
+    if let Some(path) = app.settings.prefs_path.as_deref() {
+        match prefs::explicit_hide_block_addresses(path) {
+            Ok(Some(value)) => {
+                if let Some(file) = app.rules.settings_file.clone() {
+                    let result = UserSettingsStore::at(file).update(|settings| {
+                        if settings.notice_privacy(NOTICE_PRIVACY_TUI).is_none() {
+                            settings.set_notice_privacy(NOTICE_PRIVACY_TUI, value);
+                        }
+                    });
+                    if result.is_err() {
+                        app.settings.prefs.hide_block_addresses = true;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => app.settings.prefs.hide_block_addresses = true,
+        }
+    }
+    follow_notice_privacy(app);
+}
+
+/// An unreadable shared choice cannot be treated as permission to reveal.
+pub(crate) fn follow_notice_privacy(app: &mut AppState) {
+    use nrr_shared::user_settings::{UserSettingsStore, NOTICE_PRIVACY_SHARED};
+    if app
+        .settings
+        .prefs_path
+        .as_deref()
+        .is_some_and(|path| prefs::explicit_hide_block_addresses(path).is_err())
+    {
+        app.settings.prefs.hide_block_addresses = true;
+        return;
+    }
+    let Some(file) = app.rules.settings_file.clone() else {
+        return;
+    };
+    match UserSettingsStore::at(file).load() {
+        Ok(Some(settings)) => {
+            if let Some(hide) = settings.notice_privacy(NOTICE_PRIVACY_SHARED) {
+                app.settings.prefs.hide_block_addresses = hide;
+            }
+        }
+        Ok(None) => {}
+        Err(_) => app.settings.prefs.hide_block_addresses = true,
+    }
+}
+
+/// Only an explicit user action resolves the two historical values.
+pub(crate) fn set_notice_privacy(app: &mut AppState, hide: bool) -> Result<(), String> {
+    use nrr_shared::user_settings::{UserSettingsStore, NOTICE_PRIVACY_SHARED};
+    if !hide {
+        if let Some(path) = app.settings.prefs_path.as_deref() {
+            if let Err(error) = prefs::explicit_hide_block_addresses(path) {
+                app.settings.prefs.hide_block_addresses = true;
+                return Err(error.to_string());
+            }
+        }
+    }
+    if let Some(file) = app.rules.settings_file.clone() {
+        if let Err(error) = UserSettingsStore::at(file).update(|settings| {
+            settings.set_notice_privacy(NOTICE_PRIVACY_SHARED, hide);
+        }) {
+            app.settings.prefs.hide_block_addresses = true;
+            return Err(error.to_string());
+        }
+    }
+    app.settings.prefs.hide_block_addresses = hide;
+    if let Some(Err(error)) = app.settings.save_prefs() {
+        // A damaged local file is left alone; the shared choice remains authoritative.
+        return Err(error.to_string());
+    }
+    Ok(())
+}
 
 use super::Screen;
 use crate::backend::RegistrationProbe;
@@ -91,6 +170,21 @@ impl Category {
             Self::Traffic => text::TRAFFIC,
             Self::Updates => text::ABOUT,
             Self::Terminal => text::TERMINAL,
+        }
+    }
+
+    pub fn from_search_id(id: &str) -> Option<Self> {
+        match id {
+            "notifications" => Some(Self::Notifications),
+            "routing" => Some(Self::Routing),
+            "failure-policy" => Some(Self::FailurePolicy),
+            "service" => Some(Self::Service),
+            "presets" => Some(Self::Presets),
+            "logs" => Some(Self::Logs),
+            "traffic" => Some(Self::Traffic),
+            "updates" => Some(Self::Updates),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
         }
     }
 }
@@ -351,8 +445,16 @@ pub enum RollbackOffer {
 pub struct SettingsState {
     /// The open section; `None` lists the sections.
     pub open: Option<Category>,
+    /// Read-only agreement viewer; separate from the first-run acceptance gate.
+    pub license_info: bool,
+    /// Read-only location of the optional packaged emergency script.
+    pub recovery_script_info: bool,
     /// The row with the cursor among the rows it can stop on.
     pub cursor: usize,
+    /// A search destination awaiting the asynchronous policy read.
+    pub search_focus_pending: bool,
+    /// An exact stable setting ID awaiting asynchronous section data.
+    pub search_item_pending: Option<(Category, String)>,
     pub mode: Mode,
     /// The outcome of the last change, until the next one.
     pub message: Option<Message>,
@@ -417,7 +519,11 @@ impl Default for SettingsState {
     fn default() -> Self {
         Self {
             open: None,
+            license_info: false,
+            recovery_script_info: false,
             cursor: 0,
+            search_focus_pending: false,
+            search_item_pending: None,
             mode: Mode::Browse,
             message: None,
             data: Data::default(),
@@ -534,6 +640,61 @@ pub struct SettingsScreen;
 impl Screen for SettingsScreen {
     fn view(&self, app: &AppState, texts: &Texts) -> ScreenView {
         let s = &app.settings;
+        if s.recovery_script_info {
+            let executable_dir = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+            #[cfg(debug_assertions)]
+            let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2);
+            #[cfg(not(debug_assertions))]
+            let checkout: Option<&std::path::Path> = None;
+            let path = nrr_shared::recovery_script::find(
+                executable_dir.as_deref().into_iter().chain(checkout),
+            );
+            return ScreenView {
+                title: texts.get(crate::keys::SCREEN_SETTINGS),
+                panels: vec![Panel {
+                    title: texts.dynamic(
+                        "dialog.eula.reset-script.title",
+                        "Emergency network reset script",
+                    ),
+                    lines: vec![
+                        ViewLine::text(texts.dynamic(
+                            "dialog.eula.reset-script.hint",
+                            "Only needed when the application will not start.",
+                        )),
+                        ViewLine::text(
+                            path.map(|p| {
+                                nrr_shared::display_text::display_text(&p.to_string_lossy())
+                                    .into_owned()
+                            })
+                            .unwrap_or_else(|| {
+                                texts.dynamic(
+                                    "dialog.eula.reset-script.unavailable",
+                                    "The recovery script is not included in this installation.",
+                                )
+                            }),
+                        ),
+                    ],
+                    feed: true,
+                }],
+            };
+        }
+        if s.license_info {
+            return ScreenView {
+                title: texts.get(crate::keys::SCREEN_SETTINGS),
+                panels: vec![Panel {
+                    title: texts.dynamic("dialog.eula.title", "License agreement"),
+                    lines: crate::screens::wizard::licence::text(texts.language())
+                        .lines()
+                        .map(ViewLine::text)
+                        .collect(),
+                    feed: true,
+                }],
+            };
+        }
         let mut panels = Vec::new();
         if let Some(message) = &s.message {
             let words = message.words.resolve(texts);
@@ -574,6 +735,8 @@ impl Screen for SettingsScreen {
     }
 
     fn on_show(&self, app: &mut AppState) {
+        app.settings.license_info = false;
+        app.settings.recovery_script_info = false;
         load(app);
     }
 
@@ -651,6 +814,17 @@ fn item_lines(app: &AppState, category: Category, texts: &Texts) -> Vec<ViewLine
         let label = item.label.resolve(texts);
         match &item.kind {
             Kind::Heading => lines.push(ViewLine::new(vec![Segment::strong(label)])),
+            Kind::Info if item.selectable() => {
+                number += 1;
+                let here = number - 1 == cursor;
+                if here {
+                    cursor_line = Some(lines.len());
+                }
+                lines.push(ViewLine::new(vec![marked(
+                    here,
+                    format!("i{number}. {label}"),
+                )]));
+            }
             Kind::Info => lines.push(ViewLine::text(format!("  {label}"))),
             Kind::State(tone, template) => {
                 let template = texts.get(*template);
@@ -784,6 +958,8 @@ fn row_count(app: &AppState) -> usize {
 }
 
 fn move_cursor(app: &mut AppState, by: isize) {
+    app.settings.search_focus_pending = false;
+    app.settings.search_item_pending = None;
     let rows = row_count(app);
     let s = &mut app.settings;
     if rows == 0 {
@@ -808,8 +984,12 @@ fn open_section(app: &mut AppState, index: usize) -> bool {
         return false;
     };
     let s = &mut app.settings;
+    s.license_info = false;
+    s.recovery_script_info = false;
     s.open = Some(category);
     s.cursor = 0;
+    s.search_focus_pending = false;
+    s.search_item_pending = None;
     s.mode = Mode::Browse;
     s.message = None;
     if category == Category::Routing {
@@ -824,9 +1004,13 @@ fn open_section(app: &mut AppState, index: usize) -> bool {
 
 fn back(app: &mut AppState) -> bool {
     let s = &mut app.settings;
+    s.license_info = false;
+    s.recovery_script_info = false;
     let Some(category) = s.open.take() else {
         return false;
     };
+    s.search_focus_pending = false;
+    s.search_item_pending = None;
     s.cursor = Category::ALL
         .iter()
         .position(|c| *c == category)
@@ -845,6 +1029,123 @@ pub fn show_sections(app: &mut AppState) {
 pub fn open_category(app: &mut AppState, category: Category) {
     if let Some(index) = Category::ALL.iter().position(|c| *c == category) {
         open_section(app, index);
+    }
+}
+
+/// Show the already embedded agreement without accepting or changing it.
+pub(crate) fn open_license_info(app: &mut AppState) {
+    open_category(app, Category::Updates);
+    app.settings.license_info = true;
+    app.settings.mode = Mode::Browse;
+    app.focus = Focus::Feed;
+    app.scroll = 0;
+}
+
+pub(crate) fn open_recovery_script_info(app: &mut AppState) {
+    app.open(crate::screens::ScreenId::Settings);
+    if app.screen == crate::screens::ScreenId::Settings {
+        open_category(app, Category::Updates);
+        app.settings.recovery_script_info = true;
+        app.focus = Focus::Feed;
+        app.scroll = 0;
+    }
+}
+
+/// Open the routing section and select the protection row when it arrives.
+pub fn open_leak_protection(app: &mut AppState) {
+    open_category(app, Category::Routing);
+    app.settings.search_focus_pending = true;
+    apply_search_focus(app);
+}
+
+/// Open a category and select the named setting only when its row exists.
+pub fn open_search_item(app: &mut AppState, category: Category, item: &str) {
+    open_category(app, category);
+    if category == Category::Routing && item == "doh-new-target" {
+        // Opening the existing list is a UI operation; it never changes the
+        // resolver settings, and the new field is shown only after a read.
+        app.settings.doh_open = true;
+        if app.link.is_connected() && !matches!(app.settings.data.doh_resolvers, Loadable::Ready(_))
+        {
+            app.settings.data.doh_resolvers.start();
+            app.outbox.push(jobs::load_doh_resolvers());
+        }
+    }
+    if !item.is_empty() {
+        app.settings.search_item_pending = Some((category, item.to_owned()));
+        apply_search_focus(app);
+    }
+}
+
+fn search_data_loading(app: &AppState, category: Category) -> bool {
+    fn loading<T>(value: &Loadable<T>) -> bool {
+        matches!(value, Loadable::Loading)
+    }
+    let data = &app.settings.data;
+    match category {
+        Category::Notifications => loading(&data.mutes),
+        Category::Routing => {
+            loading(&data.policy)
+                || loading(&data.stability)
+                || loading(&data.local_suffixes)
+                || loading(&data.local_networks)
+                || loading(&data.third_party)
+                || (app.settings.doh_open && loading(&data.doh_resolvers))
+        }
+        Category::FailurePolicy => loading(&data.failure_policy),
+        Category::Service => loading(&data.service) || loading(&data.console),
+        Category::Logs => {
+            loading(&data.log_retention)
+                || loading(&data.storage)
+                || loading(&data.retention)
+                || loading(&data.stability)
+                || loading(&data.conn_history)
+        }
+        Category::Traffic => loading(&data.traffic),
+        Category::Updates => loading(&data.third_party),
+        Category::Presets | Category::Terminal => false,
+    }
+}
+
+pub(crate) fn apply_search_focus(app: &mut AppState) {
+    if let Some((category, ref target)) = app.settings.search_item_pending {
+        if app.screen == crate::screens::ScreenId::Settings && app.settings.open == Some(category) {
+            if let Some(index) = items::items(app, category)
+                .into_iter()
+                .filter(Item::selectable)
+                .position(|item| item.id.search_id().as_deref() == Some(target.as_str()))
+            {
+                app.settings.cursor = index;
+                app.settings.search_item_pending = None;
+                app.focus = Focus::Feed;
+                app.scroll = 0;
+            } else if !search_data_loading(app, category) {
+                app.settings.search_item_pending = None;
+                app.settings.message = Some(Message {
+                    words: Words::Key(crate::i18n::key(
+                        "navigation-search.setting-unavailable",
+                        "This setting is unavailable in the current state.",
+                    )),
+                    tone: Some(StateTone::Caution),
+                });
+            }
+        }
+    }
+    if !app.settings.search_focus_pending
+        || app.screen != crate::screens::ScreenId::Settings
+        || app.settings.open != Some(Category::Routing)
+    {
+        return;
+    }
+    if let Some(index) = items::items(app, Category::Routing)
+        .into_iter()
+        .filter(Item::selectable)
+        .position(|item| item.id == ItemId::Policy(route_policy::LEAK_PROTECTION_KEY))
+    {
+        app.settings.cursor = index;
+        app.settings.search_focus_pending = false;
+        app.focus = Focus::Feed;
+        app.scroll = 0;
     }
 }
 
@@ -1057,6 +1358,13 @@ fn run_confirmed_pick(app: &mut AppState, id: ItemId, slug: &'static str) {
 }
 
 fn on_key(app: &mut AppState, key: KeyEvent) -> bool {
+    if app.settings.license_info || app.settings.recovery_script_info {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Left | KeyCode::Backspace) {
+            back(app);
+            return true;
+        }
+        return false;
+    }
     let mode = std::mem::take(&mut app.settings.mode);
     match mode {
         Mode::Editing { mut buffer } => {
@@ -1144,6 +1452,13 @@ fn parse_code(line: &str, letter: char) -> Option<(usize, &str)> {
 }
 
 fn on_line(app: &mut AppState, line: &str) -> bool {
+    if app.settings.license_info || app.settings.recovery_script_info {
+        if line == "b" {
+            back(app);
+            return true;
+        }
+        return false;
+    }
     match std::mem::take(&mut app.settings.mode) {
         Mode::Editing { .. } => {
             if !line.is_empty() {
@@ -1329,6 +1644,7 @@ fn needs_service(id: ItemId) -> bool {
         id,
         ItemId::MuteScope
             | ItemId::DnsCompatibilityHelp
+            | ItemId::DnsCompatibilityOpenChrome
             | ItemId::DnsCompatibilitySecondary
             | ItemId::DnsCompatibilitySite
             | ItemId::MuteTarget
@@ -1345,6 +1661,10 @@ fn needs_service(id: ItemId) -> bool {
             | ItemId::Reset(reset::ResetRow::Scope)
             | ItemId::ExportPath
             | ItemId::MergePolicy
+            | ItemId::ImportOnlyActive
+            | ItemId::GuiAutoload
+            | ItemId::RoutePrimaryLabel
+            | ItemId::RouteSecondaryLabel
             | ItemId::TrafficExportPath
             | ItemId::TrafficExportUnit
             | ItemId::TrafficExportIncludeVirtual
@@ -1353,11 +1673,25 @@ fn needs_service(id: ItemId) -> bool {
             | ItemId::RulesPauseTerm
             | ItemId::Pref(_)
             | ItemId::ServiceStart
+            | ItemId::ServiceStartInfo
             | ItemId::ServiceStop
             | ItemId::ServiceRestart
             | ItemId::ConsolePath
             | ItemId::None
     )
+}
+
+fn open_chrome_settings(settings: &mut SettingsState, launcher: &dyn BrowserSettingsLauncher) {
+    use nrr_platform_api::browser_settings_launcher::CHROME_DNS_SETTINGS_URL;
+    match launcher.open_chrome_dns_settings() {
+        Ok(()) => settings.done(Words::Key(
+            crate::dns_compatibility::OPEN_CHROME_SETTINGS_STARTED,
+        )),
+        Err(_) => settings.refuse(Words::Fill(
+            crate::dns_compatibility::OPEN_CHROME_SETTINGS_FAILED,
+            vec![("url", CHROME_DNS_SETTINGS_URL.to_owned())],
+        )),
+    }
 }
 
 fn activate(app: &mut AppState, item: &Item, input: Input) {
@@ -1376,6 +1710,12 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         }
         (ItemId::DnsCompatibilityHelp, Input::Run) => {
             app.settings.dns_help_open = !app.settings.dns_help_open;
+            None
+        }
+        (ItemId::DnsCompatibilityOpenChrome, Input::Run) => {
+            if let Some(launcher) = crate::platform::browser_settings_launcher() {
+                open_chrome_settings(&mut app.settings, launcher);
+            }
             None
         }
         (ItemId::DnsCompatibilitySecondary, Input::Run) => {
@@ -1793,8 +2133,83 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
             save_pref(app, field, toggled);
             None
         }
+        (ItemId::Pref(PrefField::HideBlockAddresses), Input::Pick(slug)) => {
+            if matches!(slug, "yes" | "no") {
+                save_pref(app, PrefField::HideBlockAddresses, slug == "yes");
+            }
+            None
+        }
+        (ItemId::DesktopNotice(index), Input::Pick(slug)) => {
+            let Some(key) = nrr_shared::user_settings::DESKTOP_NOTICE_KEYS.get(index) else {
+                return;
+            };
+            if !matches!(slug, "yes" | "no") {
+                return;
+            }
+            if let Some(file) = app.rules.settings_file.clone() {
+                match nrr_shared::user_settings::UserSettingsStore::at(file).update(|settings| {
+                    settings.set_desktop_notice(key, slug == "yes");
+                }) {
+                    Ok(_) => app.settings.done(Words::Key(text::SAVED)),
+                    Err(error) => app
+                        .settings
+                        .failed(text::NOT_SAVED, Failure::detail(error.to_string())),
+                }
+            }
+            None
+        }
         (ItemId::MergePolicy, Input::Pick(slug)) => {
             save_merge_policy(app, MergePolicyDto::from_slug(slug));
+            None
+        }
+        (ItemId::ImportOnlyActive, Input::Pick(slug)) => {
+            if let Some(file) = app.rules.settings_file.clone() {
+                match nrr_shared::user_settings::UserSettingsStore::at(file)
+                    .update(|settings| settings.set_import_only_active(slug == "active"))
+                {
+                    Ok(_) => app.settings.done(Words::Key(text::SAVED)),
+                    Err(error) => app
+                        .settings
+                        .failed(text::NOT_SAVED, Failure::detail(error.to_string())),
+                }
+            }
+            None
+        }
+        (ItemId::GuiAutoload, Input::Pick(slug)) => {
+            if let Some(file) = app.rules.settings_file.clone() {
+                match nrr_shared::user_settings::UserSettingsStore::at(file)
+                    .update(|settings| settings.set_auto_load_rules_on_launch(slug == "yes"))
+                {
+                    Ok(_) => app.settings.done(Words::Key(text::SAVED)),
+                    Err(error) => app
+                        .settings
+                        .failed(text::NOT_SAVED, Failure::detail(error.to_string())),
+                }
+            }
+            None
+        }
+        (id @ (ItemId::RoutePrimaryLabel | ItemId::RouteSecondaryLabel), Input::Text(value)) => {
+            if !nrr_shared::user_settings::valid_route_label(&value) {
+                app.settings.refuse(Words::Key(crate::i18n::key(
+                    "tui.settings.route-label-one-line",
+                    "The connection name must be on one line.",
+                )));
+                return;
+            }
+            if let Some(file) = app.rules.settings_file.clone() {
+                match nrr_shared::user_settings::UserSettingsStore::at(file).update(|settings| {
+                    if id == ItemId::RoutePrimaryLabel {
+                        settings.set_route_primary_label(&value);
+                    } else {
+                        settings.set_route_secondary_label(&value);
+                    }
+                }) {
+                    Ok(_) => app.settings.done(Words::Key(text::SAVED)),
+                    Err(error) => app
+                        .settings
+                        .failed(text::NOT_SAVED, Failure::detail(error.to_string())),
+                }
+            }
             None
         }
         _ => None,
@@ -2066,6 +2481,15 @@ fn save_merge_policy(app: &mut AppState, policy: MergePolicyDto) {
 }
 
 fn save_pref(app: &mut AppState, field: PrefField, on: bool) {
+    if field == PrefField::HideBlockAddresses {
+        match set_notice_privacy(app, on) {
+            Ok(()) => app.settings.done(Words::Key(text::PREF_SAVED)),
+            Err(error) => app
+                .settings
+                .failed(text::PREF_SAVE_FAILED, Failure::detail(error)),
+        }
+        return;
+    }
     let s = &mut app.settings;
     let Some(path) = s.prefs_path.clone() else {
         s.refuse(Words::Key(text::PREF_NO_FILE));

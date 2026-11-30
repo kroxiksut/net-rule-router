@@ -226,6 +226,7 @@ GroupBox {
 
             ThemedButton {
                 id: pathToggleButton
+                property string searchTargetId: "action.console-path"
                 theme: root.uiTheme
                 text: group.ownedEntryPresent
                     ? root.tr("settings.console.remove-from-path", "Remove console from PATH")

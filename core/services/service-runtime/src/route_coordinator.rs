@@ -234,6 +234,7 @@ pub struct SecondaryRouteCoordinator {
     /// The reconciler locks only the write, so a pause landing between a
     /// pass's read and its write used to get its routes put straight back.
     pass_lock: Mutex<()>,
+    last_route_application: Mutex<Option<Arc<observation::CompletedRoutePass>>>,
     api: Arc<dyn RouteTablePort>,
     rules_provider: Arc<dyn RulesProvider>,
     route_source: Arc<dyn RoutePolicySource>,
@@ -425,7 +426,11 @@ mod liveness;
 mod merge;
 mod network_facts;
 mod networks;
+mod observation;
 mod recompute;
+pub use observation::{
+    RouteCoordinatorDisposition, RouteCoordinatorReport, RouteUserDisposition, RouteUserObservation,
+};
 mod resolve;
 mod served;
 mod users;
@@ -478,16 +483,20 @@ impl crate::ipc_handlers::providers::RoutePolicyApplyTrigger for RouteAndFilterA
                 // nobody inherits it.
                 || sid == nrr_domain::user_principal::BASELINE_PRINCIPAL);
         if relevant {
-            match self.route_coord.recompute_active(&active) {
-                Ok(delta) if !delta.is_noop() => tracing::info!(
-                    target: "nrr::route-coordinator",
-                    msg_key = "route-policy-recomputed",
-                    sid = %sid,
-                    added = delta.added,
-                    removed = delta.removed,
-                    "route table recomputed after policy change",
-                ),
-                Ok(_) => {}
+            match self.route_coord.recompute_active_observed(&active) {
+                Ok(report) => {
+                    report.log_summary();
+                    if !report.delta.is_noop() {
+                        tracing::info!(
+                        target: "nrr::route-coordinator",
+                        msg_key = "route-policy-recomputed",
+                        sid = %sid,
+                        added = report.delta.added,
+                        removed = report.delta.removed,
+                        "route table recomputed after policy change",
+                        );
+                    }
+                }
                 Err(e) => tracing::error!(
                     target: "nrr::route-coordinator",
                     msg_key = "route-policy-recompute-failed",

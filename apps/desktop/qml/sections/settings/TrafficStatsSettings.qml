@@ -582,18 +582,21 @@ GroupBox {
 
         // Accounting settings.
         CheckBox {
+            property string searchTargetId: "setting.settings.traffic.master-toggle"
             Layout.fillWidth: true
             text: root.tr("settings.traffic.master-toggle", "Count traffic")
             checked: group.ctrl ? group.ctrl.settings.enabled : true
             onToggled: group._save({ enabled: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.traffic.count-loopback"
             Layout.fillWidth: true
             text: root.tr("settings.traffic.count-loopback", "Count local (localhost) traffic")
             checked: group.ctrl ? group.ctrl.settings.countLoopback : false
             onToggled: group._save({ countLoopback: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.traffic.count-virtual"
             Layout.fillWidth: true
             text: root.tr("settings.traffic.count-virtual", "Count virtual (VM) adapters")
             checked: group.ctrl ? group.ctrl.settings.countVirtual : false
@@ -609,6 +612,7 @@ GroupBox {
                 text: root.tr("settings.traffic.retention-days", "Keep daily history for (days)")
             }
             ThemedSpinBox {
+                property string searchTargetId: "setting.settings.traffic.retention-days"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.traffic.retention-days", "Keep daily history for (days)") : ""
                 theme: root.uiTheme
                 Layout.preferredWidth: 140
@@ -628,6 +632,7 @@ GroupBox {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingSm
             ThemedButton {
+                property string searchTargetId: "action.traffic-export"
                 theme: root.uiTheme
                 text: root.tr("settings.traffic.export-csv", "Export CSV")
                 icon.source: root.uiIconSource("download")
@@ -643,6 +648,7 @@ GroupBox {
             // re-select it on every export.
             ThemedComboBox {
                 id: exportUnitCombo
+                property string searchTargetId: "setting.settings.traffic.export-unit"
                 theme: root.uiTheme
                 Layout.preferredWidth: 120
                 Layout.minimumWidth: 120
@@ -677,6 +683,7 @@ GroupBox {
             // Off by default, so the file matches the screen; remembered.
             CheckBox {
                 id: exportVirtualCheck
+                property string searchTargetId: "setting.settings.traffic.export-include-virtual"
                 text: root.tr("settings.traffic.export-include-virtual",
                     "Include virtual adapters in export")
                 Binding {
@@ -694,6 +701,7 @@ GroupBox {
             }
             Item { Layout.fillWidth: true }
             ThemedButton {
+                property string searchTargetId: "action.traffic-reset"
                 theme: root.uiTheme
                 text: root.tr("settings.traffic.reset", "Reset statistics")
                 icon.source: root.uiIconSource("clear")

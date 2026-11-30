@@ -229,6 +229,21 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
                 Arc::clone(&alerts_repo),
                 Some(Arc::clone(conn)),
             )
+            .with_application_recovery_provider({
+                let controller = Arc::clone(&dns_resolver_controller);
+                let routes = route_coordinator.clone();
+                Arc::new(move |audience| {
+                    controller.application_recovery(|| match audience {
+                        nrr_shared::diagnostics_dto::DiagnosticsAudience::Principal(sid) => routes
+                            .as_ref()
+                            .map(|routes| routes.application_recovery_for_sid(sid))
+                            .unwrap_or_default(),
+                        nrr_shared::diagnostics_dto::DiagnosticsAudience::Machine => {
+                            Default::default()
+                        }
+                    })
+                })
+            })
             .with_log_writer(artifacts.log_writer.clone())
             // Restarts the service sealed are honoured; any other is an event.
             .with_chain_restart_key(

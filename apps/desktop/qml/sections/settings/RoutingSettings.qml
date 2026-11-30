@@ -1365,6 +1365,7 @@ ColumnLayout {
 
     /// Focus id whose banner is up, "" when none.
     property string _focusId: ""
+    property bool _focusFromSearch: false
     property var _focusContext: ({})
     /// Focus id whose outline is lit; cleared by the timer, the banner stays.
     property string _focusHighlightId: ""
@@ -1407,12 +1408,17 @@ ColumnLayout {
         var serial = Number(request.serial || 0)
         if (serial === 0 || serial === panel._focusSerialHandled) return
         panel._focusSerialHandled = serial
+        // A later search request supersedes any pending focus from this panel,
+        // even if the new target is handled by the shared settings navigator.
+        focusScrollTimer.stop()
+        if (root.section !== "settings" || root.settingsCategory !== "routing") return
         var id = String(request.id || "")
         if (panel._focusTarget(id) === null) {
             console.log("RoutingSettings: unknown focus id ignored:", id)
             return
         }
         panel._focusContext = panel._plainFocusContext(request.context)
+        panel._focusFromSearch = request.context && request.context.search === true
         panel._focusId = id
         panel._focusHighlightId = id
         focusHighlightTimer.restart()
@@ -1456,7 +1462,7 @@ ColumnLayout {
             }
         }
         if (flick !== null) {
-            var at = banner.mapToItem(flick["contentItem"], 0, 0)
+            var at = (panel._focusFromSearch ? target : banner).mapToItem(flick["contentItem"], 0, 0)
             var maxY = Math.max(0, flick["contentHeight"] - flick.height)
             flick["contentY"] = Math.max(0, Math.min(at.y - root.uiTheme.spacingLg, maxY))
         }
@@ -1469,6 +1475,10 @@ ColumnLayout {
         interval: 200
         repeat: true
         onTriggered: {
+            if (root.section !== "settings" || root.settingsCategory !== "routing") {
+                stop()
+                return
+            }
             panel._scrollToFocus()
             panel._focusScrollPasses += 1
             if (panel._focusScrollPasses >= 3) stop()
@@ -1601,6 +1611,7 @@ ColumnLayout {
                         ? root.tr("dialog.safe-disable.term-label", "Turn rules back on") : ""
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.rules-pause"
                     theme: root.uiTheme
                     text: pauseGroup.paused
                         ? root.tr("settings.routing.pause.action-enable", "Turn rules on")
@@ -1667,6 +1678,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: defaultRouteCombo
+                property string searchTargetId: "setting.settings.routing.default-route.title"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.default-route.title", "Where everything else goes") : ""
                 theme: root.uiTheme
                 Layout.preferredWidth: root.uiRevision >= 0
@@ -1778,6 +1790,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: includeSubdomainsCheck
+                property string searchTargetId: "setting.settings.routing-behavior.include-subdomains.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.includeSubdomains
@@ -1816,6 +1829,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: appRulesTakeAllCheck
+                property string searchTargetId: "setting.settings.routing-behavior.app-rules-take-all.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.appRulesTakeAllAddresses
@@ -1913,6 +1927,7 @@ ColumnLayout {
                         : root.tr("settings.routing.vpn-client.none", "Not set")
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.vpn-setup"
                     theme: root.uiTheme
                     text: vpnClientGroup.vpnName !== ""
                         ? root.tr("settings.routing.vpn-client.change", "Change")
@@ -1934,6 +1949,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: externalAddressAutoBox
+                property string searchTargetId: "setting.settings.routing.vpn-client.external-address-auto"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.externalAddressAutoCheck
@@ -2054,7 +2070,7 @@ ColumnLayout {
             SettingFocusBanner {
                 id: leakFocusBanner
                 root: panel.root
-                visible: panel._focusId === "leak-protection"
+                visible: panel._focusId === "leak-protection" && !panel._focusFromSearch
                 title: root.uiRevision >= 0 ? root.tr("tray.block-notice.title", "Connection blocked") : ""
                 headline: root.uiRevision >= 0 && visible ? panel._focusHeadline() : ""
                 details: root.uiRevision >= 0 && visible ? panel._focusDetails() : ""
@@ -2217,6 +2233,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: allowDnsOverPrimaryCheck
+                property string searchTargetId: "setting.settings.routing.kill-switch.allow-dns-label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.offered.indexOf("allow-dns-over-primary") >= 0
@@ -2252,6 +2269,7 @@ ColumnLayout {
             // shows while everything is blocked. Prefs-only, no service write.
             CheckBox {
                 id: leakHoldWarnCheck
+                property string searchTargetId: "setting.settings.routing.kill-switch.block-all-warn-label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.leakEffective === "everything"
@@ -2318,6 +2336,7 @@ ColumnLayout {
                                 { slug: "esp", bit: 32, tip: "Encrypted IPsec VPN payloads." }
                             ]
                             delegate: CheckBox {
+                                property string searchTargetId: "setting.settings.routing.kill-switch.protocols." + modelData.slug
                                 // The last ticked box stays ticked: the service
                                 // refuses a selection that blocks nothing. The
                                 // stored "other" bit has no box and is kept as is.
@@ -2434,6 +2453,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: enforcementModeCombo
+                property string searchTargetId: "setting.settings.routing.enforcement-mode.label"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.enforcement-mode.label", "How routed traffic is enforced") : ""
                 theme: root.uiTheme
                 visible: panel.offered.indexOf("enforcement-mode") >= 0
@@ -2527,6 +2547,7 @@ ColumnLayout {
                 visible: panel.offered.indexOf("dns-via-secondary") >= 0
                 CheckBox {
                     id: dnsViaSecondaryCheck
+                    property string searchTargetId: "setting.settings.routing.dns-via-secondary.label"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 0
                     checked: panel.dnsViaSecondary
@@ -2582,6 +2603,7 @@ ColumnLayout {
             // resolver's own trade-off, so resolver mode only.
             CheckBox {
                 id: dnsFastAnswersCheck
+                property string searchTargetId: "setting.settings.routing.dns-fast-answers.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.offered.indexOf("dns-fast-answers") >= 0
@@ -2647,6 +2669,7 @@ ColumnLayout {
                 visible: panel.offered.indexOf("fake-ip-enabled") >= 0
                 CheckBox {
                     id: fakeIpCheck
+                    property string searchTargetId: "setting.settings.routing.fake-ip.label"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 0
                     checked: panel.fakeIpEnabled
@@ -2708,6 +2731,7 @@ ColumnLayout {
             // tuning knobs they also wait for Detailed mode.
             CheckBox {
                 id: fakeIpUdpRelayCheck
+                property string searchTargetId: "setting.settings.routing.fake-ip-udp-relay.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.offered.indexOf("fake-ip-udp-relay") >= 0
@@ -2744,6 +2768,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: fakeIpInstantRstCheck
+                property string searchTargetId: "setting.settings.routing.fake-ip-instant-rst.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.offered.indexOf("fake-ip-instant-rst") >= 0
@@ -2826,6 +2851,7 @@ ColumnLayout {
                     }
                     ThemedComboBox {
                         id: sharedIpCombo
+                        property string searchTargetId: "setting.settings.routing-behavior.shared-ip.label"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing-behavior.shared-ip.label", "When a routed domain shares an IP address with other sites") : ""
                         theme: root.uiTheme
                         visible: panel.offered.indexOf("shared-ip-policy") >= 0
@@ -2914,6 +2940,7 @@ ColumnLayout {
                     }
                     CheckBox {
                         id: ksStrictSharedCheck
+                        property string searchTargetId: "setting.settings.routing.kill-switch.shared-strict-label"
                         Layout.fillWidth: true
                         Layout.preferredWidth: 0
                         visible: panel.offered.indexOf("kill-switch-strict-shared-ips") >= 0
@@ -3025,6 +3052,7 @@ ColumnLayout {
                                 "Unblocked addresses")
                         }
                         ThemedButton {
+                            property string searchTargetId: "action.copy-protected-addresses"
                             theme: root.uiTheme
                             flat: true
                             text: root.tr("settings.routing.kill-switch.copy-addresses",
@@ -3082,6 +3110,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: livenessWindowCombo
+                property string searchTargetId: "setting.settings.routing.liveness-window.label"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.liveness-window.label", "Additional tunnel liveness window") : ""
                 theme: root.uiTheme
                 visible: panel.offered.indexOf("secondary-liveness-window-secs") >= 0
@@ -3218,6 +3247,11 @@ ColumnLayout {
     // guest on a bridge is forwarded too, whatever its adapter is called.
     GroupBox {
         id: forwardedGroup
+        property string searchTargetId: "setting.settings.routing.forwarded-traffic.choice"
+        function focusSearchTarget() {
+            if (panel.forwardedOutage === "unprotected") forwardedUnprotectedRadio.forceActiveFocus()
+            else forwardedAsComputerRadio.forceActiveFocus()
+        }
         title: root.uiRevision >= 0
             ? root.tr("settings.routing.forwarded-traffic.title", "WSL, containers and virtual machines") : ""
         Layout.fillWidth: true
@@ -3343,6 +3377,7 @@ ColumnLayout {
             // from the same place the networks are listed.
             CheckBox {
                 id: localNetworksAutoAcceptCheck
+                property string searchTargetId: "setting.settings.routing.local-networks.auto-accept"
                 Layout.fillWidth: true
                 visible: panel.localNetworksSupported
                 checked: panel.localNetworksAutoAccept
@@ -3446,6 +3481,7 @@ ColumnLayout {
                 spacing: root.uiTheme.spacingSm
                 ThemedTextField {
                     id: localNetworkInput
+                    property string searchTargetId: "action.local-network-add"
                     theme: root.uiTheme
                     Layout.fillWidth: true
                     placeholderText: root.tr("settings.routing.local-networks.add-placeholder",
@@ -3704,6 +3740,7 @@ ColumnLayout {
                 spacing: root.uiTheme.spacingSm
                 ThemedTextField {
                     id: suffixAddField
+                    property string searchTargetId: "action.local-suffix-add"
                     accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.local-suffixes.add-field", "New suffix") : ""
                     theme: root.uiTheme
                     Layout.fillWidth: true
@@ -3749,6 +3786,7 @@ ColumnLayout {
             }
             CheckBox {
                 id: shortNameCheck
+                property string searchTargetId: "setting.settings.routing.short-names.enable"
                 Layout.fillWidth: true
                 checked: panel.shortNameCompletion
                 text: root.tr("settings.routing.short-names.enable",
@@ -3774,6 +3812,7 @@ ColumnLayout {
                 enabled: shortNameCheck.checked
                 ThemedTextField {
                     id: shortNameSuffixInput
+                    property string searchTargetId: "setting.settings.routing.short-names.field"
                     theme: root.uiTheme
                     Layout.fillWidth: true
                     text: panel.shortNameSuffix
@@ -3819,6 +3858,7 @@ ColumnLayout {
             // number here can only narrow a pass.
             CheckBox {
                 id: primaryProbeAutoCheck
+                property string searchTargetId: "setting.settings.routing.primary-probe.auto"
                 Layout.fillWidth: true
                 text: root.tr("settings.routing.primary-probe.auto",
                     "Check the main connection for new suggestions automatically")
@@ -3863,6 +3903,7 @@ ColumnLayout {
                     color: root.textColor
                 }
                 ThemedSpinBox {
+                    property string searchTargetId: "setting.settings.routing.primary-probe.timeout"
                     theme: root.uiTheme
                     from: 300
                     to: 5000
@@ -3883,6 +3924,7 @@ ColumnLayout {
                     color: root.textColor
                 }
                 ThemedSpinBox {
+                    property string searchTargetId: "setting.settings.routing.primary-probe.max-targets"
                     theme: root.uiTheme
                     from: 1
                     to: 32
@@ -3902,6 +3944,7 @@ ColumnLayout {
                     color: root.textColor
                 }
                 ThemedSpinBox {
+                    property string searchTargetId: "setting.settings.routing.primary-probe.repeat"
                     theme: root.uiTheme
                     from: 30
                     to: 86400
@@ -3917,6 +3960,7 @@ ColumnLayout {
                         "Do not re-check the same address for, s")
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.probe-reset"
                     theme: root.uiTheme
                     Layout.columnSpan: 2
                     Layout.alignment: Qt.AlignLeft
@@ -3948,6 +3992,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: autoRulesModeCombo
+                property string searchTargetId: "setting.settings.routing.auto-rules.label"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.auto-rules.label", "Suggested addresses") : ""
                 theme: root.uiTheme
                 Layout.fillWidth: true
@@ -4035,6 +4080,7 @@ ColumnLayout {
             // so. Service-side setting: rides route.policy.update like the mode.
             CheckBox {
                 id: autoRulesEagerCheck
+                property string searchTargetId: "setting.settings.routing.auto-rules.eager-label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 visible: panel.autoRulesMode !== "off"
@@ -4282,6 +4328,7 @@ ColumnLayout {
             DnsCompatibilityCard { root: panel.root }
             CheckBox {
                 id: dohAutoCheck
+                property string searchTargetId: "setting.settings.routing.doh-lockdown.auto-label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.dohLockdownAuto
@@ -4346,6 +4393,7 @@ ColumnLayout {
             // ── Part A: per-SID master toggle (hand-set) ──
             CheckBox {
                 id: dohEnableCheck
+                property string searchTargetId: "setting.settings.routing.doh-lockdown.label"
                 visible: !panel.dohLockdownAuto
                 SettingFocusHighlight {
                     theme: root.uiTheme
@@ -4392,6 +4440,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: dohScopeCombo
+                property string searchTargetId: "setting.settings.routing.doh-lockdown.scope-label"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.doh-lockdown.scope-label", "When to apply") : ""
                 theme: root.uiTheme
                 visible: panel.dohLockdownManual
@@ -4459,6 +4508,7 @@ ColumnLayout {
 
             // ── Part A: details disclosure ──
             ThemedButton {
+                property string searchTargetId: "action.doh-manage"
                 theme: root.uiTheme
                 flat: true
                 visible: panel.dohLockdownShown
@@ -4627,6 +4677,7 @@ ColumnLayout {
                     spacing: root.uiTheme.spacingSm
                     ThemedTextField {
                         id: dohAddTarget
+                        property string searchTargetId: "action.resolver-add"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.routing.doh-lockdown.resolvers.add-target", "IP address or hostname") : ""
                         theme: root.uiTheme
                         Layout.fillWidth: true
@@ -4670,6 +4721,7 @@ ColumnLayout {
                     spacing: root.uiTheme.spacingSm
                     Item { Layout.fillWidth: true }
                     ThemedButton {
+                        property string searchTargetId: "action.resolver-save"
                         theme: root.uiTheme
                         enabled: dohLockdownGroup._dohLoaded && !dohLockdownGroup._dohSaving
                         text: root.tr("settings.routing.doh-lockdown.resolvers.save",
@@ -4733,6 +4785,7 @@ ColumnLayout {
                 }
                 CheckBox {
                     id: allowRuleEditsCheck
+                    property string searchTargetId: "setting.settings.routing.rule-lock.allow.label"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 0
                     text: root.tr("settings.routing.rule-lock.allow.label",
@@ -4800,6 +4853,7 @@ ColumnLayout {
                     }
                 }
                 CheckBox {
+                    property string searchTargetId: "setting.settings.diagnostics.rule-scope.service-driven.label"
                     text: root.tr("settings.diagnostics.rule-scope.service-driven.label",
                         "Keep enforcing while the service runs (even when the app is closed)")
                     checked: panel.ruleScopeServiceDriven
@@ -4850,6 +4904,7 @@ ColumnLayout {
                     }
                 }
                 CheckBox {
+                    property string searchTargetId: "setting.settings.diagnostics.routing-stop.persist.label"
                     text: root.tr("settings.diagnostics.routing-stop.persist.label",
                         "Keep rule routes on the additional adapter after pause/stop (route persistence, not leak protection)")
                     checked: panel.routingStopPolicy === "persist"
@@ -4897,6 +4952,7 @@ ColumnLayout {
             // resolution setting — NOT gated on leak protection.
             CheckBox {
                 id: hostsBypassCheck
+                property string searchTargetId: "setting.settings.routing.hosts-bypass.label"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.resolveHostsBypass

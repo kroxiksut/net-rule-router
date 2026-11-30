@@ -67,6 +67,8 @@ pub struct Notice {
     /// The body with the addresses it names left out, for "hide addresses".
     pub private_body: Option<String>,
     pub about: crate::feed::About,
+    /// A service backlog is acknowledged only when the user dismisses it.
+    pub backlog_through_id: Option<i64>,
 }
 
 impl Notice {
@@ -78,6 +80,7 @@ impl Notice {
             body,
             private_body: None,
             about: crate::feed::About::Nothing,
+            backlog_through_id: None,
         }
     }
 
@@ -88,6 +91,11 @@ impl Notice {
 
     pub fn private(mut self, body: String) -> Self {
         self.private_body = Some(body);
+        self
+    }
+
+    pub fn backlog_through(mut self, id: i64) -> Self {
+        self.backlog_through_id = (id > 0).then_some(id);
         self
     }
 
@@ -184,6 +192,8 @@ pub struct AppState {
     /// Lines scrolled off the top of the focused panel.
     pub scroll: u16,
     pub help_open: bool,
+    pub navigation_search: Option<(String, usize)>,
+    pub navigation_search_blocked: bool,
     pub quit: bool,
     pub bell: bool,
     /// Jobs the screens asked for since the loop last sent them.
@@ -269,6 +279,8 @@ impl AppState {
             focus: Focus::Menu,
             scroll: 0,
             help_open: false,
+            navigation_search: None,
+            navigation_search_blocked: false,
             quit: false,
             bell,
             outbox: Outbox::default(),
@@ -367,6 +379,13 @@ impl AppState {
             return;
         }
         if self.screen != screen {
+            if self.screen == ScreenId::Rules {
+                crate::screens::rules::cancel_pending_add(self);
+            }
+            if self.screen == ScreenId::Settings {
+                self.settings.search_focus_pending = false;
+                self.settings.search_item_pending = None;
+            }
             self.screen = screen;
             self.scroll = 0;
             if screen == ScreenId::Wizard {
@@ -413,6 +432,7 @@ impl AppState {
             }
             BackendEvent::Reply(reply) => {
                 (reply.0)(self);
+                crate::screens::settings::apply_search_focus(self);
                 let mut effects = crate::restore::announce(self, texts, now);
                 let later = crate::screens::rules::verdicts::announce(self, texts, now)
                     .into_iter()

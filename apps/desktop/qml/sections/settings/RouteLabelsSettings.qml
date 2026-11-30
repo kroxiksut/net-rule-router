@@ -25,6 +25,7 @@ GroupBox {
             color: root.textColor
         }
         ThemedTextField {
+            property string searchTargetId: "setting.settings.field.route-primary-label"
             accessibleLabel: root.tr("settings.field.route-primary-label", "Main connection name")
             theme: root.uiTheme
             Layout.fillWidth: true
@@ -41,6 +42,7 @@ GroupBox {
             color: root.textColor
         }
         ThemedTextField {
+            property string searchTargetId: "setting.settings.field.route-secondary-label"
             accessibleLabel: root.tr("settings.field.route-secondary-label", "Additional connection name")
             theme: root.uiTheme
             Layout.fillWidth: true

@@ -11,9 +11,9 @@ use nrr_ipc_client::IpcClient;
 use nrr_shared::display_text::display_text;
 use nrr_shared::ipc::IpcOperationName;
 use nrr_shared::ipc_payloads::{
-    SiteCheckNameDto, SiteCheckReport, SiteCheckRequest, SiteCheckStatus, SITE_CHECK_STATE_DONE,
-    SITE_CHECK_VERDICT_FINE, SITE_CHECK_VERDICT_NOT_ANSWERING, SITE_CHECK_VERDICT_ROUTE_DOWN,
-    SITE_CHECK_VERDICT_SIGN_IN_SPLIT,
+    SiteCheckNameDto, SiteCheckReport, SiteCheckRequest, SiteCheckRequestSender, SiteCheckStatus,
+    SITE_CHECK_STATE_DONE, SITE_CHECK_VERDICT_FINE, SITE_CHECK_VERDICT_NOT_ANSWERING,
+    SITE_CHECK_VERDICT_ROUTE_DOWN, SITE_CHECK_VERDICT_SIGN_IN_SPLIT,
 };
 use serde_json::json;
 
@@ -33,6 +33,8 @@ const FOLLOW_FOR: Duration = Duration::from_secs(30);
 pub struct SiteCheckState {
     host: String,
     running: bool,
+    diagnostic_only: bool,
+    check_id: Option<String>,
     generation: u64,
     started: Option<Instant>,
     result: Option<Result<SiteCheckReport, String>>,
@@ -46,8 +48,14 @@ impl SiteCheckState {
 
 /// Start checking `host`; the answer is followed until it is done.
 pub fn start(app: &mut AppState, host: &str) {
+    start_with_mode(app, host, false);
+}
+
+pub fn start_with_mode(app: &mut AppState, host: &str, diagnostic_only: bool) {
     let state = &mut app.inspect.site;
     state.host = host.trim().to_owned();
+    state.diagnostic_only = diagnostic_only;
+    state.check_id = None;
     state.generation += 1;
     state.result = None;
     if state.host.is_empty() {
@@ -61,10 +69,15 @@ pub fn start(app: &mut AppState, host: &str) {
     let request = SiteCheckRequest {
         host: state.host.clone(),
     };
+    let operation = if diagnostic_only {
+        IpcOperationName::SiteCheckRunOnly
+    } else {
+        IpcOperationName::SiteCheckRun
+    };
     queue(app, move |client| {
         let answer = serde_json::to_value(&request)
             .map_err(unencodable)
-            .and_then(|payload| call(client, IpcOperationName::SiteCheckRun, payload))
+            .and_then(|payload| call(client, operation, payload))
             .and_then(|v| serde_json::from_value::<SiteCheckStatus>(v).map_err(bad_response));
         Reply::new(move |app| followed(app, generation, answer, true))
     });
@@ -96,12 +109,22 @@ fn followed(
             return;
         }
     };
-    if accepted_start && !status.host.is_empty() {
-        state.host = status.host.clone();
+    if accepted_start {
+        if !status.host.is_empty() {
+            state.host = status.host.clone();
+        }
+        state.check_id = status.check_id;
+    } else if state.check_id.is_some() && state.check_id != status.check_id {
+        state.running = false;
+        state.result = Some(Err("site-check-replaced".to_owned()));
+        return;
     }
     if status.state == SITE_CHECK_STATE_DONE {
         if let Some(report) = status.report {
-            if status.host == state.host && report.site == state.host {
+            if status.host == state.host
+                && report.site == state.host
+                && report.diagnostic_only == state.diagnostic_only
+            {
                 state.running = false;
                 state.result = Some(Ok(report));
                 return;
@@ -221,21 +244,34 @@ fn name_line(texts: &Texts, n: &SiteCheckNameDto) -> String {
 }
 
 /// The panel: what is being typed, the check under way, or its report.
-pub fn lines(app: &AppState, texts: &Texts, typing: Option<&str>) -> Vec<ViewLine> {
+pub fn lines(app: &AppState, texts: &Texts, typing: Option<(&str, bool)>) -> Vec<ViewLine> {
     let state = &app.inspect.site;
-    if let Some(buffer) = typing {
-        return super::typing_lines(texts, &texts.get(keys::SITE_INPUT), buffer);
+    if let Some((buffer, diagnostic_only)) = typing {
+        let label = if diagnostic_only {
+            keys::SITE_RUN_ONLY
+        } else {
+            keys::SITE_INPUT
+        };
+        return super::typing_lines(texts, &texts.get(label), buffer);
     }
     if state.running {
-        return vec![
-            ViewLine::text(texts.fill(keys::SITE_RUNNING, &[("host", display_text(&state.host))])),
-            ViewLine::text(texts.get(crate::dns_compatibility::verification_instructions(app))),
-        ];
+        let mut lines = vec![ViewLine::text(
+            texts.fill(keys::SITE_RUNNING, &[("host", display_text(&state.host))]),
+        )];
+        if !state.diagnostic_only {
+            lines.push(ViewLine::text(
+                texts.get(crate::dns_compatibility::verification_instructions(app)),
+            ));
+        }
+        return lines;
     }
     let report = match &state.result {
         None => return vec![ViewLine::text(texts.get(keys::SITE_SUBTITLE))],
         Some(Err(slug)) if slug == "input-required" => {
             return vec![ViewLine::text(texts.get(keys::SITE_REQUIRED))];
+        }
+        Some(Err(slug)) if slug == "site-check-replaced" => {
+            return vec![ViewLine::text(texts.get(keys::SITE_REPLACED))];
         }
         Some(Err(slug)) => {
             return vec![ViewLine::text(format!(
@@ -248,6 +284,10 @@ pub fn lines(app: &AppState, texts: &Texts, typing: Option<&str>) -> Vec<ViewLin
     };
     let fine = report.verdict == SITE_CHECK_VERDICT_FINE;
     let mut lines = vec![
+        ViewLine::text(texts.fill(
+            keys::SITE_CHECKED_HOST,
+            &[("host", display_text(&report.site))],
+        )),
         ViewLine::new(vec![Segment::state(
             texts.dynamic(
                 &format!("diag.site-check.verdict.{}.title", report.verdict),
@@ -264,6 +304,22 @@ pub fn lines(app: &AppState, texts: &Texts, typing: Option<&str>) -> Vec<ViewLin
             "",
         )),
     ];
+    if let Some(sender) = report.request_sender {
+        let key = match sender {
+            SiteCheckRequestSender::Service => keys::SITE_SENDER_SERVICE,
+            SiteCheckRequestSender::ServiceConnectionCheck => keys::SITE_SENDER_CONNECTION_CHECK,
+        };
+        lines.push(ViewLine::text(texts.get(key)));
+    }
+    if let Some(code) = report.secondary_http_status {
+        lines.push(ViewLine::text(texts.fill(
+            keys::SITE_SECONDARY_STATUS,
+            &[
+                ("route", route_text(texts, "secondary")),
+                ("code", code.to_string()),
+            ],
+        )));
+    }
     lines.extend(
         report
             .names

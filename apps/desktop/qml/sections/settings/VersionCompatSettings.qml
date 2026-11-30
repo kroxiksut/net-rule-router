@@ -57,6 +57,7 @@ GroupBox {
         }
         ThemedComboBox {
             id: compatModeCombo
+            property string searchTargetId: "setting.settings.updates.compat-banner-mode.label"
             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.updates.compat-banner-mode.label", "Compatibility banner") : ""
             theme: root.uiTheme
             Layout.fillWidth: true

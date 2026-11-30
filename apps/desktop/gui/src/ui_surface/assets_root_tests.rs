@@ -86,6 +86,7 @@ fn the_window_context_carries_the_assets_root() {
         false,
         &HostAnswerDeadlines::default(),
         &nrr_platform_api::admin_authored::TrustNothing,
+        &serde_json::json!([]),
     )
     .expect("write context");
     let raw = fs::read_to_string(&path).expect("read context");

@@ -13,6 +13,7 @@ GroupBox {
         anchors.right: parent.right
         spacing: root.uiTheme.spacingSm
         CheckBox {
+            property string searchTargetId: "setting.a11y.high-contrast"
             Layout.fillWidth: true
             text: root.tr("a11y.high-contrast", "High contrast")
             checked: root.prefs.themeMode === "high-contrast"
@@ -26,6 +27,7 @@ GroupBox {
         // Enhanced focus and simplified labels change nothing yet: their
         // stored preferences are kept, the controls wait until they act.
         CheckBox {
+            property string searchTargetId: "setting.a11y.enhanced-focus"
             Layout.fillWidth: true
             visible: false
             text: root.tr("a11y.enhanced-focus", "Enhanced focus")
@@ -33,6 +35,7 @@ GroupBox {
             onToggled: root.updatePrefs({ enhancedFocus: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.a11y.simplified-labels"
             Layout.fillWidth: true
             visible: false
             text: root.tr("a11y.simplified-labels", "Simplified labels")
@@ -40,6 +43,7 @@ GroupBox {
             onToggled: root.updatePrefs({ simplifiedLabels: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.tooltips"
             Layout.fillWidth: true
             text: root.tr("settings.field.tooltips", "Enable tooltips")
             checked: root.prefs.tooltipsEnabled
@@ -52,6 +56,7 @@ GroupBox {
         }
         ThemedComboBox {
             id: systemFontCombo
+            property string searchTargetId: "setting.settings.field.system-font"
             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.field.system-font", "System font") : ""
             theme: root.uiTheme
             Layout.fillWidth: true

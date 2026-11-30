@@ -356,11 +356,12 @@ pub enum IpcOperationName {
     ConnHistorySettingsSet,
     /// "Is it us or the site?": start checking the site's names — their
     /// addresses and routes under the caller's own rules, and whether each
-    /// answers over its route. Runs only when asked, on its own thread,
-    /// bounded in names and time; changes nothing. The reply says it started.
+    /// answers over its route. May feed the caller's suggestion engine.
     /// [`crate::ipc_payloads::SiteCheckRequest`] →
     /// [`crate::ipc_payloads::SiteCheckStatus`].
     SiteCheckRun,
+    /// The same check with discovery publication disabled.
+    SiteCheckRunOnly,
     /// The caller's latest site check, running or done. In memory, the
     /// caller's own only.
     /// [`crate::ipc_payloads::SiteCheckResultRequest`] →
@@ -401,7 +402,7 @@ pub enum IpcOperationName {
 }
 
 impl IpcOperationName {
-    pub const ALL: [Self; 88] = [
+    pub const ALL: [Self; 89] = [
         Self::ContractNegotiate,
         Self::ServiceHealthGet,
         Self::SnapshotInitialGet,
@@ -484,6 +485,7 @@ impl IpcOperationName {
         Self::ConnHistoryClear,
         Self::ConnHistorySettingsSet,
         Self::SiteCheckRun,
+        Self::SiteCheckRunOnly,
         Self::SiteCheckResultGet,
         Self::RulesAppPathCoverageGet,
         Self::RulesOverridePreview,
@@ -576,6 +578,7 @@ impl IpcOperationName {
             Self::ConnHistoryClear => "conn-history.clear",
             Self::ConnHistorySettingsSet => "conn-history.settings.set",
             Self::SiteCheckRun => "diagnostics.site-check.run",
+            Self::SiteCheckRunOnly => "diagnostics.site-check.run-only",
             Self::SiteCheckResultGet => "diagnostics.site-check.result",
             Self::RulesAppPathCoverageGet => "rules.app-path-coverage.get",
             Self::RulesOverridePreview => "rules.override.preview",

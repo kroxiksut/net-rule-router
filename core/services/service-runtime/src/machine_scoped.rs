@@ -108,6 +108,7 @@ impl MachineScopedSetting {
             | Op::ConnHistoryClear
             | Op::ConnHistorySettingsSet
             | Op::SiteCheckRun
+            | Op::SiteCheckRunOnly
             | Op::SiteCheckResultGet
             | Op::RulesAppPathCoverageGet
             | Op::RulesOverridePreview

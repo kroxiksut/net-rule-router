@@ -475,6 +475,26 @@ pub struct ApplyReport {
     pub notes: Vec<ApplyNote>,
 }
 
+/// What this call actually observed about the filter mechanism. Neither a
+/// cached result nor a rule-count match attests to the live rule contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilterApplyObservation {
+    /// A legacy adapter returned counts without reporting mechanism activity.
+    #[default]
+    Unreported,
+    /// The mechanism accepted a submission in this call; skipped/failed counts
+    /// still matter, and this says nothing about routes, DNS or consumer scope.
+    Submitted,
+    Cached,
+    RuleCountMatched,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedApplyReport {
+    pub report: ApplyReport,
+    pub observation: FilterApplyObservation,
+}
+
 /// One thing a reconcile did not do as asked. A note about one user's rule
 /// names that user's stored principal: it goes to their log, not everyone's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -667,6 +687,18 @@ pub trait PolicyEnforcer: Send + Sync {
     /// set in force — anything absent from it stops being enforced, which is how
     /// a user logging out drops their policy.
     fn enforce(&self, plans: &[EnforcementPlan]) -> Result<ApplyReport, EnforcementFailure>;
+
+    /// Counts and mechanism activity from the SAME call. A legacy implementation
+    /// cannot acquire a positive submission claim merely by returning Ok.
+    fn enforce_observed(
+        &self,
+        plans: &[EnforcementPlan],
+    ) -> Result<ObservedApplyReport, EnforcementFailure> {
+        self.enforce(plans).map(|report| ObservedApplyReport {
+            report,
+            observation: FilterApplyObservation::Unreported,
+        })
+    }
 
     /// Whether the platform would take these plans, installing nothing: the
     /// pre-flight of a strict activation. The default has no dry run and

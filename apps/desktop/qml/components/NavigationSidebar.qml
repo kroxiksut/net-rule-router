@@ -3,6 +3,7 @@ import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 import "../lib/plurals.js" as Plurals
 import "../lib/pure.js" as Pure
+import "../lib/search_navigation.js" as SearchNavigation
 
 // Left navigation rail (extracted from Main.qml). Collapsible sidebar with the
 // app icon, collapse toggle, five section buttons, an optional "Revoke admin
@@ -23,6 +24,203 @@ Pane {
     // Same, for the Settings categories and the Diagnostics pages.
     property bool settingsNavExpanded: false
     property bool diagnosticsNavExpanded: false
+    property int searchSelected: 0
+    property bool searchOpen: false
+    property var searchPreviousFocus: null
+
+    // Track the last control outside search as well as Ctrl+K: a user may
+    // enter the field with a mouse or Tab and should still be able to return.
+    Connections {
+        target: navigationSidebar.root
+        ignoreUnknownSignals: true
+        function onActiveFocusItemChanged() {
+            var current = navigationSidebar.root.activeFocusItem
+            var guard = navigationSidebar.root.unsavedChangesGuard
+            if (current && current !== navigationSearch && !navigationSidebar.searchOpen
+                    && !(guard && guard.visible))
+                navigationSidebar.searchPreviousFocus = current
+        }
+    }
+
+    function searchAvailable(entry) {
+        if (!SearchNavigation.supportsRequirements(entry.requires,
+                (root.platformProfile || {}).supports || {})) return false
+        var conditions = entry.gui_when || []
+        for (var i = 0; i < conditions.length; ++i) {
+            switch (conditions[i]) {
+            case "blockNoticesSupported": if (!root.blockNoticesSupported) return false; break
+            case "showNotifications": if (root.prefs.showNotifications === false) return false; break
+            case "notifyBlockNotices": if (root.prefs.notifyBlockNotices === false) return false; break
+            case "updateCheckAvailable": if (!root.updateCheckAvailable) return false; break
+            case "notImplemented": return false
+            case "ruleEditsAllowed": if (root.ruleEditsLocked) return false; break
+            case "logsFolderAvailable": if (!root.logsFolderAction.enabled) return false; break
+            case "emergencyResetScriptAvailable":
+                if (!String(((root.context || {}).about || {}).resetScriptPath || "")) return false
+                break
+            case "notificationsAvailable": if (!root.notificationsController || Number(root.notificationsController.notificationCount || 0) <= 0) return false; break
+            case "overlapsAvailable":
+                if (!root.ruleOverlapsController ||
+                        (root.ruleOverlapsController.overlaps.length === 0 && root.ruleOverlapsController.conflicts.length === 0)) return false
+                break
+            case "rulesCheckAvailable": if (!rulesCheckAvailable || !rulesCheckDivergence) return false; break
+            case "virtualMachinesAvailable":
+                if (root.prefs.showVirtualMachinesSection !== true || !root.virtualMachinesController.available) return false
+                break
+            default: return false
+            }
+        }
+        return true
+    }
+
+    function searchUnavailableReason(entry) {
+        var conditions = entry.gui_when || []
+        for (var i = 0; i < conditions.length; ++i) {
+            if (conditions[i] === "notImplemented")
+                return root.tr("settings.experimental.in-development", "In development")
+        }
+        return SearchNavigation.supportsRequirements(entry.requires,
+                (root.platformProfile || {}).supports || {})
+            ? root.tr("navigation-search.setting-unavailable", "This setting is unavailable in the current state.")
+            : root.tr("navigation-search.unavailable", "Unavailable on this platform")
+    }
+
+    function searchText(key, fallback) {
+        var original = root.tr(key, fallback)
+        var primary = String(root.prefs.routePrimaryLabel || "")
+        var secondary = String(root.prefs.routeSecondaryLabel || "")
+        var template = SearchNavigation.searchTemplate(key, primary, secondary)
+        if (!template) return original
+        return Pure.formatLogLine(root.tr(template, original), original, {
+            primary: primary || root.tr("label.primary", "Main"),
+            secondary: secondary || root.tr("label.secondary", "Additional")
+        }, [])
+    }
+
+    function searchEntries() {
+        var catalog = (root.context || {}).searchCatalog || []
+        return catalog.filter(function(entry) {
+            return entry.surfaces.indexOf("gui") >= 0 && SearchNavigation.guiDestination(entry.id, entry) !== null
+        }).map(function(entry) {
+            return {
+                id: entry.id,
+                kind: entry.kind,
+                gui_category: entry.gui_category,
+                gui_section: entry.gui_section,
+                gui_when: entry.gui_when || [],
+                requires: entry.requires,
+                available: navigationSidebar.searchAvailable(entry),
+                unavailableReason: navigationSidebar.searchUnavailableReason(entry),
+                title: searchText(entry.title_key, entry.title_fallback),
+                path: entry.path_key ? searchText(entry.path_key, entry.path_fallback) : "",
+                description: entry.description_key ? searchText(entry.description_key, entry.description_fallback) : "",
+                aliases: entry.aliases_key ? searchText(entry.aliases_key, entry.aliases_fallback).split(",") : []
+            }
+        })
+    }
+
+    function searchMatches() {
+        if (root.uiRevision < 0) return []
+        var entries = searchEntries()
+        var ids = SearchNavigation.rank(navigationSearch.text, entries)
+        var byId = {}
+        for (var i = 0; i < entries.length; i += 1) byId[entries[i].id] = entries[i]
+        return ids.map(function(id) { return byId[id] })
+    }
+
+    function activateSearchResult(result) {
+        if (!result) return
+        var destination = SearchNavigation.guiDestination(result.id, result)
+        if (!destination) return
+        if (!searchAvailable(result)) {
+            root.statusLine = navigationSidebar.searchUnavailableReason(result)
+            return
+        }
+        searchOpen = false
+        if (destination.action === "check-rules-sync") {
+            navigationSearch.text = ""
+            root.driftController._driftRecheckNow(true)
+            return
+        }
+        if (destination.action === "about" || destination.action === "licenses"
+                || destination.action === "license-eula" || destination.action === "license-third-party"
+                || destination.action === "documentation" || destination.action === "check-updates"
+                || destination.action === "load-rules" || destination.action === "export-settings"
+                || destination.action === "safe-rollback" || destination.action === "logs-folder"
+                || destination.action === "telegram" || destination.action === "notification-center") {
+            navigationSearch.text = ""
+            if (destination.action === "about") root.aboutAction.trigger()
+            else if (destination.action === "licenses") root.openChildWindow(root.licenseWindow)
+            else if (destination.action === "license-eula") root.licenseWindow.openOnEulaTab()
+            else if (destination.action === "license-third-party") root.licenseWindow.openOnThirdPartyTab()
+            else if (destination.action === "documentation")
+                Pure.openExternalUrl(Pure.docsPageUrl((root.context.about || {}).docsUrls, root.resolveLanguageId(root.currentLanguage)), true)
+            else if (destination.action === "check-updates") root.updateCheckController.checkNow()
+            else if (destination.action === "load-rules") root.openLoadRuleListWindow()
+            else if (destination.action === "export-settings") root.settingsExportController.chooseAndExport()
+            else if (destination.action === "logs-folder") root.logsFolderAction.trigger()
+            else if (destination.action === "telegram") Pure.openExternalUrl((root.context.about || {}).communityUrl || "")
+            else if (destination.action === "notification-center") root.notificationCenterPopup.open()
+            else root.boundFilesController.openSafeRollback()
+            return
+        }
+        root.requestSectionChange(destination.section, function() {
+            navigationSearch.text = ""
+            if (destination.action === "export-rules") {
+                root.boundFilesController.exportCurrentRulesInteractive(null)
+            } else if (destination.action === "check-service") {
+                root.refreshBackendStatus()
+            } else if (destination.action === "open-app-groups") {
+                root.openAppGroupRouting()
+            } else if (destination.action === "open-suggestions") {
+                root.autoRuleSuggestionsController.openAutoRuleSuggestions()
+            } else if (destination.action === "open-overlaps") {
+                root.ruleOverlapsController.open()
+            } else if (destination.action === "section-setting") {
+                root.settingsFocusRequest = {
+                    id: result.id,
+                    context: ({ search: true, section: destination.section, focusOrigin: root.activeFocusItem }),
+                    serial: Number(root.settingsFocusRequest.serial || 0) + 1
+                }
+            } else if (destination.action === "category") {
+                root.settingsCategory = destination.category
+            } else if (destination.action === "setting") {
+                root.settingsCategory = destination.category
+                root.settingsFocusRequest = {
+                    id: result.id,
+                    context: ({ search: true, category: destination.category, focusOrigin: root.activeFocusItem }),
+                    serial: Number(root.settingsFocusRequest.serial || 0) + 1
+                }
+            } else if (destination.action === "leak-protection") {
+                root.settingsCategory = "routing"
+                root.settingsFocusRequest = {
+                    id: "leak-protection",
+                    context: ({ search: true }),
+                    serial: Number(root.settingsFocusRequest.serial || 0) + 1
+                }
+            } else if (destination.action === "language") {
+                root.settingsCategory = "application"
+                root.settingsFocusRequest = {
+                    id: "language",
+                    context: ({ search: true }),
+                    serial: Number(root.settingsFocusRequest.serial || 0) + 1
+                }
+            } else if (destination.action === "refresh-connections") {
+                root.interfacesRolesController.refreshInterfacesFromService()
+            } else if (destination.action === "check-site") {
+                root.notificationsController.pendingSiteCheckFocus = true
+            } else if (destination.action === "add-rule") {
+                if (root.ruleEditsLocked) {
+                    root.statusLine = root.tr("errors.rules-locked",
+                        "Your administrator manages the routing rules on this computer, so they cannot be changed here.")
+                    return
+                }
+                root.editingRule = -1
+                root.ruleDialog.resetForEdit()
+                root.ruleDialog.open()
+            }
+        })
+    }
 
     // Both submenus stay open until the user collapses them with the arrow.
     // Auto-collapsing on navigation meant opening one closed the other, and a
@@ -88,7 +286,59 @@ Pane {
                 fillMode: Image.PreserveAspectFit
                 asynchronous: true
             }
-            Item { Layout.fillWidth: true; visible: !root.sidebarCollapsed }
+            Item {
+                visible: !root.sidebarCollapsed
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? navigationSearch.implicitHeight : 0
+                ThemedTextField {
+                    id: navigationSearch
+                    anchors.fill: parent
+                    theme: root.uiTheme
+                    leftPadding: root.uiTheme.spacingMd + 18
+                    placeholderText: root.uiRevision >= 0 ? root.tr("navigation-search.placeholder", "Search and navigate…") : ""
+                    accessibleLabel: placeholderText
+                    ToolTip.visible: hovered && root.prefs.tooltipsEnabled
+                    ToolTip.delay: 400
+                    ToolTip.text: root.tr("navigation-search.shortcut", "Ctrl+K")
+                    onTextChanged: {
+                        navigationSidebar.searchSelected = 0
+                        navigationSidebar.searchOpen = text.trim() !== ""
+                    }
+                    onActiveFocusChanged: if (activeFocus && text.trim() !== "") navigationSidebar.searchOpen = true
+                    Keys.onPressed: function(event) {
+                        var count = navigationSidebar.searchMatches().length
+                        if (event.key === Qt.Key_Down && count > 0) {
+                            navigationSidebar.searchSelected = Math.min(count - 1, navigationSidebar.searchSelected + 1)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Up && count > 0) {
+                            navigationSidebar.searchSelected = Math.max(0, navigationSidebar.searchSelected - 1)
+                            event.accepted = true
+                        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && count > 0) {
+                            navigationSidebar.activateSearchResult(navigationSidebar.searchMatches()[navigationSidebar.searchSelected])
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Escape) {
+                            navigationSidebar.searchOpen = false
+                            var previous = navigationSidebar.searchPreviousFocus
+                            navigationSidebar.searchPreviousFocus = null
+                            if (previous && previous.visible && previous.enabled
+                                    && typeof previous.forceActiveFocus === "function")
+                                previous.forceActiveFocus()
+                            event.accepted = true
+                        }
+                    }
+                }
+                Image {
+                    anchors.left: parent.left
+                    anchors.leftMargin: root.uiTheme.spacingSm
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 16; height: 16
+                    source: root.uiIconSource("search")
+                    sourceSize.width: 16; sourceSize.height: 16
+                    fillMode: Image.PreserveAspectFit
+                    Accessible.ignored: true
+                    MouseArea { anchors.fill: parent; onClicked: navigationSearch.forceActiveFocus() }
+                }
+            }
             SidebarGlyphButton {
                 shell: root
                 Layout.preferredWidth: 32
@@ -463,5 +713,61 @@ Pane {
         }
         // Preferred width 0: a wrapping label otherwise votes its one-line width.
         Label { visible: !root.sidebarCollapsed; Layout.fillWidth: true; Layout.preferredWidth: 0; text: root.serviceFooterStatusText(); color: root.mutedTextColor; wrapMode: Text.WordWrap }
+    }
+
+    Popup {
+        id: navigationSearchPopup
+        parent: navigationSidebar
+        visible: navigationSidebar.searchOpen && !root.sidebarCollapsed
+        popupType: Popup.Item
+        modal: false
+        focus: false
+        width: navigationSidebar.width - navigationSidebar.padding * 2
+        height: Math.min(260, Math.max(48, navigationSidebar.searchMatches().length * 36 + 16))
+        x: navigationSidebar.padding
+        y: navigationSearch.mapToItem(navigationSidebar, 0, navigationSearch.height).y + root.uiTheme.spacingXs
+        closePolicy: Popup.CloseOnPressOutside
+        onClosed: navigationSidebar.searchOpen = false
+        background: PanelSurface { theme: root.uiTheme; cornerRadius: root.uiTheme.radiusMd }
+        contentItem: ScrollView {
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ColumnLayout {
+            width: navigationSearchPopup.availableWidth
+            spacing: root.uiTheme.spacingXxs
+            Repeater {
+                model: navigationSidebar.searchMatches()
+                delegate: ThemedButton {
+                    theme: root.uiTheme
+                    Layout.fillWidth: true
+                    enabled: modelData.available
+                    highlighted: index === navigationSidebar.searchSelected
+                    text: (modelData.path === "" ? modelData.title : modelData.title + " — " + modelData.path)
+                        + (modelData.available ? "" : " — " + modelData.unavailableReason)
+                    onClicked: navigationSidebar.activateSearchResult(modelData)
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: navigationSidebar.searchMatches().length === 0
+                text: root.tr("navigation-search.no-results", "No matching settings or sections")
+                color: root.mutedTextColor
+                wrapMode: Text.WordWrap
+            }
+            }
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+K"
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            if (root.sidebarCollapsed) root.sidebarCollapsed = false
+            if (root.activeFocusItem !== navigationSearch)
+                navigationSidebar.searchPreviousFocus = root.activeFocusItem
+            navigationSearch.forceActiveFocus()
+            navigationSidebar.searchOpen = navigationSearch.text.trim() !== ""
+        }
     }
 }

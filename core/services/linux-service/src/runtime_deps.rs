@@ -105,6 +105,9 @@ pub(crate) fn build_runtime_deps(
     if let Some(stack) = policy.as_ref() {
         stack.rules_provider.set_health(Arc::clone(&health));
     }
+    let recovery_source = policy
+        .as_ref()
+        .map(|stack| Arc::clone(&stack.recovery_source));
     let wake_refresh = policy.as_ref().map(|stack| Arc::clone(&stack.wake_refresh));
     let dns_compatibility = policy
         .as_ref()
@@ -360,6 +363,9 @@ pub(crate) fn build_runtime_deps(
         ),
         _ => None,
     };
+    if let (Some(source), Some(controller)) = (recovery_source, dns_resolver_controller.as_ref()) {
+        let _ = source.set(Arc::downgrade(controller));
+    }
     // A refused pass is a verdict on `Apply`, not only a log line.
     if let Some(cycle) = enforcement.as_ref() {
         cycle.set_health(Arc::clone(&health));
@@ -388,7 +394,7 @@ pub(crate) fn build_runtime_deps(
         let follow_tunnels =
             crate::dns_stack::upstream_follower(&dns_capture, Arc::clone(&controller));
         cycle.set_presence_listener(Arc::new(move || {
-            controller.try_tick();
+            controller.try_tick_observed().log_arming("presence-pass");
             if let Some(follow) = follow_tunnels.as_ref() {
                 follow();
             }
@@ -647,6 +653,7 @@ pub(crate) fn build_ipc_server(
                 Arc::new(nrr_platform_linux::LinuxApi),
                 Arc::clone(&stack.cycle),
                 Arc::clone(&health),
+                Arc::clone(&stack.recovery_source),
                 Arc::clone(&event_bus),
                 gui_binary_path(),
                 Some(Arc::clone(&stack.auto_rules)),
@@ -1110,6 +1117,7 @@ fn gui_binary_path() -> std::path::PathBuf {
 /// GUI triggers on apply must be the same object, or the two would race to
 /// replace the same table with plans read at different moments.
 pub(crate) struct PolicyStack {
+    pub recovery_source: crate::ipc_deps::DnsRecoverySource,
     pub state_conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
     /// Resolutions behind domain rules: the planner reads it, the DNS refresher
     /// keeps it current.
@@ -1939,6 +1947,7 @@ pub(crate) fn build_policy_stack(
     );
 
     Some(PolicyStack {
+        recovery_source: Arc::default(),
         app_enforcement,
         shared_ip_exemptions,
         local_networks,

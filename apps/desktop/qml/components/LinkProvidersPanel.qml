@@ -162,6 +162,7 @@ ColumnLayout {
         spacing: root.uiTheme.spacingSm
         ThemedTextField {
             id: pathField
+            property string searchTargetId: "action.provider-add"
             theme: root.uiTheme
             Layout.fillWidth: true
             Layout.maximumWidth: 460

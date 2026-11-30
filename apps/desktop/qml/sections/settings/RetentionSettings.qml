@@ -122,6 +122,7 @@ GroupBox {
                 Layout.preferredWidth: 140
                 editable: true
                 from: 7; to: 365
+                property string searchTargetId: "setting.settings.revisions.retention.superseded-days"
                 value: group.draftSupersededDays
                 // The label beside it carries the meaning; the tip says what the number buys.
                 Accessible.name: root.uiRevision >= 0
@@ -153,6 +154,7 @@ GroupBox {
                 editable: true
                 stepSize: 10
                 from: 20; to: 1000
+                property string searchTargetId: "setting.settings.revisions.retention.superseded-count"
                 value: group.draftSupersededCountCap
                 Accessible.name: root.uiRevision >= 0
                     ? root.tr("settings.revisions.retention.superseded-count",
@@ -183,6 +185,7 @@ GroupBox {
                 editable: true
                 from: 1; to: 90
                 value: group.draftRejectedDays
+                property string searchTargetId: "setting.settings.revisions.retention.rejected-days"
                 Accessible.name: root.uiRevision >= 0
                     ? root.tr("settings.revisions.retention.rejected-days",
                         "Keep rejected revisions for (days)") : ""
@@ -212,6 +215,7 @@ GroupBox {
                 editable: true
                 from: 1; to: 90
                 value: group.draftRolledbackDays
+                property string searchTargetId: "setting.settings.revisions.retention.rolledback-days"
                 Accessible.name: root.uiRevision >= 0
                     ? root.tr("settings.revisions.retention.rolledback-days",
                         "Keep rolled-back revisions for (days)") : ""
@@ -240,6 +244,7 @@ GroupBox {
                 Layout.preferredWidth: 140
                 editable: true
                 from: 5; to: 100
+                property string searchTargetId: "setting.settings.revisions.retention.rolledback-count"
                 value: group.draftRolledbackCountCap
                 Accessible.name: root.uiRevision >= 0
                     ? root.tr("settings.revisions.retention.rolledback-count",
@@ -260,6 +265,7 @@ GroupBox {
         }
 
         CheckBox {
+            property string searchTargetId: "setting.settings.revisions.retention.pin-lkg"
             Layout.fillWidth: true
             text: root.tr("settings.revisions.retention.pin-lkg",
                 "Always keep last known-good revision")
@@ -304,6 +310,7 @@ GroupBox {
                 text: root.tr("settings.revisions.retention.saved", "Saved")
             }
             ThemedButton {
+                property string searchTargetId: "action.revisions-reset"
                 theme: root.uiTheme
                 enabled: !group.draftIsDefault
                 text: root.tr("action.reset-defaults", "Reset to defaults")

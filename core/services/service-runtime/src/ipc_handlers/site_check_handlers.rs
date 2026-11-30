@@ -1,4 +1,4 @@
-//! `diagnostics.site-check.{run,result}` — "is it us or the site". Both act
+//! `diagnostics.site-check.{run,run-only,result}` — "is it us or the site". All act
 //! for the caller alone, elevated or not: the check runs over the caller's own
 //! routes with the caller's own rules, and only the caller reads its result.
 
@@ -10,9 +10,8 @@ use crate::ipc::{
     CheckedIpcHandler, HandlerOutcome, IpcError, IpcErrorCode, IpcHandler, IpcRequestContext,
     IpcRequestEnvelope, Prechecked,
 };
-use crate::site_check::{normalise_host, SiteChecker, StartRefused};
+use crate::site_check::{normalise_host, SiteCheckMode, SiteChecker, StartRefused};
 
-const OP_RUN: &str = "diagnostics.site-check.run";
 const OP_RESULT: &str = "diagnostics.site-check.result";
 
 fn error(code: IpcErrorCode, message: String) -> IpcError {
@@ -71,8 +70,10 @@ impl SiteCheckRunHandler {
 
 /// The caller and the host, normalised.
 pub struct CheckedSiteCheck {
+    operation: &'static str,
     principal: String,
     host: String,
+    mode: SiteCheckMode,
 }
 
 impl CheckedIpcHandler for SiteCheckRunHandler {
@@ -83,22 +84,29 @@ impl CheckedIpcHandler for SiteCheckRunHandler {
         request: &IpcRequestEnvelope,
         ctx: &IpcRequestContext,
     ) -> Result<CheckedSiteCheck, IpcError> {
-        let req: SiteCheckRequest = decode(OP_RUN, request)?;
+        let op = request.operation.slug();
+        let req: SiteCheckRequest = decode(op, request)?;
         if req.host.len() > SITE_CHECK_MAX_HOST_LEN {
             return Err(error(
                 IpcErrorCode::MalformedRequest,
-                format!("{OP_RUN}: host longer than {SITE_CHECK_MAX_HOST_LEN} bytes"),
+                format!("{op}: host longer than {SITE_CHECK_MAX_HOST_LEN} bytes"),
             ));
         }
         let host = normalise_host(&req.host).ok_or_else(|| {
             error(
                 IpcErrorCode::MalformedRequest,
-                format!("{OP_RUN}: not a host name"),
+                format!("{op}: not a host name"),
             )
         })?;
         Ok(CheckedSiteCheck {
-            principal: principal(OP_RUN, ctx)?.to_owned(),
+            operation: op,
+            principal: principal(op, ctx)?.to_owned(),
             host,
+            mode: if request.operation == nrr_shared::ipc::IpcOperationName::SiteCheckRunOnly {
+                SiteCheckMode::DiagnosticOnly
+            } else {
+                SiteCheckMode::Discovery
+            },
         })
     }
 
@@ -108,16 +116,21 @@ impl CheckedIpcHandler for SiteCheckRunHandler {
         _request: &IpcRequestEnvelope,
         _ctx: &IpcRequestContext,
     ) -> HandlerOutcome {
-        let CheckedSiteCheck { principal, host } = checked.into_inner();
-        match self.checker.start(&principal, host) {
-            Ok(status) => reply(OP_RUN, status),
+        let CheckedSiteCheck {
+            operation: op,
+            principal,
+            host,
+            mode,
+        } = checked.into_inner();
+        match self.checker.start_in_mode(&principal, host, mode) {
+            Ok(status) => reply(op, status),
             Err(StartRefused::Busy) => Err(error(
                 IpcErrorCode::BusyConflict,
-                format!("{OP_RUN}: a check is still running"),
+                format!("{op}: a check is still running"),
             )),
             Err(StartRefused::Unavailable) => Err(error(
                 IpcErrorCode::ServiceDegraded,
-                format!("{OP_RUN}: the check could not be started"),
+                format!("{op}: the check could not be started"),
             )),
         }
     }
@@ -243,7 +256,7 @@ mod tests {
         let value = SiteCheckRunHandler::new(Arc::clone(&checker))
             .handle(
                 &req(
-                    IpcOperationName::SiteCheckRun,
+                    IpcOperationName::SiteCheckRunOnly,
                     serde_json::json!({ "host": "Site.Example" }),
                 ),
                 &ctx(Some(ALICE)),
@@ -252,6 +265,7 @@ mod tests {
         let started: SiteCheckStatus = serde_json::from_value(value).expect("decode");
         assert_eq!(started.state, "running");
         assert_eq!(started.host, "site.example");
+        assert!(started.check_id.is_some());
 
         let result = SiteCheckResultHandler::new(checker);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -267,11 +281,11 @@ mod tests {
                 .expect("read");
             let status: SiteCheckStatus = serde_json::from_value(value).expect("decode");
             if status.state == "done" {
-                assert_eq!(
-                    status.report.map(|r| r.verdict).as_deref(),
-                    Some("unclear"),
-                    "nothing known about the site, nothing claimed"
-                );
+                assert_eq!(status.check_id, started.check_id);
+                let report = status.report.expect("finished report");
+                assert_eq!(report.verdict, "unclear");
+                assert!(report.diagnostic_only);
+                assert!(report.request_sender.is_none(), "no connection attempted");
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "never finished");
@@ -286,5 +300,15 @@ mod tests {
                 &ctx(None),
             )
             .is_err());
+        let other = result
+            .handle(
+                &req(
+                    IpcOperationName::SiteCheckResultGet,
+                    serde_json::Value::Null,
+                ),
+                &ctx(Some("S-1-5-21-1-2-3-1002")),
+            )
+            .expect("other caller can read own status");
+        assert_eq!(other["state"], "idle");
     }
 }

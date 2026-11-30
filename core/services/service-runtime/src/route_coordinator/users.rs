@@ -13,6 +13,7 @@ use super::*;
 
 /// What one user's rule book asks of the table right now.
 pub(super) struct UserRoutePlan {
+    pub disposition: RouteUserDisposition,
     pub routes: Vec<RouteEntry>,
     pub secondary: Option<SecondaryRouteTarget>,
     /// `false` when the plan stopped early: no usable secondary, or no rules.
@@ -44,6 +45,7 @@ impl SecondaryRouteCoordinator {
         let Some(secondary) = resolution.secondary else {
             // resolve() already logged the specific reason.
             return UserRoutePlan {
+                disposition: RouteUserDisposition::NoSecondary,
                 routes: Vec::new(),
                 secondary: None,
                 planned: false,
@@ -51,20 +53,34 @@ impl SecondaryRouteCoordinator {
                 foreign: None,
             };
         };
-        use crate::per_sid_orchestrator::RulesRead;
-        let read = match self.rules_provider.rules_read_for(sid) {
-            RulesRead::Rules(snapshot) => Some(snapshot),
+        use crate::per_sid_orchestrator::{BookSource, RulesRead, SourcedRulesSnapshot};
+        let mut disposition = RouteUserDisposition::Planned;
+        let read = match self.rules_provider.rules_read_with_source_for(sid) {
+            RulesRead::Rules(rules) => Some(rules),
             // Settings but no revision route as an emptied book.
             RulesRead::NoPolicy if policy.is_some() => {
-                Some(crate::per_sid_orchestrator::ActiveRulesSnapshot::default())
+                disposition = RouteUserDisposition::SettingsOnly;
+                Some(SourcedRulesSnapshot {
+                    snapshot: Default::default(),
+                    source: BookSource::NoPolicy,
+                    decode_generation: 0,
+                })
             }
             RulesRead::NoPolicy => None,
             // The last decoded book, if any; with none the owned routes stay
             // until it reads, as the filters do.
             RulesRead::Unreadable(_) => match self.rules_provider.active_rules_for(sid) {
-                Some(snapshot) => Some(snapshot),
+                Some(snapshot) => {
+                    disposition = RouteUserDisposition::ReadFallback;
+                    Some(SourcedRulesSnapshot {
+                        snapshot,
+                        source: BookSource::Untracked,
+                        decode_generation: 0,
+                    })
+                }
                 None => {
                     return UserRoutePlan {
+                        disposition: RouteUserDisposition::HeldUnreadable,
                         routes: Vec::new(),
                         secondary: Some(secondary),
                         planned: false,
@@ -74,7 +90,7 @@ impl SecondaryRouteCoordinator {
                 }
             },
         };
-        let Some(snapshot) = read else {
+        let Some(rules) = read else {
             tracing::info!(
                 target: "nrr::route-coordinator",
                 msg_key = "route-no-active-rules",
@@ -82,6 +98,7 @@ impl SecondaryRouteCoordinator {
                 "no active rules for this user — no secondary routes",
             );
             return UserRoutePlan {
+                disposition: RouteUserDisposition::NoPolicy,
                 routes: Vec::new(),
                 secondary: Some(secondary),
                 planned: false,
@@ -122,11 +139,12 @@ impl SecondaryRouteCoordinator {
             resolution,
             policy,
             &secondary,
-            &snapshot.rule_book,
+            &rules,
             cache,
             &tunnel_catch_alls,
             &networks,
         );
+        let snapshot = &rules.snapshot;
         // The route half of where the service's own queries go. Emitted here,
         // not in `generate_routes`: it is service-owned infrastructure that
         // must ride the same reconcile (and the same teardown) as everything
@@ -190,6 +208,7 @@ impl SecondaryRouteCoordinator {
             );
         }
         UserRoutePlan {
+            disposition,
             routes: out.routes,
             secondary: Some(secondary),
             planned: true,
@@ -204,7 +223,7 @@ impl SecondaryRouteCoordinator {
     pub(super) fn recompute_served(
         &self,
         served: &[String],
-    ) -> Result<RouteReconcileDelta, PlatformError> {
+    ) -> Result<RouteCoordinatorReport, PlatformError> {
         let writes = self.reconciler.write_count();
         let table = self
             .api
@@ -223,6 +242,7 @@ impl SecondaryRouteCoordinator {
         let mut plans: Vec<(String, Vec<RouteEntry>)> = Vec::with_capacity(served.len());
         let mut links: Vec<(String, Option<u32>)> = Vec::with_capacity(served.len());
         let mut interiors: Vec<nrr_domain::ipv4_network::Ipv4Network> = Vec::new();
+        let mut users = Vec::with_capacity(served.len());
         for sid in served {
             // One load of this user's policy serves every question of the pass.
             let policy = self.route_source.load_for_sid(sid);
@@ -241,6 +261,7 @@ impl SecondaryRouteCoordinator {
                         &adapters,
                         cache,
                     );
+                    users.push(RouteUserObservation::new(sid, plan.disposition));
                     foreign.push(plan.foreign.clone().unwrap_or_else(|| {
                         self.foreign_tunnel_interfaces(
                             &resolution,
@@ -271,10 +292,18 @@ impl SecondaryRouteCoordinator {
                     }
                 }
                 PausedRouteDisposition::ClearAll => {
+                    users.push(RouteUserObservation::new(
+                        sid,
+                        RouteUserDisposition::PausedClear,
+                    ));
                     links.push((sid.clone(), None));
                     Vec::new()
                 }
                 PausedRouteDisposition::KeepSecondaryHosts => {
+                    users.push(RouteUserObservation::new(
+                        sid,
+                        RouteUserDisposition::PausedRetain,
+                    ));
                     links.push((sid.clone(), None));
                     self.contribution_of(sid)
                         .into_iter()
@@ -332,9 +361,10 @@ impl SecondaryRouteCoordinator {
             .as_deref()
             .ok()
             .map(|rows| crate::route_reconciler::TableReading { writes, rows });
-        let delta = self
+        let result = self
             .reconciler
-            .reconcile_seen(&merged.routes, writes, seen)?;
+            .reconcile_observed(&merged.routes, Some(writes), seen)?;
+        let delta = result.delta;
         if delta.is_noop() {
             tracing::debug!(
                 target: "nrr::route-coordinator",
@@ -358,7 +388,13 @@ impl SecondaryRouteCoordinator {
         *self.contributions.lock().unwrap_or_else(|p| p.into_inner()) =
             std::mem::take(&mut merged.contributed);
         *self.merged_view.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(merged.view);
-        Ok(delta)
+        let mut report =
+            RouteCoordinatorReport::from_table(RouteCoordinatorDisposition::Merged, result);
+        report.users = users;
+        report.conflicts = merged.conflicts.len();
+        report.carried = merged.default_carried_by.len();
+        report.planning_table_read = Some(table.is_ok());
+        Ok(report)
     }
 
     /// Record that the table serves `sid` alone: nothing of theirs is

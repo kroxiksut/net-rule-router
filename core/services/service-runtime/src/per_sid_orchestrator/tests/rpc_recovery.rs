@@ -520,3 +520,44 @@ fn withdrawing_one_owner_keeps_a_shared_filter_for_the_other_owner() {
         assert!(live_ids(&api).is_empty());
     }
 }
+
+#[test]
+fn dropping_only_shared_filter_references_does_not_report_a_wfp_submission() {
+    let (api, orch, policies, _, _) = fixture();
+    let first = "S-1-5-21-shared-report-a";
+    let second = "S-1-5-21-shared-report-b";
+    policies.set(first, snap_primary_only("Wi-Fi"));
+    let ComputedFilterSet::Install(plan) = orch
+        .compute_filters_for_sid(first, false, None, ComputeIntent::Preview)
+        .unwrap()
+    else {
+        panic!("fixture must provide filters");
+    };
+    let mut shared = plan.filters[0].clone();
+    shared.id.raw ^= 1_u64 << 63;
+    shared.user_sid = None;
+    let mut first_filters = plan.filters;
+    first_filters.push(shared.clone());
+    for (sid, filters) in [(first, first_filters), (second, vec![shared.clone()])] {
+        orch.reconcile_to_desired(sid, Vec::new(), filters, false, "shared guard", false)
+            .unwrap();
+    }
+
+    api.record_wfp_history();
+    api.lose_next_commit_response(false);
+    let report = orch
+        .reconcile_secondary_coverage_with_source(first)
+        .unwrap();
+    assert!(!orch.installed_filter_ids(first).contains(&shared.id));
+    assert_eq!(orch.installed_filter_ids(second), vec![shared.id]);
+    assert!(live_ids(&api).contains(&shared.id.raw));
+    assert!(api.wfp_history().is_empty());
+    assert!(
+        orch.remove_for_sid(second).is_err(),
+        "the next real commit must still see the injected failure"
+    );
+    assert_eq!(
+        report.disposition,
+        FilterReconcileDisposition::OwnershipOnly
+    );
+}

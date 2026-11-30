@@ -1,6 +1,7 @@
 //! Blocks the service kept while no NetRuleRouter surface was open: read once
-//! per connection, told as one notice, acknowledged so no other surface
-//! repeats them — the same summary the window and the tray give.
+//! per connection and told as one notice. A user dismissing that notice
+//! acknowledges only the summary it carried, so another surface can repeat
+//! it if this terminal closes before the user answers.
 
 use nrr_client_logic::block_notices::{backlog_summary, BacklogSummary};
 use nrr_ipc_client::IpcClient;
@@ -47,12 +48,15 @@ fn list_job() -> Job {
             let Some(summary) = answer.ok().and_then(|a| backlog_summary(&a.entries)) else {
                 return;
             };
-            if summary.through_id > 0 {
-                app.outbox.push(ack_job(summary.through_id));
-            }
             app.block_backlog.unannounced = Some(summary);
         })
     })
+}
+
+pub(crate) fn acknowledge(app: &mut AppState, through_id: i64) {
+    if through_id > 0 {
+        app.outbox.push(ack_job(through_id));
+    }
 }
 
 fn ack_job(through_id: i64) -> Job {
@@ -73,6 +77,7 @@ pub fn announce(app: &mut AppState, texts: &Texts, now: std::time::Instant) -> V
         return Vec::new();
     };
     if crate::notice_mutes::muted(app, "block-notice-backlog") {
+        acknowledge(app, summary.through_id);
         return Vec::new();
     }
     let mut body = texts.counted(keys::BLOCK_NOTICE_BACKLOG_COUNTED, summary.count);
@@ -97,7 +102,8 @@ pub fn announce(app: &mut AppState, texts: &Texts, now: std::time::Instant) -> V
         body,
     )
     .private(private)
-    .about(About::Kind("block-notice-backlog"));
+    .about(About::Kind("block-notice-backlog"))
+    .backlog_through(summary.through_id);
     app.post(notice, Some(now))
 }
 
@@ -142,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backlog_is_told_once_and_acknowledged_on_connect() {
+    fn the_backlog_is_told_once_and_left_pending_on_connect() {
         let fake = FakeService::new(ConnectionStatus::Connected);
         fake.answer(
             IpcOperationName::BlockNoticeJournalList,
@@ -167,10 +173,9 @@ mod tests {
             "The service blocked 3 connections while NetRuleRouter was not open. \
              Destinations: 203.0.113.7, cdn.example."
         );
-        assert_eq!(
-            fake.sent(IpcOperationName::BlockNoticeJournalAck),
-            vec![json!({ "through-id": 8 })]
-        );
+        assert!(fake
+            .sent(IpcOperationName::BlockNoticeJournalAck)
+            .is_empty());
     }
 
     #[test]
@@ -187,6 +192,94 @@ mod tests {
         assert!(fake
             .sent(IpcOperationName::BlockNoticeJournalAck)
             .is_empty());
+    }
+
+    #[test]
+    fn a_backlog_waits_for_the_user_to_dismiss_it_before_acknowledging() {
+        let fake = FakeService::new(ConnectionStatus::Connected);
+        fake.answer(
+            IpcOperationName::BlockNoticeJournalList,
+            json!({"entries":[entry(8, "203.0.113.7")]}),
+        );
+        fake.answer(
+            IpcOperationName::BlockNoticeJournalAck,
+            json!({"acknowledged":1}),
+        );
+        let mut app = connect(&fake);
+        assert!(
+            fake.sent(IpcOperationName::BlockNoticeJournalAck)
+                .is_empty(),
+            "closing the terminal before looking must leave the service journal intact"
+        );
+        let id = app
+            .notices
+            .iter()
+            .find(|n| n.title == TITLE)
+            .expect("backlog notice")
+            .id;
+        assert!(crate::feed::on_line(&mut app, &format!("x {id}")));
+        for job in app.outbox.take() {
+            app.apply(BackendEvent::Reply(job(&fake)), &texts_en(), Instant::now());
+        }
+        assert_eq!(
+            fake.sent(IpcOperationName::BlockNoticeJournalAck),
+            vec![json!({"through-id":8})]
+        );
+    }
+
+    #[test]
+    fn dismiss_all_acknowledges_only_the_backlog_presented_in_the_feed() {
+        let fake = FakeService::new(ConnectionStatus::Connected);
+        fake.answer(
+            IpcOperationName::BlockNoticeJournalList,
+            json!({"entries":[entry(8, "203.0.113.7")]}),
+        );
+        fake.answer(
+            IpcOperationName::BlockNoticeJournalAck,
+            json!({"acknowledged":1}),
+        );
+        let mut app = connect(&fake);
+        assert!(fake
+            .sent(IpcOperationName::BlockNoticeJournalAck)
+            .is_empty());
+        assert!(crate::feed::on_line(&mut app, "X"));
+        for job in app.outbox.take() {
+            app.apply(BackendEvent::Reply(job(&fake)), &texts_en(), Instant::now());
+        }
+        assert_eq!(
+            fake.sent(IpcOperationName::BlockNoticeJournalAck),
+            vec![json!({"through-id":8})],
+            "a newer unseen journal row must survive"
+        );
+    }
+
+    #[test]
+    fn eviction_of_an_unread_backlog_does_not_acknowledge_it() {
+        let fake = FakeService::new(ConnectionStatus::Connected);
+        fake.answer(
+            IpcOperationName::BlockNoticeJournalList,
+            json!({"entries":[entry(8, "203.0.113.7")]}),
+        );
+        let mut app = connect(&fake);
+        let backlog_id = app
+            .notices
+            .iter()
+            .find(|n| n.title == TITLE)
+            .expect("backlog notice")
+            .id;
+        for n in 0..300 {
+            app.note_in_feed(NoticeLevel::Info, format!("new {n}"), String::new());
+        }
+        assert!(app.notices.iter().all(|n| n.id != backlog_id));
+        assert!(crate::feed::on_line(&mut app, "X"));
+        for job in app.outbox.take() {
+            app.apply(BackendEvent::Reply(job(&fake)), &texts_en(), Instant::now());
+        }
+        assert!(
+            fake.sent(IpcOperationName::BlockNoticeJournalAck)
+                .is_empty(),
+            "discarding an unread in-memory card must not consume the service journal"
+        );
     }
 
     #[test]

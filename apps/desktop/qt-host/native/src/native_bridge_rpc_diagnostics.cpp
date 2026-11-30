@@ -104,6 +104,12 @@ QString NrrNativeBridge::rpcSiteCheckRun(const QString &host) {
     return emitRpcRequest(QStringLiteral("diagnostics.site-check.run"), obj);
 }
 
+QString NrrNativeBridge::rpcSiteCheckRunOnly(const QString &host) {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("host"), host);
+    return emitRpcRequest(QStringLiteral("diagnostics.site-check.run-only"), obj);
+}
+
 QString NrrNativeBridge::rpcSiteCheckResult() {
     return emitRpcRequest(QStringLiteral("diagnostics.site-check.result"), QJsonObject());
 }

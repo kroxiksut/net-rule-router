@@ -147,7 +147,7 @@ pub const APP_ROUTING_NOTE: Key = key(
 );
 pub const APP_ROUTING_NOTE_LINUX: Key = key(
     "rules.application-routing-note-linux",
-    "Routes everything this program connects to through the additional connection. NetRuleRouter learns the program's destinations by watching its connections, so routing fills in as it connects. Enter the process name, e.g. browser.",
+    "NetRuleRouter learns this program's destinations by watching its connections. The first connection may use the primary connection before its destination is learned; short connections may not be observed. Enter the process name, e.g. browser.",
 );
 pub const VERDICTS_TITLE: Key = key(
     "notifications.verify-verdicts.title",
@@ -546,6 +546,20 @@ pub const IMPORT_QUESTION: Key = key(
     "tui.rules.import-question",
     "Folder with rules_primary.txt and rules_secondary.txt to import:",
 );
+pub const IMPORT_ROUTE_QUESTION: Key = key(
+    "tui.rules.import-route-question",
+    "File to import for this connection:",
+);
+pub const IMPORT_POLICY_QUESTION: Key = key(
+    "tui.rules.import-policy-question",
+    "Which rules should imports include by default?",
+);
+pub const IMPORT_POLICY_ONCE_QUESTION: Key = key(
+    "tui.rules.import-policy-once-question",
+    "Which rules should this import include?",
+);
+pub const IMPORT_POLICY_ACTIVE: Key = key("tui.rules.import-policy-active", "Only active rules");
+pub const IMPORT_POLICY_ALL: Key = key("tui.rules.import-policy-all", "All rules");
 pub const EXPORT_QUESTION: Key = key(
     "tui.rules.export-question",
     "Folder to write rules_primary.txt and rules_secondary.txt to:",
@@ -1785,6 +1799,11 @@ pub const ALL: &[Key] = &[
     FILTER_QUESTION,
     SEARCH_QUESTION,
     IMPORT_QUESTION,
+    IMPORT_ROUTE_QUESTION,
+    IMPORT_POLICY_QUESTION,
+    IMPORT_POLICY_ONCE_QUESTION,
+    IMPORT_POLICY_ACTIVE,
+    IMPORT_POLICY_ALL,
     EXPORT_QUESTION,
     PRESET_QUESTION,
     NO_PRESETS,

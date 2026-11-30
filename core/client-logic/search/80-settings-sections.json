@@ -1,0 +1,299 @@
+[
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-application",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.category.application",
+    "title_fallback": "Application",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_category": "application"
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-notifications",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.category.notifications",
+    "title_fallback": "Notifications",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-routing",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.group.routing-behavior",
+    "title_fallback": "Routing behavior",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-diagnostics",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.group.logs-diagnostics",
+    "title_fallback": "Logs and diagnostics",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-traffic",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.traffic.category",
+    "title_fallback": "Traffic statistics",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-service",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.service.title",
+    "title_fallback": "Service management",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-presets",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.category.presets",
+    "title_fallback": "Rules and settings files",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "presets",
+    "tui_category": "presets",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-experimental",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.group.experimental",
+    "title_fallback": "Experimental features",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_category": "experimental"
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-updates",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.group.updates",
+    "title_fallback": "Check for updates",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_category": "updates",
+    "gui_when": [
+      "updateCheckAvailable"
+    ]
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-failure-policy",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.routing.failure-policy.title",
+    "title_fallback": "Apply failure policy",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "failure-policy",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-about",
+    "kind": "section",
+    "requires": [],
+    "title_key": "tui.settings.about.title",
+    "title_fallback": "About and updates",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "section.settings-terminal",
+    "kind": "section",
+    "requires": [],
+    "title_key": "tui.settings.terminal.title",
+    "title_fallback": "Terminal",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "terminal",
+    "tui_item": ""
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "setting.tui.settings.terminal.plain",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "tui.settings.terminal.plain",
+    "title_fallback": "Line mode for screen readers",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "tui.settings.terminal.note",
+    "description_fallback": "These take effect the next time the program starts. The command-line options and the NO_COLOR and NRR_TUI_PLAIN variables still switch them on.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "terminal",
+    "tui_item": "pref:plain"
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "setting.tui.settings.terminal.no-color",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "tui.settings.terminal.no-color",
+    "title_fallback": "No colours",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "tui.settings.terminal.note",
+    "description_fallback": "These take effect the next time the program starts. The command-line options and the NO_COLOR and NRR_TUI_PLAIN variables still switch them on.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "terminal",
+    "tui_item": "pref:no-color"
+  },
+  {
+    "owner": "80-settings-sections",
+    "id": "setting.tui.settings.terminal.ascii",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "tui.settings.terminal.ascii",
+    "title_fallback": "Plain characters instead of frame lines",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "tui.settings.terminal.note",
+    "description_fallback": "These take effect the next time the program starts. The command-line options and the NO_COLOR and NRR_TUI_PLAIN variables still switch them on.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "terminal",
+    "tui_item": "pref:ascii"
+  }
+]

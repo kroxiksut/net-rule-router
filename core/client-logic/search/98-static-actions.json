@@ -1,0 +1,585 @@
+[
+  {
+    "owner": "98-static-actions",
+    "id": "action.probe-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.primary-probe.reset",
+    "title_fallback": "Reset to defaults",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "probe-reset"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.doh-manage",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.doh-lockdown.resolvers.manage",
+    "title_fallback": "Manage resolver list",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "doh-manage"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.dns-compatibility-recheck",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.retry",
+    "title_fallback": "Try again",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "dns-compatibility-recheck"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.dns-compatibility-help",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.dns-compatibility.browser-help",
+    "title_fallback": "Configure browser DNS",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "dns-compatibility-help"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.dns-compatibility-secondary",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.dns-compatibility.check-secondary",
+    "title_fallback": "Check additional connection",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "dns-compatibility-secondary"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.dns-compatibility-site",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.site-check.run",
+    "title_fallback": "Check site",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "dns-compatibility-site"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.service-start",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.start",
+    "title_fallback": "Start service",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": "service-start"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.service-stop",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.stop",
+    "title_fallback": "Stop service",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": "service-stop"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.service-restart",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.restart",
+    "title_fallback": "Restart service",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": "service-restart"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.console-path",
+    "kind": "action",
+    "requires": [],
+    "title_key": "navigation-search.console-path",
+    "title_fallback": "Console command path",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "navigation-search.aliases-console-path",
+    "aliases_fallback": "add console,remove console,add to path,remove from path",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": "console-path"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.safe-disable-run",
+    "kind": "action",
+    "requires": [],
+    "title_key": "dialog.safe-disable.confirm",
+    "title_fallback": "Turn off now",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "tui"
+    ],
+    "tui_category": "service",
+    "tui_item": "safe-disable-run"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.full-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "dialog.full-reset.confirm",
+    "title_fallback": "Reset everything",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "application",
+    "tui_category": "presets",
+    "tui_item": "reset:run"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.clear-logs",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.logs.clear-button",
+    "title_fallback": "Clear logs",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "clear-logs"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.clear-history",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.conn-history.clear",
+    "title_fallback": "Clear my history",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "history-clear"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.revisions-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.reset-defaults",
+    "title_fallback": "Reset to defaults",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "routing",
+    "tui_category": "logs",
+    "tui_item": "revisions-reset"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.traffic-export",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.traffic.export-csv",
+    "title_fallback": "Export CSV",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic-export"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.traffic-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.traffic.reset",
+    "title_fallback": "Reset statistics",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic-reset"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.about",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.open-about-window",
+    "title_fallback": "About",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.licenses",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.open-license-window",
+    "title_fallback": "Licenses",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.license-eula",
+    "kind": "action",
+    "requires": [],
+    "title_key": "dialog.eula.title",
+    "title_fallback": "License agreement",
+    "path_key": "action.open-license-window",
+    "path_fallback": "Licenses",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": ["gui", "tui"],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.license-third-party",
+    "kind": "action",
+    "requires": [],
+    "title_key": "dialog.third-party.tab",
+    "title_fallback": "Third-party components",
+    "path_key": "action.open-license-window",
+    "path_fallback": "Licenses",
+    "description_key": "dialog.third-party.intro",
+    "description_fallback": "Components from other authors that are shipped with the product. For executable components the application checks the copy on this computer and shows what it found.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": ["gui", "tui"],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.project-information",
+    "kind": "action",
+    "requires": [],
+    "title_key": "label.project-url",
+    "title_fallback": "Project",
+    "path_key": "action.open-about-window",
+    "path_fallback": "About",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": ["gui", "tui"],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.documentation",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.open-documentation",
+    "title_fallback": "Documentation",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "updates",
+    "tui_item": ""
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.check-updates",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.check-for-updates",
+    "title_fallback": "Check for updates",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "updates",
+    "tui_item": "",
+    "gui_when": [
+      "updateCheckAvailable"
+    ]
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.load-rules",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.load-rule-list",
+    "title_fallback": "Load rules list...",
+    "path_key": "",
+    "path_fallback": "",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_when": [
+      "ruleEditsAllowed"
+    ]
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.export-rules",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.export-current-rule-list",
+    "title_fallback": "Export current list...",
+    "path_key": "",
+    "path_fallback": "",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.export-settings",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.export-settings",
+    "title_fallback": "Export settings...",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "presets",
+    "tui_item": "export-run"
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.check-service",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.check-service-status",
+    "title_fallback": "Check service status",
+    "path_key": "",
+    "path_fallback": "",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "98-static-actions",
+    "id": "action.safe-rollback",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.safe-rollback",
+    "title_fallback": "Safe rollback",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "routing",
+    "tui_item": "rollback-lookup"
+  }
+]

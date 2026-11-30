@@ -628,7 +628,7 @@ fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmE
             "the service started again after a stop nobody asked for; protection was off in between",
         );
         artifacts.report.warn(
-            nrr_service_runtime::bootstrap::phases::CRASH_RECOVERY,
+            nrr_service_runtime::bootstrap::phases::PROTECTION_INTERRUPTION,
             format!("started again after {why}; protection was off in between"),
         );
     }

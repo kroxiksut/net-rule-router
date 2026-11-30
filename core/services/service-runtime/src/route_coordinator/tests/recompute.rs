@@ -1,5 +1,134 @@
 use super::*;
 
+use nrr_shared::application_recovery::ApplicationRecoveryComponentOutcome as RecoveryOutcome;
+
+const RECOVERY_SID: &str = "S-ROUTE-RECOVERY";
+
+fn route_recovery_fixture() -> (
+    SecondaryRouteCoordinator,
+    Arc<MockWindowsApi>,
+    Arc<FakeRules>,
+    Arc<FakePolicy>,
+) {
+    let api = Arc::new(MockWindowsApi::new());
+    let live = adapter("vpn", 7, true, true, Some([10, 0, 0, 1]));
+    let bind_id = format!("win-adapter:{}", live.adapter_name);
+    api.set_adapter_infos(vec![live]);
+    let rules = Arc::new(FakeRules::new());
+    rules.set_secondary(
+        RECOVERY_SID,
+        CanonicalRuleSet::from_rules(vec![ip_rule("r1", 198, 51, 100, 1)]),
+    );
+    let policy = Arc::new(FakePolicy::new());
+    policy.bind_secondary(RECOVERY_SID, &bind_id);
+    let coord = coordinator_with_policy(Arc::clone(&api), Arc::clone(&rules), Arc::clone(&policy));
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Unknown,
+        "there is no completed pass yet"
+    );
+    let report = coord
+        .recompute_active_observed(&[RECOVERY_SID.to_owned()])
+        .expect("current route pass");
+    assert_eq!(report.delta.added, 1);
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Applied,
+        "the current book, policy and adapter did reach a clean table pass"
+    );
+    (coord, api, rules, policy)
+}
+
+#[test]
+fn route_recovery_expires_when_the_effective_rule_book_changes() {
+    let (coord, _, rules, _) = route_recovery_fixture();
+    rules.set_secondary(
+        RECOVERY_SID,
+        CanonicalRuleSet::from_rules(vec![ip_rule("r2", 198, 51, 100, 2)]),
+    );
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Stale,
+        "a route pass for the previous book cannot describe the edited book"
+    );
+}
+
+#[test]
+fn route_recovery_expires_when_the_routing_mode_changes() {
+    use crate::per_sid_orchestrator::PerSidBehaviorMode;
+
+    let (coord, _, _, policy) = route_recovery_fixture();
+    policy.set_mode(
+        RECOVERY_SID,
+        PerSidBehaviorMode::PreferSecondaryWhenAvailable,
+    );
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Stale,
+        "prefer-primary work cannot stand in for a prefer-secondary pass"
+    );
+}
+
+#[test]
+fn route_recovery_expires_when_policy_changes_during_inspection() {
+    use crate::per_sid_orchestrator::PerSidBehaviorMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ModeChangeAfterRead {
+        policy: Arc<FakePolicy>,
+        changed: AtomicBool,
+    }
+
+    impl RoutePolicySource for ModeChangeAfterRead {
+        fn load_for_sid(&self, sid: &str) -> Option<PerSidPolicySnapshot> {
+            let snapshot = self.policy.load_for_sid(sid);
+            if !self.changed.swap(true, Ordering::SeqCst) {
+                self.policy
+                    .set_mode(sid, PerSidBehaviorMode::PreferSecondaryWhenAvailable);
+            }
+            snapshot
+        }
+    }
+
+    let (mut coord, _, _, policy) = route_recovery_fixture();
+    coord.route_source = Arc::new(ModeChangeAfterRead {
+        policy,
+        changed: AtomicBool::new(false),
+    });
+
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Stale,
+        "the mode changed after the first read, before inspection completed"
+    );
+}
+
+#[test]
+fn route_recovery_expires_when_a_tunnel_returns_on_a_new_adapter_index() {
+    let (coord, api, _, _) = route_recovery_fixture();
+    api.set_adapter_infos(vec![adapter("vpn", 19, true, true, Some([10, 0, 0, 1]))]);
+    assert_eq!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Stale,
+        "the route receipt names the old adapter even though the binding is the same"
+    );
+}
+
+#[test]
+fn route_recovery_cannot_report_applied_without_reading_the_planning_table() {
+    let (coord, api, _, _) = route_recovery_fixture();
+    api.set_route_table_read_error(Some("transient table read failure"));
+    let report = coord
+        .recompute_active_observed(&[RECOVERY_SID.to_owned()])
+        .expect("best-effort route pass");
+    assert_eq!(report.planning_table_read, Some(false));
+    assert_ne!(
+        coord.application_recovery_for_sid(RECOVERY_SID),
+        RecoveryOutcome::Applied,
+        "a successful return after a failed planning-table read does not establish a clean apply"
+    );
+}
+
 #[test]
 fn recompute_applies_active_users_secondary_routes() {
     let api = Arc::new(MockWindowsApi::new());
@@ -460,9 +589,98 @@ fn an_unreadable_book_keeps_the_routes_adopted_after_a_crash() {
     coord.adopt_orphans_from_table();
     assert_eq!(coord.owned_count(), 1, "fixture: the orphan is adopted");
 
-    coord.recompute_active(&["S-IVANOV".to_string()]).unwrap();
+    let report = coord
+        .recompute_active_observed(&["S-IVANOV".to_string()])
+        .unwrap();
+    assert_eq!(
+        report.disposition,
+        RouteCoordinatorDisposition::HeldUnreadable
+    );
+    assert!(
+        report.table.is_none(),
+        "holding did not run a table reconcile"
+    );
+    assert_ne!(
+        coord.application_recovery_for_sid("S-IVANOV"),
+        RecoveryOutcome::Applied,
+        "a pass that held the old routes cannot claim it applied today's book"
+    );
+    assert_eq!(
+        report.users[0].disposition,
+        RouteUserDisposition::HeldUnreadable
+    );
     assert!(
         table_dests(&api).contains(&Ipv4Addr::new(198, 51, 100, 1)),
         "an unreadable book took down the routes it could not judge"
     );
+}
+
+#[test]
+fn coordinator_zero_delta_clear_reports_a_real_table_pass() {
+    let coord = coordinator(Arc::new(MockWindowsApi::new()), Arc::new(FakeRules::new()));
+    let report = coord.recompute_active_observed(&[]).unwrap();
+    assert_eq!(
+        report.disposition,
+        RouteCoordinatorDisposition::NoServedUsers
+    );
+    assert!(report.delta.is_noop());
+    let table = report
+        .table
+        .expect("clearing an empty table is still a reconciler invocation");
+    assert_eq!(
+        table.submission,
+        crate::route_reconciler::RouteSubmission::NoActions
+    );
+    assert!(table.desired().is_empty());
+}
+
+#[test]
+fn coordinator_reports_created_routes_without_disclosing_the_user_in_debug() {
+    let api = Arc::new(MockWindowsApi::new());
+    let rules = Arc::new(FakeRules::new());
+    rules.set_secondary(
+        "S-PRIVATE-ROUTE-OWNER",
+        CanonicalRuleSet::from_rules(vec![ip_rule("r1", 198, 51, 100, 1)]),
+    );
+    let coord = coordinator(api, rules);
+    let report = coord
+        .recompute_for_observed("S-PRIVATE-ROUTE-OWNER", &res(Some(target())))
+        .unwrap();
+    assert_eq!(report.disposition, RouteCoordinatorDisposition::Recomputed);
+    assert_eq!(report.delta.added, 1);
+    let table = report.table.as_ref().expect("actual route result");
+    assert_eq!(table.newly_owned, 1);
+    assert_eq!(table.desired().len(), 1);
+    assert_eq!(report.users[0].sid(), "S-PRIVATE-ROUTE-OWNER");
+    let debug = format!("{report:?}");
+    assert!(!debug.contains("S-PRIVATE-ROUTE-OWNER"));
+    assert!(!debug.contains("198.51.100.1"));
+}
+
+#[test]
+fn coordinator_deadline_sweep_is_not_reported_as_a_reconciled_table() {
+    let api = Arc::new(MockWindowsApi::new());
+    let rules = Arc::new(FakeRules::new());
+    rules.set_secondary(
+        "S-IVANOV",
+        CanonicalRuleSet::from_rules(vec![ip_rule("r1", 198, 51, 100, 1)]),
+    );
+    let coord = coordinator(Arc::clone(&api), rules);
+    coord
+        .recompute_for("S-IVANOV", &res(Some(target())))
+        .unwrap();
+    let _held = coord.pass_lock.lock().unwrap();
+    let report = coord
+        .teardown_observed_within(Duration::ZERO, false)
+        .unwrap();
+    assert_eq!(
+        report.disposition,
+        RouteCoordinatorDisposition::EmergencySweep
+    );
+    assert!(
+        report.table.is_none(),
+        "a signature sweep is not a reconciler receipt"
+    );
+    assert_eq!(report.delta.removed, 1);
+    assert!(table_dests(&api).is_empty());
 }

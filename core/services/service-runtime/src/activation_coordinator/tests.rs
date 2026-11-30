@@ -467,6 +467,173 @@ fn activate_happy_path_all_or_nothing_transitions_correctly() {
     assert!(fx.marker.read().expect("read marker").is_none());
 }
 
+fn tracked_id_report(context: &ApplyDispatchContext) -> ApplyDispatchReport {
+    use crate::per_sid_orchestrator::{
+        ActivationBookIdentity, BookSource, FilterReconcileDisposition, SidFilterReconcileReport,
+    };
+    ApplyDispatchReport::WindowsFilters(Box::new(SidFilterReconcileReport {
+        sid: context.target_sid.clone(),
+        book_source: Some(BookSource::Applying {
+            owner: context.revision_owner.clone(),
+            generation: 1,
+            activation: Some(ActivationBookIdentity {
+                revision_id: context.revision_id.clone(),
+                attempt_id: context.attempt_id.clone(),
+            }),
+        }),
+        book_decode_generation: 0,
+        filters_added: 0,
+        live_total: 1,
+        disposition: FilterReconcileDisposition::MatchedTrackedIds,
+        prior_withdrawal: None,
+    }))
+}
+
+#[derive(Default)]
+struct DispatchReceiptProbe {
+    events: RecordingAudit,
+    calls: Mutex<Vec<(ApplyDispatchContext, String)>>,
+    receipts: Mutex<Vec<ApplyDispatchContext>>,
+}
+
+impl RulesApplyDispatcher for DispatchReceiptProbe {
+    fn dry_run_for_sid(
+        &self,
+        _sid: &str,
+        _rules_json: &str,
+    ) -> Result<SidActionPlanSummary, DispatchFailure> {
+        unreachable!("activation does not preview this apply")
+    }
+
+    fn pre_flight_for_sid(
+        &self,
+        _sid: &str,
+        _rules_json: &str,
+    ) -> Result<Vec<PreFlightWarning>, DispatchFailure> {
+        unreachable!("this policy does not run pre-flight")
+    }
+
+    fn apply_for_sid(&self, _sid: &str, _rules_json: &str) -> Result<(), DispatchFailure> {
+        Ok(())
+    }
+
+    fn apply_for_sid_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        rules_json: &str,
+    ) -> ObservedApplyDispatch {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((context.clone(), rules_json.to_owned()));
+        ObservedApplyDispatch {
+            result: Ok(()),
+            receipt: ApplyDispatchReceipt::Reported {
+                context: context.clone(),
+                report: tracked_id_report(context),
+            },
+        }
+    }
+
+    fn revert_for_sid(&self, _sid: &str, _rules_json: &str) -> Result<(), DispatchFailure> {
+        unreachable!("the apply result was successful")
+    }
+}
+
+impl ActivationAuditEmitter for DispatchReceiptProbe {
+    fn emit(&self, event: ActivationAuditEvent) {
+        self.events.emit(event);
+    }
+
+    fn dispatch_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        receipt: ScopedDispatchReceipt<'_>,
+        dispatch_ok: bool,
+    ) {
+        if let ScopedDispatchReceipt::Reported(ApplyDispatchReport::WindowsFilters(report)) =
+            receipt
+        {
+            use crate::per_sid_orchestrator::FilterReconcileDisposition;
+            assert!(dispatch_ok);
+            assert_eq!(report.sid, context.target_sid);
+            assert_eq!(
+                report.disposition,
+                FilterReconcileDisposition::MatchedTrackedIds
+            );
+            self.receipts
+                .lock()
+                .expect("receipts")
+                .push(context.clone());
+        }
+    }
+}
+
+#[test]
+fn activation_dispatch_carries_its_attempt_and_consumer_to_the_receipt_sink() {
+    let mut fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
+    let probe = Arc::new(DispatchReceiptProbe::default());
+    fx.coordinator.dispatcher = probe.clone();
+    fx.coordinator.audit = probe.clone();
+    fx.registry
+        .on_connect("S-1-A", IpcClientProfile::TrayLightweight);
+    let id = submit(&fx, "dispatch-attempt");
+    let token = issue_token(&fx, &id);
+    let result = fx.coordinator.activate(&id, &token, "c").expect("activate");
+    assert!(matches!(result, ActivationOutcome::Activated { .. }));
+    let attempt_id = probe
+        .events
+        .snapshot()
+        .into_iter()
+        .find_map(|event| match event {
+            ActivationAuditEvent::ActivationStarted { attempt_id, .. } => Some(attempt_id),
+            _ => None,
+        })
+        .expect("activation started");
+    let expected = ApplyDispatchContext {
+        attempt_id,
+        revision_id: id,
+        revision_owner: nrr_storage::BASELINE_PRINCIPAL.to_owned(),
+        target_sid: "S-1-A".to_owned(),
+    };
+    let calls = probe.calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1, "one contextual dispatch for the consumer");
+    assert!(calls[0].0 == expected);
+    assert_eq!(calls[0].1, r#"{"rules":[]}"#);
+    let receipts = probe.receipts.lock().expect("receipts");
+    assert_eq!(receipts.len(), 1, "retain the result from that dispatch");
+    assert!(receipts[0] == expected);
+}
+
+#[test]
+fn dispatch_receipt_rejects_an_old_attempt_or_another_consumer() {
+    let expected = ApplyDispatchContext {
+        attempt_id: "current".to_owned(),
+        revision_id: RevisionId::from_prefixed_string("rev-current".to_owned()).expect("id"),
+        revision_owner: "S-1-OWNER".to_owned(),
+        target_sid: "S-1-A".to_owned(),
+    };
+    for context in [
+        ApplyDispatchContext {
+            attempt_id: "older".to_owned(),
+            ..expected.clone()
+        },
+        ApplyDispatchContext {
+            target_sid: "S-1-B".to_owned(),
+            ..expected.clone()
+        },
+    ] {
+        let receipt = ApplyDispatchReceipt::Reported {
+            report: tracked_id_report(&context),
+            context,
+        };
+        assert!(matches!(
+            receipt.for_context(&expected),
+            ScopedDispatchReceipt::ContextMismatch
+        ));
+    }
+}
+
 /// The status change and the pointer are one commit. Apart, a failure
 /// between them leaves a revision marked Active that the pointer does not
 /// name — and the integrity gate reads that disagreement as tampering and
@@ -641,22 +808,74 @@ fn an_unrecorded_activation_spends_its_token_and_a_new_review_retries() {
     assert!(matches!(outcome, ActivationOutcome::Activated { .. }));
 }
 
+struct StuckMarker(InMemoryMarkerStore);
+
+impl ApplyMarkerStore for StuckMarker {
+    fn read(&self) -> std::io::Result<Option<ApplyAttemptMarker>> {
+        self.0.read()
+    }
+    fn write(&self, marker: &ApplyAttemptMarker) -> Result<(), String> {
+        self.0.write(marker)
+    }
+    fn clear(&self) -> Result<(), String> {
+        Err("disk full".into())
+    }
+}
+
+#[test]
+fn a_committed_attempt_is_signed_and_scoped_even_when_marker_removal_fails() {
+    let key = vec![0x5a; 32];
+    let mut fx = build_signed_fixture(ApplyFailurePolicy::AllOrNothing, key.clone());
+    let marker = Arc::new(StuckMarker(InMemoryMarkerStore::new()));
+    fx.coordinator.marker_store = marker.clone();
+    let mut committed = Vec::new();
+    for principal in ["S-1-A", "S-1-B"] {
+        fx.registry
+            .on_connect(principal, IpcClientProfile::TrayLightweight);
+        let id = submit_for(&fx, principal, "same-content");
+        let token = issue_token(&fx, &id);
+        assert!(matches!(
+            fx.coordinator.activate(&id, &token, "c").expect("activate"),
+            ActivationOutcome::Activated { .. }
+        ));
+        let pending = marker
+            .read()
+            .expect("read marker")
+            .expect("retained marker");
+        assert_eq!(pending.active_revision_id, id.as_str());
+        committed.push((
+            principal.to_owned(),
+            id.as_str().to_owned(),
+            pending.attempt_id,
+        ));
+    }
+    assert_ne!(committed[0].2, committed[1].2);
+    let guard = fx.conn.lock().expect("state");
+    let repo = RevisionsRepository::with_signing_key(&guard, key);
+    for (principal, revision, attempt) in committed {
+        let pointer = repo
+            .get_active_pointer_for(&principal)
+            .expect("read pointer")
+            .expect("active pointer");
+        assert_eq!(pointer.revision_id, revision);
+        assert_eq!(
+            pointer.apply_attempt_id.as_deref(),
+            Some(attempt.as_str()),
+            "a retained Applying marker must be linked to the commit of its own principal"
+        );
+    }
+    let signatures = repo.verify_all_pointers().expect("verify pointers");
+    assert_eq!(signatures.len(), 2);
+    assert!(signatures
+        .iter()
+        .all(|(_, result)| *result == HmacVerification::Verified));
+    assert!(fx.dispatcher.revert_log().is_empty());
+}
+
 /// Past the commit, a marker that will not clear must not turn an active
 /// revision into a reported failure — the caller would revert live rules.
 #[test]
 fn a_marker_that_will_not_clear_after_the_commit_is_not_a_failure() {
-    struct StuckMarker(InMemoryMarkerStore);
-    impl ApplyMarkerStore for StuckMarker {
-        fn read(&self) -> std::io::Result<Option<ApplyAttemptMarker>> {
-            self.0.read()
-        }
-        fn write(&self, marker: &ApplyAttemptMarker) -> Result<(), String> {
-            self.0.write(marker)
-        }
-        fn clear(&self) -> Result<(), String> {
-            Err("disk full".into())
-        }
-    }
     let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
     fx.registry
         .on_connect("S-1-A", IpcClientProfile::TrayLightweight);

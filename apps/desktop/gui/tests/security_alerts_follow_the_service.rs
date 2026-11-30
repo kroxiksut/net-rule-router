@@ -274,7 +274,12 @@ fn a_live_answer_replaces_every_card_and_a_failed_one_keeps_what_is_shown() {
     status.log_health.file_count = 3;
     status.log_health.dropped_count = 5;
     status.log_health.last_cleanup_at = Some(1_700_000_000_000);
-    let live = serde_json::to_string(&status).unwrap_or_else(|e| panic!("serialise: {e}"));
+    let mut live = serde_json::to_value(&status).unwrap_or_else(|e| panic!("serialise: {e}"));
+    live["application_recovery"] = serde_json::json!({
+        "outcome": "incomplete", "attempt": "restore",
+        "components": {"filters": "applied", "routes": "applied", "dns": "incomplete"},
+        "recovery_action": "restore-network"
+    });
     let unavailable = serde_json::to_string(&DiagnosticsStatusDto::unavailable())
         .unwrap_or_else(|e| panic!("serialise: {e}"));
     // What the window shows before the service answered: the placeholder,
@@ -304,6 +309,11 @@ fn a_live_answer_replaces_every_card_and_a_failed_one_keeps_what_is_shown() {
             "alertsUnreadable": false, "explainSample": null,
             "missingCapabilities": [],
             "dnsTamper": { "affectedHosts": 0, "examples": [] },
+            "applicationRecovery": {
+                "outcome": "incomplete", "attempt": "restore",
+                "components": {"filters": "applied", "routes": "applied", "dns": "incomplete"},
+                "recoveryAction": "restore-network"
+            },
             "serviceHealth": {
                 "state": "running", "activeRevisionId": "rev-7", "pendingChanges": 2,
                 "startRelativeToSignIn": "after", "startSignInGapMs": 1500
@@ -348,6 +358,24 @@ fn a_live_answer_replaces_every_card_and_a_failed_one_keeps_what_is_shown() {
             .any(|card| merged[card].get(key).is_some());
         assert!(present, "the re-read does not write `{key}`");
     }
+}
+
+#[test]
+fn a_pending_diagnostics_read_makes_the_retained_recovery_action_stale() {
+    let section = repo_file("apps/desktop/qml/sections/DiagnosticsSection.qml");
+    let binding = section
+        .split_once("readonly property string recoveryFreshness:")
+        .and_then(|(_, tail)| tail.split_once("readonly property bool recoveryCurrent:"))
+        .map(|(expression, _)| expression.trim())
+        .unwrap_or_else(|| panic!("diagnostics recovery freshness binding is missing"));
+    let source = repo_file("apps/desktop/qml/lib/pure.js").replace(".pragma library", "");
+    let program = format!(
+        "{source}\nvar Pure = {{ applicationRecoveryFreshness: applicationRecoveryFreshness, diagnosticsSnapshotIsLive: diagnosticsSnapshotIsLive }};\nfunction inspect(pending, failed) {{ var root = {{ backendStatus: {{kind: 'connected'}}, diagnosticsSnapshotReadFailed: failed, _diagnosticsReadInFlight: pending }}; var diag = {{applicationRecovery: {{}}, origin: 'service', stale: false}}; return ({binding}); }}\nconsole.log(JSON.stringify([inspect(true, false), inspect(false, false), inspect(false, true)]));"
+    );
+    let output = js::run_js(&program);
+    let result: serde_json::Value = serde_json::from_str(output.trim())
+        .unwrap_or_else(|e| panic!("recovery binding output: {e}; {output}"));
+    assert_eq!(result, serde_json::json!(["stale", "current", "stale"]));
 }
 
 /// Opening the page reads at most once per window; events always read, and

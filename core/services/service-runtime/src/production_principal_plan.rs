@@ -1962,15 +1962,22 @@ impl PrincipalPlanSource for ProductionPrincipalPlanSource {
         // and the plan's own read would plan as "no rules".
         // An unreadable store carries the plan in force, and with it what the
         // first contacts plan from.
-        let rules = match self.rules.rules_read_for(principal.as_stored()) {
+        let (rules, book_source, decode_generation) = match self
+            .rules
+            .rules_read_with_source_for(principal.as_stored())
+        {
             RulesRead::Unreadable(reason) => {
                 self.pass_inputs.carry(principal.as_stored());
                 return PlanRead::Unreadable(reason);
             }
-            RulesRead::Rules(snapshot) => Some(snapshot),
+            RulesRead::Rules(read) => (Some(read.snapshot), read.source, read.decode_generation),
             // Settings but no revision: protection holds as over an emptied
             // book. Without settings an empty book plans nothing either.
-            RulesRead::NoPolicy => Some(ActiveRulesSnapshot::default()),
+            RulesRead::NoPolicy => (
+                Some(ActiveRulesSnapshot::default()),
+                crate::per_sid_orchestrator::BookSource::NoPolicy,
+                0,
+            ),
         };
         let planned = self
             .plan_over(principal, availability, || rules)
@@ -1982,7 +1989,15 @@ impl PrincipalPlanSource for ProductionPrincipalPlanSource {
             return PlanRead::Unreadable(reason);
         }
         match planned {
-            Some(planned) => PlanRead::Planned(planned),
+            Some(mut planned) => {
+                planned.book_input =
+                    Some(Box::new(crate::principal_enforcement::PolicyBookInput {
+                        consumer: principal.as_stored().to_owned(),
+                        source: book_source,
+                        decode_generation,
+                    }));
+                PlanRead::Planned(planned)
+            }
             None => PlanRead::NoPolicy,
         }
     }
@@ -1991,6 +2006,7 @@ impl PrincipalPlanSource for ProductionPrincipalPlanSource {
 fn planned_policy((plan, coverage): (EnforcementPlan, PlanCoverage)) -> PlannedPolicy {
     PlannedPolicy {
         plan,
+        book_input: None,
         protection_complete: coverage.kill_switch_complete,
         fail_closed_blocks: coverage.fail_closed_blocks,
         guard_holding: coverage.guard_holding,

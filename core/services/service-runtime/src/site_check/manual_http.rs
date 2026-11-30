@@ -2,42 +2,60 @@
 
 use super::*;
 
+pub(super) struct HttpComparisonContext<'a> {
+    pub sources: (Option<Ipv4Addr>, Option<Ipv4Addr>),
+    pub deadline: Instant,
+    pub publish_to: Option<&'a AutoRulesEngine>,
+}
+
+pub(super) enum HttpComparison {
+    Primary(u16),
+    Secondary(u16),
+}
+
 impl SiteChecker {
     pub(super) fn manual_http_pair(
         &self,
         sid: &str,
         site: &mut Examined,
-        sources: (Option<Ipv4Addr>, Option<Ipv4Addr>),
         initial_status: Option<u16>,
-        deadline: Instant,
         manual: &ManualSiteCheckWiring,
-    ) -> Option<u16> {
-        let engine = self.wiring.engine.as_ref()?;
-        let (main, additional) = sources;
+        context: HttpComparisonContext<'_>,
+    ) -> Option<HttpComparison> {
+        let (main, additional) = context.sources;
         let https = self.wiring.https.as_ref()?;
         let host = site.planned.name.as_str();
         if site.route != "primary" || !manual.eligible(sid, host, site.address) {
             return None;
         }
         let note = |reason| {
-            engine.note_discovery(
-                sid,
-                Some(host),
-                None,
-                crate::auto_rules::DiscoveryDecision::new("probe", "not-created", reason),
-                std::time::SystemTime::now(),
-            );
+            if let Some(engine) = context.publish_to {
+                engine.note_discovery(
+                    sid,
+                    Some(host),
+                    None,
+                    crate::auto_rules::DiscoveryDecision::new("probe", "not-created", reason),
+                    std::time::SystemTime::now(),
+                );
+            }
         };
-        if site.answer == "answered" {
-            if initial_status.is_some_and(|code| (200..400).contains(&code)) {
-                engine.withdraw_http_path_reachability(sid, host, std::time::SystemTime::now());
+        let primary_answered = |status| {
+            if (200..400).contains(&status) {
+                if let Some(engine) = context.publish_to {
+                    engine.withdraw_http_path_reachability(sid, host, std::time::SystemTime::now());
+                }
                 note("http-answered");
-            } else if let Some(code) = initial_status {
-                note(if code >= 500 {
+            } else {
+                note(if status >= 500 {
                     "http-server-error"
                 } else {
                     "http-client-error"
                 });
+            }
+        };
+        if site.answer == "answered" {
+            if let Some(status) = initial_status {
+                primary_answered(status);
             }
             return None;
         }
@@ -56,14 +74,19 @@ impl SiteChecker {
         };
         let request = http_answer::request_for(host)?;
         let permitted = || {
-            manual.eligible(sid, host, Some(target))
+            !self
+                .wiring
+                .traffic_held
+                .as_ref()
+                .is_some_and(|held| held(sid))
+                && manual.eligible(sid, host, Some(target))
                 && self.wiring.egress.egress_source_ips(sid) == (Some(main), Some(additional))
         };
         let fetch = |source| {
             if !permitted() {
                 return None;
             }
-            let timeout = budget_left(deadline)?.min((manual.limits)(sid).timeout);
+            let timeout = budget_left(context.deadline)?.min((manual.limits)(sid).timeout);
             Some(
                 https
                     .fetch(target, host, source, &request, timeout)
@@ -81,21 +104,8 @@ impl SiteChecker {
             match answer {
                 Ok(answer) => {
                     site.answer = "answered";
-                    if (200..400).contains(&answer.status) {
-                        engine.withdraw_http_path_reachability(
-                            sid,
-                            host,
-                            std::time::SystemTime::now(),
-                        );
-                        note("http-answered");
-                    } else {
-                        note(if answer.status >= 500 {
-                            "http-server-error"
-                        } else {
-                            "http-client-error"
-                        });
-                    }
-                    return Some(answer.status);
+                    primary_answered(answer.status);
+                    return Some(HttpComparison::Primary(answer.status));
                 }
                 Err(HeadFailure::NoAnswer) => {}
                 Err(HeadFailure::Untrusted) => {
@@ -109,8 +119,19 @@ impl SiteChecker {
             }
         }
         match fetch(additional)? {
-            Ok(answer) if (200..400).contains(&answer.status) && permitted() => {
-                engine.note_http_path_reachability(sid, host, std::time::SystemTime::now());
+            Ok(answer) if permitted() => {
+                if (200..400).contains(&answer.status) {
+                    if let Some(engine) = context.publish_to {
+                        engine.note_http_path_reachability(sid, host, std::time::SystemTime::now());
+                    }
+                } else {
+                    note(if answer.status >= 500 {
+                        "http-server-error"
+                    } else {
+                        "http-client-error"
+                    });
+                }
+                return Some(HttpComparison::Secondary(answer.status));
             }
             Ok(answer) => note(if answer.status >= 500 {
                 "http-server-error"

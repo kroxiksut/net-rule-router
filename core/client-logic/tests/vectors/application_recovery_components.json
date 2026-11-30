@@ -1,0 +1,13 @@
+{
+  "description": "A reported component result can stand on its own while the overall result remains unknown",
+  "cases": [
+    { "name": "no component evidence", "input": {}, "expected": false },
+    { "name": "all components unknown", "input": { "filters": "unknown", "routes": "unknown", "dns": "unknown" }, "expected": false },
+    { "name": "only routes applied", "input": { "filters": "unknown", "routes": "applied", "dns": "unknown" }, "expected": true },
+    { "name": "filter application incomplete", "input": { "filters": "incomplete" }, "expected": true },
+    { "name": "DNS untouched", "input": { "dns": "not-required" }, "expected": true },
+    { "name": "stale route result", "input": { "routes": "stale" }, "expected": true },
+    { "name": "DNS restore started", "input": { "dns": "in-progress" }, "expected": true },
+    { "name": "every component applied", "input": { "filters": "applied", "routes": "applied", "dns": "applied" }, "expected": true }
+  ]
+}

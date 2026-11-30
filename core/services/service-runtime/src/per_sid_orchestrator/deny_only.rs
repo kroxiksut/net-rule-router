@@ -13,21 +13,19 @@ impl PerSidApplyOrchestrator {
         &self,
         sid: &str,
         log_unresolved: bool,
-        rules_override: Option<&ActiveRulesSnapshot>,
+        rules_override: Option<RulesOverride<'_>>,
         intent: ComputeIntent,
     ) -> Result<ComputedFilterSet, OrchestratorError> {
-        let rules = match rules_override
-            .cloned()
-            .map_or_else(|| self.rules_provider.rules_read_for(sid), RulesRead::Rules)
-        {
-            RulesRead::Rules(r) => r,
-            RulesRead::Unreadable(reason) => {
-                return Err(OrchestratorError::RulesUnreadable(reason));
-            }
-            RulesRead::NoPolicy => return Ok(ComputedFilterSet::NoPolicy),
-        };
+        let SourcedRulesSnapshot {
+            snapshot: rules,
+            source: book_source,
+            decode_generation: book_decode_generation,
+        } = self.read_rules_for_compute(sid, rules_override)?;
         if !crate::rule_book_facts::has_deny_rules(&rules.rule_book) {
-            return Ok(ComputedFilterSet::NoPolicy);
+            return Ok(ComputedFilterSet::NoPolicy {
+                book_source,
+                book_decode_generation,
+            });
         }
         let cache_snapshot = self.fqdn_cache.snapshot_for_compute();
         let fqdn_cache = crate::fqdn_cache_lookup::snapshot_or_live(
@@ -123,10 +121,15 @@ impl PerSidApplyOrchestrator {
             })
             .collect();
         if !filters.iter().any(|f| f.action == WfpAction::Block) {
-            return Ok(ComputedFilterSet::NoPolicy);
+            return Ok(ComputedFilterSet::NoPolicy {
+                book_source,
+                book_decode_generation,
+            });
         }
         Ok(ComputedFilterSet::Install(ComputedPlan {
             filters,
+            book_source,
+            book_decode_generation,
             without_route_policy: true,
             unresolved_apps,
         }))

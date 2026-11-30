@@ -158,6 +158,35 @@ fn derive_primary_target_skips_on_link_default_of_foreign_tunnel_or_ours() {
 }
 
 #[test]
+fn an_explicit_primary_that_is_down_is_not_replaced_by_another_default_route() {
+    let api = Arc::new(MockWindowsApi::new());
+    let mut selected = adapter("selected", 12, false, false, None);
+    selected.friendly_name = "Selected provider".into();
+    selected.description = "Selected physical adapter".into();
+    let mut other = adapter("other", 15, true, true, Some([192, 0, 2, 1]));
+    other.friendly_name = "Other provider".into();
+    other.description = "Other physical adapter".into();
+    let vpn = adapter("vpn", 78, true, true, Some([10, 0, 0, 1]));
+    let vpn_id = vpn.stable_id();
+    api.set_adapter_infos(vec![selected, other, vpn]);
+    api.set_route_table(vec![route_entry([0, 0, 0, 0], 0, [192, 0, 2, 1], 15, 5)]);
+    let policy = Arc::new(FakePolicy::new());
+    policy.bind_primary("S-IVANOV", "win-adapter:selected");
+    policy.bind_secondary("S-IVANOV", &vpn_id);
+    let coord = coordinator_with_policy(api, Arc::new(FakeRules::new()), policy);
+
+    let resolution = coord.resolve("S-IVANOV");
+    assert!(
+        resolution.primary.is_none(),
+        "a different OS default is not the user's explicitly selected primary"
+    );
+    assert!(
+        resolution.secondary.is_some(),
+        "the chosen VPN is still available"
+    );
+}
+
+#[test]
 fn recompute_mode_a_counter_overlay_via_derived_pppoe_primary() {
     let api = Arc::new(MockWindowsApi::new());
     let vpn = adapter("examplevpnvpn", 78, true, true, Some([10, 0, 0, 1]));

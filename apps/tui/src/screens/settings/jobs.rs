@@ -100,7 +100,10 @@ pub(super) fn policy_of(client: &dyn IpcClient) -> Result<Map<String, Value>, Fa
 pub fn load_policy() -> Job {
     job(|client| {
         let result = loaded(policy_of(client));
-        Reply::new(move |app| app.settings.data.policy = result)
+        Reply::new(move |app| {
+            app.settings.data.policy = result;
+            super::apply_search_focus(app);
+        })
     })
 }
 

@@ -411,6 +411,7 @@ Ideas we are looking into before promising them.
 - **A local NetRuleRouter SOCKS server** — a separate incoming endpoint for applications that can use SOCKS themselves; this is not the same as using an existing proxy as an egress.
 - **Managed SSH dynamic forwarding** — creating a SOCKS egress over SSH with host-key verification, safe credential storage, health checks and bounded recovery after a failure.
 - **More than two egress connections** — simultaneous selection among Direct, several VPNs and proxies with deterministic priorities and diagnostics for each path.
+- **Backup connections** — users can designate alternatives for the primary and secondary connections. After a failure, the app can switch to an authorized backup, then offer to return when the preferred connection recovers and remember the user's choice.
 - **True process-bound egress** — exploring Windows and Linux mechanisms that can send two applications to different egresses even when they contact the same address, without letting the first unknown connection use the ordinary route.
 - **PAC and browser integration or transparent redirection** — comparing a limited browser path with a system mechanism for applications without proxy support, including DNS, UDP, loops and fail-closed behaviour.
 - **VPN Integration API** — a way for supported clients to report state, the active interface and safe reconnect events without guessing from an adapter name.

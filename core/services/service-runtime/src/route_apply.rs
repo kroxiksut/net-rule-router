@@ -87,6 +87,10 @@ pub struct RouteApplyReport {
     /// returned as an error, so a route failure is visible beside a successful
     /// filter apply instead of collapsing the whole pass into a failure.
     pub failure: Option<String>,
+    /// Exact lowered routes and route-table reconciliation facts only, not
+    /// selector installation, orphan adoption, or the whole policy input set.
+    /// None means unreported, never that the OS matches the plan.
+    pub observation: Option<Box<crate::route_reconciler::RouteReconcileObservation>>,
 }
 
 impl RouteApplyReport {
@@ -451,17 +455,17 @@ impl PlannedRouteApplier {
         unresolved: UnresolvedRoutes,
         planned_at: Option<u64>,
     ) -> Result<RouteApplyReport, String> {
-        let delta = match planned_at {
-            Some(at) => self.reconciler.reconcile_planned(desired, at),
-            None => self.reconciler.reconcile(desired),
-        }
-        .map_err(|e| format!("route table could not be reconciled: {e}"))?;
+        let result = self
+            .reconciler
+            .reconcile_observed(desired, planned_at, None)
+            .map_err(|e| format!("route table could not be reconciled: {e}"))?;
         Ok(RouteApplyReport {
-            added: delta.added,
-            removed: delta.removed,
+            added: result.delta.added,
+            removed: result.delta.removed,
             unresolved: unresolved.principals,
             unresolved_reasons: unresolved.reasons,
             failure: None,
+            observation: Some(Box::new(result.observation)),
         })
     }
 
@@ -477,17 +481,18 @@ impl PlannedRouteApplier {
                 .map_err(|e| format!("per-user routing selectors could not be removed: {e}")),
             None => Ok(()),
         };
-        let delta = self
+        let result = self
             .reconciler
-            .clear()
+            .reconcile_observed(&[], None, None)
             .map_err(|e| format!("owned routes could not be removed: {e}"))?;
         selectors?;
         Ok(RouteApplyReport {
-            added: delta.added,
-            removed: delta.removed,
+            added: result.delta.added,
+            removed: result.delta.removed,
             unresolved: Vec::new(),
             unresolved_reasons: Vec::new(),
             failure: None,
+            observation: Some(Box::new(result.observation)),
         })
     }
 }
@@ -499,16 +504,17 @@ impl PlannedRouteApplier {
     /// without them the routes left in those tables would be inert.
     pub fn retain_rule_routes(&self) -> Result<RouteApplyReport, String> {
         self.adopt_leftovers();
-        let delta = self
+        let result = self
             .reconciler
-            .retain_rule_routes()
+            .retain_rule_routes_observed()
             .map_err(|e| format!("our overlay routes could not be removed: {e}"))?;
         Ok(RouteApplyReport {
-            added: delta.added,
-            removed: delta.removed,
+            added: result.delta.added,
+            removed: result.delta.removed,
             unresolved: Vec::new(),
             unresolved_reasons: Vec::new(),
             failure: None,
+            observation: Some(Box::new(result.observation)),
         })
     }
 }
@@ -1091,8 +1097,11 @@ mod tests {
                 delta: None,
                 unprotected: Vec::new(),
                 guarded: 0,
-                routes: Some(report),
+                routes: Some(Box::new(report)),
                 held_back: Vec::new(),
+                book_inputs: Vec::new(),
+                filter_observation:
+                    nrr_platform_api::enforcement::FilterApplyObservation::Unreported,
             };
             let reason = outcome
                 .landed()

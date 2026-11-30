@@ -474,6 +474,68 @@ impl RouteReconcileDelta {
     }
 }
 
+/// What checked the presence keys of routes retained across this pass. This
+/// does not verify metrics, next hops, or external changes after the reading.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePresenceObservation {
+    #[default]
+    Unreported,
+    NotNeeded,
+    PortRead,
+    SuppliedSnapshot,
+    Unreadable,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RouteSubmission {
+    #[default]
+    Unreported,
+    NoActions,
+    Submitted,
+}
+
+/// Facts from one successful reconciler invocation, not a network guarantee.
+/// The private input preserves every typed route field (including Linux table)
+/// without exposing destinations through an aggregate report's Debug output.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RouteReconcileObservation {
+    desired: Arc<[RouteEntry]>,
+    pub planned_at: Option<u64>,
+    pub presence: RoutePresenceObservation,
+    pub submission: RouteSubmission,
+    pub newly_owned: usize,
+    pub held_contested: usize,
+    pub refused_teardown: usize,
+    pub kept_ahead: usize,
+}
+
+impl RouteReconcileObservation {
+    pub fn desired(&self) -> &[RouteEntry] {
+        &self.desired
+    }
+}
+
+impl std::fmt::Debug for RouteReconcileObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteReconcileObservation")
+            .field("desired_count", &self.desired.len())
+            .field("planned_at", &self.planned_at)
+            .field("presence", &self.presence)
+            .field("submission", &self.submission)
+            .field("newly_owned", &self.newly_owned)
+            .field("held_contested", &self.held_contested)
+            .field("refused_teardown", &self.refused_teardown)
+            .field("kept_ahead", &self.kept_ahead)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedRouteReconcile {
+    pub delta: RouteReconcileDelta,
+    pub observation: RouteReconcileObservation,
+}
+
 /// Reconciles the owned secondary-route set into the system route table.
 pub struct SecondaryRouteReconciler {
     api: Arc<dyn RouteTablePort>,
@@ -607,6 +669,16 @@ impl SecondaryRouteReconciler {
         self.reconcile_owned(desired, owned, None, None)
     }
 
+    pub fn reconcile_observed(
+        &self,
+        desired: &[RouteEntry],
+        planned_at: Option<u64>,
+        seen: Option<TableReading<'_>>,
+    ) -> Result<ObservedRouteReconcile, PlatformError> {
+        let owned = self.owned.lock().unwrap_or_else(|p| p.into_inner());
+        self.reconcile_owned_observed(desired, owned, planned_at, seen, true)
+    }
+
     /// [`Self::reconcile`] for a pass that read [`Self::write_count`] as
     /// `planned_at` before the inputs `desired` was planned from: a route
     /// installed ahead of the pass after that reading is kept, since the plan
@@ -643,11 +715,14 @@ impl SecondaryRouteReconciler {
         owned: &mut OwnedRoutes,
         desired: &HashSet<RouteKey>,
         seen: Option<TableReading<'_>>,
-    ) {
+    ) -> RoutePresenceObservation {
         if !owned.routes.iter().any(|o| desired.contains(&route_key(o))) {
-            return;
+            return RoutePresenceObservation::NotNeeded;
         }
         let fresh: Vec<RouteEntry>;
+        let supplied = seen
+            .as_ref()
+            .is_some_and(|reading| reading.writes == self.write_count());
         let rows = match seen {
             Some(reading) if reading.writes == self.write_count() => reading.rows,
             _ => match self.api.get_ip_forward_table() {
@@ -661,11 +736,16 @@ impl SecondaryRouteReconciler {
                         error = %e,
                         "route table unreadable: the kept routes are taken as still in place",
                     );
-                    return;
+                    return RoutePresenceObservation::Unreadable;
                 }
             },
         };
         let present: HashSet<PresenceKey> = rows.iter().map(presence_key).collect();
+        let observation = if supplied {
+            RoutePresenceObservation::SuppliedSnapshot
+        } else {
+            RoutePresenceObservation::PortRead
+        };
         let mut vanished: Vec<RouteEntry> = Vec::new();
         owned.routes.retain(|o| {
             let kept = !desired.contains(&route_key(o)) || present.contains(&presence_key(o));
@@ -675,7 +755,7 @@ impl SecondaryRouteReconciler {
             kept
         });
         if vanished.is_empty() {
-            return;
+            return observation;
         }
         tracing::info!(
             target: "nrr::route-reconciler",
@@ -695,6 +775,7 @@ impl SecondaryRouteReconciler {
                 );
             }
         }
+        observation
     }
 
     /// The body of [`Self::reconcile`], entered with the owned-set lock ALREADY
@@ -705,14 +786,26 @@ impl SecondaryRouteReconciler {
     fn reconcile_owned(
         &self,
         desired: &[RouteEntry],
-        mut owned: std::sync::MutexGuard<'_, OwnedRoutes>,
+        owned: std::sync::MutexGuard<'_, OwnedRoutes>,
         planned_at: Option<u64>,
         seen: Option<TableReading<'_>>,
     ) -> Result<RouteReconcileDelta, PlatformError> {
+        self.reconcile_owned_observed(desired, owned, planned_at, seen, false)
+            .map(|result| result.delta)
+    }
+
+    fn reconcile_owned_observed(
+        &self,
+        desired: &[RouteEntry],
+        mut owned: std::sync::MutexGuard<'_, OwnedRoutes>,
+        planned_at: Option<u64>,
+        seen: Option<TableReading<'_>>,
+        capture_input: bool,
+    ) -> Result<ObservedRouteReconcile, PlatformError> {
         let desired_keys: HashSet<RouteKey> = desired.iter().map(route_key).collect();
         let now = (self.clock)();
         owned.settle_contests(&desired_keys, now);
-        self.forget_vanished(&mut owned, &desired_keys, seen);
+        let presence = self.forget_vanished(&mut owned, &desired_keys, seen);
         // A route the plan wants is the plan's from here on.
         owned.ahead.retain(|(k, _)| !desired_keys.contains(k));
         let owned_keys: HashSet<RouteKey> = owned.routes.iter().map(route_key).collect();
@@ -745,10 +838,12 @@ impl SecondaryRouteReconciler {
         // Deletes stay — converging downward is exactly what the stop wants.
         let mut added = 0usize;
         let mut refused = 0usize;
+        let mut held_contested = 0usize;
         for r in desired.iter() {
             let key = route_key(r);
             if !owned_keys.contains(&key) {
                 if owned.held_out(&key, now) {
+                    held_contested += 1;
                     continue;
                 }
                 if (self.teardown_gate)() {
@@ -768,8 +863,25 @@ impl SecondaryRouteReconciler {
             );
         }
 
+        let mut observation = RouteReconcileObservation {
+            desired: if capture_input {
+                Arc::from(desired)
+            } else {
+                Arc::default()
+            },
+            planned_at,
+            presence,
+            submission: RouteSubmission::NoActions,
+            newly_owned: 0,
+            held_contested,
+            refused_teardown: refused,
+            kept_ahead: kept_ahead.len(),
+        };
         if actions.is_empty() {
-            return Ok(RouteReconcileDelta::default());
+            return Ok(ObservedRouteReconcile {
+                delta: RouteReconcileDelta::default(),
+                observation,
+            });
         }
 
         let mut tx = RoutingTransaction::new(Arc::clone(&self.api));
@@ -784,6 +896,8 @@ impl SecondaryRouteReconciler {
                 // set would adopt it and delete it on a later pass, which is
                 // exactly what destabilises the VPN client.
                 let landed: HashSet<RouteKey> = tx.added_routes().iter().map(route_key).collect();
+                observation.submission = RouteSubmission::Submitted;
+                observation.newly_owned = landed.len();
                 tx.finalize();
                 owned.routes = desired
                     .iter()
@@ -794,7 +908,10 @@ impl SecondaryRouteReconciler {
                     .cloned()
                     .chain(kept_ahead)
                     .collect();
-                Ok(RouteReconcileDelta { added, removed })
+                Ok(ObservedRouteReconcile {
+                    delta: RouteReconcileDelta { added, removed },
+                    observation,
+                })
             }
             Err(e) => {
                 // The claim follows what the table holds after the undo. Clearing
@@ -868,6 +985,11 @@ impl SecondaryRouteReconciler {
     /// signature decides, not the prefix: a network piece can be a `/32`, and
     /// a network rule is wider than one.
     pub fn retain_rule_routes(&self) -> Result<RouteReconcileDelta, PlatformError> {
+        self.retain_rule_routes_observed()
+            .map(|result| result.delta)
+    }
+
+    pub fn retain_rule_routes_observed(&self) -> Result<ObservedRouteReconcile, PlatformError> {
         // One lock across derive AND apply: `keep` IS the owned set minus the
         // overlays, so a reconcile slipping in between would have its routes
         // deleted by a `desired` that predates them.
@@ -878,7 +1000,7 @@ impl SecondaryRouteReconciler {
             .filter(|r| !crate::route_codegen::is_overlay_route(r))
             .cloned()
             .collect();
-        self.reconcile_owned(&keep, owned, None, None)
+        self.reconcile_owned_observed(&keep, owned, None, None, true)
     }
 }
 
@@ -908,6 +1030,99 @@ mod tests {
                 IpAddr::V6(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn observed_conflicting_add_counts_only_routes_we_created() {
+        let api = Arc::new(ForeignRouteApi {
+            inner: MockWindowsApi::new(),
+            taken: Ipv4Addr::new(198, 51, 100, 1),
+        });
+        let rec = SecondaryRouteReconciler::new(api as Arc<dyn RouteTablePort>);
+        let desired = vec![
+            route([198, 51, 100, 1], [10, 0, 0, 1], 7),
+            route([198, 51, 100, 2], [10, 0, 0, 1], 7),
+        ];
+        let result = rec.reconcile_observed(&desired, None, None).expect("pass");
+        assert_eq!(result.delta.added, 2, "legacy requested count is preserved");
+        assert_eq!(result.observation.submission, RouteSubmission::Submitted);
+        assert_eq!(
+            result.observation.newly_owned, 1,
+            "a foreign conflict is not an installed route of ours"
+        );
+        assert_eq!(result.observation.desired(), desired);
+    }
+
+    #[test]
+    fn observed_noop_distinguishes_supplied_presence_from_no_table_read() {
+        let api = Arc::new(MockWindowsApi::new());
+        let rec = SecondaryRouteReconciler::new(Arc::clone(&api) as Arc<dyn RouteTablePort>);
+        let desired = vec![route([198, 51, 100, 1], [10, 0, 0, 1], 7)];
+        let empty = rec.reconcile_observed(&[], None, None).expect("empty");
+        assert_eq!(
+            empty.observation.presence,
+            RoutePresenceObservation::NotNeeded
+        );
+        rec.reconcile(&desired).expect("install");
+        let rows = api.get_ip_forward_table().expect("table");
+        let at = rec.write_count();
+        let kept = rec
+            .reconcile_observed(
+                &desired,
+                Some(at),
+                Some(TableReading {
+                    writes: at,
+                    rows: &rows,
+                }),
+            )
+            .expect("kept");
+        assert!(kept.delta.is_noop());
+        assert_eq!(kept.observation.submission, RouteSubmission::NoActions);
+        assert_eq!(
+            kept.observation.presence,
+            RoutePresenceObservation::SuppliedSnapshot
+        );
+        assert_eq!(kept.observation.planned_at, Some(at));
+        assert_eq!(kept.observation.desired(), desired);
+    }
+
+    #[test]
+    fn observed_teardown_refusal_is_not_successful_empty_convergence() {
+        let rec = SecondaryRouteReconciler::new(Arc::new(MockWindowsApi::new()))
+            .with_teardown_gate(Arc::new(|| true));
+        let desired = vec![route([198, 51, 100, 1], [10, 0, 0, 1], 7)];
+        let result = rec.reconcile_observed(&desired, None, None).expect("held");
+        assert!(result.delta.is_noop());
+        assert_eq!(result.observation.refused_teardown, 1);
+        assert_eq!(result.observation.submission, RouteSubmission::NoActions);
+        assert_eq!(rec.owned_count(), 0);
+        assert_eq!(result.observation.desired(), desired);
+    }
+
+    #[test]
+    fn observed_unreadable_table_never_looks_like_checked_noop() {
+        let api = Arc::new(MockWindowsApi::new());
+        let rec = SecondaryRouteReconciler::new(Arc::clone(&api) as Arc<dyn RouteTablePort>);
+        let desired = vec![route([198, 51, 100, 1], [10, 0, 0, 1], 7)];
+        rec.reconcile(&desired).expect("install");
+        *api.fail_route_table_read
+            .lock()
+            .expect("read failure switch") = Some("unreadable".into());
+        let result = rec
+            .reconcile_observed(&desired, None, None)
+            .expect("legacy pass keeps routes");
+        assert!(result.delta.is_noop());
+        assert_eq!(
+            result.observation.presence,
+            RoutePresenceObservation::Unreadable
+        );
+        assert_eq!(result.observation.submission, RouteSubmission::NoActions);
+        assert_eq!(result.observation.desired(), desired);
+        assert_eq!(
+            rec.owned_count(),
+            1,
+            "read failure must not forget ownership"
+        );
     }
 
     /// A route table where one destination is already occupied by somebody

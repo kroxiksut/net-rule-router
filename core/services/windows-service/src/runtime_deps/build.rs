@@ -757,7 +757,7 @@ pub(crate) fn build_supervised_runtime_deps(
                 let active = coord.effective_enforcement_sids(&tray_active);
                 let fingerprint = pass_inputs.fingerprint(&(&tray_active, &active));
                 if fingerprint.is_some_and(|fp| pass_inputs.is_settled(fp)) {
-                    dns_ctl.tick();
+                    dns_ctl.tick_observed().log_arming("settled-route-pass");
                     return;
                 }
                 // After the settled check: a table that moved unsettles the pass, so a skipped
@@ -779,14 +779,17 @@ pub(crate) fn build_supervised_runtime_deps(
                     );
                 }
                 timings.mark("seed");
-                if let Err(e) = coord.recompute_active(&tray_active) {
-                    clean = false;
-                    tracing::error!(
+                match coord.recompute_active_observed(&tray_active) {
+                    Ok(report) => report.log_summary(),
+                    Err(e) => {
+                        clean = false;
+                        tracing::error!(
                         target: "nrr::route-coordinator",
                         msg_key = "svc-boot-route-recompute-failed",
                         error = %e,
                         "route recompute after DNS warm-up failed",
-                    );
+                        );
+                    }
                 }
                 timings.mark("routes");
                 if let Some(orch) = orch.as_ref() {
@@ -821,9 +824,13 @@ pub(crate) fn build_supervised_runtime_deps(
                     };
                     timings.mark("filters");
                     for sid in &settled {
-                        match orch.reconcile_secondary_coverage(sid) {
-                            Ok(0) => {}
-                            Ok(n) => {
+                        match orch.reconcile_secondary_coverage_with_source(sid) {
+                            Ok(report) => {
+                                report.log_observation("periodic-coverage");
+                                let n = report.filters_added;
+                                if n == 0 {
+                                    continue;
+                                }
                                 let changed = {
                                     let mut g = leak_guard_log_state
                                         .lock()
@@ -871,12 +878,12 @@ pub(crate) fn build_supervised_runtime_deps(
                     let dns_ctl = Arc::clone(&dns_ctl);
                     upstream_dns_pool().note_network_change_in_background(move |upstream| {
                         dns_ctl.note_upstream_present(upstream.is_some());
-                        dns_ctl.tick();
+                        dns_ctl.tick_observed().log_arming("upstream-change");
                     });
                 }
                 // Mode-B resolver watchdog (see above): re-arm the
                 // resolver if it is enabled but its serve thread has died.
-                dns_ctl.tick();
+                dns_ctl.tick_observed().log_arming("route-pass");
                 timings.mark("dns-watchdog");
                 report_recompute_cost(&timings, &moved);
                 match fingerprint {
@@ -1088,13 +1095,16 @@ pub(crate) fn build_supervised_runtime_deps(
                             // Keep the /32 rule-routes on the VPN, remove NRR's
                             // overlays.
                             RouteTeardown::KeepRuleRoutes => {
-                                match coord.teardown_keep_rule_routes_within(ROUTE_PASS_WAIT) {
-                                    Ok(delta) => tracing::info!(
+                                match coord.teardown_observed_within(ROUTE_PASS_WAIT, true) {
+                                    Ok(report) => {
+                                        report.log_summary();
+                                        tracing::info!(
                                         target: "nrr::route-coordinator",
                                         msg_key = "svc-boot-teardown-persist-routes",
-                                        removed_overlays = delta.removed as u64,
-                                        "service stopping — kept secondary rule-routes on the VPN; removed NRR overlays (general traffic returns to the OS/VPN default)",
-                                    ),
+                                        removed_overlays = report.delta.removed as u64,
+                                        "service stopping — retained secondary rule-routes; overlay removal completed",
+                                        );
+                                    }
                                     Err(e) => tracing::warn!(
                                         target: "nrr::route-coordinator",
                                         msg_key = "svc-boot-teardown-keep-secondary-failed",
@@ -1104,12 +1114,15 @@ pub(crate) fn build_supervised_runtime_deps(
                                 }
                             }
                             RouteTeardown::RemoveAll => {
-                                match coord.teardown_within(ROUTE_PASS_WAIT) {
-                                    Ok(_) => tracing::info!(
+                                match coord.teardown_observed_within(ROUTE_PASS_WAIT, false) {
+                                    Ok(report) => {
+                                        report.log_summary();
+                                        tracing::info!(
                                         target: "nrr::route-coordinator",
                                         msg_key = "svc-boot-teardown-full-restore",
-                                        "service stopping — all NRR routes torn down (routing restored to pristine)",
-                                    ),
+                                        "service stopping — owned route teardown completed",
+                                        );
+                                    }
                                     Err(e) => tracing::warn!(
                                         target: "nrr::route-coordinator",
                                         msg_key = "svc-boot-teardown-full-failed",

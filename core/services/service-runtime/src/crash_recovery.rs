@@ -4,8 +4,8 @@
 //!
 //! Every policy apply is bracketed by a persisted [`ApplyAttemptMarker`]
 //! that records the current [`ApplyPhase`]. If the service crashes mid-apply
-//! the marker survives and the next startup can detect the incomplete
-//! operation and take corrective action *before* re-activating any policy.
+//! the marker survives and the next startup can report the incomplete
+//! operation without mistaking its phase for verified database or OS state.
 //!
 //! Marker persistence is abstracted behind [`ApplyMarkerStore`] so
 //! production can wire a real file-backed store (`ProductionApplyMarkerStore`)
@@ -14,21 +14,21 @@
 //! ## Recovery matrix
 //!
 //! [`RecoveryDecision`] is derived from [`StartupRecoveryState`] by
-//! [`decide_recovery`]. A last-known-good revision is not consulted: the active
-//! pointer moves only in the final commit, so an attempt that died earlier left
-//! the previous state standing.
+//! [`decide_recovery`]. The marker cannot select a rollback target: the active
+//! pointer may have committed before the process died while clearing the marker.
 //!
 //! | Phase on startup | Audit available | Decision |
 //! |---|---|---|
 //! | no marker, or an unclean stop without one | any | `ProceedNormal` |
-//! | Preparing / Applying / RollbackRequired / RollingBack | yes | `RollbackAndClearMarker` |
-//! | Applied / Verifying / RollbackDone | yes | `VerifyAndClearMarker` |
+//! | any phase except FailedRequiresManualAction | yes | `AwaitReconciliation` |
 //! | FailedRequiresManualAction | any | `RequireManualAction` |
 //! | any marker | no | `RequireManualAction` (audit must succeed) |
 //! | marker unreadable or storage unavailable at assessment | any | `RequireManualAction` |
 //!
-//! `RollbackAndClearMarker` performs no rollback here: it audits the deferral
-//! and clears the marker, and the startup reconcile restores enforcement.
+//! This early hook retains the marker and reports pending reconciliation. It
+//! cannot verify or restore policy; normal startup enforcement must still run.
+//! Retirement after verified reconciliation is not wired here. The marker is
+//! single-slot, so a later apply may replace it with its own attempt.
 //! Nothing in production writes `FailedRequiresManualAction` today; the phase
 //! is read and honoured so a tool or a later release can set it.
 //!
@@ -156,13 +156,7 @@ pub enum RecoveryAuditRecord {
     RollbackCompleted {
         attempt_id: String,
     },
-    /// The rollback decision was taken but this layer did not perform one: the
-    /// marker is cleared and the routing state is brought back in line by the
-    /// startup reconcile instead.
-    ///
-    /// Exists so the trail never claims a rollback that nobody ran. An audit
-    /// entry that overstates what happened is worse than a missing one — it is
-    /// the record someone will reason from during an incident.
+    /// A rollback was deferred; this record proves no rollback or marker clear.
     RollbackDeferred {
         attempt_id: String,
         reason: String,
@@ -225,15 +219,8 @@ pub enum StartupRecoveryState {
 pub enum RecoveryDecision {
     /// No action needed; start up normally.
     ProceedNormal,
-    /// Verify that the actual platform state matches the marker's revision
-    /// claim, then clear the marker through an audited flow.
-    VerifyAndClearMarker { marker: ApplyAttemptMarker },
-    /// Roll back to `target_revision` (`None`: no revision active) and clear
-    /// the marker.
-    RollbackAndClearMarker {
-        marker: ApplyAttemptMarker,
-        target_revision: Option<String>,
-    },
+    /// Preserve the marker until persisted policy and enforcement are verified.
+    AwaitReconciliation { marker: ApplyAttemptMarker },
     /// Cannot recover automatically. Leave the service in
     /// `ManualActionRequired` state and surface the reason through
     /// health/GUI.
@@ -243,11 +230,8 @@ pub enum RecoveryDecision {
 /// Derive the recovery decision from the assessed startup state and the
 /// availability of the audit sink.
 ///
-/// A last-known-good revision is not needed to recover: the active pointer
-/// moves only in the final commit, so an attempt that died before it left the
-/// previous state standing, even when that state is "no revision at all" — a
-/// first apply. Demanding an LKG there left a fresh install with no way back
-/// but a manual reset.
+/// No marker phase proves whether the database commit or OS apply completed.
+/// In particular, Applying may survive a successful commit if clearing failed.
 ///
 /// This is a pure function — no I/O, fully testable.
 pub fn decide_recovery(state: &StartupRecoveryState, audit_available: bool) -> RecoveryDecision {
@@ -286,11 +270,6 @@ pub fn decide_recovery(state: &StartupRecoveryState, audit_available: bool) -> R
             }
 
             match &marker.phase {
-                // Terminal phases — clear the marker only.
-                ApplyPhase::Applied => RecoveryDecision::VerifyAndClearMarker {
-                    marker: marker.clone(),
-                },
-
                 // Non-recoverable — escalate.
                 ApplyPhase::FailedRequiresManualAction => RecoveryDecision::RequireManualAction {
                     reason: format!(
@@ -299,21 +278,15 @@ pub fn decide_recovery(state: &StartupRecoveryState, audit_available: bool) -> R
                     ),
                 },
 
-                // Phases that need rollback.
                 ApplyPhase::Preparing
                 | ApplyPhase::Applying
+                | ApplyPhase::Verifying
+                | ApplyPhase::Applied
                 | ApplyPhase::RollbackRequired
-                | ApplyPhase::RollingBack => RecoveryDecision::RollbackAndClearMarker {
-                    target_revision: marker.intended_rollback_to.clone(),
+                | ApplyPhase::RollingBack
+                | ApplyPhase::RollbackDone => RecoveryDecision::AwaitReconciliation {
                     marker: marker.clone(),
                 },
-
-                // Phases that need verification only.
-                ApplyPhase::Verifying | ApplyPhase::RollbackDone => {
-                    RecoveryDecision::VerifyAndClearMarker {
-                        marker: marker.clone(),
-                    }
-                }
             }
         }
     }
@@ -326,19 +299,12 @@ pub fn decide_recovery(state: &StartupRecoveryState, audit_available: bool) -> R
 pub enum RecoveryExecutionResult {
     /// Recovery completed; service can proceed to normal startup.
     Recovered,
-    /// Verification passed; marker cleared.
-    VerifiedAndCleared,
-    /// Rollback succeeded and marker was cleared.
-    RolledBack { revision_active: Option<String> },
+    /// The marker is retained; no database or OS reconciliation was proved.
+    ReconciliationPending,
     /// Manual action is required; service enters `ManualActionRequired`.
     ManualActionRequired { reason: String },
     /// Audit write failed; recovery aborted to preserve the audit chain.
     AuditWriteFailed { detail: String },
-    /// Marker clear failed; recovery is incomplete.
-    MarkerClearFailed { detail: String },
-    /// The activation was applied and committed; only its marker could not be
-    /// removed. Nothing is left to recover, so the start is not held back.
-    AppliedMarkerClearFailed { detail: String },
 }
 
 // ── Startup recovery coordinator ──────────────────────────────────────────────
@@ -412,64 +378,14 @@ where
                 RecoveryExecutionResult::ManualActionRequired { reason }
             }
 
-            RecoveryDecision::VerifyAndClearMarker { marker } => {
-                // Emit audit before clearing.
-                if let Err(e) = self
-                    .audit_sink
-                    .emit(RecoveryAuditRecord::VerificationPassed {
-                        attempt_id: marker.attempt_id.clone(),
-                    })
-                {
+            RecoveryDecision::AwaitReconciliation { marker } => {
+                if let Err(e) = self.audit_sink.emit(RecoveryAuditRecord::RecoveryStarted {
+                    attempt_id: marker.attempt_id,
+                    phase_found: format!("{:?}", marker.phase),
+                }) {
                     return RecoveryExecutionResult::AuditWriteFailed { detail: e };
                 }
-                match self.marker_store.clear() {
-                    Ok(()) => {
-                        let _ = self.audit_sink.emit(RecoveryAuditRecord::MarkerCleared {
-                            attempt_id: marker.attempt_id,
-                        });
-                        RecoveryExecutionResult::VerifiedAndCleared
-                    }
-                    Err(detail) if marker.phase == ApplyPhase::Applied => {
-                        RecoveryExecutionResult::AppliedMarkerClearFailed { detail }
-                    }
-                    Err(e) => RecoveryExecutionResult::MarkerClearFailed { detail: e },
-                }
-            }
-
-            RecoveryDecision::RollbackAndClearMarker {
-                marker,
-                target_revision,
-            } => {
-                if let Err(e) = self
-                    .audit_sink
-                    .emit(RecoveryAuditRecord::RollbackInitiated {
-                        attempt_id: marker.attempt_id.clone(),
-                        target_revision: target_revision.clone(),
-                    })
-                {
-                    return RecoveryExecutionResult::AuditWriteFailed { detail: e };
-                }
-                // No rollback runs here, so the trail must not claim one
-                // completed. Clearing the marker is what this step really does;
-                // enforcement is brought back in line by the startup reconcile.
-                // TODO: invoke ApplyLayerPort::rollback(target_revision) so the
-                // revision is restored here instead of converged to later.
-                let _ = self.audit_sink.emit(RecoveryAuditRecord::RollbackDeferred {
-                    attempt_id: marker.attempt_id.clone(),
-                    reason: "no rollback executor wired; startup reconcile restores enforcement"
-                        .to_owned(),
-                });
-                match self.marker_store.clear() {
-                    Ok(()) => {
-                        let _ = self.audit_sink.emit(RecoveryAuditRecord::MarkerCleared {
-                            attempt_id: marker.attempt_id,
-                        });
-                        RecoveryExecutionResult::RolledBack {
-                            revision_active: target_revision,
-                        }
-                    }
-                    Err(e) => RecoveryExecutionResult::MarkerClearFailed { detail: e },
-                }
+                RecoveryExecutionResult::ReconciliationPending
             }
         }
     }
@@ -734,39 +650,43 @@ mod tests {
     }
 
     #[test]
-    fn crash_during_apply_with_lkg_triggers_rollback() {
-        let c = coord(
-            FakeMarkerStore::with(marker(ApplyPhase::Applying)),
-            RecordingAuditSink::ok(),
-        );
-        let state = c.assess();
-        assert!(matches!(
-            state,
-            StartupRecoveryState::PreviousApplyIncomplete { .. }
-        ));
-        let decision = decide_recovery(&state, true);
-        assert!(
-            matches!(decision, RecoveryDecision::RollbackAndClearMarker { .. }),
-            "Applying phase should trigger rollback"
-        );
-        let result = c.execute(decision);
-        assert!(
-            matches!(result, RecoveryExecutionResult::RolledBack { .. }),
-            "rollback should succeed: {result:?}"
-        );
-        // Marker must be cleared after rollback.
-        assert_eq!(
-            c.marker_store.read().expect("read marker"),
-            None,
-            "marker not cleared"
-        );
+    fn a_marker_without_verified_commit_state_is_retained_not_reported_as_recovered() {
+        for phase in [
+            ApplyPhase::Preparing,
+            ApplyPhase::Applying,
+            ApplyPhase::Verifying,
+            ApplyPhase::Applied,
+            ApplyPhase::RollbackRequired,
+            ApplyPhase::RollingBack,
+            ApplyPhase::RollbackDone,
+        ] {
+            let pending = marker(phase);
+            let c = coord(
+                FakeMarkerStore::with(pending.clone()),
+                RecordingAuditSink::ok(),
+            );
+            let result = c.execute(decide_recovery(&c.assess(), true));
+            assert_eq!(
+                c.marker_store.read().expect("read marker"),
+                Some(pending),
+                "a phase alone cannot distinguish a crash before commit from a crash after commit"
+            );
+            assert!(
+                matches!(result, RecoveryExecutionResult::ReconciliationPending),
+                "no database or OS verification has run: {result:?}"
+            );
+            assert!(!c.audit_sink.records().iter().any(|record| matches!(
+                record,
+                RecoveryAuditRecord::RollbackInitiated { .. }
+                    | RecoveryAuditRecord::VerificationPassed { .. }
+                    | RecoveryAuditRecord::RollbackCompleted { .. }
+                    | RecoveryAuditRecord::MarkerCleared { .. }
+            )));
+        }
     }
 
-    /// The audit trail is what someone reasons from during an incident, so it
-    /// must not claim a rollback this layer never performed — no executor is
-    /// wired yet, and enforcement is restored by the startup reconcile.
     #[test]
-    fn the_trail_records_a_deferred_rollback_not_a_completed_one() {
+    fn reconciliation_is_audited_without_claiming_policy_recovery() {
         let c = coord(
             FakeMarkerStore::with(marker(ApplyPhase::Applying)),
             RecordingAuditSink::ok(),
@@ -776,10 +696,11 @@ mod tests {
 
         let records = c.audit_sink.records();
         assert!(
-            records
-                .iter()
-                .any(|r| matches!(r, RecoveryAuditRecord::RollbackInitiated { .. })),
-            "the decision to roll back must still be recorded",
+            records.iter().any(
+                |r| matches!(r, RecoveryAuditRecord::RecoveryStarted { attempt_id, phase_found }
+                    if attempt_id == "att-001" && phase_found == "Applying")
+            ),
+            "the pending attempt and its phase must remain identifiable",
         );
         assert!(
             !records
@@ -787,74 +708,23 @@ mod tests {
                 .any(|r| matches!(r, RecoveryAuditRecord::RollbackCompleted { .. })),
             "nothing rolled back, so nothing may claim it completed: {records:?}",
         );
-        let deferred = records
-            .iter()
-            .find_map(|r| match r {
-                RecoveryAuditRecord::RollbackDeferred { reason, .. } => Some(reason),
-                _ => None,
-            })
-            .expect("the trail must say the rollback was deferred");
-        assert!(
-            !deferred.is_empty(),
-            "a deferral without a reason is as opaque as silence",
-        );
     }
 
     #[test]
-    fn crash_after_apply_before_verify_triggers_verify_then_clear() {
-        let c = coord(
-            FakeMarkerStore::with(marker(ApplyPhase::Verifying)),
-            RecordingAuditSink::ok(),
-        );
-        let state = c.assess();
-        let decision = decide_recovery(&state, true);
-        assert!(
-            matches!(decision, RecoveryDecision::VerifyAndClearMarker { .. }),
-            "Verifying phase should trigger verify+clear: {decision:?}"
-        );
-        let result = c.execute(decision);
-        assert_eq!(result, RecoveryExecutionResult::VerifiedAndCleared);
-        assert!(c.marker_store.read().expect("read marker").is_none());
-    }
-
-    #[test]
-    fn an_applied_marker_that_will_not_clear_is_not_an_aborted_recovery() {
-        let c = coord(
-            StuckMarkerStore(marker(ApplyPhase::Applied)),
-            RecordingAuditSink::ok(),
-        );
-        let decision = decide_recovery(&c.assess(), true);
-        assert!(matches!(
-            c.execute(decision),
-            RecoveryExecutionResult::AppliedMarkerClearFailed { .. }
-        ));
-    }
-
-    #[test]
-    fn an_unfinished_marker_that_will_not_clear_still_fails_recovery() {
-        let c = coord(
-            StuckMarkerStore(marker(ApplyPhase::Verifying)),
-            RecordingAuditSink::ok(),
-        );
-        let decision = decide_recovery(&c.assess(), true);
-        assert!(matches!(
-            c.execute(decision),
-            RecoveryExecutionResult::MarkerClearFailed { .. }
-        ));
-    }
-
-    #[test]
-    fn crash_during_rollback_retries_rollback() {
-        let c = coord(
-            FakeMarkerStore::with(marker(ApplyPhase::RollingBack)),
-            RecordingAuditSink::ok(),
-        );
-        let state = c.assess();
-        let decision = decide_recovery(&state, true);
-        assert!(matches!(
-            decision,
-            RecoveryDecision::RollbackAndClearMarker { .. }
-        ));
+    fn a_read_only_marker_is_retained_while_reconciliation_is_pending() {
+        for phase in [
+            ApplyPhase::Applying,
+            ApplyPhase::Applied,
+            ApplyPhase::Verifying,
+        ] {
+            let pending = marker(phase);
+            let c = coord(StuckMarkerStore(pending.clone()), RecordingAuditSink::ok());
+            assert_eq!(
+                c.execute(decide_recovery(&c.assess(), true)),
+                RecoveryExecutionResult::ReconciliationPending
+            );
+            assert_eq!(c.marker_store.read().expect("read marker"), Some(pending));
+        }
     }
 
     #[test]
@@ -869,35 +739,23 @@ mod tests {
         );
     }
 
-    /// A first apply that died leaves nothing to roll back to, and nothing
-    /// needs it: the pointer never moved. Blocking here took a fresh install's
-    /// service off the air until someone deleted the marker by hand.
     #[test]
-    fn a_first_apply_that_crashed_rolls_back_to_no_revision() {
+    fn a_first_apply_can_await_reconciliation_without_a_rollback_target() {
         let mut first = marker(ApplyPhase::Applying);
         first.intended_rollback_to = None;
-        let c = coord(FakeMarkerStore::with(first), RecordingAuditSink::ok());
-        let decision = decide_recovery(&c.assess(), true);
-        assert!(
-            matches!(
-                decision,
-                RecoveryDecision::RollbackAndClearMarker {
-                    target_revision: None,
-                    ..
-                }
-            ),
-            "{decision:?}"
+        let c = coord(
+            FakeMarkerStore::with(first.clone()),
+            RecordingAuditSink::ok(),
         );
+        let decision = decide_recovery(&c.assess(), true);
         assert_eq!(
             c.execute(decision),
-            RecoveryExecutionResult::RolledBack {
-                revision_active: None
-            }
+            RecoveryExecutionResult::ReconciliationPending
         );
         assert_eq!(
             c.marker_store.read().expect("read marker"),
-            None,
-            "marker not cleared"
+            Some(first),
+            "the absence of a previous revision does not prove reconciliation"
         );
     }
 
@@ -941,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_write_failure_during_rollback_aborts_without_clearing_marker() {
+    fn audit_failure_keeps_marker_when_reconciliation_is_pending() {
         let c = StartupRecoveryCoordinator::new(
             FakeMarkerStore::with(marker(ApplyPhase::Applying)),
             RecordingAuditSink::failing(),
@@ -951,7 +809,7 @@ mod tests {
         let result = c.execute(decision);
         assert!(
             matches!(result, RecoveryExecutionResult::AuditWriteFailed { .. }),
-            "audit failure must abort rollback: {result:?}"
+            "audit failure must retain pending recovery: {result:?}"
         );
         // Marker MUST NOT be cleared when the audit write fails.
         assert!(

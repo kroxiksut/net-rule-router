@@ -1521,6 +1521,7 @@ ColumnLayout {
             onClicked: { root.editingRule = root.selectedRule; root.ruleDialog.resetForEdit(); root.ruleDialog.open() }
         }
         ThemedButton {
+            property string searchTargetId: "action.rules-traffic"
             theme: root.uiTheme
             Layout.fillWidth: true
             // The question "why did this go out the wrong way" is asked over
@@ -1546,6 +1547,7 @@ ColumnLayout {
             onClicked: singleDeleteConfirm.open()
         }
         ThemedButton {
+            property string searchTargetId: "action.rules-primary-probe"
             theme: root.uiTheme
             Layout.fillWidth: true
             text: section.mainRouteCheckBusy
@@ -1582,6 +1584,7 @@ ColumnLayout {
             }
         }
         ThemedButton {
+            property string searchTargetId: "action.rules-apply-review"
             theme: root.uiTheme
             Layout.fillWidth: true
             text: root.tr("rules.action.save-and-review", "Apply…")
@@ -1604,6 +1607,7 @@ ColumnLayout {
         // confirm when there are unsaved local edits.
         ThemedButton {
             id: exportToFileButton
+            property string searchTargetId: "action.rules-save"
             theme: root.uiTheme
             Layout.fillWidth: true
             text: root.tr("rules.action.save-rules", "Save rules...")
@@ -1639,6 +1643,7 @@ ColumnLayout {
         // live one click away.
         ThemedButton {
             id: rulesMoreButton
+            property string searchTargetId: "action.rules-more"
             theme: root.uiTheme
             Layout.fillWidth: true
             text: root.tr("rules.action.more", "More...")

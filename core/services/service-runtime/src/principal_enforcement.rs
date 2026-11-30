@@ -43,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use nrr_domain::user_principal::UserPrincipal;
 use nrr_platform_api::active_principals::ActivePrincipalSource;
 use nrr_platform_api::enforcement::{
-    plan_delta, ApplyReport, ChannelAvailability, ChannelReport, EnforcementPlan, PolicyEnforcer,
+    plan_delta, ApplyReport, ChannelAvailability, ChannelReport, EnforcementPlan,
+    FilterApplyObservation, PolicyEnforcer,
 };
 
 /// Produces one principal's neutral plan from the stored policy.
@@ -112,6 +113,8 @@ pub trait PrincipalPlanSource: Send + Sync {
 /// else is a plan that gets applied while the shortfall goes unmentioned.
 pub struct PlannedPolicy {
     pub plan: EnforcementPlan,
+    /// Origin of this plan's book only; other policy/machine inputs are separate.
+    pub book_input: Option<Box<PolicyBookInput>>,
     /// Whether the protection in the plan is what the settings asked for.
     /// `false` means the platform cannot arm part of it — the cycle then says so
     /// on every pass.
@@ -124,6 +127,13 @@ pub struct PlannedPolicy {
     pub guard_holding: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyBookInput {
+    pub consumer: String,
+    pub source: crate::per_sid_orchestrator::BookSource,
+    pub decode_generation: u64,
+}
+
 /// What one pass did. Returned rather than only logged, so a test asserts the
 /// decision instead of scraping output.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +141,11 @@ pub enum CycleOutcome {
     /// The plans in force were applied. `principals` is who they belong to.
     Applied {
         principals: Vec<String>,
+        /// Mechanism activity in this call, not a certificate for this policy.
+        filter_observation: FilterApplyObservation,
+        /// Fresh book inputs submitted in this pass. Held plans are excluded;
+        /// a successful backend return is not an attestation of OS coverage.
+        book_inputs: Vec<PolicyBookInput>,
         report: ApplyReport,
         /// Whether the set of plans differs from the previous pass. Drives the
         /// log level only — never whether to apply.
@@ -145,7 +160,7 @@ pub enum CycleOutcome {
         /// Destinations the leak-guard is holding across all plans.
         guarded: usize,
         /// What the route pass did, when a route mechanism is wired.
-        routes: Option<crate::route_apply::RouteApplyReport>,
+        routes: Option<Box<crate::route_apply::RouteApplyReport>>,
         /// Principals whose book or policy did not read this pass: their last
         /// plan was carried, or nothing was, while everyone else was applied.
         held_back: Vec<String>,
@@ -170,7 +185,9 @@ pub enum CycleOutcome {
 }
 
 impl CycleOutcome {
-    /// Whether a pass the user just asked for left the machine as approved.
+    /// The existing apply/route error contract, not fresh proof of OS contents.
+    /// A cached result can satisfy it; callers needing mechanism activity must
+    /// also inspect `filter_observation` and the partial-result counts.
     /// Filters without their routes are half a policy: reported, not Ok.
     pub fn landed(&self) -> Result<(), String> {
         match self {
@@ -651,6 +668,7 @@ impl PrincipalEnforcementCycle {
         // Principals whose inputs could not be read this pass. Their last plan
         // is carried forward; with none to carry, the pass changes nothing.
         let mut held_back: Vec<String> = Vec::new();
+        let mut book_inputs = Vec::new();
         for (principal, availability) in active.iter().zip(availability.iter().copied()) {
             let planned = match self.plans.plan_read_for(principal, availability) {
                 PlanRead::Planned(planned) => planned,
@@ -699,6 +717,9 @@ impl PrincipalEnforcementCycle {
             if planned.guard_holding {
                 holding.insert(principal.as_stored().to_owned());
             }
+            if let Some(input) = planned.book_input {
+                book_inputs.push(*input);
+            }
             plans.push(planned.plan);
         }
 
@@ -735,7 +756,7 @@ impl PrincipalEnforcementCycle {
                 };
             }
         }
-        let result = self.enforcer.enforce(&plans);
+        let result = self.enforcer.enforce_observed(&plans);
         timings.mark("filters");
         *refused = match &result {
             Err(e) if e.is_persistent() => Some((plans.clone(), e.to_string())),
@@ -746,7 +767,8 @@ impl PrincipalEnforcementCycle {
         // change is described once the pass lock is released.
         let mut replaced = None;
         let mut outcome = match result {
-            Ok(report) => {
+            Ok(observed) => {
+                let report = observed.report;
                 let principals = plans
                     .iter()
                     .map(|p| p.principal.as_stored().to_owned())
@@ -847,12 +869,14 @@ impl PrincipalEnforcementCycle {
                 }
                 CycleOutcome::Applied {
                     principals,
+                    filter_observation: observed.observation,
+                    book_inputs,
                     report,
                     changed,
                     delta: None,
                     unprotected,
                     guarded,
-                    routes,
+                    routes: routes.map(Box::new),
                     held_back,
                 }
             }
@@ -1089,6 +1113,7 @@ pub fn log_outcome(outcome: &CycleOutcome, trigger: &'static str, authority: &'s
     match outcome {
         CycleOutcome::Applied {
             principals,
+            filter_observation,
             report,
             changed,
             delta,
@@ -1096,6 +1121,7 @@ pub fn log_outcome(outcome: &CycleOutcome, trigger: &'static str, authority: &'s
             guarded,
             routes,
             held_back,
+            ..
         } => {
             // Every pass: a user whose book stopped reading keeps yesterday's
             // policy, and a single line about it must not scroll away.
@@ -1202,16 +1228,19 @@ pub fn log_outcome(outcome: &CycleOutcome, trigger: &'static str, authority: &'s
                     principal_count = principals.len(),
                     applied = report.applied,
                     skipped = report.skipped,
+                    filter_observation = ?filter_observation,
                     guarded,
                     change = delta.as_deref().unwrap_or("first pass"),
-                    "policy applied for the principals present",
+                    "filter enforcement pass completed for the principals present",
                 );
             } else {
                 tracing::debug!(
                     target: "nrr::enforcement",
                     trigger,
                     applied = report.applied,
-                    "policy re-applied unchanged",
+                    skipped = report.skipped,
+                    filter_observation = ?filter_observation,
+                    "unchanged filter enforcement pass completed",
                 );
             }
         }
@@ -1283,11 +1312,13 @@ mod tests {
             delta: None,
             unprotected: Vec::new(),
             guarded: 0,
-            routes: Some(crate::route_apply::RouteApplyReport {
+            routes: Some(Box::new(crate::route_apply::RouteApplyReport {
                 unresolved: vec!["private-principal-1001".into()],
                 ..Default::default()
-            }),
+            })),
             held_back: Vec::new(),
+            book_inputs: Vec::new(),
+            filter_observation: nrr_platform_api::enforcement::FilterApplyObservation::Unreported,
         };
         let reason = outcome
             .landed()
@@ -1304,11 +1335,13 @@ mod tests {
             delta: None,
             unprotected: Vec::new(),
             guarded: 0,
-            routes: Some(crate::route_apply::RouteApplyReport {
+            routes: Some(Box::new(crate::route_apply::RouteApplyReport {
                 failure: failure.map(str::to_owned),
                 ..Default::default()
-            }),
+            })),
             held_back: Vec::new(),
+            book_inputs: Vec::new(),
+            filter_observation: nrr_platform_api::enforcement::FilterApplyObservation::Unreported,
         };
         assert_eq!(outcome(None).landed(), Ok(()));
         let err = outcome(Some("no gateway"))
@@ -1509,6 +1542,7 @@ mod tests {
                 protection_complete: true,
                 fail_closed_blocks: 0,
                 guard_holding: false,
+                book_input: None,
             })
         }
     }
@@ -1596,6 +1630,140 @@ mod tests {
 
     fn uid(n: u32) -> UserPrincipal {
         UserPrincipal::from_linux_uid(n)
+    }
+
+    #[test]
+    fn filter_activity_and_partial_counts_travel_from_the_same_enforcement_call() {
+        use nrr_platform_api::enforcement::{EnforcementFailure, ObservedApplyReport};
+        #[derive(Default)]
+        struct Observing {
+            legacy_calls: AtomicUsize,
+            observed_calls: AtomicUsize,
+        }
+        impl PolicyEnforcer for Observing {
+            fn enforce(&self, _: &[EnforcementPlan]) -> Result<ApplyReport, EnforcementFailure> {
+                self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ApplyReport::default())
+            }
+            fn enforce_observed(
+                &self,
+                _: &[EnforcementPlan],
+            ) -> Result<ObservedApplyReport, EnforcementFailure> {
+                self.observed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ObservedApplyReport {
+                    report: ApplyReport {
+                        applied: 7,
+                        skipped: 1,
+                        ..Default::default()
+                    },
+                    observation: FilterApplyObservation::RuleCountMatched,
+                })
+            }
+            fn channel_availability(&self, _: &UserPrincipal) -> ChannelAvailability {
+                ChannelAvailability {
+                    primary: true,
+                    secondary: true,
+                }
+            }
+            fn teardown(&self) -> Result<(), EnforcementFailure> {
+                Ok(())
+            }
+        }
+        let enforcer = Arc::new(Observing::default());
+        let c = PrincipalEnforcementCycle::new(
+            Arc::new(ScriptedPrincipals {
+                answer: Some(vec![uid(1000)]),
+            }),
+            Arc::new(PlanEveryone {
+                without_policy: Vec::new(),
+            }),
+            Arc::clone(&enforcer) as Arc<dyn PolicyEnforcer>,
+        );
+        let CycleOutcome::Applied {
+            filter_observation,
+            report,
+            ..
+        } = c.tick()
+        else {
+            panic!("applied")
+        };
+        assert_eq!(filter_observation, FilterApplyObservation::RuleCountMatched);
+        assert_eq!((report.applied, report.skipped), (7, 1));
+        assert_eq!(enforcer.legacy_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(enforcer.observed_calls.load(Ordering::SeqCst), 1);
+
+        // Counts from a legacy adapter must not invent a mechanism observation.
+        let legacy = Arc::new(RecordingEnforcer::new(false));
+        let legacy_cycle = cycle(Some(vec![uid(1001)]), Vec::new(), Arc::clone(&legacy));
+        let CycleOutcome::Applied {
+            filter_observation, ..
+        } = legacy_cycle.tick()
+        else {
+            panic!("legacy apply")
+        };
+        assert_eq!(filter_observation, FilterApplyObservation::Unreported);
+        assert_eq!(
+            legacy.calls().len(),
+            1,
+            "the default port must invoke the legacy adapter once"
+        );
+    }
+
+    #[test]
+    fn a_pass_reports_the_book_it_planned_not_a_later_read() {
+        use crate::per_sid_orchestrator::BookSource;
+        struct ChangingBook(Arc<AtomicUsize>);
+        impl PrincipalPlanSource for ChangingBook {
+            fn plan_for(
+                &self,
+                principal: &UserPrincipal,
+                availability: ChannelAvailability,
+            ) -> Option<PlannedPolicy> {
+                let mut planned = PlanEveryone {
+                    without_policy: Vec::new(),
+                }
+                .plan_for(principal, availability)?;
+                let generation = self.0.fetch_add(1, Ordering::SeqCst) as u64;
+                planned.book_input = Some(Box::new(PolicyBookInput {
+                    consumer: principal.as_stored().to_owned(),
+                    source: BookSource::Applying {
+                        owner: "baseline-owner".into(),
+                        generation,
+                        activation: None,
+                    },
+                    decode_generation: generation,
+                }));
+                Some(planned)
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(1));
+        let c = PrincipalEnforcementCycle::new(
+            Arc::new(ScriptedPrincipals {
+                answer: Some(vec![uid(1000)]),
+            }),
+            Arc::new(ChangingBook(Arc::clone(&reads))),
+            Arc::new(RecordingEnforcer::new(false)),
+        );
+        let CycleOutcome::Applied { book_inputs, .. } = c.tick() else {
+            panic!("applied")
+        };
+        assert_eq!(
+            book_inputs,
+            vec![PolicyBookInput {
+                consumer: uid(1000).as_stored().to_owned(),
+                source: BookSource::Applying {
+                    owner: "baseline-owner".into(),
+                    generation: 1,
+                    activation: None,
+                },
+                decode_generation: 1,
+            }]
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "origin must travel with the first read, never be queried again"
+        );
     }
 
     /// Records what it was asked to check, refuses every check when told to,
@@ -1981,6 +2149,7 @@ mod tests {
                     protection_complete: true,
                     fail_closed_blocks: 0,
                     guard_holding: false,
+                    book_input: None,
                 })
             }
         }
@@ -2383,6 +2552,7 @@ mod tests {
                     protection_complete: true,
                     fail_closed_blocks: 0,
                     guard_holding: false,
+                    book_input: None,
                 })
             }
         }
@@ -2675,6 +2845,7 @@ mod tests {
                     protection_complete: true,
                     fail_closed_blocks: 0,
                     guard_holding: false,
+                    book_input: None,
                 })
             }
         }

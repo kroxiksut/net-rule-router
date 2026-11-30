@@ -20,6 +20,7 @@ GroupBox {
         }
         ThemedComboBox {
             id: themeCombo
+            property string searchTargetId: "setting.settings.field.theme"
             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.field.theme", "Theme") : ""
             theme: root.uiTheme
             Layout.fillWidth: true
@@ -73,6 +74,7 @@ GroupBox {
             }
             Slider {
                 id: fontScaleSlider
+                property string searchTargetId: "setting.settings.field.ui-scale"
                 Layout.fillWidth: true
                 Accessible.name: root.uiRevision >= 0 ? root.tr("settings.field.ui-scale", "UI scale") : ""
                 from: 80

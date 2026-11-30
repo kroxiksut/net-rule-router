@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(nrr_search_native_context_test LANGUAGES CXX)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_CXX_STANDARD 17)
+find_package(Qt6 REQUIRED COMPONENTS Core Qml Quick QuickTest)
+add_executable(nrr_search_native_context_test main.cpp)
+target_link_libraries(nrr_search_native_context_test PRIVATE Qt6::Core Qt6::Qml Qt6::Quick Qt6::QuickTest)

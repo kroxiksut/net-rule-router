@@ -95,12 +95,8 @@ fn find_bundled(
 /// has to find; `None` when the build does not carry `scripts/` (the in-app
 /// "Restore network" button is the ordinary route either way).
 fn resolve_reset_script_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    const RESET_SCRIPT: &str = "scripts/reset-network.ps1";
-    #[cfg(not(windows))]
-    const RESET_SCRIPT: &str = "scripts/reset-network.sh";
-
-    bundled_resource(RESET_SCRIPT)
+    let (executable_dir, checkout) = payload_roots();
+    nrr_shared::recovery_script::find(executable_dir.as_deref().into_iter().chain(checkout))
 }
 
 /// The console line that runs the recovery script, spelled the way this OS
@@ -224,6 +220,7 @@ pub fn write_qt_context_file_at(
     preferences_unreadable: bool,
     answer_deadlines: &HostAnswerDeadlines,
     machine_files: &dyn nrr_platform_api::admin_authored::AdminAuthoredFiles,
+    search_catalog: &serde_json::Value,
 ) -> Result<(), String> {
     // One pass over the locale files, not three: each of the old calls loaded,
     // parsed and validated both files in full, and this emitter needs all three
@@ -514,6 +511,7 @@ pub fn write_qt_context_file_at(
 
     let context = json!({
         "windowTitle": shell.main_window_shell.window_title,
+        "searchCatalog": search_catalog,
         "entrySection": section_to_open.slug(),
         "backendStatus": backend_status_payload,
         // Whether the cold-start facade actually talks to the service. A
@@ -765,6 +763,12 @@ pub fn write_qt_context_file_at(
         },
         "diagnostics": {
             "overallHealthy": diagnostics_status.overall_healthy,
+            "applicationRecovery": {
+                "outcome": diagnostics_status.application_recovery.outcome,
+                "attempt": diagnostics_status.application_recovery.attempt,
+                "components": diagnostics_status.application_recovery.components,
+                "recoveryAction": diagnostics_status.application_recovery.recovery_action,
+            },
             "stale": diagnostics_status.stale,
             "origin": diagnostics_status.origin.as_str(),
             "missingCapabilities": diagnostics_status.missing_capabilities,

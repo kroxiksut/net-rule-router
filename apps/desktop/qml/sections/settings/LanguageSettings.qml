@@ -5,9 +5,57 @@ import "../../components"
 import "../../lib/pure.js" as Pure
 
 GroupBox {
+    id: group
+    objectName: "search-language-settings"
     property var root
+    property int focusSerialHandled: 0
     title: root.tr("settings.group.language", "Language")
     Layout.fillWidth: true
+
+    function takeFocusRequest() {
+        var request = root.settingsFocusRequest || {}
+        var serial = Number(request.serial || 0)
+        if (serial === 0 || serial === focusSerialHandled || request.id !== "language") return
+        focusSerialHandled = serial
+        focusTimer.restart()
+    }
+
+    Component.onCompleted: Qt.callLater(takeFocusRequest)
+    Connections {
+        target: group.root
+        function onSettingsFocusRequestChanged() { group.takeFocusRequest() }
+    }
+    Timer {
+        id: focusTimer
+        interval: 200
+        repeat: true
+        property int passes: 0
+        onRunningChanged: if (running) passes = 0
+        onTriggered: {
+            var request = root.settingsFocusRequest || {}
+            if (request.id !== "language" || root.section !== "settings"
+                    || root.settingsCategory !== "application") { stop(); return }
+            var flick = null
+            for (var p = group.parent; p; p = p.parent) {
+                if (p["flickableDirection"] !== undefined && p["contentItem"] !== undefined) {
+                    flick = p
+                    break
+                }
+            }
+            if (flick) {
+                var at = languageCombo.mapToItem(flick["contentItem"], 0, 0)
+                flick["contentY"] = Math.max(0, Math.min(at.y - root.uiTheme.spacingLg,
+                    Math.max(0, flick["contentHeight"] - flick.height)))
+            }
+            if (passes === 0) {
+                languageCombo.forceActiveFocus()
+                if ((request.context || {}).search && typeof root.highlightSearchTarget === "function")
+                    root.highlightSearchTarget(languageCombo)
+            }
+            passes += 1
+            if (passes >= 3) stop()
+        }
+    }
     ColumnLayout {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -21,6 +69,7 @@ GroupBox {
         }
         ThemedComboBox {
             id: languageCombo
+            property string searchTargetId: "setting.language"
             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.group.language", "Language") : ""
             theme: root.uiTheme
             Layout.fillWidth: true

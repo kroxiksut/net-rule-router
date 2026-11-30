@@ -29,6 +29,36 @@ Popup {
     readonly property var _theme: ownerRoot ? ownerRoot.uiTheme : null
     readonly property var _notifications: ownerRoot ? ownerRoot.activeNotifications : []
 
+    // A delegate can exist outside the clipped ListView viewport. Do not
+    // acknowledge a backlog merely because that delegate was constructed.
+    function _backlogCardFullyVisible(card) {
+        return root.visible && root.ownerRoot && root.ownerRoot.visible && root.ownerRoot.active
+            && card && card.visible && card.height > 0 && view.height > 0
+            && card.y >= view.contentY && card.y + card.height <= view.contentY + view.height
+    }
+
+    function _scheduleBacklogVisibilityCheck() { backlogVisibilityCheck.restart() }
+    function _ackExplicitlyDismissed(id) {
+        if (root.ownerRoot && typeof root.ownerRoot._onBacklogCardVisible === "function")
+            root.ownerRoot._onBacklogCardVisible(String(id || ""))
+    }
+    function _ackVisibleBacklogs() {
+        if (!root.ownerRoot || typeof root.ownerRoot._onBacklogCardVisible !== "function") return
+        var children = view.contentItem.children
+        for (var i = 0; i < children.length; i += 1) {
+            var card = children[i]
+            if (card.modelData && _backlogCardFullyVisible(card))
+                root.ownerRoot._onBacklogCardVisible(String(card.modelData.id || ""))
+        }
+    }
+    Timer {
+        id: backlogVisibilityCheck
+        interval: 0
+        repeat: false
+        onTriggered: root._ackVisibleBacklogs()
+    }
+    onOpened: _scheduleBacklogVisibilityCheck()
+
     popupType: Popup.Item
     modal: false
     focus: true
@@ -52,7 +82,10 @@ Popup {
     // empty popup doesn't linger open.
     Connections {
         target: root.ownerRoot
+        function onActiveChanged() { root._scheduleBacklogVisibilityCheck() }
+        function onVisibleChanged() { root._scheduleBacklogVisibilityCheck() }
         function onActiveNotificationsChanged() {
+            root._scheduleBacklogVisibilityCheck()
             if (root.visible && root._notifications.length === 0) {
                 root.close()
             }
@@ -97,6 +130,7 @@ Popup {
                         }
                     }
                     for (var j = 0; j < ids.length; j++) {
+                        root._ackExplicitlyDismissed(ids[j])
                         root.ownerRoot.notificationsController.dismissNotification(ids[j])
                     }
                 }
@@ -116,11 +150,17 @@ Popup {
             clip: true
             model: root._notifications
             spacing: root._theme ? root._theme.spacingSm : 8
+            onContentYChanged: root._scheduleBacklogVisibilityCheck()
+            onHeightChanged: root._scheduleBacklogVisibilityCheck()
+            onCountChanged: root._scheduleBacklogVisibilityCheck()
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             delegate: Rectangle {
                 id: card
                 required property var modelData
                 property bool choosingMute: false
+                Component.onCompleted: root._scheduleBacklogVisibilityCheck()
+                onYChanged: root._scheduleBacklogVisibilityCheck()
+                onHeightChanged: root._scheduleBacklogVisibilityCheck()
                 width: view.width
                 implicitHeight: cardRow.implicitHeight
                     + (root._theme ? root._theme.spacingSm : 8) * 2
@@ -219,6 +259,7 @@ Popup {
                                 onClicked: {
                                     if (root.ownerRoot) {
                                         root.ownerRoot.notificationsController.muteNoticeKind(card.modelData.muteKind)
+                                        root._ackExplicitlyDismissed(card.modelData.id)
                                         root.ownerRoot.notificationsController.dismissNotification(card.modelData.id)
                                     }
                                 }
@@ -243,6 +284,7 @@ Popup {
                                 text: root.tr("action.dismiss", "Dismiss")
                                 onClicked: {
                                     if (root.ownerRoot) {
+                                        root._ackExplicitlyDismissed(card.modelData.id)
                                         root.ownerRoot.notificationsController.dismissNotification(card.modelData.id)
                                     }
                                 }

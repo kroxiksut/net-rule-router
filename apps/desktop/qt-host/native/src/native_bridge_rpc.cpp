@@ -98,6 +98,10 @@ QString NrrNativeBridge::rpcDnsCompatibilityRecheck() {
     return emitRpcRequest(QStringLiteral("dns.compatibility.recheck"), QJsonObject());
 }
 
+QString NrrNativeBridge::rpcOpenChromeDnsSettings() {
+    return emitRpcRequest(QStringLiteral("local.open-chrome-dns-settings"), QJsonObject());
+}
+
 QString NrrNativeBridge::rpcBlockNoticeMutesSet(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("block-notices.mutes.set"),
                           QJsonObject::fromVariantMap(payload));

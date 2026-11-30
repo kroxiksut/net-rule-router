@@ -54,7 +54,7 @@ use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
     QueryServiceObjectSecurity, SetServiceObjectSecurity, ENUM_SERVICE_TYPE, QUERY_SERVICE_CONFIGW,
     SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START,
-    SERVICE_ERROR, SERVICE_QUERY_CONFIG,
+    SERVICE_ERROR, SERVICE_QUERY_CONFIG, SERVICE_START_TYPE,
 };
 
 /// `SERVICE_NO_CHANGE` — passed to `ChangeServiceConfigW` for every field we
@@ -178,10 +178,20 @@ pub fn reconfigure_start_mode(mode: ServiceStartMode) -> Result<(), StartModeErr
     Ok(())
 }
 
-/// Read the current SCM start type back. `SERVICE_DEMAND_START` →
-/// `OnAppLaunch`; anything else (`SERVICE_AUTO_START`, boot/system) →
-/// `WithWindows`. Needs only `SERVICE_QUERY_CONFIG`, available to
-/// authenticated users, so the GUI can show the current mode unelevated.
+/// Map only start types the user can choose; disabled or other values are not
+/// evidence that the service is configured to start with Windows.
+fn mode_from_start_type(start_type: SERVICE_START_TYPE) -> Option<ServiceStartMode> {
+    if start_type == SERVICE_DEMAND_START {
+        Some(ServiceStartMode::OnAppLaunch)
+    } else if start_type == SERVICE_AUTO_START {
+        Some(ServiceStartMode::WithWindows)
+    } else {
+        None
+    }
+}
+
+/// Read the current SCM start type without guessing on unknown values.
+/// Needs only `SERVICE_QUERY_CONFIG`, available to authenticated users.
 pub fn query_start_mode() -> Result<ServiceStartMode, StartModeError> {
     let (_scm, svc) = open_service(SERVICE_QUERY_CONFIG)?;
     let mut needed: u32 = 0;
@@ -203,10 +213,8 @@ pub fn query_start_mode() -> Result<ServiceStartMode, StartModeError> {
         .map_err(|e| StartModeError::Query(e.to_string()))?;
     // SAFETY: on success `cfg` points at a populated QUERY_SERVICE_CONFIGW.
     let start_type = unsafe { (*cfg).dwStartType };
-    Ok(if start_type == SERVICE_DEMAND_START {
-        ServiceStartMode::OnAppLaunch
-    } else {
-        ServiceStartMode::WithWindows
+    mode_from_start_type(start_type).ok_or_else(|| {
+        StartModeError::Query(format!("unknown service start type {}", start_type.0))
     })
 }
 
@@ -582,6 +590,21 @@ fn write_service_aces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_service_is_not_reported_as_starting_with_windows() {
+        use windows::Win32::System::Services::SERVICE_DISABLED;
+        assert_eq!(
+            mode_from_start_type(SERVICE_AUTO_START),
+            Some(ServiceStartMode::WithWindows)
+        );
+        assert_eq!(
+            mode_from_start_type(SERVICE_DEMAND_START),
+            Some(ServiceStartMode::OnAppLaunch)
+        );
+        assert_eq!(mode_from_start_type(SERVICE_DISABLED), None);
+        assert_eq!(mode_from_start_type(SERVICE_START_TYPE(u32::MAX)), None);
+    }
 
     #[test]
     fn a_session_account_is_domain_qualified_only_when_it_has_a_domain() {

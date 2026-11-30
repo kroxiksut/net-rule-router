@@ -1402,7 +1402,8 @@ mod tests {
     #[test]
     fn a_sheet_reached_through_a_junction_is_refused() {
         let target = tempfile::tempdir().expect("tempdir");
-        std::fs::write(target.path().join("first-run.json"), b"{}").expect("write");
+        let sheet = target.path().join("first-run.json");
+        std::fs::write(&sheet, b"{}").expect("write");
         let holder = tempfile::tempdir().expect("tempdir");
         let link = holder.path().join("NetRuleRouter");
         let made = std::process::Command::new(crate::system_shell::system32_exe("cmd.exe"))
@@ -1414,15 +1415,12 @@ mod tests {
         if !made.status.success() {
             return; // Junctions need no privilege, but a locked-down host may refuse.
         }
-        // Only the groups everyone belongs to count as ordinary here, so the
-        // chain through this account's profile passes and only the junction
-        // is left to refuse.
-        let trusted = |sid: &str| !ANYONE_SIDS.iter().any(|a| a.eq_ignore_ascii_case(sid));
-        let through_link = open_trusting(&link.join("first-run.json"), &trusted);
-        let direct = open_trusting(&target.path().join("first-run.json"), &trusted);
+        let through_link = open_admin_authored(&link.join("first-run.json"));
+        // Verify the direct path independently of the temp drive's ACLs.
+        let direct = hold_chain(&sheet);
         let _ = std::fs::remove_dir(&link);
         let why = through_link.expect_err("refused");
-        assert!(why.contains("is a link"), "{why}");
+        assert_eq!(why, format!("{} is a link", link.display()));
         assert!(matches!(direct, Ok(Some(_))), "{direct:?}");
     }
 

@@ -429,6 +429,7 @@ ColumnLayout {
             // small packet per adapter) to find out how each link looks from
             // outside, so it only ever runs when the user asks for it.
             ThemedButton {
+                property string searchTargetId: "action.external-address-probe"
                 theme: root.uiTheme
                 enabled: !root.interfacesRolesController.externalIpProbeBusy
                 text: root.interfacesRolesController.externalIpProbeBusy

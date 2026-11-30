@@ -19,6 +19,186 @@ const COLOUR: RenderOptions = RenderOptions {
     ascii: false,
 };
 
+#[test]
+fn legacy_search_result_stays_open_and_explains_why_it_is_disabled() {
+    for (language, query, reason) in [
+        ("en", "Allow the legacy routing method", "In development"),
+        ("ru", "Разрешить устаревший", "В разработке"),
+    ] {
+        let texts = Texts::load(Some(language), &[]);
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        let results = crate::plain::PlainSession::<Vec<u8>>::search_targets(query, &texts);
+        let selected = results
+            .iter()
+            .position(|target| target.label(&texts).contains(query))
+            .expect("legacy result");
+        assert!(results[selected].display(&app, &texts).contains(reason));
+        let screen = app.screen;
+        let pending = app.outbox.len();
+        app.navigation_search = Some((query.to_owned(), selected));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &texts,
+        );
+        assert!(
+            app.navigation_search.is_some(),
+            "the palette stays open with the reason visible"
+        );
+        assert_eq!(app.screen, screen);
+        assert_eq!(
+            app.outbox.len(),
+            pending,
+            "Enter must not send a policy operation"
+        );
+    }
+}
+
+#[test]
+fn agreement_opened_by_search_scrolls_and_closes_without_acceptance() {
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    let target = crate::plain::PlainSession::<Vec<u8>>::search_targets("license agreement", &texts)
+        .into_iter()
+        .next()
+        .expect("agreement search target");
+    target.open(&mut app);
+    assert!(app.settings.license_info);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &texts,
+    );
+    assert!(app.scroll > 0, "agreement must be scrollable");
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &texts,
+    );
+    assert!(
+        !app.settings.license_info,
+        "Escape closes the read-only view"
+    );
+    assert!(!app.wizard.licence_pending());
+}
+
+#[test]
+fn search_escape_returns_to_the_same_screen_and_focus() {
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    let screen = app.screen;
+    let focus = app.focus;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        &texts,
+    );
+    assert!(app.navigation_search.is_some());
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &texts,
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &texts,
+    );
+    assert!(app.navigation_search.is_none());
+    assert_eq!(app.screen, screen);
+    assert_eq!(app.focus, focus);
+}
+
+#[test]
+fn search_paste_is_text_and_never_a_navigation_command() {
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    let before = app.screen;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        &texts,
+    );
+    handle_paste(&mut app, "rules\n0\u{1b}", &texts);
+    assert_eq!(app.screen, before);
+    assert_eq!(
+        app.navigation_search.as_ref().map(|s| s.0.as_str()),
+        Some("rules0")
+    );
+}
+
+#[test]
+fn search_rechecks_capability_before_opening_a_setting() {
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    app.settings.supports.kill_switch = true;
+    let before = app.screen;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        &texts,
+    );
+    handle_paste(&mut app, "leak protection", &texts);
+    app.settings.supports.kill_switch = false;
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &texts,
+    );
+    assert_eq!(app.screen, before);
+    assert!(
+        app.navigation_search.is_some(),
+        "the unavailable result remains on screen"
+    );
+}
+
+#[test]
+fn a_blocked_search_warning_goes_away_when_the_selection_or_query_changes() {
+    use nrr_client_logic::rules_table::{RuleRow, RuleType, TargetRoute};
+
+    let texts = texts_en();
+    for change in [KeyCode::Backspace, KeyCode::Down] {
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.rules.table.import(
+            vec![RuleRow {
+                id: String::new(),
+                enabled: true,
+                rule_type: RuleType::Domain,
+                match_value: "example.test".into(),
+                target_route: TargetRoute::Secondary,
+                verify: false,
+                comment: String::new(),
+                origin: None,
+            }],
+            true,
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &texts,
+        );
+        handle_paste(&mut app, "connect", &texts);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &texts,
+        );
+        assert!(
+            app.navigation_search_blocked,
+            "the blocked action needs an explanation"
+        );
+        handle_key(&mut app, KeyEvent::new(change, KeyModifiers::NONE), &texts);
+        assert!(
+            !app.navigation_search_blocked,
+            "the warning must not describe a different search result"
+        );
+        assert!(
+            crate::screens::rules::holds_unapplied(&app),
+            "search never discards rule edits"
+        );
+    }
+}
+
 fn draw_buffer(
     app: &AppState,
     options: RenderOptions,

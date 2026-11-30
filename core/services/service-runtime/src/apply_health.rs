@@ -179,8 +179,10 @@ mod tests {
             delta: None,
             unprotected: Vec::new(),
             guarded: 0,
-            routes,
+            routes: routes.map(Box::new),
             held_back: Vec::new(),
+            book_inputs: Vec::new(),
+            filter_observation: nrr_platform_api::enforcement::FilterApplyObservation::Unreported,
         }
     }
 

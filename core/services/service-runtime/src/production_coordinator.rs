@@ -41,8 +41,10 @@ use nrr_domain::rules_revision::RulesRevisionSource;
 use serde_json::json;
 
 use crate::activation_coordinator::{
-    ActivationAuditEmitter, ActivationAuditEvent, DispatchFailure, IdGenerator, PreFlightCategory,
-    PreFlightWarning, RevisionRejectReason, RulesApplyDispatcher, SidActionPlanSummary,
+    ActivationAuditEmitter, ActivationAuditEvent, ApplyDispatchContext, ApplyDispatchReceipt,
+    ApplyDispatchReport, DispatchFailure, IdGenerator, ObservedApplyDispatch, PreFlightCategory,
+    PreFlightWarning, RevisionRejectReason, RulesApplyDispatcher, ScopedDispatchReceipt,
+    SidActionPlanSummary,
 };
 use crate::crash_recovery::{
     decide_recovery, ApplyAttemptMarker, ApplyMarkerStore, ApplyPhase, RecoveryAuditRecord,
@@ -265,6 +267,65 @@ impl ProductionActivationAuditEmitter {
 }
 
 impl ActivationAuditEmitter for ProductionActivationAuditEmitter {
+    fn dispatch_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        receipt: ScopedDispatchReceipt<'_>,
+        dispatch_ok: bool,
+    ) {
+        let ScopedDispatchReceipt::Reported(report) = receipt else {
+            return;
+        };
+        if context.target_sid.is_empty() || context.target_sid == nrr_storage::BASELINE_PRINCIPAL {
+            return;
+        }
+
+        let mechanism = match report {
+            ApplyDispatchReport::WindowsFilters(filters) => json!({
+                "windows_filters": {
+                    "disposition": format!("{:?}", filters.disposition),
+                    "added": filters.filters_added,
+                    "tracked": filters.live_total,
+                },
+            }),
+            ApplyDispatchReport::LinuxCycle(cycle) => {
+                let Some(filters) = cycle.filters else {
+                    return;
+                };
+                json!({
+                    "linux_cycle": {
+                        "filter_operation": format!("{:?}", filters.observation),
+                        "cycle_reported_applied_filters": filters.cycle_applied > 0,
+                        "cycle_reported_partial_filter_result":
+                            filters.cycle_skipped > 0 || filters.cycle_failed > 0,
+                        "fresh_applying_book_for_consumer": true,
+                    },
+                })
+            }
+        };
+        let mechanism = json!({
+            "observed": mechanism,
+            "route_dependency": "unknown",
+            "dns_dependency": "unknown",
+        });
+        let outcome = if dispatch_ok {
+            "returned-ok"
+        } else {
+            "returned-error"
+        };
+        // The dispatch can have returned Ok before the attempt was reverted.
+        // Only the terminal coordinator event may say the revision activated.
+        tracing::info!(
+            target: "nrr::activation",
+            msg_key = "phase2-dispatch-observed",
+            sid = %context.target_sid,
+            attempt = %context.attempt_id,
+            outcome,
+            mechanism = %mechanism,
+            "Policy dispatch returned a mechanism observation",
+        );
+    }
+
     fn emit(&self, event: ActivationAuditEvent) {
         match event {
             ActivationAuditEvent::RevisionSubmitted {
@@ -841,6 +902,54 @@ impl ProductionRulesApplyDispatcher {
         snapshot.rule_book = dispatch_view(sid, snapshot.rule_book, include_subdomains);
         Some(snapshot)
     }
+
+    fn apply_snapshot_for_sid(
+        &self,
+        sid: &str,
+        rules_json: &str,
+        revision_owner: Option<&str>,
+    ) -> Result<crate::per_sid_orchestrator::SidFilterReconcileReport, DispatchFailure> {
+        // Use the candidate content the coordinator supplied before committing
+        // the active pointer. This is a supplied snapshot, not a provider read.
+        let snapshot = self
+            .snapshot_for_dispatch(sid, rules_json, "activation-apply")
+            .ok_or_else(|| DispatchFailure {
+                sid: sid.to_string(),
+                message: "dispatched rules-json failed to decode".to_string(),
+            })?;
+        let source = revision_owner
+            .and_then(|owner| self.dispatched_book_source(owner, rules_json))
+            .unwrap_or_default();
+        let rules = crate::per_sid_orchestrator::SourcedRulesSnapshot {
+            snapshot,
+            source,
+            // This snapshot was built for this call, outside the provider cache.
+            decode_generation: 0,
+        };
+        self.orchestrator
+            .recompile_for_sid_with_sourced_rules_observed(sid, &rules)
+            .map_err(|e| DispatchFailure {
+                sid: sid.to_string(),
+                message: format!("recompile_for_sid failed: {e:?}"),
+            })
+    }
+
+    fn dispatched_book_source(
+        &self,
+        owner: &str,
+        rules_json: &str,
+    ) -> Option<crate::per_sid_orchestrator::BookSource> {
+        let conn = self.settings_conn.as_ref()?.lock().ok()?;
+        let input = crate::applying_revision_overlay::applying_input_for(&conn, owner)?;
+        if input.rules_json.as_ref() != rules_json {
+            return None;
+        }
+        Some(crate::per_sid_orchestrator::BookSource::Applying {
+            owner: owner.to_owned(),
+            generation: input.generation,
+            activation: Some(input.activation?.as_ref().clone()),
+        })
+    }
 }
 
 /// A dispatched book as the provider's enforcement read shapes it, in the same
@@ -910,21 +1019,8 @@ fn preview_to_warnings(
             ),
         });
     }
-    // Past one transaction the apply commits in several batches, each atomic on
-    // its own — so a failure halfway leaves part of the policy live.
-    if preview.filters > nrr_platform_api::wfp::MAX_FILTERS_PER_TRANSACTION {
-        warnings.push(PreFlightWarning {
-            sid: sid.to_string(),
-            category: PreFlightCategory::BatchOverflow,
-            subjects: Vec::new(),
-            message: format!(
-                "{} filters exceed the {} per transaction, so the apply commits in several \
-                 batches and is no longer all-or-nothing",
-                preview.filters,
-                nrr_platform_api::wfp::MAX_FILTERS_PER_TRANSACTION
-            ),
-        });
-    }
+    // Production replacement uses one transaction for all additions and retires;
+    // the chunk size of the separate batched API does not describe this plan.
     if !preview.unresolved_apps.is_empty() {
         warnings.push(PreFlightWarning {
             sid: sid.to_string(),
@@ -1023,25 +1119,32 @@ impl RulesApplyDispatcher for ProductionRulesApplyDispatcher {
     }
 
     fn apply_for_sid(&self, sid: &str, rules_json: &str) -> Result<(), DispatchFailure> {
-        // apply the revision content we were HANDED.
-        // The coordinator dispatches BEFORE committing the active pointer
-        // (all-or-nothing: revert must stay possible), so a storage read here
-        // still sees the PREVIOUS revision — a read at the exact activation
-        // moment observed "no-active-rules", with the new rules only
-        // reaching WFP via the next 30 s safety tick.
-        let snapshot = self
-            .snapshot_for_dispatch(sid, rules_json, "activation-apply")
-            .ok_or_else(|| DispatchFailure {
-                sid: sid.to_string(),
-                message: "dispatched rules-json failed to decode".to_string(),
-            })?;
-        self.orchestrator
-            .recompile_for_sid_with_rules(sid, &snapshot)
-            .map(|_count| ())
-            .map_err(|e| DispatchFailure {
-                sid: sid.to_string(),
-                message: format!("recompile_for_sid failed: {e:?}"),
-            })
+        self.apply_snapshot_for_sid(sid, rules_json, None)
+            .map(|report| report.log_observation("activation-apply"))
+    }
+
+    fn apply_for_sid_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        rules_json: &str,
+    ) -> ObservedApplyDispatch {
+        match self.apply_snapshot_for_sid(
+            &context.target_sid,
+            rules_json,
+            Some(&context.revision_owner),
+        ) {
+            Ok(report) => ObservedApplyDispatch {
+                result: Ok(()),
+                receipt: ApplyDispatchReceipt::Reported {
+                    context: context.clone(),
+                    report: ApplyDispatchReport::WindowsFilters(Box::new(report)),
+                },
+            },
+            Err(error) => ObservedApplyDispatch {
+                result: Err(error),
+                receipt: ApplyDispatchReceipt::Unreported,
+            },
+        }
     }
 
     fn revert_for_sid(&self, sid: &str, previous_rules_json: &str) -> Result<(), DispatchFailure> {
@@ -1052,10 +1155,10 @@ impl RulesApplyDispatcher for ProductionRulesApplyDispatcher {
         match self.snapshot_for_dispatch(sid, previous_rules_json, "activation-revert") {
             Some(snapshot) => self
                 .orchestrator
-                .recompile_for_sid_with_rules(sid, &snapshot)
-                .map(|_count| ()),
-            None => self.orchestrator.recompile_for_sid(sid).map(|_count| ()),
+                .recompile_for_sid_with_rules_observed(sid, &snapshot),
+            None => self.orchestrator.recompile_for_sid_observed(sid),
         }
+        .map(|report| report.log_observation("activation-revert"))
         .map_err(|e| DispatchFailure {
             sid: sid.to_string(),
             message: format!("revert recompile_for_sid failed: {e:?}"),
@@ -1178,31 +1281,18 @@ impl RecoveryAuditSink for ProductionRecoveryAuditSink {
 pub enum CrashRecoveryOutcome {
     /// Marker absent or already cleared; service may proceed normally.
     Clean,
-    /// Recovery decision was executed; service may proceed normally.
-    Recovered { detail: String },
-    /// The last activation was committed; only its marker could not be
-    /// removed. The service starts and the health card carries a warning.
-    RecoveredMarkerStale { detail: String },
     /// Recovery requires manual action — service should NOT transition
     /// to `Running`. The supervisor can route this to the bootstrap
     /// blocker path.
     ManualActionRequired { reason: String },
-    /// The marker could not be cleared mid-recovery; the start is held.
-    Aborted { reason: String },
-    /// The audit trail would not take the recovery record. Nothing was changed
-    /// and the marker stays, so the next start tries again; holding the start
-    /// for it would turn a full disk into an unprotected machine.
+    /// Reconciliation is unverified or its audit failed. The marker stays;
+    /// normal startup enforcement continues with a health warning.
     Deferred { reason: String },
-    /// Audit writer was unavailable; we deliberately do nothing
-    /// (mutating recovery without audit violates the audit-before-act
-    /// invariant). Caller logs the gap.
-    SkippedNoAudit,
 }
 
-/// startup hook that reads the persisted apply
-/// marker (if any), runs the recovery decision, and executes it before
-/// the supervised runtime starts. Called from
-/// `nrr-windows-service` between bootstrap and `run_supervised_runtime`.
+/// Assess the apply marker before either platform's supervised runtime starts.
+/// Without an audit writer this performs only a nonmutating assessment, not
+/// the audited recovery workflow; pending state still reaches boot diagnostics.
 pub fn run_crash_recovery_on_startup(
     data_dir: &std::path::Path,
     audit_writer: Option<Arc<AuditWriter>>,
@@ -1213,7 +1303,17 @@ pub fn run_crash_recovery_on_startup(
     let Some(writer) = audit_writer else {
         return match marker_store.read() {
             Ok(None) => CrashRecoveryOutcome::Clean,
-            Ok(Some(_)) => CrashRecoveryOutcome::SkippedNoAudit,
+            Ok(Some(marker)) if marker.phase == ApplyPhase::FailedRequiresManualAction => {
+                CrashRecoveryOutcome::ManualActionRequired {
+                    reason: format!(
+                        "apply attempt {} left a FailedRequiresManualAction marker",
+                        marker.attempt_id
+                    ),
+                }
+            }
+            Ok(Some(_)) => CrashRecoveryOutcome::Deferred {
+                reason: "apply marker retained; audit sink unavailable".into(),
+            },
             Err(error) => CrashRecoveryOutcome::ManualActionRequired {
                 reason: format!("cannot read apply marker: {error}"),
             },
@@ -1228,11 +1328,11 @@ pub fn run_crash_recovery_on_startup(
 
 impl CrashRecoveryOutcome {
     /// Put the outcome where the supervisor and the health card read it: a
-    /// blocking phase for what stops the start, a warning for a stale marker.
+    /// blocking phase for what stops the start, a warning for pending recovery.
     pub fn record_in(&self, report: &mut crate::managers::BootstrapReport) {
         use crate::bootstrap::phases::CRASH_RECOVERY;
         match self {
-            Self::ManualActionRequired { reason } | Self::Aborted { reason } => {
+            Self::ManualActionRequired { reason } => {
                 report.block(CRASH_RECOVERY, reason.clone());
             }
             Self::Deferred { reason } => {
@@ -1240,26 +1340,11 @@ impl CrashRecoveryOutcome {
                     target: "nrr::recovery",
                     msg_key = "svc-boot-crash-recovery-deferred",
                     reason = %reason,
-                    "crash recovery postponed to the next start",
+                    "crash recovery remains pending; apply marker retained",
                 );
-                report.warn(
-                    CRASH_RECOVERY,
-                    format!("crash recovery postponed: {reason}"),
-                );
+                report.warn(CRASH_RECOVERY, format!("crash recovery pending: {reason}"));
             }
-            Self::RecoveredMarkerStale { detail } => {
-                tracing::warn!(
-                    target: "nrr::recovery",
-                    msg_key = "svc-boot-crash-recovery-marker-stale",
-                    detail = %detail,
-                    "the last activation was applied but its marker could not be removed",
-                );
-                report.warn(
-                    CRASH_RECOVERY,
-                    format!("apply marker could not be removed: {detail}"),
-                );
-            }
-            Self::Clean | Self::Recovered { .. } | Self::SkippedNoAudit => {}
+            Self::Clean => {}
         }
     }
 }
@@ -1267,31 +1352,15 @@ impl CrashRecoveryOutcome {
 fn outcome_of(result: RecoveryExecutionResult) -> CrashRecoveryOutcome {
     match result {
         RecoveryExecutionResult::Recovered => CrashRecoveryOutcome::Clean,
-        RecoveryExecutionResult::VerifiedAndCleared => CrashRecoveryOutcome::Recovered {
-            detail: "verified and marker cleared".into(),
+        RecoveryExecutionResult::ReconciliationPending => CrashRecoveryOutcome::Deferred {
+            reason: "persisted policy and enforcement have not been reconciled".into(),
         },
-        RecoveryExecutionResult::RolledBack { revision_active } => {
-            CrashRecoveryOutcome::Recovered {
-                // Only the marker is cleared here; the reconcile that follows
-                // converges enforcement to the target revision.
-                detail: format!(
-                    "interrupted apply marker cleared; target revision = {}",
-                    revision_active.unwrap_or_else(|| "none".into()),
-                ),
-            }
-        }
         RecoveryExecutionResult::ManualActionRequired { reason } => {
             CrashRecoveryOutcome::ManualActionRequired { reason }
         }
         RecoveryExecutionResult::AuditWriteFailed { detail } => CrashRecoveryOutcome::Deferred {
             reason: format!("audit write failed: {detail}"),
         },
-        RecoveryExecutionResult::MarkerClearFailed { detail } => CrashRecoveryOutcome::Aborted {
-            reason: format!("marker clear failed: {detail}"),
-        },
-        RecoveryExecutionResult::AppliedMarkerClearFailed { detail } => {
-            CrashRecoveryOutcome::RecoveredMarkerStale { detail }
-        }
     }
 }
 
@@ -1428,6 +1497,29 @@ mod tests {
     }
 
     #[test]
+    fn atomic_replacement_above_batch_size_is_not_refused_by_strict_preflight() {
+        for filters in [501, 1500] {
+            let mut preview = clean_preview();
+            preview.filters = filters;
+            preview.additions = filters;
+            preview.removals = filters;
+            let warnings = preview_to_warnings("S-1-5-21-A", &preview);
+            assert!(
+                warnings.is_empty(),
+                "one replacement transaction must not acquire a fictitious batch warning: {warnings:?}"
+            );
+
+            preview.colliding_filter_ids = vec![7];
+            let warnings = preview_to_warnings("S-1-5-21-A", &preview);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].category, PreFlightCategory::FilterIdCollision);
+            assert!(warnings[0]
+                .category
+                .refuses_activation(ApplyFailurePolicy::PreFlightThenAllOrNothing));
+        }
+    }
+
+    #[test]
     fn colliding_filter_ids_are_reported_as_a_collision() {
         let mut preview = clean_preview();
         preview.colliding_filter_ids = vec![7, 9];
@@ -1440,23 +1532,6 @@ mod tests {
             "the message must say how many collided: {}",
             warnings[0].message
         );
-    }
-
-    /// One transaction is the atomicity boundary. A plan past it still applies,
-    /// but no longer all-or-nothing, and that is exactly what the policy option
-    /// `pre-flight-then-all-or-nothing` promises the user.
-    #[test]
-    fn a_plan_past_one_transaction_warns_about_lost_atomicity() {
-        let mut preview = clean_preview();
-        preview.filters = nrr_platform_api::wfp::MAX_FILTERS_PER_TRANSACTION;
-        assert!(
-            preview_to_warnings("S-1-5-21-A", &preview).is_empty(),
-            "exactly one full transaction is still atomic"
-        );
-        preview.filters = nrr_platform_api::wfp::MAX_FILTERS_PER_TRANSACTION + 1;
-        let warnings = preview_to_warnings("S-1-5-21-A", &preview);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].category, PreFlightCategory::BatchOverflow);
     }
 
     #[test]
@@ -1505,7 +1580,6 @@ mod tests {
             categories,
             vec![
                 PreFlightCategory::FilterIdCollision,
-                PreFlightCategory::BatchOverflow,
                 PreFlightCategory::AppRuleUnenforceable,
                 PreFlightCategory::BindingUnresolved,
             ]
@@ -1525,6 +1599,81 @@ mod tests {
             ProductionActivationAuditEmitter::new(writer, Arc::new(ProductionIdGenerator::new()))
                 .with_event_bus(Arc::clone(bus));
         (emitter, dir)
+    }
+
+    #[test]
+    fn a_rejected_attempt_does_not_announce_activation_from_a_dispatch_observation() {
+        use crate::per_sid_orchestrator::{
+            BookSource, FilterReconcileDisposition, SidFilterReconcileReport,
+        };
+        use nrr_diagnostics::{
+            LogFileIndex, LogQueryFilter, LogReader, LogWriter, LogWriterConfig, NdjsonTracingLayer,
+        };
+        use nrr_shared::diagnostics_dto::DiagnosticsAudience;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let bus = Arc::new(crate::ipc_handlers::event_bus::EventBus::new());
+        let (emitter, audit_dir) = emitter_on(&bus);
+        let log_dir = tempfile::tempdir().expect("log directory");
+        let subscriber = tracing_subscriber::registry().with(NdjsonTracingLayer::new(Arc::new(
+            LogWriter::open(LogWriterConfig::new(log_dir.path())),
+        )));
+        let context = ApplyDispatchContext {
+            attempt_id: "att-rejected".to_owned(),
+            revision_id: RevisionId::from_prefixed_string("rev-baseline-candidate".to_owned())
+                .expect("revision ID"),
+            revision_owner: nrr_storage::BASELINE_PRINCIPAL.to_owned(),
+            target_sid: "S-1-A".to_owned(),
+        };
+        let report = ApplyDispatchReport::WindowsFilters(Box::new(SidFilterReconcileReport {
+            sid: context.target_sid.clone(),
+            book_source: Some(BookSource::Untracked),
+            book_decode_generation: 0,
+            filters_added: 2,
+            live_total: 4,
+            disposition: FilterReconcileDisposition::Submitted {
+                skipped_filters: 0,
+                retirement_held: false,
+            },
+            prior_withdrawal: None,
+        }));
+
+        emitter.emit(ActivationAuditEvent::RevisionRejected {
+            principal: context.revision_owner.clone(),
+            revision_id: context.revision_id.as_str().to_owned(),
+            reason: "another consumer failed and this one was reverted".to_owned(),
+            sid_failures: Vec::new(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            emitter.dispatch_observed(&context, ScopedDispatchReceipt::Reported(&report), true);
+        });
+
+        let audit = nrr_diagnostics::audit::AuditReader::new(audit_dir.path()).scan(
+            &nrr_diagnostics::audit::AuditQueryFilter::new(),
+            &DiagnosticsAudience::Machine,
+        );
+        assert_eq!(audit.len(), 1, "the receipt must add no activation event");
+        assert_eq!(audit[0].kind, AuditEventKind::ReviewRejected.as_str());
+
+        let reader = LogReader::new(log_dir.path());
+        let read_for = |sid: &str| {
+            reader.page_newest_first(
+                &LogQueryFilter::new(),
+                &DiagnosticsAudience::Principal(sid.to_owned()),
+                None,
+                10,
+                &LogFileIndex::new(),
+            )
+        };
+        let own = read_for("S-1-A");
+        assert_eq!(own.events.len(), 1);
+        let line = &own.events[0];
+        assert_eq!(line.message_key, "diag.event.phase2-dispatch-observed");
+        assert_eq!(line.principal.as_deref(), Some("S-1-A"));
+        let payload = line.payload.as_ref().expect("observation facts");
+        assert_eq!(payload["attempt"], "att-rejected");
+        assert!(!payload.to_string().contains(context.revision_id.as_str()));
+        assert!(read_for("S-1-B").events.is_empty());
     }
 
     /// One user's activation, rejection or rollback made every other session's
@@ -2112,6 +2261,61 @@ mod tests {
     }
 
     #[test]
+    fn startup_preserves_pending_marker_and_warns_with_or_without_audit() {
+        for audit_available in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = ProductionApplyMarkerStore::new(dir.path());
+            let marker = ApplyAttemptMarker {
+                attempt_id: "att-pending".into(),
+                active_revision_id: "rev-new".into(),
+                phase: ApplyPhase::Applying,
+                started_at_epoch_secs: 1,
+                last_step_at_epoch_secs: 1,
+                intended_rollback_to: Some("rev-old".into()),
+                correlation_id: "corr-pending".into(),
+            };
+            store.write(&marker).expect("write marker");
+            let writer = audit_available.then(|| {
+                Arc::new(AuditWriter::open(
+                    nrr_diagnostics::audit::writer::AuditWriterConfig::new(
+                        dir.path().join("audit"),
+                    ),
+                ))
+            });
+            let outcome = run_crash_recovery_on_startup(
+                dir.path(),
+                writer.clone(),
+                Arc::new(ProductionIdGenerator::new()),
+            );
+            assert_eq!(store.read().expect("read marker"), Some(marker.clone()));
+            assert!(matches!(outcome, CrashRecoveryOutcome::Deferred { .. }));
+            let mut report = crate::managers::BootstrapReport::default();
+            outcome.record_in(&mut report);
+            assert!(
+                !report.blocking,
+                "pending recovery must not stop enforcement"
+            );
+            assert_eq!(
+                report.worst_severity,
+                crate::state::ServiceHealthSeverity::Warning
+            );
+
+            let mut failed = marker;
+            failed.phase = ApplyPhase::FailedRequiresManualAction;
+            store.write(&failed).expect("write failed marker");
+            let outcome = run_crash_recovery_on_startup(
+                dir.path(),
+                writer,
+                Arc::new(ProductionIdGenerator::new()),
+            );
+            let mut report = crate::managers::BootstrapReport::default();
+            outcome.record_in(&mut report);
+            assert!(report.blocking, "manual recovery must remain a blocker");
+            assert_eq!(store.read().expect("read failed marker"), Some(failed));
+        }
+    }
+
+    #[test]
     fn crash_recovery_invalid_utf8_marker_is_not_clean() {
         assert_unreadable_marker_is_reported(&[0xff]);
     }
@@ -2173,49 +2377,6 @@ mod tests {
     }
 
     #[test]
-    fn crash_recovery_present_marker_without_audit_returns_skipped() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = ProductionApplyMarkerStore::new(dir.path());
-        let marker = ApplyAttemptMarker {
-            attempt_id: "att-skipped".into(),
-            active_revision_id: "rev-skipped".into(),
-            phase: ApplyPhase::Applying,
-            started_at_epoch_secs: 0,
-            last_step_at_epoch_secs: 0,
-            intended_rollback_to: None,
-            correlation_id: "corr".into(),
-        };
-        store.write(&marker).expect("write");
-        let outcome =
-            run_crash_recovery_on_startup(dir.path(), None, Arc::new(ProductionIdGenerator::new()));
-        assert_eq!(outcome, CrashRecoveryOutcome::SkippedNoAudit);
-        // Marker stays in place — recovery did not run.
-        assert!(store.read().expect("read marker").is_some());
-    }
-
-    #[test]
-    fn a_stale_applied_marker_warns_and_does_not_block_the_start() {
-        let outcome = outcome_of(RecoveryExecutionResult::AppliedMarkerClearFailed {
-            detail: "access denied".into(),
-        });
-        assert!(matches!(
-            outcome,
-            CrashRecoveryOutcome::RecoveredMarkerStale { .. }
-        ));
-        let mut report = crate::managers::BootstrapReport::default();
-        outcome.record_in(&mut report);
-        assert!(
-            !report.blocking,
-            "the activation is committed: nothing to hold the start for"
-        );
-        assert_eq!(
-            report.worst_severity,
-            crate::state::ServiceHealthSeverity::Warning
-        );
-        assert_eq!(report.phases.len(), 1);
-    }
-
-    #[test]
     fn an_audit_failure_postpones_recovery_without_holding_the_start() {
         let outcome = outcome_of(RecoveryExecutionResult::AuditWriteFailed {
             detail: "disk full".into(),
@@ -2228,15 +2389,5 @@ mod tests {
             report.worst_severity,
             crate::state::ServiceHealthSeverity::Warning
         );
-    }
-
-    #[test]
-    fn a_marker_that_could_not_be_cleared_mid_recovery_still_blocks() {
-        let outcome = outcome_of(RecoveryExecutionResult::MarkerClearFailed {
-            detail: "access denied".into(),
-        });
-        let mut report = crate::managers::BootstrapReport::default();
-        outcome.record_in(&mut report);
-        assert!(report.blocking);
     }
 }

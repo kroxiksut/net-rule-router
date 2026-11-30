@@ -704,9 +704,24 @@ impl ActivationCoordinator {
         // being applied, not the one it replaces.
         let overlay = {
             let conn = lock_state(&self.conn);
-            crate::applying_revision_overlay::publish(&conn, &principal, &record.rules_json)
+            crate::applying_revision_overlay::publish_activation(
+                &conn,
+                &principal,
+                &record.rules_json,
+                crate::per_sid_orchestrator::ActivationBookIdentity {
+                    revision_id: revision_id.clone(),
+                    attempt_id: phase1.attempt_id.clone(),
+                },
+            )
         };
-        let phase2 = self.phase2_apply(&targets, &record.rules_json);
+        let mut phase2 = self.phase2_apply(
+            &phase1.attempt_id,
+            &principal,
+            revision_id,
+            &targets,
+            &record.rules_json,
+        );
+        let observations = std::mem::take(&mut phase2.observations);
         let touched = phase2.touched();
 
         let committed = match policy {
@@ -717,7 +732,7 @@ impl ActivationCoordinator {
                     drop(overlay);
                     let pre_flight_passed =
                         matches!(policy, ApplyFailurePolicy::PreFlightThenAllOrNothing);
-                    return self.phase3b_revert_and_reject(
+                    let outcome = self.phase3b_revert_and_reject(
                         &principal,
                         revision_id,
                         &phase1,
@@ -726,6 +741,8 @@ impl ActivationCoordinator {
                         pre_flight_passed,
                         now,
                     );
+                    self.record_dispatch_observations(&observations);
+                    return outcome;
                 }
                 self.phase3a_success(&principal, revision_id, &phase1, vec![], now)
             }
@@ -735,9 +752,11 @@ impl ActivationCoordinator {
         };
         // Committed or not, the stored pointer is the truth from here on.
         drop(overlay);
-        committed.or_else(|error| {
+        let outcome = committed.or_else(|error| {
             self.phase3a_unrecorded(&principal, revision_id, &phase1, &touched, error, now)
-        })
+        });
+        self.record_dispatch_observations(&observations);
+        outcome
     }
 
     // ── rollback_to ──────────────────────────────────────────────────────────
@@ -1262,6 +1281,13 @@ struct Phase1Outcome {
 struct Phase2Outcome {
     succeeded: Vec<String>,
     failed: Vec<(String, String)>,
+    observations: Vec<Phase2DispatchObservation>,
+}
+
+struct Phase2DispatchObservation {
+    context: ApplyDispatchContext,
+    receipt: ApplyDispatchReceipt,
+    dispatch_ok: bool,
 }
 
 impl Phase2Outcome {

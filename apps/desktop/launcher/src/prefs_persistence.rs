@@ -239,6 +239,50 @@ impl DebouncedPreferenceWriter {
         if let Some(settings) = &settings {
             overlay(&mut followed, settings);
         }
+        if self.store.is_none() {
+            // The desktop's own privacy preference did not read. A shared
+            // answer cannot reveal addresses in this read-only session.
+            followed.hide_block_notice_addresses = true;
+        }
+        let mut notice_preferences = serde_json::Map::new();
+        if let Some(settings) = &settings {
+            let values = [
+                (
+                    nrr_shared::user_settings::DESKTOP_NOTICE_KEYS[0],
+                    "showNotifications",
+                    followed.show_notifications,
+                ),
+                (
+                    nrr_shared::user_settings::DESKTOP_NOTICE_KEYS[1],
+                    "notifySuggestionChanges",
+                    followed.notify_suggestion_changes,
+                ),
+                (
+                    nrr_shared::user_settings::DESKTOP_NOTICE_KEYS[2],
+                    "notifyBlockNotices",
+                    followed.notify_block_notices,
+                ),
+                (
+                    nrr_shared::user_settings::DESKTOP_NOTICE_KEYS[3],
+                    "notifyRuleDuplicates",
+                    followed.notify_rule_duplicates,
+                ),
+            ];
+            for (key, name, value) in values {
+                if settings.desktop_notice(key).is_some() {
+                    notice_preferences.insert(name.into(), value.into());
+                }
+            }
+            if settings
+                .notice_privacy(nrr_shared::user_settings::NOTICE_PRIVACY_SHARED)
+                .is_some()
+            {
+                notice_preferences.insert(
+                    "hideBlockNoticeAddresses".into(),
+                    followed.hide_block_notice_addresses.into(),
+                );
+            }
+        }
         let changes = preference_changes(&self.base, &followed);
         if adopt {
             if let Some(mirror) = self.user_settings.as_mut() {
@@ -256,6 +300,8 @@ impl DebouncedPreferenceWriter {
             "stamp": stamp,
             "changed": true,
             "preferences": changes,
+            "notice-preferences": notice_preferences,
+            "privacy-read-only": self.store.is_none(),
             "rules-files": rules_files,
         })
     }
@@ -337,6 +383,72 @@ mod tests {
 
     fn writer_over(store: UiPreferencesStore, base: UiPreferences) -> DebouncedPreferenceWriter {
         DebouncedPreferenceWriter::with_debounce(TAG, Some(store), base, DEBOUNCE)
+    }
+
+    #[test]
+    fn tray_follow_names_shared_notice_ownership_even_when_context_already_matches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shared = UserSettingsStore::at(dir.path().join("user-settings.json"));
+        shared
+            .update(|s| {
+                s.other
+                    .insert("hide-block-addresses-shared".into(), true.into());
+                s.other
+                    .insert("desktop-show-notifications".into(), false.into());
+            })
+            .expect("shared choices");
+        let base = UiPreferences {
+            hide_block_notice_addresses: true,
+            show_notifications: false,
+            ..UiPreferences::default()
+        };
+        let mirror = crate::user_settings_bridge::UserSettingsMirror::new(
+            UserSettingsStore::at(shared.path().to_path_buf()),
+            &base,
+        );
+        let mut writer = writer_over(
+            UiPreferencesStore::for_path(dir.path().join("prefs.conf")),
+            base,
+        )
+        .with_user_settings(Some(mirror));
+        let answer = writer.follow_user_settings(&json!({"since":"", "adopt":true}));
+        assert_eq!(
+            answer["notice-preferences"]["hideBlockNoticeAddresses"],
+            json!(true)
+        );
+        assert_eq!(
+            answer["notice-preferences"]["showNotifications"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn unreadable_desktop_prefs_cannot_be_unhidden_by_shared_follow() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shared = UserSettingsStore::at(dir.path().join("user-settings.json"));
+        shared
+            .update(|s| {
+                s.other
+                    .insert("hide-block-addresses-shared".into(), false.into());
+            })
+            .expect("shared choice");
+        let base = UiPreferences {
+            hide_block_notice_addresses: true,
+            ..UiPreferences::default()
+        };
+        let mirror = crate::user_settings_bridge::UserSettingsMirror::new(
+            UserSettingsStore::at(shared.path().to_path_buf()),
+            &base,
+        );
+        let mut writer = DebouncedPreferenceWriter::with_debounce(TAG, None, base, DEBOUNCE)
+            .with_user_settings(Some(mirror));
+        let answer = writer.follow_user_settings(&json!({"since":"", "adopt":true}));
+        assert_ne!(
+            answer["preferences"]["hideBlockNoticeAddresses"],
+            json!(false),
+            "a read-only session must not expose addresses"
+        );
+        assert_eq!(answer["privacy-read-only"], json!(true));
     }
 
     #[test]
@@ -588,6 +700,31 @@ mod tests {
         assert_eq!(
             answer["rules-files"]["primary"],
             "/terminal/sets/a/rules_primary.txt"
+        );
+    }
+
+    #[test]
+    fn changed_and_restored_connection_names_reach_an_open_surface() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut writer, shared) = writer_with_shared(&dir);
+        terminal_writes(&shared, |s| {
+            s.other.insert("route-primary-label".into(), json!("Work"));
+            s.other.insert("route-secondary-label".into(), json!("VPN"));
+        });
+        let first = follow(&mut writer, "");
+        assert_eq!(first["preferences"]["routePrimaryLabel"], "Work");
+        assert_eq!(first["preferences"]["routeSecondaryLabel"], "VPN");
+        terminal_writes(&shared, |s| {
+            s.other.insert("route-primary-label".into(), json!(""));
+        });
+        let second = follow(&mut writer, "");
+        assert_eq!(
+            second["preferences"]["routePrimaryLabel"], "",
+            "returning to a translated default must reach an open surface"
+        );
+        assert!(
+            second["preferences"].get("routeSecondaryLabel").is_none(),
+            "the other name is unchanged"
         );
     }
 

@@ -241,6 +241,7 @@ GroupBox {
             spacing: root.uiTheme.spacingSm
 
             ThemedButton {
+                property string searchTargetId: "action.service-install"
                 theme: root.uiTheme
                 text: root.tr("settings.service.action.install", "Install service")
                 icon.source: root.uiIconSource("add")
@@ -251,6 +252,7 @@ GroupBox {
                 onClicked: nrrServiceController.installService()
             }
             ThemedButton {
+                property string searchTargetId: "action.service-start"
                 theme: root.uiTheme
                 text: root.tr("settings.service.action.start", "Start service")
                 icon.source: root.uiIconSource("apply")
@@ -260,6 +262,7 @@ GroupBox {
                 onClicked: root.startServiceOrOfferUpdate()
             }
             ThemedButton {
+                property string searchTargetId: "action.service-stop"
                 theme: root.uiTheme
                 text: root.tr("settings.service.action.stop", "Stop service")
                 icon.source: root.uiIconSource("stop")
@@ -277,6 +280,7 @@ GroupBox {
                     "Stops the background service. By default all routes are removed and every connection returns to your main connection; leak-protection blocks are removed. (Turn on \"Keep rule routes on the additional adapter after pause/stop\" in Settings to keep your routed sites on the additional adapter — e.g. a work/corporate adapter.) Note: simply closing the app keeps routing active, because the service keeps running.")
             }
             ThemedButton {
+                property string searchTargetId: "action.service-restart"
                 theme: root.uiTheme
                 text: root.tr("settings.service.action.restart", "Restart service")
                 icon.source: root.uiIconSource("refresh")
@@ -286,6 +290,7 @@ GroupBox {
                 onClicked: nrrServiceController.restartService()
             }
             ThemedButton {
+                property string searchTargetId: "action.service-uninstall"
                 theme: root.uiTheme
                 text: root.tr("settings.service.action.uninstall", "Uninstall service")
                 icon.source: root.uiIconSource("delete")
@@ -333,6 +338,7 @@ GroupBox {
                 Layout.fillWidth: true
                 spacing: root.uiTheme.spacingSm
                 ThemedButton {
+                    property string searchTargetId: "action.service-update"
                     theme: root.uiTheme
                     text: root.tr("settings.service.update.action", "Update service from this folder")
                     icon.source: root.uiIconSource("refresh")
@@ -422,6 +428,7 @@ GroupBox {
                 Layout.fillWidth: true
                 spacing: root.uiTheme.spacingSm
                 ThemedButton {
+                    property string searchTargetId: "action.service-recovery"
                     theme: root.uiTheme
                     text: recoveryBlock.serviceLive
                         ? root.tr("settings.service.recovery.action-stop",
@@ -523,12 +530,13 @@ GroupBox {
 
             ThemedRadioButton {
                 id: startModeWithWindowsRadio
+                property string searchTargetId: "setting.settings.service.start-mode.heading"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 ButtonGroup.group: startModeGroup
                 enabled: !group._busy()
-                // Default (empty) reads as start-with-Windows. Through a
-                // Binding element, not a plain one: the ButtonGroup writes
+                // An unreadable or unknown mode must not appear as automatic.
+                // Through a Binding element: the ButtonGroup writes
                 // `checked`, which would kill the binding and leave the pair
                 // showing the user's click rather than what the service is
                 // actually registered as.
@@ -536,7 +544,6 @@ GroupBox {
                     target: startModeWithWindowsRadio
                     property: "checked"
                     value: startModeBlock.startMode === "with-windows"
-                        || startModeBlock.startMode === ""
                 }
                 text: root.tr("settings.service.start-mode.with-windows.label",
                     "Start with the system (recommended)")
@@ -569,6 +576,13 @@ GroupBox {
                         nrrServiceController.setServiceStartMode("on-app-launch")
                     }
                 }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: startModeBlock.startMode !== "with-windows"
+                    && startModeBlock.startMode !== "on-app-launch"
+                text: root.tr("settings.service.status.unknown", "Unknown")
+                color: root.mutedTextColor
             }
             Label {
                 Layout.fillWidth: true
@@ -622,6 +636,7 @@ GroupBox {
         // silenced it can find the switch without reinstalling anything.
         CheckBox {
             id: offerInstallCheckbox
+            property string searchTargetId: "setting.settings.service.offer-install.label"
             Layout.fillWidth: true
             Layout.topMargin: root.uiTheme.spacingSm
             text: root.tr("settings.service.offer-install.label",
@@ -655,6 +670,7 @@ GroupBox {
 
         // ── Service logs ─────────────────────────────────────────
         ThemedButton {
+            property string searchTargetId: "action.service-open-logs"
             theme: root.uiTheme
             text: root.tr("settings.service.action.open-logs",
                 "Open service logs folder")
@@ -683,6 +699,7 @@ GroupBox {
         // `rpcSidecarCommentGc` call; surfaces the removed-count
         // through the bottom status banner.
         ThemedButton {
+            property string searchTargetId: "action.service-gc-comments"
             theme: root.uiTheme
             text: root.tr("settings.service.action.gc-orphan-comments",
                 "Clear orphan comments")
@@ -731,6 +748,7 @@ GroupBox {
 
             CheckBox {
                 id: adminAutoRevokeDisabledCheckbox
+                property string searchTargetId: "setting.settings.service.admin-auto-revoke.disable-label"
                 Layout.fillWidth: true
                 text: root.tr("settings.service.admin-auto-revoke.disable-label",
                     "Do not revoke administrator approval automatically")
@@ -766,6 +784,7 @@ GroupBox {
                 }
                 ThemedSpinBox {
                     id: adminAutoRevokeMinutesField
+                    property string searchTargetId: "setting.settings.service.admin-auto-revoke.minutes-label"
                     theme: root.uiTheme
                     Layout.preferredWidth: 140
                     editable: true

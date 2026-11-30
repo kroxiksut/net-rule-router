@@ -23,6 +23,8 @@ Frame {
     readonly property int _followMs: 30000
     property double _startedAt: 0
     property int _generation: 0
+    property bool _diagnosticOnly: false
+    property string _checkId: ""
     // Set while the rule window opened from here is up.
     property bool _movePending: false
 
@@ -31,9 +33,9 @@ Frame {
         _run()
     }
 
-    function focusInput() { hostInput.forceActiveFocus(Qt.TabFocusReason) }
+    function focusInput() { hostInput.forceActiveFocus(Qt.TabFocusReason); return hostInput }
 
-    function _run() {
+    function _run(diagnosticOnly) {
         _generation += 1
         var generation = _generation
         followTimer.stop()
@@ -41,15 +43,18 @@ Frame {
         var host = hostInput.text.trim()
         _report = null
         _errorCode = ""
+        _checkId = ""
+        _diagnosticOnly = diagnosticOnly === true
         if (host === "") {
             _errorCode = "input-required"
             return
         }
-        if (!root.rpc || typeof root.rpc.rpcSiteCheckRun !== "function") {
+        var method = _diagnosticOnly ? "rpcSiteCheckRunOnly" : "rpcSiteCheckRun"
+        if (!root.rpc || typeof root.rpc[method] !== "function") {
             _errorCode = "bridge-unavailable"
             return
         }
-        var corr = root.rpc.rpcSiteCheckRun(host)
+        var corr = root.rpc[method](host)
         if (!corr) {
             _errorCode = "bridge-unavailable"
             return
@@ -65,6 +70,7 @@ Frame {
                 return
             }
             panel._host = String((payload && payload.host) || panel._host)
+            panel._checkId = String((payload && payload["check-id"]) || "")
             followTimer.restart()
         })
     }
@@ -89,9 +95,15 @@ Frame {
                 panel._errorCode = String(errorCode || "unknown")
                 return
             }
+            if (panel._checkId && String((payload && payload["check-id"]) || "") !== panel._checkId) {
+                panel._running = false
+                panel._errorCode = "site-check-replaced"
+                return
+            }
             if (String((payload && payload.state) || "") === "done" && payload.report) {
                 if (String(payload.host || "") !== panel._host
-                        || String(payload.report.site || "") !== panel._host) {
+                        || String(payload.report.site || "") !== panel._host
+                        || (payload.report["diagnostic-only"] === true) !== (panel._diagnosticOnly === true)) {
                     followTimer.restart()
                     return
                 }
@@ -141,7 +153,7 @@ Frame {
                 .replace("{code}", String(n.status))
         var hops = n.redirects || []
         if (hops.length > 0) {
-            line += " · " + root.tr("diag.site-check.redirects", "sends on to {hosts}")
+            line += " · " + root.tr("diag.site-check.redirects", "Redirect destination: {hosts}")
                 .replace("{hosts}", hops.map(function (h) { return Pure.displayText(h) }).join(" → "))
         }
         return line
@@ -170,6 +182,7 @@ Frame {
         spacing: root.uiTheme.spacingSm - root.uiTheme.spacingXxs
         Label {
             Layout.fillWidth: true
+            visible: !panel._diagnosticOnly
             text: root.supports("fakeIp") ? root.tr("settings.routing.dns-compatibility.verify-site",
                 "Choose Check site and start a check for the affected host, then open or reload that host in the affected browser within a minute. A fresh browser connection through the additional route can confirm recovery. Direct or reused connections may remain unverified; the site-check report is separate.")
                 : root.tr("settings.routing.dns-compatibility.browser-verification-unavailable",
@@ -210,6 +223,12 @@ Frame {
                 onClicked: panel._run()
             }
         }
+        ThemedButton {
+            theme: root.uiTheme
+            text: root.tr("diag.site-check.run-only", "Check without changing suggestions")
+            enabled: !panel._running
+            onClicked: panel._run(true)
+        }
         Label {
             Layout.fillWidth: true
             visible: panel._running
@@ -226,6 +245,8 @@ Frame {
                 var code = panel._errorCode
                 if (code === "input-required")
                     return root.tr("diag.site-check.input-required", "Enter a site name to check")
+                if (code === "site-check-replaced")
+                    return root.tr("diag.site-check.replaced", "This site check is no longer available.")
                 if (code === "bridge-unavailable")
                     return root.tr("diag.explain.bridge-unavailable",
                         "Service bridge not connected — probe unavailable")
@@ -233,6 +254,41 @@ Frame {
                     + ((typeof root.ipcErrorLabel === "function") ? root.ipcErrorLabel(code) : code)
             }
             color: root.uiTheme.colorAccent
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: !panel._running && panel._report !== null
+            text: root.tr("diag.site-check.checked-host", "Checked host: {host}")
+                .replace("{host}", Pure.displayText(String(panel._report ? panel._report.site : "")))
+            textFormat: Text.PlainText
+            color: root.textColor
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: !panel._running && text !== ""
+            text: {
+                var sender = panel._report ? panel._report["request-sender"] : ""
+                if (sender === "service")
+                    return root.tr("diag.site-check.request-sender.service", "NetRuleRouter service made the request")
+                if (sender === "service-connection-check")
+                    return root.tr("diag.site-check.request-sender.service-connection-check",
+                        "NetRuleRouter service started the network check")
+                return ""
+            }
+            color: root.textColor
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: !panel._running && panel._report !== null
+                && typeof panel._report["secondary-http-status"] === "number"
+            text: root.tr("diag.site-check.secondary-http-status", "HTTP response via {route}: {code}")
+                .replace("{route}", root.routeLabel("secondary"))
+                .replace("{code}", String(panel._report ? panel._report["secondary-http-status"] : ""))
+            textFormat: Text.PlainText
+            color: root.textColor
             wrapMode: Text.WordWrap
         }
         // The verdict, then what to do about it.

@@ -1,0 +1,594 @@
+import QtQuick
+import QtQuick.Controls
+import QtTest
+import "../../../qml" as Product
+
+Item {
+    id: fixture
+    width: 1180
+    height: 760
+    property var testSettings: ({})
+    property var nrrLaunchContext: ({
+        windowTitle: "NetRuleRouter",
+        preferences: { firstRunCompleted: true, acceptedEulaVersion: 1,
+                       themeMode: testSettings.mode, fontScalePercent: testSettings.scale },
+        backendStatus: { kind: "service-not-installed" },
+        backendServiceBacked: false,
+        searchCatalog: testSettings.searchCatalog
+    })
+
+    Component { id: mainComponent; Product.Main { visible: true } }
+
+    TestCase {
+        name: "SearchWindow"
+        when: windowShown
+        property var app
+
+        function findItem(item, predicate) {
+            if (!item) return null;
+            if (predicate(item)) return item;
+            var children = item.children || [];
+            for (var i = 0; i < children.length; i++) {
+                var found = findItem(children[i], predicate);
+                if (found) return found;
+            }
+            return null;
+        }
+
+        function init() {
+            app = mainComponent.createObject(fixture);
+            verify(app !== null, "the complete product window loads");
+            tryVerify(function() { return app.sectionLoadsAsync; }, 5000);
+            app.requestActivate();
+        }
+
+        function cleanup() { if (app) app.destroy(); }
+
+        function openResult(id) {
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.activateSearchResult === "function";
+            });
+            verify(sidebar !== null, "the real navigation sidebar loads");
+            var entries = sidebar.searchEntries();
+            for (var i = 0; i < entries.length; i++) {
+                if (entries[i].id === id) {
+                    sidebar.activateSearchResult(entries[i]);
+                    return;
+                }
+            }
+            fail("missing catalog entry " + id);
+        }
+
+        function test_existing_block_cards_follow_address_privacy_without_losing_actions() {
+            app._onBlockNoticeRaised({ destination: "203.0.113.71", app: "browser.exe", reason: "blocked-by-rule", attempts: 1 }, "privacy-live");
+            app._addBlockNoticeBacklogCard({ shown: ["203.0.113.72"], more: 0, count: 1, throughId: 934 });
+            function entry(id) {
+                return app.activeNotifications.filter(function(n) { return n.id === id; })[0];
+            }
+            tryVerify(function() { return entry("block-notice:privacy-live") && entry("block-notice-backlog:934"); }, 5000);
+            verify(entry("block-notice:privacy-live").body.indexOf("203.0.113.71") >= 0);
+            verify(entry("block-notice-backlog:934").body.indexOf("203.0.113.72") >= 0);
+            app.adoptSharedPrefs({hideBlockNoticeAddresses: true});
+            tryVerify(function() { return entry("block-notice:privacy-live").body.indexOf("203.0.113.71") < 0; }, 5000,
+                "an already displayed notification must hide its address when another client enables privacy");
+            verify(entry("block-notice-backlog:934").body.indexOf("203.0.113.72") < 0);
+            compare(entry("block-notice:privacy-live").actionArg, "203.0.113.71", "the existing action keeps its target");
+            app.adoptSharedPrefs({hideBlockNoticeAddresses: false});
+            tryVerify(function() { return entry("block-notice:privacy-live").body.indexOf("203.0.113.71") >= 0; }, 5000,
+                "a later explicit choice to show restores the same card");
+            verify(entry("block-notice-backlog:934").body.indexOf("203.0.113.72") >= 0);
+        }
+
+        function test_search_reaches_a_lazily_loaded_routing_control() {
+            compare(app.section, "interfaces-routes");
+            openResult("setting.leak-protection");
+            compare(app.section, "settings");
+            var panel = null;
+            tryVerify(function() {
+                panel = findItem(app.contentItem, function(item) {
+                    return typeof item._focusTarget === "function";
+                });
+                return panel !== null && panel._focusId === "leak-protection";
+            }, 10000, "the deferred settings category consumes the request");
+            var target = panel._focusTarget("leak-protection");
+            tryVerify(function() { return target.activeFocus; }, 5000,
+                      "the requested control receives keyboard focus");
+        }
+
+        function test_catalog_setting_opens_its_lazy_category_and_focuses_its_control() {
+            compare(app.searchHighlightDuration, 4000, "the default highlight lasts four seconds");
+            app.searchHighlightDuration = 700;
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.activateSearchResult === "function";
+            });
+            var catalog = app.context.searchCatalog;
+            catalog.push({ id: "setting.action.launch-on-startup", kind: "setting",
+                gui_category: "application", surfaces: ["gui"], requires: [],
+                title_key: "action.launch-on-startup", title_fallback: "Launch window on startup",
+                path_key: "", path_fallback: "", description_key: "", description_fallback: "",
+                aliases_key: "", aliases_fallback: "" });
+            var entry = sidebar.searchEntries().filter(function(item) {
+                return item.id === "setting.action.launch-on-startup";
+            })[0];
+            verify(entry !== undefined, "catalogued setting appears before its category is loaded");
+            var search = findItem(sidebar, function(item) { return typeof item.placeholderText === "string"; });
+            verify(search !== null);
+            search.forceActiveFocus();
+            sidebar.activateSearchResult(entry);
+            compare(app.section, "settings");
+            compare(app.settingsCategory, "application");
+            var target = null;
+            tryVerify(function() {
+                target = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "setting.action.launch-on-startup";
+                });
+                return target && target.activeFocus;
+            }, 10000, "the actual setting receives focus after lazy loading");
+            compare(app.searchHighlightTarget, target, "the searched setting is visibly highlighted");
+            verify(app.searchHighlightActive, "the highlight is temporary and initially active");
+            tryVerify(function() {
+                var outline = findItem(target, function(item) { return item.objectName === "search-result-highlight"; });
+                return outline && outline.visible && outline.opacity > 0 && !outline.enabled;
+            }, 500, "the outline is visible around the target without intercepting input");
+            openResult("setting.action.launch-on-startup");
+            tryVerify(function() { return app.searchHighlightTarget === target && app.searchHighlightActive; }, 5000,
+                      "repeating a search starts the highlight again");
+            tryVerify(function() { return !app.searchHighlightActive; }, 2000,
+                      "the highlight disappears without user input");
+            catalog.pop();
+        }
+
+        function test_catalog_setting_focuses_a_different_lazy_category() {
+            openResult("setting.settings.field.show-notifications");
+            compare(app.section, "settings");
+            compare(app.settingsCategory, "notifications");
+            tryVerify(function() {
+                var target = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "setting.settings.field.show-notifications";
+                });
+                return target && target.activeFocus;
+            }, 10000, "the notifications control receives focus after its category loads");
+        }
+
+        function test_search_rechecks_gui_state_before_navigating() {
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.activateSearchResult === "function";
+            });
+            var target = sidebar.searchEntries().filter(function(item) {
+                return item.id === "setting.settings.field.notify-suggestion-changes";
+            })[0];
+            verify(target !== undefined);
+            app.prefs.showNotifications = false;
+            sidebar.activateSearchResult(target);
+            compare(app.section, "interfaces-routes", "a stale result must not open a disabled control");
+            compare(app.statusLine, app.tr("navigation-search.setting-unavailable", "This setting is unavailable in the current state."));
+        }
+
+        function test_browser_history_setting_opens_cache_and_focuses_the_control() {
+            openResult("setting.diag.cache.auto-seed-label");
+            compare(app.section, "cache");
+            tryVerify(function() {
+                var target = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "setting.diag.cache.auto-seed-label";
+                });
+                return target && target.activeFocus;
+            }, 10000, "the cache setting receives focus after loading");
+        }
+
+        function test_late_setting_load_does_not_steal_an_intervening_focus() {
+            openResult("setting.settings.field.show-notifications");
+            compare(app.section, "settings");
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            wait(1500);
+            verify(previous.activeFocus, "the user's later focus wins over a pending search request");
+            previous.destroy();
+        }
+
+        function test_late_cache_load_does_not_steal_an_intervening_focus() {
+            openResult("setting.diag.cache.auto-seed-label");
+            compare(app.section, "cache");
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            wait(1500);
+            verify(previous.activeFocus, "a newer focus wins over pending cache navigation");
+            previous.destroy();
+        }
+
+        function test_notice_delegates_keep_distinct_stable_targets() {
+            openResult("section.settings-notifications");
+            var backlog = null;
+            var external = null;
+            tryVerify(function() {
+                backlog = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "setting.notifications.block-notice.backlog.title";
+                });
+                external = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "setting.tray.external-address.title";
+                });
+                return backlog && external;
+            }, 10000, "both actual notification delegates exist");
+            verify(backlog !== external, "different notification slugs must not select one row");
+            compare(backlog.searchTargetId, "setting.notifications.block-notice.backlog.title");
+            compare(external.searchTargetId, "setting.tray.external-address.title");
+        }
+
+        function test_protocol_delegates_keep_distinct_stable_targets() {
+            openResult("setting.leak-protection");
+            var panel = null;
+            tryVerify(function() {
+                panel = findItem(app.contentItem, function(item) { return typeof item._focusTarget === "function"; });
+                return panel !== null;
+            }, 10000);
+            app.updatePrefs({ routingDetailedMode: true });
+            panel.leakProtection = "everything";
+            var tcp = null;
+            var udp = null;
+            tryVerify(function() {
+                tcp = findItem(panel, function(item) { return item.searchTargetId === "setting.settings.routing.kill-switch.protocols.tcp"; });
+                udp = findItem(panel, function(item) { return item.searchTargetId === "setting.settings.routing.kill-switch.protocols.udp"; });
+                return tcp && udp;
+            }, 10000, "both actual protocol delegates exist");
+            verify(tcp !== udp, "different protocol slugs must not select one checkbox");
+            compare(tcp.searchTargetId, "setting.settings.routing.kill-switch.protocols.tcp");
+            compare(udp.searchTargetId, "setting.settings.routing.kill-switch.protocols.udp");
+            verify(udp.visible && udp.enabled, "UDP fixture must be visible/enabled: visible=" + udp.visible + ", enabled=" + udp.enabled + ", detailed=" + panel.detailedModeOn + ", offered=" + panel.offered + ", leak=" + panel.leakEffective);
+            openResult("setting.settings.routing.kill-switch.protocols.udp");
+            tryVerify(function() { return udp.activeFocus; }, 5000,
+                      "search focuses UDP, not an adjacent protocol");
+            verify(!tcp.activeFocus, "the neighbouring TCP checkbox stays unfocused");
+        }
+
+        function test_strict_search_scrolls_the_checkbox_into_view() {
+            openResult("setting.leak-protection");
+            var panel = null;
+            tryVerify(function() {
+                panel = findItem(app.contentItem, function(item) { return typeof item._focusTarget === "function"; });
+                return panel !== null;
+            }, 10000);
+            app.updatePrefs({ routingDetailedMode: true });
+            panel.leakProtection = "everything";
+            var target = null;
+            tryVerify(function() {
+                target = findItem(panel, function(item) { return item.searchTargetId === "setting.settings.routing.kill-switch.shared-strict-label"; });
+                return target && target.visible && target.enabled;
+            }, 10000, "strict protection checkbox exists and is available");
+            openResult("section.interfaces");
+            app.localeCatalog = { ru: {
+                "settings.routing.kill-switch.shared-strict-label": testSettings.locale.settings.routing["kill-switch"]["shared-strict-label"],
+                "navigation-search.aliases-strict-protection": testSettings.locale["navigation-search"]["aliases-strict-protection"]
+            } };
+            app.currentLanguage = "ru";
+            var sidebar = findItem(app.contentItem, function(item) { return typeof item.searchMatches === "function"; });
+            var search = findItem(sidebar, function(item) { return typeof item.placeholderText === "string"; });
+            search.text = "строго без исключений";
+            var match = sidebar.searchMatches().filter(function(item) {
+                return item.id === "setting.settings.routing.kill-switch.shared-strict-label";
+            })[0];
+            verify(match !== undefined, "the user's exact search finds the strict checkbox");
+            sidebar.activateSearchResult(match);
+            tryVerify(function() { return target.activeFocus; }, 10000, "the exact checkbox receives focus");
+            var viewport = target.parent;
+            while (viewport && (viewport.flickableDirection === undefined || viewport.contentItem === undefined))
+                viewport = viewport.parent;
+            verify(viewport !== null, "the checkbox has a scrolling viewport");
+            tryVerify(function() {
+                var point = target.mapToItem(viewport, 0, 0);
+                return point.y >= 0 && point.y + target.height <= viewport.height;
+            }, 5000, "the checkbox itself must be inside the visible viewport");
+            compare(app.searchHighlightTarget, target, "the found checkbox, not its surrounding group, is highlighted");
+        }
+
+        function test_strict_search_accepts_words_without_punctuation() {
+            app.localeCatalog = { ru: {
+                "settings.routing.kill-switch.shared-strict-label": testSettings.locale.settings.routing["kill-switch"]["shared-strict-label"],
+                "navigation-search.aliases-strict-protection": testSettings.locale["navigation-search"]["aliases-strict-protection"]
+            } };
+            app.currentLanguage = "ru";
+            var sidebar = findItem(app.contentItem, function(item) { return typeof item.searchMatches === "function"; });
+            var search = findItem(sidebar, function(item) { return typeof item.placeholderText === "string"; });
+            search.text = "строго без исключений";
+            verify(sidebar.searchMatches().some(function(item) {
+                return item.id === "setting.settings.routing.kill-switch.shared-strict-label";
+            }), "the user's search must find the strict checkbox despite punctuation");
+        }
+
+        function test_search_focuses_vpn_gateway_program() {
+            openResult("action.vpn-gateway-helper");
+            tryVerify(function() {
+                var item = findItem(app.contentItem, function(control) {
+                    return control.searchTargetId === "action.vpn-gateway-helper";
+                });
+                return item && item.activeFocus;
+            }, 5000, "search opens the gateway form and focuses its program selector");
+        }
+
+        function test_search_opens_the_existing_about_window() {
+            openResult("action.about");
+            tryVerify(function() { return app.aboutWindow.visible; }, 5000,
+                      "the normal About window opens from search");
+            app.aboutWindow.close();
+        }
+
+        function test_search_opens_project_information_without_launching_a_browser() {
+            openResult("action.project-information");
+            tryVerify(function() { return app.aboutWindow.visible; }, 5000,
+                      "project information opens in the existing About window");
+            app.aboutWindow.close();
+        }
+
+        function test_search_opens_the_exact_license_tab() {
+            openResult("action.license-eula");
+            tryVerify(function() { return app.licenseWindow.visible; }, 5000,
+                      "the existing license window opens for the agreement");
+            compare(app.licenseWindow.activeTab, "eula");
+            app.licenseWindow.close();
+            openResult("action.license-third-party");
+            tryVerify(function() { return app.licenseWindow.visible; }, 5000,
+                      "the existing license window opens for third-party information");
+            compare(app.licenseWindow.activeTab, "third-party");
+            tryVerify(function() {
+                var panel = findItem(app.licenseWindow.contentItem, function(item) {
+                    return typeof item.reload === "function" && typeof item.errorText === "string";
+                });
+                return panel && (panel.loading || panel.loaded || panel.errorText.length > 0);
+            }, 5000, "selecting the third-party tab starts its normal load");
+            app.licenseWindow.close();
+        }
+
+        function test_emergency_script_search_requires_a_bundled_script_and_only_opens_its_location() {
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.searchEntries === "function";
+            });
+            verify(sidebar !== null);
+            var entry = sidebar.searchEntries().filter(function(item) {
+                return item.id === "action.emergency-reset-script";
+            })[0];
+            verify(entry !== undefined, "the emergency recovery guidance is searchable");
+            verify(!entry.available, "a missing packaged script must not be offered as available");
+            app.context = Object.assign({}, app.context, {
+                about: Object.assign({}, app.context.about || {}, {
+                    resetScriptPath: "C:/NRR-SYNTHETIC/reset-network.ps1"
+                })
+            });
+            entry = sidebar.searchEntries().filter(function(item) {
+                return item.id === "action.emergency-reset-script";
+            })[0];
+            verify(entry.available, "a packaged script is available");
+            sidebar.activateSearchResult(entry);
+            tryVerify(function() { return app.licenseWindow.visible; }, 5000);
+            compare(app.licenseWindow.activeTab, "eula");
+            tryVerify(function() {
+                return findItem(app.licenseWindow.contentItem, function(item) {
+                    return item.text === "C:/NRR-SYNTHETIC/reset-network.ps1" && item.visible;
+                }) !== null;
+            }, 5000, "the existing script guidance is shown, without running it");
+            app.licenseWindow.close();
+        }
+
+        function test_search_focuses_reset_action_without_activating_it() {
+            openResult("action.full-reset");
+            compare(app.section, "settings");
+            tryVerify(function() {
+                var target = findItem(app.contentItem, function(item) {
+                    return item.searchTargetId === "action.full-reset";
+                });
+                return target && target.activeFocus;
+            }, 10000, "the reset button receives focus");
+            compare(app.searchHighlightTarget.searchTargetId, "action.full-reset", "the action is visibly highlighted");
+            verify(!app.fullResetConfirmDialog.visible, "search does not activate reset");
+        }
+
+        function test_search_focuses_cache_action_without_invoking_it() {
+            var catalog = app.context.searchCatalog;
+            catalog.push({ id: "action.cache-clear-os", kind: "action", gui_section: "cache",
+                surfaces: ["gui"], requires: [], title_key: "diag.cache.clear-os-dns-button",
+                title_fallback: "Clear OS DNS cache", path_key: "", path_fallback: "",
+                description_key: "", description_fallback: "", aliases_key: "", aliases_fallback: "" });
+            openResult("action.cache-clear-os");
+            compare(app.section, "cache");
+            tryVerify(function() {
+                var target = findItem(app.contentItem, function(item) { return item.searchTargetId === "action.cache-clear-os"; });
+                return target && target.activeFocus;
+            }, 10000, "the cache action receives focus");
+            catalog.pop();
+        }
+
+        function test_empty_notification_center_is_unavailable_in_search() {
+            var sidebar = findItem(app.contentItem, function(item) { return typeof item.searchEntries === "function"; });
+            var target = sidebar.searchEntries().filter(function(entry) { return entry.id === "action.open-notification-center"; })[0];
+            verify(target !== undefined, "notification center is indexed");
+            if (app.notificationsController.notificationCount === 0) {
+                verify(!target.available, "an empty notification center is not actionable");
+                sidebar.activateSearchResult(target);
+                verify(!app.notificationCenterPopup.visible, "the unavailable popup stays closed");
+            }
+        }
+
+        function test_repeated_search_focuses_the_same_setting_again() {
+            openResult("setting.leak-protection");
+            var panel = null;
+            tryVerify(function() {
+                panel = findItem(app.contentItem, function(item) {
+                    return typeof item._focusTarget === "function" && item._focusId === "leak-protection";
+                });
+                return panel !== null && panel._focusTarget("leak-protection").activeFocus;
+            }, 10000);
+            var firstSerial = app.settingsFocusRequest.serial;
+            var sidebar = findItem(app.contentItem, function(item) { return typeof item.searchEntries === "function"; });
+            var search = findItem(sidebar, function(item) { return typeof item.placeholderText === "string"; });
+            verify(search !== null);
+            search.forceActiveFocus();
+            openResult("setting.leak-protection");
+            verify(app.settingsFocusRequest.serial > firstSerial, "the repeated request gets a new identity");
+            tryVerify(function() { return panel._focusTarget("leak-protection").activeFocus; }, 5000,
+                      "the same setting is focused again");
+        }
+
+        function test_leaving_before_lazy_loading_does_not_steal_focus() {
+            openResult("setting.leak-protection");
+            openResult("section.interfaces");
+            compare(app.section, "interfaces-routes");
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            wait(1500);
+            compare(app.section, "interfaces-routes");
+            verify(previous.activeFocus, "a late settings load must not take focus away from the current section");
+            previous.destroy();
+        }
+
+        function test_leaving_language_before_lazy_loading_does_not_steal_focus() {
+            openResult("setting.language");
+            openResult("section.interfaces");
+            compare(app.section, "interfaces-routes");
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            wait(1500);
+            verify(previous.activeFocus, "a late language panel must not steal focus");
+            previous.destroy();
+        }
+
+        function test_leaving_diagnostics_before_lazy_loading_does_not_steal_focus() {
+            openResult("action.check-site");
+            openResult("section.interfaces");
+            compare(app.section, "interfaces-routes");
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            wait(1500);
+            verify(previous.activeFocus, "a late site check must not steal focus");
+            previous.destroy();
+        }
+
+        function test_search_reaches_a_lazily_loaded_site_input() {
+            compare(app.section, "interfaces-routes");
+            openResult("action.check-site");
+            compare(app.section, "diagnostics");
+            var panel = null;
+            tryVerify(function() {
+                panel = findItem(app.contentItem, function(item) {
+                    return typeof item.focusInput === "function" && typeof item.check === "function";
+                });
+                return panel !== null;
+            }, 10000, "the deferred diagnostics section loads");
+            tryVerify(function() {
+                return app.activeFocusItem && app.activeFocusItem.parent
+                    && findItem(panel, function(item) { return item === app.activeFocusItem; }) !== null;
+            }, 5000, "the site input receives keyboard focus");
+        }
+
+        function test_cancelled_navigation_restores_the_search_and_query() {
+            var sidebar = findItem(app.contentItem, function(item) { return typeof item.searchEntries === "function"; });
+            var search = findItem(sidebar, function(item) {
+                return typeof item.placeholderText === "string";
+            });
+            verify(search !== null);
+            search.forceActiveFocus();
+            search.text = "rules";
+            app.setUnsavedChanges("settings", true);
+            openResult("section.rules");
+            tryVerify(function() { return app.unsavedChangesGuard.visible; }, 3000);
+            app.unsavedChangesGuard.reject();
+            tryVerify(function() { return search.activeFocus; }, 3000,
+                      "cancelling navigation returns focus to search");
+            compare(search.text, "rules", "the cancelled query is retained");
+            compare(app.section, "interfaces-routes");
+        }
+
+        function test_add_rule_opens_the_real_dialog() {
+            compare(app.section, "interfaces-routes");
+            openResult("action.add-rule");
+            compare(app.section, "rules");
+            tryVerify(function() { return app.ruleDialog.visible; }, 5000,
+                      "the add rule dialog is open");
+            compare(app.editingRule, -1, "the dialog is in add mode");
+        }
+
+        function test_add_rule_does_not_bypass_unsaved_changes() {
+            app.setUnsavedChanges("settings", true);
+            openResult("action.add-rule");
+            tryVerify(function() { return app.unsavedChangesGuard.visible; }, 3000);
+            compare(app.section, "interfaces-routes");
+            verify(!app.ruleDialog.visible);
+            app.unsavedChangesGuard.reject();
+            wait(100);
+            compare(app.section, "interfaces-routes", "cancelling keeps the current page");
+            verify(!app.ruleDialog.visible, "cancelling must not open a rule dialog");
+        }
+
+        function test_add_rule_rechecks_the_administrator_lock_after_prompt() {
+            app.setUnsavedChanges("settings", true);
+            openResult("action.add-rule");
+            tryVerify(function() { return app.unsavedChangesGuard.visible; }, 3000);
+            app.allowUserRuleEdits = false;
+            verify(app.ruleEditsLocked);
+            var discard = findItem(app.unsavedChangesGuard.contentItem, function(item) {
+                return item.text === app.tr("unsaved-changes.action.discard", "Discard changes")
+                    && typeof item.clicked === "function";
+            });
+            verify(discard !== null, "the guard offers the discard action");
+            discard.clicked();
+            wait(100);
+            verify(!app.ruleDialog.visible, "a newly locked rules list must not open an editor");
+            compare(app.statusLine, app.tr("errors.rules-locked", "Your administrator manages the routing rules on this computer, so they cannot be changed here."));
+        }
+
+        function test_language_settings_controls_are_searchable_and_focusable() {
+            openResult("setting.language");
+            var group = null;
+            tryVerify(function() {
+                group = findItem(app.contentItem, function(item) {
+                    return item.objectName === "search-language-settings";
+                });
+                return group !== null;
+            }, 10000, "the application settings group loads asynchronously");
+            var registered = {};
+            var entries = app.context.searchCatalog || [];
+            for (var i = 0; i < entries.length; i++)
+                if (entries[i].surfaces.indexOf("gui") >= 0) registered[entries[i].id] = true;
+            var controls = [];
+            function collect(item) {
+                if (!item) return;
+                var role = item.Accessible.role;
+                if (item.checkable === true
+                        || role === Accessible.CheckBox || role === Accessible.RadioButton
+                        || role === Accessible.ComboBox || role === Accessible.SpinBox
+                        || role === Accessible.EditableText || role === Accessible.Slider) {
+                    controls.push(item);
+                    return;
+                }
+                var children = item.children || [];
+                for (var j = 0; j < children.length; j++) collect(children[j]);
+            }
+            collect(group);
+            verify(controls.length > 0, "the test must actually find the language control");
+            var seenTargets = {};
+            for (var j = 0; j < controls.length; j++) {
+                var target = controls[j].searchTargetId;
+                verify(typeof target === "string" && target.length > 0,
+                       "a setting control was added without a search target");
+                verify(registered[target] === true, "setting " + target + " is absent from the catalog");
+                verify(seenTargets[target] !== true, "duplicate search target in language settings: " + target);
+                seenTargets[target] = true;
+            }
+            tryVerify(function() { return controls[0].activeFocus; }, 5000,
+                      "the language picker receives keyboard focus");
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.searchEntries === "function";
+            });
+            app.localeCatalog = {
+                en: { "settings.group.language": "Language" },
+                ru: { "settings.group.language": "Язык" }
+            };
+            function languageTitle() {
+                var rows = sidebar.searchEntries();
+                for (var k = 0; k < rows.length; k++)
+                    if (rows[k].id === "setting.language") return rows[k].title;
+                return "";
+            }
+            app.currentLanguage = "en";
+            compare(languageTitle(), "Language");
+            app.currentLanguage = "ru";
+            compare(languageTitle(), "Язык", "search follows a language change immediately");
+        }
+    }
+}

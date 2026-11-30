@@ -2,11 +2,23 @@
 //! picks implementations of platform ports; every decision codes against them.
 
 use nrr_platform_api::authorization::TerminalPromptAgent;
+use nrr_platform_api::browser_settings_launcher::BrowserSettingsLauncher;
 use nrr_platform_api::installer_agreement::InstallerAgreementPort;
 use nrr_platform_api::local_time::LocalTimeZonePort;
 use nrr_platform_api::path_registration::PathRegistrationPort;
 use nrr_platform_api::service_control::ServiceControlPort;
 use nrr_platform_api::system_locale::SystemLocalePort;
+
+pub fn browser_settings_launcher() -> Option<&'static dyn BrowserSettingsLauncher> {
+    #[cfg(windows)]
+    {
+        Some(&nrr_platform_windows::browser_settings_launcher::WindowsBrowserSettingsLauncher)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 pub fn local_time_zone() -> &'static dyn LocalTimeZonePort {
     #[cfg(windows)]

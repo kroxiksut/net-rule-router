@@ -1,0 +1,65 @@
+[
+  {
+    "owner": "95-terminal-settings",
+    "id": "setting.diag.cache.auto-seed-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "diag.cache.auto-seed-label",
+    "title_fallback": "Seed the cache from browser history automatically at service start",
+    "path_key": "diag.cache.title",
+    "path_fallback": "Cache",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "cache",
+    "tui_category": "routing",
+    "tui_item": "policy:browser-history-auto-seed",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "95-terminal-settings",
+    "id": "setting.settings.routing.forwarded-traffic.choice",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.forwarded-traffic.choice",
+    "title_fallback": "When the additional connection is down",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "settings.routing.forwarded-traffic.description",
+    "description_fallback": "Programs in WSL, containers and virtual machines reach the internet through this computer, yet leak protection does not see them on its own. Choose what they get while the additional connection is down.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "policy:forwarded-outage",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "95-terminal-settings",
+    "id": "setting.settings.diagnostics.conn-trace.gui.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.conn-trace.gui.label",
+    "title_fallback": "Show connection trace in Diagnostics",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.diagnostics.conn-trace.gui.tooltip",
+    "description_fallback": "Lets the connection-trace panel in Diagnostics show what was observed. Takes effect immediately, no service restart. Switching it off hides the panel's contents only — it does not stop observation, which app routing and rule suggestions rely on.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "stability:conn-trace-gui",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  }
+]

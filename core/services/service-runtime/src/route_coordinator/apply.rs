@@ -5,6 +5,7 @@
 
 use super::liveness::snapshot_or_live;
 use super::*;
+use std::borrow::Cow;
 
 impl SecondaryRouteCoordinator {
     /// Recompute and apply the system route table from `sid`'s effective rule
@@ -23,19 +24,18 @@ impl SecondaryRouteCoordinator {
         sid: &str,
         resolution: &RouteResolution,
     ) -> Result<RouteReconcileDelta, PlatformError> {
-        self.drop_machine_memo();
-        let result = self.recompute_for_with(sid, resolution, None);
-        self.drop_machine_memo();
-        result
+        self.recompute_for_observed(sid, resolution)
+            .map(|report| report.delta)
     }
 
-    /// [`Self::recompute_for`] over `adapters` the caller has just read.
-    pub(super) fn recompute_for_with(
+    /// Reuses the caller's adapter reading when available.
+    pub(super) fn recompute_for_with_observed(
         &self,
         sid: &str,
         resolution: &RouteResolution,
-        adapters: Option<Vec<AdapterInfo>>,
-    ) -> Result<RouteReconcileDelta, PlatformError> {
+        adapters: Option<&[AdapterInfo]>,
+        policy: Option<&PerSidPolicySnapshot>,
+    ) -> Result<RouteCoordinatorReport, PlatformError> {
         // One reading for the plan, the foreign-tunnel view and the
         // reconciler's check of the routes it keeps: the view is needed even
         // when there is nothing to route.
@@ -44,12 +44,11 @@ impl SecondaryRouteCoordinator {
             .api
             .get_ip_forward_table()
             .map(|t| self.stamped_with_ownership(t));
-        let adapters = adapters.unwrap_or_else(|| self.adapters_for_facts());
+        let adapters =
+            adapters.map_or_else(|| Cow::Owned(self.adapters_for_facts()), Cow::Borrowed);
         let snapshot = self.fqdn_cache.snapshot_for_compute();
         let cache = snapshot_or_live(snapshot.as_deref(), self.fqdn_cache.as_ref());
-        let policy = self.route_source.load_for_sid(sid);
-        let plan =
-            self.plan_user_routes(sid, resolution, policy.as_ref(), &table, &adapters, cache);
+        let plan = self.plan_user_routes(sid, resolution, policy, &table, &adapters, cache);
         match resolution.secondary {
             // The tunnel's own interior, refreshed while we already hold the
             // enumeration: the fake-IP answerer must never substitute an
@@ -70,20 +69,39 @@ impl SecondaryRouteCoordinator {
         let foreign = plan.foreign.clone().unwrap_or_else(|| {
             self.foreign_tunnel_interfaces(
                 resolution,
-                policy.as_ref(),
+                policy,
                 table.as_deref().ok(),
                 Some(&adapters),
             )
         });
-        let own = Self::additional_links(policy.as_ref(), resolution, &adapters);
+        let own = Self::additional_links(policy, resolution, &adapters);
         self.publish_foreign_tunnel_networks(table.as_deref().ok(), &adapters, &[foreign], &own);
         // Last pass's contribution stays with the routes it describes.
         if plan.hold {
-            return Ok(RouteReconcileDelta::default());
+            let mut report = RouteCoordinatorReport::without_table(
+                RouteCoordinatorDisposition::HeldUnreadable,
+                RouteReconcileDelta::default(),
+            );
+            report.planning_table_read = Some(table.is_ok());
+            report
+                .users
+                .push(RouteUserObservation::new(sid, plan.disposition));
+            return Ok(report);
         }
         self.publish_served_alone(sid, &plan);
         let (Some(secondary), true) = (plan.secondary, plan.planned) else {
-            return self.reconciler.clear();
+            let disposition = if plan.secondary.is_none() {
+                RouteCoordinatorDisposition::NoSecondary
+            } else {
+                RouteCoordinatorDisposition::NoPolicy
+            };
+            let result = self.reconciler.reconcile_observed(&[], None, None)?;
+            let mut report = RouteCoordinatorReport::from_table(disposition, result);
+            report.planning_table_read = Some(table.is_ok());
+            report
+                .users
+                .push(RouteUserObservation::new(sid, plan.disposition));
+            return Ok(report);
         };
         let out_routes = plan.routes;
         // Route-shape breakdown so the log alone answers "is mode-A selectivity
@@ -114,7 +132,10 @@ impl SecondaryRouteCoordinator {
             .as_deref()
             .ok()
             .map(|rows| crate::route_reconciler::TableReading { writes, rows });
-        let delta = self.reconciler.reconcile_seen(&out_routes, writes, seen)?;
+        let result = self
+            .reconciler
+            .reconcile_observed(&out_routes, Some(writes), seen)?;
+        let delta = result.delta;
         // ADD-ONLY, settled on hardware: we never remove the VPN's own
         // routes. Stripping its redirect `/1` pair made the client treat the
         // removal as a fault and reconnect, and in mode A it dropped
@@ -186,11 +207,19 @@ impl SecondaryRouteCoordinator {
                 }
             }
         }
-        Ok(delta)
+        let mut report =
+            RouteCoordinatorReport::from_table(RouteCoordinatorDisposition::Recomputed, result);
+        report.planning_table_read = Some(table.is_ok());
+        report
+            .users
+            .push(RouteUserObservation::new(sid, plan.disposition));
+        Ok(report)
     }
 
     /// Tear down every owned route — no active user, or service stopping.
     pub fn clear(&self) -> Result<RouteReconcileDelta, PlatformError> {
+        let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.forget_route_application();
         self.drop_machine_memo();
         self.reconciler.clear()
     }

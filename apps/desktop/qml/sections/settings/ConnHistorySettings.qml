@@ -118,6 +118,7 @@ Frame {
         }
         CheckBox {
             id: keepHistoryBox
+            property string searchTargetId: "setting.settings.conn-history.keep"
             Layout.fillWidth: true
             enabled: historyFrame._loaded && !historyFrame._busy
             // A declarative `checked:` dies at the first click; this keeps
@@ -148,6 +149,7 @@ Frame {
             }
             ThemedSpinBox {
                 id: retentionDaysBox
+                property string searchTargetId: "setting.settings.conn-history.retention-a11y"
                 theme: root.uiTheme
                 Layout.preferredWidth: 140
                 from: 1
@@ -186,6 +188,7 @@ Frame {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingSm
             ThemedButton {
+                property string searchTargetId: "action.clear-history"
                 theme: root.uiTheme
                 visible: !historyFrame._confirmingClear
                 enabled: historyFrame._loaded && historyFrame._available && !historyFrame._busy

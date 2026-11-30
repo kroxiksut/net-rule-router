@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$xerjVersion = '1.0.0-rc.100'
+$xerjVersion = '1.0.0-rc.105'
 $xerjRoot = Join-Path $env:LOCALAPPDATA 'Programs\xerj'
 $xerjExe = Join-Path $xerjRoot 'xerj.exe'
 $dataDir = Join-Path $env:USERPROFILE 'xerj-data'

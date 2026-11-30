@@ -378,6 +378,33 @@ pub const DNS_NOT_RESTORED: Key = key(
     "tui.service.dns-not-restored",
     "System DNS could not be restored. Run nrr-cli reset-network as administrator.",
 );
+pub const APPLICATION_RECOVERY_RESULT: Key = key(
+    "diag.application-recovery.result",
+    "Application and recovery: %1",
+);
+pub const APPLICATION_RECOVERY_COMPONENTS: Key = key(
+    "diag.application-recovery.components",
+    "Filters: %1 · Routes: %2 · DNS: %3",
+);
+pub const APPLICATION_RECOVERY_ATTEMPT_APPLY: Key = key(
+    "diag.application-recovery.attempt-apply",
+    "Current attempt: apply rules",
+);
+pub const APPLICATION_RECOVERY_ATTEMPT_RESTORE: Key = key(
+    "diag.application-recovery.attempt-restore",
+    "Current attempt: restore network",
+);
+pub const APPLICATION_RECOVERY_IN_PROGRESS: Key =
+    key("diag.application-recovery.in-progress", "In progress");
+pub const APPLICATION_RECOVERY_APPLIED: Key = key("diag.application-recovery.applied", "Applied");
+pub const APPLICATION_RECOVERY_INCOMPLETE: Key =
+    key("diag.application-recovery.incomplete", "Incomplete");
+pub const APPLICATION_RECOVERY_STALE: Key = key("diag.application-recovery.stale", "Outdated");
+pub const APPLICATION_RECOVERY_RESTORED: Key =
+    key("diag.application-recovery.restored", "Restored");
+pub const APPLICATION_RECOVERY_NOT_REQUIRED: Key =
+    key("diag.application-recovery.not-required", "Not required");
+pub const APPLICATION_RECOVERY_UNKNOWN: Key = key("diag.application-recovery.unknown", "Unknown");
 pub const RULES_BOOK_UNREADABLE: Key = key(
     "diag.service.rules-book-unreadable",
     "The service could not read saved rules. The rules applied last stay in force until it can.",
@@ -481,7 +508,28 @@ pub const SITE_SUBTITLE: Key = key(
     "Is it the network or the site? The site's names are checked over your connections: their address, the connection your rules give them, and whether they answer there. Runs only when you ask.",
 );
 pub const SITE_INPUT: Key = key("diag.site-check.placeholder", "site name, e.g. example.com");
+pub const SITE_RUN_ONLY: Key = key(
+    "diag.site-check.run-only",
+    "Check without changing suggestions",
+);
+pub const SITE_CHECKED_HOST: Key = key("diag.site-check.checked-host", "Checked host: {host}");
+pub const SITE_SENDER_SERVICE: Key = key(
+    "diag.site-check.request-sender.service",
+    "NetRuleRouter service made the request",
+);
+pub const SITE_SENDER_CONNECTION_CHECK: Key = key(
+    "diag.site-check.request-sender.service-connection-check",
+    "NetRuleRouter service started the network check",
+);
+pub const SITE_SECONDARY_STATUS: Key = key(
+    "diag.site-check.secondary-http-status",
+    "HTTP response via {route}: {code}",
+);
 pub const SITE_RUNNING: Key = key("diag.site-check.running", "Checking {host}…");
+pub const SITE_REPLACED: Key = key(
+    "diag.site-check.replaced",
+    "This site check is no longer available.",
+);
 pub const SITE_REQUIRED: Key = key(
     "diag.site-check.input-required",
     "Enter a site name to check",
@@ -492,7 +540,7 @@ pub const SITE_NO_ADDRESS: Key = key(
     "address not known: not opened lately",
 );
 pub const SITE_STATUS: Key = key("diag.site-check.status", "answer {code}");
-pub const SITE_REDIRECTS: Key = key("diag.site-check.redirects", "sends on to {hosts}");
+pub const SITE_REDIRECTS: Key = key("diag.site-check.redirects", "Redirect destination: {hosts}");
 pub const SITE_COOKIES: Key = key(
     "diag.site-check.cookies.title",
     "If the site still loops or will not let you sign in, delete its cookies in the browser:",
@@ -515,11 +563,11 @@ pub const SITE_TRACE: Key = key(
 pub const ROUTE_DENIED: Key = key("label.block", "Denied");
 pub const DIAG_HELP_SITE: Key = key(
     "tui.diagnostics.help-site-check",
-    "c: type a site name and check whether the network or the site is at fault",
+    "c: check a site; v: check without changing suggestions",
 );
 pub const DIAG_PLAIN_SITE: Key = key(
     "tui.diagnostics.plain-site-check",
-    "c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection",
+    "c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection",
 );
 pub const TRACE_HELP_CHECK: Key = key(
     "tui.trace.help-check-site",
@@ -855,6 +903,17 @@ pub const ALL: &[Key] = &[
     REVISION,
     PENDING,
     DNS_NOT_RESTORED,
+    APPLICATION_RECOVERY_RESULT,
+    APPLICATION_RECOVERY_COMPONENTS,
+    APPLICATION_RECOVERY_ATTEMPT_APPLY,
+    APPLICATION_RECOVERY_ATTEMPT_RESTORE,
+    APPLICATION_RECOVERY_IN_PROGRESS,
+    APPLICATION_RECOVERY_APPLIED,
+    APPLICATION_RECOVERY_INCOMPLETE,
+    APPLICATION_RECOVERY_STALE,
+    APPLICATION_RECOVERY_RESTORED,
+    APPLICATION_RECOVERY_NOT_REQUIRED,
+    APPLICATION_RECOVERY_UNKNOWN,
     RULES_BOOK_UNREADABLE,
     STARTED_AFTER,
     STARTED_BEFORE,
@@ -934,7 +993,13 @@ pub const ALL: &[Key] = &[
     SITE_CHECK,
     SITE_SUBTITLE,
     SITE_INPUT,
+    SITE_RUN_ONLY,
+    SITE_CHECKED_HOST,
+    SITE_SENDER_SERVICE,
+    SITE_SENDER_CONNECTION_CHECK,
+    SITE_SECONDARY_STATUS,
     SITE_RUNNING,
+    SITE_REPLACED,
     SITE_REQUIRED,
     SITE_FAILED,
     SITE_NO_ADDRESS,

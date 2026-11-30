@@ -38,6 +38,7 @@ fn sample_health() -> DiagnosticsStatusDto {
         stale: false,
         origin: DiagnosticsDataOrigin::Service,
         missing_capabilities: Vec::new(),
+        application_recovery: Default::default(),
         dns_tamper: Default::default(),
     }
 }

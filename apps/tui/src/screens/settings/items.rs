@@ -208,6 +208,8 @@ pub enum PrefField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemId {
     None,
+    /// Desktop window/tray notification preference, in DESKTOP_NOTICE_KEYS order.
+    DesktopNotice(usize),
     /// A whole notice kind, or `block-notices` for every block notice.
     HideKind(&'static str),
     RemoveMute(usize),
@@ -237,6 +239,8 @@ pub enum ItemId {
     LocalNetworkAdd,
     /// The control channel's failure policy, by its `kind`.
     IpcPolicy,
+    /// Read-only service-manager start mode; changing it requires the console.
+    ServiceStartInfo,
     IpcNumber(IpcField),
     /// The address cache refresh, in minutes on screen.
     CacheRefresh,
@@ -246,6 +250,7 @@ pub enum ItemId {
     DohManage,
     DnsCompatibilityRecheck,
     DnsCompatibilityHelp,
+    DnsCompatibilityOpenChrome,
     DnsCompatibilitySecondary,
     DnsCompatibilitySite,
     DohResolver(usize),
@@ -273,6 +278,10 @@ pub enum ItemId {
     ExportRun,
     /// Who wins when the bound files and the service differ on a rule.
     MergePolicy,
+    ImportOnlyActive,
+    GuiAutoload,
+    RoutePrimaryLabel,
+    RouteSecondaryLabel,
     SafeDisableReason,
     SafeDisableTerm,
     SafeDisableRun,
@@ -299,6 +308,119 @@ pub enum ItemId {
     Pref(PrefField),
     Reset(super::reset::ResetRow),
     Provider(super::providers::ProviderRow),
+}
+
+impl ItemId {
+    /// Stable catalogue destination; indices refer to runtime objects and are
+    /// deliberately excluded from static navigation.
+    pub fn search_id(self) -> Option<String> {
+        let id = match self {
+            Self::DesktopNotice(i) => {
+                return [
+                    "desktop-notice:show",
+                    "desktop-notice:suggestions",
+                    "desktop-notice:block",
+                    "desktop-notice:duplicates",
+                ]
+                .get(i)
+                .map(|s| (*s).to_owned())
+            }
+            Self::Policy(key) => return Some(format!("policy:{key}")),
+            Self::Stability(key) => return Some(format!("stability:{key}")),
+            Self::IpcNumber(IpcField::MaxRestarts) => "ipc:max-restarts",
+            Self::IpcNumber(IpcField::BackoffBaseMs) => "ipc:backoff-base-ms",
+            Self::IpcNumber(IpcField::BackoffCapSecs) => "ipc:backoff-cap-secs",
+            Self::LogRetention(LogField::LogsAge) => "logs:age",
+            Self::LogRetention(LogField::LogsSize) => "logs:size",
+            Self::LogRetention(LogField::AuditAge) => "audit:age",
+            Self::LogRetention(LogField::AuditSize) => "audit:size",
+            Self::Traffic(TrafficField::Enabled) => "traffic:enabled",
+            Self::Traffic(TrafficField::Loopback) => "traffic:loopback",
+            Self::Traffic(TrafficField::Virtual) => "traffic:virtual",
+            Self::Pref(PrefField::Plain) => "pref:plain",
+            Self::Pref(PrefField::NoColor) => "pref:no-color",
+            Self::Pref(PrefField::Ascii) => "pref:ascii",
+            Self::Pref(PrefField::HideBlockAddresses) => "pref:hide-block-addresses",
+            Self::Protocol(bit) => return Some(format!("protocol:{bit}")),
+            Self::HideKind(kind) => return Some(format!("hide-kind:{kind}")),
+            Self::LogWindow(key) => return Some(format!("log-window:{key}")),
+            Self::ShortToggle => "short-toggle",
+            Self::ShortSuffix => "short-suffix",
+            Self::IpcPolicy => "ipc-policy",
+            Self::ServiceStartInfo => "service-start-info",
+            Self::CacheRefresh => "cache-refresh",
+            Self::RuleLock => "rule-lock",
+            Self::StopPersist => "stop-persist",
+            Self::RulesPause => "rules-pause",
+            Self::RulesPauseTerm => "rules-pause-term",
+            Self::FailurePolicy => "failure-policy",
+            Self::TrafficRetention => "traffic-retention",
+            Self::HistoryEnabled => "history-enabled",
+            Self::HistoryRetention => "history-retention",
+            Self::MergePolicy => "merge-policy",
+            Self::ImportOnlyActive => "import-only-active",
+            Self::GuiAutoload => "gui-autoload",
+            Self::RoutePrimaryLabel => "route-primary-label",
+            Self::RouteSecondaryLabel => "route-secondary-label",
+            Self::PinLkg => "pin-lkg",
+            Self::TrafficExportPath => "traffic-export-path",
+            Self::TrafficExportUnit => "traffic-export-unit",
+            Self::TrafficExportIncludeVirtual => "traffic-export-include-virtual",
+            Self::ClearLogs => "clear-logs",
+            Self::HistoryClear => "history-clear",
+            Self::ProbeReset => "probe-reset",
+            Self::RevisionsReset => "revisions-reset",
+            Self::TrafficReset => "traffic-reset",
+            Self::TrafficExport => "traffic-export",
+            Self::ExportPath => "export-path",
+            Self::ExportRun => "export-run",
+            Self::ServiceStart => "service-start",
+            Self::ServiceStop => "service-stop",
+            Self::ServiceRestart => "service-restart",
+            Self::ConsolePath => "console-path",
+            Self::SafeDisableReason => "safe-disable-reason",
+            Self::SafeDisableTerm => "safe-disable-term",
+            Self::SafeDisableRun => "safe-disable-run",
+            Self::RollbackLookup => "rollback-lookup",
+            Self::RollbackRun => "rollback-run",
+            Self::DohManage => "doh-manage",
+            Self::DnsCompatibilityRecheck => "dns-compatibility-recheck",
+            Self::DnsCompatibilityHelp => "dns-compatibility-help",
+            Self::DnsCompatibilityOpenChrome => "dns-compatibility-open-chrome",
+            Self::DnsCompatibilitySecondary => "dns-compatibility-secondary",
+            Self::DnsCompatibilitySite => "dns-compatibility-site",
+            Self::SharedExemptionsDetails => "shared-exemptions-details",
+            Self::LocalSuffixNew => "local-suffix-new",
+            Self::LocalSuffixAdd => "local-suffix-add",
+            Self::LocalNetworkNew => "local-network-new",
+            Self::LocalNetworkAdd => "local-network-add",
+            Self::DohNewTarget => "doh-new-target",
+            Self::DohNewComment => "doh-new-comment",
+            Self::DohAdd => "doh-add",
+            Self::ClearMutes => "clear-mutes",
+            Self::MuteScope => "mute-scope",
+            Self::MuteTarget => "mute-target",
+            Self::MuteForever => "mute-forever",
+            Self::MuteAmount => "mute-amount",
+            Self::MuteUnit => "mute-unit",
+            Self::MuteAdd => "mute-add",
+            Self::Provider(super::providers::ProviderRow::New) => "provider:new",
+            Self::Provider(super::providers::ProviderRow::Add) => "provider:add",
+            Self::Provider(super::providers::ProviderRow::Scan) => "provider:scan",
+            Self::Provider(super::providers::ProviderRow::UseOffer) => "provider:use-offer",
+            Self::Reset(super::reset::ResetRow::Scope) => "reset:scope",
+            Self::Reset(super::reset::ResetRow::Run) => "reset:run",
+            Self::Revisions(field) => match field {
+                RevisionField::SupersededDays => "revisions:superseded-days",
+                RevisionField::SupersededCount => "revisions:superseded-count",
+                RevisionField::RejectedDays => "revisions:rejected-days",
+                RevisionField::RolledbackDays => "revisions:rolledback-days",
+                RevisionField::RolledbackCount => "revisions:rolledback-count",
+            },
+            _ => return None,
+        };
+        Some(id.to_owned())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,7 +461,8 @@ impl Item {
     }
 
     pub fn selectable(&self) -> bool {
-        !matches!(self.kind, Kind::Heading | Kind::Info | Kind::State(..))
+        self.id == ItemId::ServiceStartInfo
+            || !matches!(self.kind, Kind::Heading | Kind::Info | Kind::State(..))
     }
 
     /// The value as the row shows it after its label.
@@ -488,10 +611,78 @@ fn scope_words(scope: &BlockNoticeMuteScopeDto) -> Words {
 fn notifications(app: &AppState) -> Vec<Item> {
     let s = &app.settings;
     let clock = s.clock;
+    let mut privacy_conflict = false;
     let mut v = vec![
         heading(t::HIDDEN_HEADING),
         info(Words::Key(t::HIDDEN_DESCRIPTION)),
     ];
+    if let Some(file) = app.rules.settings_file.as_deref() {
+        match super::super::rules::own_settings::read(file) {
+            Ok(settings) => {
+                use nrr_shared::user_settings::{
+                    NOTICE_PRIVACY_DESKTOP, NOTICE_PRIVACY_SHARED, NOTICE_PRIVACY_TUI,
+                };
+                if settings.notice_privacy(NOTICE_PRIVACY_SHARED).is_none()
+                    && matches!((settings.notice_privacy(NOTICE_PRIVACY_DESKTOP), settings.notice_privacy(NOTICE_PRIVACY_TUI)), (Some(a), Some(b)) if a != b)
+                {
+                    privacy_conflict = true;
+                    v.push(info(Words::Key(crate::i18n::key("tui.settings.hide-addresses-conflict", "The window and terminal currently differ on hiding addresses. Changing this setting applies your choice to both."))));
+                }
+                v.push(heading(crate::i18n::key(
+                    "tui.settings.desktop-notices",
+                    "Graphical window and tray notifications",
+                )));
+                let titles = [
+                    crate::i18n::key("settings.field.show-notifications", "Show notifications"),
+                    crate::i18n::key(
+                        "settings.field.notify-suggestion-changes",
+                        "Tell me when suggestions change",
+                    ),
+                    crate::i18n::key(
+                        "settings.field.notify-block-notices",
+                        "Tell me when a connection gets blocked",
+                    ),
+                    crate::i18n::key(
+                        "settings.field.notify-rule-duplicates",
+                        "Tell me when a rule is set on both connections",
+                    ),
+                ];
+                for (index, (key, title)) in nrr_shared::user_settings::DESKTOP_NOTICE_KEYS
+                    .iter()
+                    .zip(titles)
+                    .enumerate()
+                {
+                    if index > 0
+                        && settings
+                            .desktop_notice(nrr_shared::user_settings::DESKTOP_NOTICE_KEYS[0])
+                            == Some(false)
+                    {
+                        continue;
+                    }
+                    if index == 2 && !s.supports.block_notices {
+                        continue;
+                    }
+                    let current = settings
+                        .desktop_notice(key)
+                        .map(|enabled| if enabled { "yes" } else { "no" })
+                        .unwrap_or("");
+                    v.push(choice(
+                        ItemId::DesktopNotice(index),
+                        title,
+                        vec![
+                            opt("yes", crate::i18n::key("label.yes", "Yes")),
+                            opt("no", crate::i18n::key("label.no", "No")),
+                        ],
+                        current,
+                    ));
+                }
+            }
+            Err(error) => v.push(info(Words::Failed(
+                t::LOAD_FAILED,
+                Failure::detail(error.to_string()),
+            ))),
+        }
+    }
     let mutes = match &s.data.mutes {
         Loadable::Ready(mutes) => Some(mutes.as_slice()),
         other => {
@@ -541,11 +732,27 @@ fn notifications(app: &AppState) -> Vec<Item> {
         v.push(info(Words::Key(t::UNSUPPORTED)));
         return v;
     }
-    v.push(toggle(
-        ItemId::Pref(PrefField::HideBlockAddresses),
-        t::HIDE_ADDRESSES,
-        s.prefs.hide_block_addresses,
-    ));
+    if privacy_conflict {
+        v.push(choice(
+            ItemId::Pref(PrefField::HideBlockAddresses),
+            t::HIDE_ADDRESSES,
+            vec![
+                opt("yes", crate::i18n::key("label.yes", "Yes")),
+                opt("no", crate::i18n::key("label.no", "No")),
+            ],
+            if s.prefs.hide_block_addresses {
+                "yes"
+            } else {
+                "no"
+            },
+        ));
+    } else {
+        v.push(toggle(
+            ItemId::Pref(PrefField::HideBlockAddresses),
+            t::HIDE_ADDRESSES,
+            s.prefs.hide_block_addresses,
+        ));
+    }
     v.push(info(Words::Key(t::HIDE_ADDRESSES_NOTE)));
     v.push(heading(t::MUTES_HEADING));
     if let Some(mutes) = mutes {
@@ -1064,6 +1271,13 @@ fn dns_compatibility_rows(app: &AppState) -> Vec<Item> {
         }
     }
     if app.settings.dns_help_open {
+        if crate::platform::browser_settings_launcher().is_some() {
+            rows.push(action(
+                ItemId::DnsCompatibilityOpenChrome,
+                dns::OPEN_CHROME_SETTINGS,
+                false,
+            ));
+        }
         for settings in state.browser_settings.iter().take(3) {
             rows.push(info(Words::Nested(
                 dns::BROWSER_SETTING,
@@ -1087,6 +1301,32 @@ fn dns_compatibility_rows(app: &AppState) -> Vec<Item> {
 
 fn routing(app: &AppState) -> Vec<Item> {
     let mut v = dns_compatibility_rows(app);
+    if let Some(file) = app.rules.settings_file.as_deref() {
+        match super::super::rules::own_settings::read(file) {
+            Ok(settings) => {
+                v.push(Item::new(
+                    ItemId::RoutePrimaryLabel,
+                    Words::Key(crate::i18n::key(
+                        "settings.field.route-primary-label",
+                        "Main connection name",
+                    )),
+                    Kind::Text(settings.route_primary_label().unwrap_or("").to_owned()),
+                ));
+                v.push(Item::new(
+                    ItemId::RouteSecondaryLabel,
+                    Words::Key(crate::i18n::key(
+                        "settings.field.route-secondary-label",
+                        "Additional connection name",
+                    )),
+                    Kind::Text(settings.route_secondary_label().unwrap_or("").to_owned()),
+                ));
+            }
+            Err(error) => v.push(info(Words::Failed(
+                t::LOAD_FAILED,
+                Failure::detail(error.to_string()),
+            ))),
+        }
+    }
     let s = &app.settings;
     let policy = match &s.data.policy {
         Loadable::Ready(policy) => policy,
@@ -1688,12 +1928,21 @@ fn service(app: &AppState) -> Vec<Item> {
             if let Some(mode) = report.start_mode {
                 let mode = match mode {
                     ServiceStartMode::WithWindows => t::MODE_WITH_SYSTEM,
-                    ServiceStartMode::OnAppLaunch => t::MODE_ON_LAUNCH,
+                    ServiceStartMode::OnAppLaunch
+                        if app.settings.supports.service_start_on_app_launch =>
+                    {
+                        t::MODE_ON_LAUNCH
+                    }
+                    // A platform that cannot start on app launch must not
+                    // label disabled/masked service states as that mode.
+                    ServiceStartMode::OnAppLaunch => t::RUN_UNKNOWN,
                 };
-                v.push(info(Words::Nested(
-                    t::SERVICE_START_MODE,
-                    vec![("mode", Words::Key(mode))],
-                )));
+                v.push(Item::new(
+                    ItemId::ServiceStartInfo,
+                    Words::Nested(t::SERVICE_START_MODE, vec![("mode", Words::Key(mode))]),
+                    Kind::Info,
+                ));
+                v.push(info(Words::Key(crate::i18n::key("settings.service.start-mode.tui-read-only", "Change the start mode in the graphical interface or CLI; starting the service with the terminal interface is not supported yet."))));
             }
             if let Some(check) = &app.settings.data.service_check {
                 v.extend(registration_rows(check));
@@ -1888,6 +2137,54 @@ fn presets(app: &AppState) -> Vec<Item> {
         )
         .note(t::MERGE_POLICY_NOTE),
     ];
+    if let Some(file) = app.rules.settings_file.as_deref() {
+        match super::super::rules::own_settings::read(file) {
+            Ok(settings) => {
+                let autoload = settings
+                    .auto_load_rules_on_launch()
+                    .map(|enabled| if enabled { "yes" } else { "no" })
+                    .unwrap_or("");
+                v.push(choice(
+                    ItemId::GuiAutoload,
+                    crate::i18n::key(
+                        "tui.settings.gui-autoload",
+                        "Load linked rules when the graphical window starts",
+                    ),
+                    vec![
+                        opt("yes", crate::i18n::key("label.yes", "Yes")),
+                        opt("no", crate::i18n::key("label.no", "No")),
+                    ],
+                    autoload,
+                ));
+                let current = settings
+                    .import_only_active()
+                    .map(|active| if active { "active" } else { "all" })
+                    .unwrap_or("");
+                v.push(choice(
+                    ItemId::ImportOnlyActive,
+                    crate::i18n::key(
+                        "settings.general.import-only-active.label",
+                        "Import only active rules",
+                    ),
+                    vec![
+                        opt(
+                            "active",
+                            crate::i18n::key("tui.rules.import-policy-active", "Only active rules"),
+                        ),
+                        opt(
+                            "all",
+                            crate::i18n::key("tui.rules.import-policy-all", "All rules"),
+                        ),
+                    ],
+                    current,
+                ));
+            }
+            Err(error) => v.push(info(Words::Failed(
+                t::LOAD_FAILED,
+                Failure::detail(error.to_string()),
+            ))),
+        }
+    }
     v.extend(reset_rows(app));
     v
 }

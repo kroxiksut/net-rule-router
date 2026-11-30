@@ -23,6 +23,78 @@ RowLayout {
     // Chosen in the sidebar; the loaders below key their laziness off it.
     readonly property string activeCategory: root.settingsCategory
 
+    // A target lives with the control, not in a second, central list. The
+    // matching category may still be loading when the request arrives.
+    function findSearchTarget(item, targetId) {
+        if (!item) return null
+        if (item.searchTargetId === targetId && item.visible && item.enabled) return item
+        var children = item.children || []
+        for (var i = 0; i < children.length; ++i) {
+            var found = findSearchTarget(children[i], targetId)
+            if (found) return found
+        }
+        return null
+    }
+
+    function takeSearchRequest() {
+        var request = root.settingsFocusRequest || {}
+        var context = request.context || {}
+        if (!context.search || !context.category ||
+                (String(request.id || "").indexOf("setting.") !== 0 && String(request.id || "").indexOf("action.") !== 0))
+            return
+        focusSearchTimer.initialFocus = context.focusOrigin || null
+        focusSearchTimer.restart()
+    }
+
+    Component.onCompleted: Qt.callLater(takeSearchRequest)
+    Connections {
+        target: section.root
+        function onSettingsFocusRequestChanged() { section.takeSearchRequest() }
+    }
+    Timer {
+        id: focusSearchTimer
+        interval: 100
+        repeat: true
+        property int attempts: 0
+        property var initialFocus: null
+        onRunningChanged: if (running) attempts = 0
+        onTriggered: {
+            var request = root.settingsFocusRequest || {}
+            var context = request.context || {}
+            if (root.section !== "settings" || root.settingsCategory !== context.category) {
+                stop()
+                return
+            }
+            // A later deliberate focus change wins over the old request,
+            // including when both controls are in the same category.
+            if (root.activeFocusItem && root.activeFocusItem !== initialFocus) {
+                stop()
+                return
+            }
+            var target = section.findSearchTarget(section, request.id)
+            if (target && target.visible && target.enabled) {
+                var isScrollable = false
+                for (var ancestor = target; ancestor; ancestor = ancestor.parent) {
+                    if (ancestor === settingsScroll.contentItem) { isScrollable = true; break }
+                }
+                if (isScrollable) {
+                    var position = target.mapToItem(settingsScroll.contentItem, 0, 0)
+                    settingsScroll.contentItem.contentY = Math.max(0, Math.min(position.y - root.uiTheme.spacingLg,
+                        Math.max(0, settingsScroll.contentItem.contentHeight - settingsScroll.availableHeight)))
+                }
+                if (typeof target.focusSearchTarget === "function") target.focusSearchTarget()
+                else target.forceActiveFocus()
+                if (typeof root.highlightSearchTarget === "function") root.highlightSearchTarget(target)
+                stop()
+                return
+            }
+            if (++attempts >= 50) {
+                root.statusLine = root.tr("navigation-search.setting-unavailable", "This setting is unavailable in the current state.")
+                stop()
+            }
+        }
+    }
+
     ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -172,6 +244,7 @@ RowLayout {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingSm
             ThemedButton {
+                property string searchTargetId: "action.reset-application-settings"
                 theme: root.uiTheme
                 text: root.uiRevision >= 0
                     ? root.tr("action.reset-application-settings", "Reset application settings") : ""
@@ -182,6 +255,7 @@ RowLayout {
             // (settings + service rules + sidecar + logs). Behind a strong
             // destructive confirm dialog.
             ThemedButton {
+                property string searchTargetId: "action.full-reset"
                 theme: root.uiTheme
                 text: root.tr("action.full-reset", "Full reset…")
                 icon.source: root.uiIconSource("reset")

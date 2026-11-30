@@ -1249,6 +1249,20 @@ fn capabilities() -> Vec<Capability> {
             linux: NotOffered,
         },
         Capability {
+            key: "openChromeSettings",
+            windows: Backed(vec![
+                (
+                    "apps/desktop/launcher/src/local_handlers.rs",
+                    "WindowsBrowserSettingsLauncher",
+                ),
+                (
+                    "core/platform/windows/src/browser_settings_launcher.rs",
+                    "hold_trusted_chrome",
+                ),
+            ]),
+            linux: NotOffered,
+        },
+        Capability {
             key: "siteNoticeWithoutTray",
             windows: Backed(vec![
                 (

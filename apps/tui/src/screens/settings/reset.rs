@@ -326,6 +326,14 @@ pub(super) fn clear_user_settings(file: Option<&std::path::Path>) -> bool {
             settings.set_rules_folder("");
             settings.set_primary_file("");
             settings.set_secondary_file("");
+            settings.set_route_primary_label("");
+            settings.set_route_secondary_label("");
+            settings.set_import_only_active(true);
+            settings.set_auto_load_rules_on_launch(true);
+            for key in nrr_shared::user_settings::DESKTOP_NOTICE_KEYS {
+                settings.set_desktop_notice(key, true);
+            }
+            settings.set_notice_privacy(nrr_shared::user_settings::NOTICE_PRIVACY_SHARED, false);
             settings.selected_set.clear();
             settings.service_intent.clear();
             settings.rule_set_offer_answered = false;

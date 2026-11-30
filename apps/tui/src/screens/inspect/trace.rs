@@ -1196,10 +1196,9 @@ fn detail_lines(
     }
     lines.push(ViewLine::text(facts));
     if held_at_ms > 0 {
-        lines.push(ViewLine::text(fill_numbered(
-            &texts.get(keys::TRACE_LEARNED_ROUTE),
-            &[&wall_clock(held_at_ms)],
-        )));
+        lines.push(ViewLine::text(
+            texts.fill_qt_first(keys::TRACE_LEARNED_ROUTE, &wall_clock(held_at_ms)),
+        ));
     }
     lines.push(ViewLine::text(format!(
         "Enter / e: {}",

@@ -115,6 +115,9 @@ fn emit_main_gui_context(
     let first_run = first_run_flow_snapshot(&shell);
 
     let context_path = generate_temp_path("nrr-qt-context")?;
+    let search_catalog: serde_json::Value =
+        serde_json::from_str(nrr_client_logic::search_navigation::catalog_source())
+            .map_err(|error| format!("Invalid built-in search catalog: {error}"))?;
     write_qt_context_file_at(
         &context_path,
         &shell,
@@ -128,6 +131,7 @@ fn emit_main_gui_context(
         preferences_unreadable,
         &crate::rpc_dispatcher::host_answer_deadlines(),
         machine_files(),
+        &search_catalog,
     )?;
 
     Ok(context_path)

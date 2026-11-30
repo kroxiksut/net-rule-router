@@ -1,0 +1,5 @@
+[
+  {"owner":"30-actions","id":"action.refresh-connections","kind":"action","requires":[],"title_key":"navigation-search.action-refresh-connections","title_fallback":"Refresh connections","path_key":"section.interfaces-routes","path_fallback":"Connections","description_key":"","description_fallback":"","aliases_key":"navigation-search.aliases-refresh","aliases_fallback":"refresh","surfaces":["gui","tui"]},
+  {"owner":"30-actions","id":"action.check-site","kind":"action","requires":[],"title_key":"diag.site-check.title","title_fallback":"Check a site","path_key":"section.diagnostics","path_fallback":"Diagnostics","description_key":"","description_fallback":"","aliases_key":"navigation-search.aliases-check-site","aliases_fallback":"site check","surfaces":["gui","tui"]},
+  {"owner":"30-actions","id":"action.add-rule","kind":"action","requires":[],"title_key":"navigation-search.action-add-rule","title_fallback":"Add a rule","path_key":"section.rules","path_fallback":"Rules","description_key":"","description_fallback":"","aliases_key":"navigation-search.aliases-add-rule","aliases_fallback":"new rule,create rule","surfaces":["gui","tui"]}
+]

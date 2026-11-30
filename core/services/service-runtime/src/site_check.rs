@@ -11,7 +11,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,10 @@ use nrr_domain::companion_affinity::{registrable_domain, site_shared_across_zone
 use nrr_domain::decision_engine_input::hostname_ace;
 use nrr_domain::decision_matching::match_suffix_domain;
 use nrr_shared::ipc_payloads::{
-    SiteCheckNameDto, SiteCheckReport, SiteCheckStatus, SITE_CHECK_MAX_HOST_LEN,
-    SITE_CHECK_MAX_NAMES, SITE_CHECK_MAX_REDIRECTS, SITE_CHECK_SIGN_IN_LABELS,
-    SITE_CHECK_STATE_DONE, SITE_CHECK_STATE_IDLE, SITE_CHECK_STATE_RUNNING,
-    SITE_CHECK_VERDICT_BLOCKED, SITE_CHECK_VERDICT_CERTIFICATE_UNTRUSTED,
+    SiteCheckNameDto, SiteCheckReport, SiteCheckRequestSender, SiteCheckStatus,
+    SITE_CHECK_MAX_HOST_LEN, SITE_CHECK_MAX_NAMES, SITE_CHECK_MAX_REDIRECTS,
+    SITE_CHECK_SIGN_IN_LABELS, SITE_CHECK_STATE_DONE, SITE_CHECK_STATE_IDLE,
+    SITE_CHECK_STATE_RUNNING, SITE_CHECK_VERDICT_BLOCKED, SITE_CHECK_VERDICT_CERTIFICATE_UNTRUSTED,
     SITE_CHECK_VERDICT_DNS_UNAVAILABLE, SITE_CHECK_VERDICT_FINE, SITE_CHECK_VERDICT_NOT_ANSWERING,
     SITE_CHECK_VERDICT_ROUTE_DOWN, SITE_CHECK_VERDICT_SERVER_ERROR,
     SITE_CHECK_VERDICT_SIGN_IN_SPLIT, SITE_CHECK_VERDICT_UNCLEAR,
@@ -33,6 +33,7 @@ use crate::conn_observation_consumer::ConnectionTraceRing;
 use crate::fqdn_cache_lookup::FqdnCacheLookup;
 use crate::path_probe::{PathProbe, PathVerdict};
 use crate::production_auto_rule_probe::EgressSources;
+use crate::production_coordinator::ProductionIdGenerator;
 
 /// Bounds each connect, write and read of one probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -313,6 +314,13 @@ pub struct SiteChecker {
     manual: RwLock<Option<Arc<ManualSiteCheckWiring>>>,
     latest: Mutex<HashMap<String, SiteCheckStatus>>,
     running: AtomicUsize,
+    check_ids: ProductionIdGenerator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiteCheckMode {
+    Discovery,
+    DiagnosticOnly,
 }
 
 impl SiteChecker {
@@ -323,6 +331,7 @@ impl SiteChecker {
             manual: RwLock::new(None),
             latest: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
+            check_ids: ProductionIdGenerator::new(),
         }
     }
 
@@ -351,9 +360,20 @@ impl SiteChecker {
         sid: &str,
         host: String,
     ) -> Result<SiteCheckStatus, StartRefused> {
+        self.start_in_mode(sid, host, SiteCheckMode::Discovery)
+    }
+
+    pub(crate) fn start_in_mode(
+        self: &Arc<Self>,
+        sid: &str,
+        host: String,
+        mode: SiteCheckMode,
+    ) -> Result<SiteCheckStatus, StartRefused> {
+        let check_id = self.check_ids.next_suffix();
         let running = SiteCheckStatus {
             state: SITE_CHECK_STATE_RUNNING.to_owned(),
             host: host.clone(),
+            check_id: Some(check_id.clone()),
             report: None,
         };
         {
@@ -388,14 +408,15 @@ impl SiteChecker {
                 // Contained: whatever a hostile answer did to one check, the
                 // caller gets a report and the service carries on.
                 let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    me.check(&owner, &host)
+                    me.check_in_mode(&owner, &host, mode)
                 }))
                 .unwrap_or_else(|_| SiteCheckReport {
                     site: host.clone(),
                     verdict: SITE_CHECK_VERDICT_UNCLEAR.to_owned(),
+                    diagnostic_only: mode == SiteCheckMode::DiagnosticOnly,
                     ..SiteCheckReport::default()
                 });
-                me.finish(&owner, host, report);
+                me.finish(&owner, host, check_id, report);
             });
         if spawned.is_err() {
             let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
@@ -406,7 +427,7 @@ impl SiteChecker {
         Ok(running)
     }
 
-    fn finish(&self, sid: &str, host: String, report: SiteCheckReport) {
+    fn finish(&self, sid: &str, host: String, check_id: String, report: SiteCheckReport) {
         tracing::info!(
             target: "nrr::site-check",
             msg_key = "site-check-done",
@@ -422,6 +443,7 @@ impl SiteChecker {
             SiteCheckStatus {
                 state: SITE_CHECK_STATE_DONE.to_owned(),
                 host,
+                check_id: Some(check_id),
                 report: Some(report),
             },
         );
@@ -430,7 +452,12 @@ impl SiteChecker {
 
     /// The check itself, on the calling thread.
     pub fn check(&self, sid: &str, site: &str) -> SiteCheckReport {
+        self.check_in_mode(sid, site, SiteCheckMode::Discovery)
+    }
+
+    fn check_in_mode(&self, sid: &str, site: &str, mode: SiteCheckMode) -> SiteCheckReport {
         let deadline = Instant::now() + CHECK_BUDGET;
+        let diagnostic_only = mode == SiteCheckMode::DiagnosticOnly;
         let w = &self.wiring;
         let root = site_root(site).to_owned();
         let traced: Vec<(String, Option<Ipv4Addr>)> = w
@@ -551,7 +578,7 @@ impl SiteChecker {
                 }
             })
             .collect();
-        if !held {
+        if !held && !diagnostic_only {
             if let (Some(center), Some(site)) = (
                 dns_center.as_ref(),
                 examined.iter().find(|e| e.planned.role == Role::Site),
@@ -567,6 +594,7 @@ impl SiteChecker {
                 }
             }
         }
+        let connection_probe_invoked = AtomicBool::new(false);
         let probe = |e: &Examined| -> &'static str {
             if e.route == "blocked" {
                 return "blocked";
@@ -593,6 +621,7 @@ impl SiteChecker {
             let Some(timeout) = next_timeout() else {
                 return "unclear";
             };
+            connection_probe_invoked.store(true, Ordering::Relaxed);
             match w
                 .probe
                 .probe_tls(target, &e.planned.name, Some(source), timeout)
@@ -719,21 +748,32 @@ impl SiteChecker {
             }
         }
 
+        let mut secondary_http_status = None;
         if !held {
             if let (Some(manual), Some(site)) = (manual.as_ref(), examined.first_mut()) {
-                if w.https.is_some() {
+                let publish_to = w.engine.as_deref().filter(|_| !diagnostic_only);
+                if w.https.is_some() && (diagnostic_only || publish_to.is_some()) {
                     let initial_status = http_statuses.get(&site.planned.name).copied();
-                    if let Some(status) = self.manual_http_pair(
+                    match self.manual_http_pair(
                         sid,
                         site,
-                        (main, additional),
                         initial_status,
-                        deadline,
                         manual,
+                        manual_http::HttpComparisonContext {
+                            sources: (main, additional),
+                            deadline,
+                            publish_to,
+                        },
                     ) {
-                        http_statuses.insert(site.planned.name.clone(), status);
+                        Some(manual_http::HttpComparison::Primary(status)) => {
+                            http_statuses.insert(site.planned.name.clone(), status);
+                        }
+                        Some(manual_http::HttpComparison::Secondary(status)) => {
+                            secondary_http_status = Some(status);
+                        }
+                        None => {}
                     }
-                } else {
+                } else if !diagnostic_only && w.https.is_none() {
                     self.manual_pair(sid, site, main, additional, deadline, manual);
                 }
             }
@@ -760,6 +800,13 @@ impl SiteChecker {
         {
             verdict = nrr_shared::ipc_payloads::SITE_CHECK_VERDICT_HTTP_REFUSED;
         }
+        let request_sender = if !http_statuses.is_empty() || secondary_http_status.is_some() {
+            Some(SiteCheckRequestSender::Service)
+        } else if connection_probe_invoked.into_inner() {
+            Some(SiteCheckRequestSender::ServiceConnectionCheck)
+        } else {
+            None
+        };
         let report = SiteCheckReport {
             site: site.to_owned(),
             verdict: if resolver_unavailable
@@ -830,8 +877,13 @@ impl SiteChecker {
                 .collect(),
             move_names,
             reads_answer: !http_statuses.is_empty(),
+            request_sender,
+            diagnostic_only,
+            secondary_http_status,
         };
-        self.record_manual_report(sid, &report);
+        if !diagnostic_only {
+            self.record_manual_report(sid, &report);
+        }
         report
     }
 }

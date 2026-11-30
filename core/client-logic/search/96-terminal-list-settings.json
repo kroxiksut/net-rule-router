@@ -1,0 +1,380 @@
+[
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.tcp",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.tcp",
+    "title_fallback": "TCP",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.tcp-tooltip",
+    "description_fallback": "Most web, email and app traffic (HTTP/HTTPS and similar).",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:1",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.udp",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.udp",
+    "title_fallback": "UDP",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.udp-tooltip",
+    "description_fallback": "DNS, video calls, games and other real-time traffic.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:2",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.icmp",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.icmp",
+    "title_fallback": "ICMP (ping)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.icmp-tooltip",
+    "description_fallback": "Ping and traceroute. These live only at the packet layer, so ICMP must be checked for the block to stop a ping.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:4",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.igmp",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.igmp",
+    "title_fallback": "IGMP",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.igmp-tooltip",
+    "description_fallback": "Multicast group membership on the local network.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:8",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.gre",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.gre",
+    "title_fallback": "GRE",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.gre-tooltip",
+    "description_fallback": "A tunnelling protocol used by some VPNs (e.g. PPTP).",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:16",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.routing.kill-switch.protocols.esp",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.protocols.esp",
+    "title_fallback": "ESP",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.kill-switch.protocols.esp-tooltip",
+    "description_fallback": "Encrypted IPsec VPN payloads.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "protocol:32",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.block-notice.backlog.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.block-notice.backlog.title",
+    "title_fallback": "Blocked while the app was closed",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:block-notice-backlog",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.block-notices.mutes.row-all",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.block-notices.mutes.row-all",
+    "title_fallback": "All blocked-connection notices",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:block-notices",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.tray.external-address.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "tray.external-address.title",
+    "title_fallback": "Additional connection is up",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:external-address",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.enforcement.restored.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.enforcement.restored.title",
+    "title_fallback": "Rules are working again",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:enforcement-restored",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.unassigned-tunnel.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.unassigned-tunnel.title",
+    "title_fallback": "The additional connection is not chosen",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:unassigned-tunnel",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.local-networks.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.local-networks.title",
+    "title_fallback": "A local network was found",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:local-networks",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.tray.rules-drift.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "tray.rules-drift.title",
+    "title_fallback": "Your rule files differ from what is applied",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:rules-drift",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.enforcement.secondary-down.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.enforcement.secondary-down.title",
+    "title_fallback": "The additional connection is not up",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:secondary-down",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.routes-held.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.routes-held.title",
+    "title_fallback": "Some addresses follow another user's connection",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:routes-held",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.traffic-carried.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.traffic-carried.title",
+    "title_fallback": "Your traffic goes through another user's connection",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:traffic-carried",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.settings.notifications.site-not-opening",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.notifications.site-not-opening",
+    "title_fallback": "A site does not open (told even while the tray is closed)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:site-not-opening",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "96-terminal-list-settings",
+    "id": "setting.notifications.link-keeps-dropping.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "notifications.link-keeps-dropping.title",
+    "title_fallback": "A connection keeps dropping",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "hide-kind:link-keeps-dropping",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  }
+]

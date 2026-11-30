@@ -7,8 +7,9 @@ pub(super) use crate::fqdn_cache_lookup::snapshot_or_live;
 
 /// What a pass planned one principal's routes from.
 pub(super) struct PlanInputs {
-    policy: Option<PerSidPolicySnapshot>,
-    rule_book: nrr_domain::canonical::CanonicalRuleBook,
+    pub(super) policy: Option<PerSidPolicySnapshot>,
+    pub(super) rule_book: nrr_domain::canonical::CanonicalRuleBook,
+    pub(super) book_source: crate::per_sid_orchestrator::BookSource,
 }
 
 impl SecondaryRouteCoordinator {
@@ -143,7 +144,7 @@ impl SecondaryRouteCoordinator {
         resolution: &RouteResolution,
         stored_policy: Option<&PerSidPolicySnapshot>,
         secondary: &SecondaryRouteTarget,
-        rule_book: &nrr_domain::canonical::CanonicalRuleBook,
+        rules: &crate::per_sid_orchestrator::SourcedRulesSnapshot,
         cache: &dyn crate::fqdn_cache_lookup::FqdnCacheLookup,
         tunnel_catch_alls: &[(Ipv4Addr, u8)],
         networks: &crate::route_codegen::network_routes::NetworkRouteFacts,
@@ -152,14 +153,15 @@ impl SecondaryRouteCoordinator {
             sid,
             PlanInputs {
                 policy: stored_policy.cloned(),
-                rule_book: rule_book.clone(),
+                rule_book: rules.snapshot.rule_book.clone(),
+                book_source: rules.source.clone(),
             },
         );
         self.routes_from(
             resolution,
             stored_policy,
             secondary,
-            rule_book,
+            &rules.snapshot.rule_book,
             cache,
             tunnel_catch_alls,
             networks,
@@ -311,6 +313,7 @@ impl SecondaryRouteCoordinator {
                 std::sync::Arc::new(PlanInputs {
                     policy: self.route_source.load_for_sid(sid),
                     rule_book: snapshot.rule_book,
+                    book_source: crate::per_sid_orchestrator::BookSource::Untracked,
                 })
             }
         };

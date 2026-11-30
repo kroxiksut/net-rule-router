@@ -74,6 +74,8 @@ pub enum Mode {
 pub enum InputPurpose {
     Search,
     Import,
+    /// One route's existing rules file, reviewed before it changes the list.
+    ImportRoute(nrr_client_logic::Route),
     Export,
     RulesFolder,
     /// The rule-set folder asked for before `?` rules move.
@@ -129,6 +131,12 @@ pub enum ChoicePurpose {
         set: Box<RuleSet>,
         path: String,
     },
+    ImportPreference {
+        set: Box<RuleSet>,
+        path: String,
+        persist: bool,
+        default_active: bool,
+    },
     Preset(SetList),
     Overwrite(SaveTarget),
     /// The write would go into the tree shipped with the program.
@@ -180,6 +188,7 @@ pub struct ReviewFlow {
     pub at: usize,
     pub duplicates: BTreeMap<String, files::DuplicateChoice>,
     pub unknown: BTreeMap<String, files::UnknownChoice>,
+    pub active_only: bool,
 }
 
 #[derive(Debug)]
@@ -344,6 +353,8 @@ pub struct RulesState {
     /// An add form another screen asked for while the list was being read;
     /// it opens once the list is in, so the read cannot replace the rule.
     prefilled: Option<Box<Form>>,
+    pending_search_input: Option<InputPurpose>,
+    pending_search_gateway: bool,
     /// The rules changed elsewhere while the list was not free to be re-read;
     /// it is re-read once it is ([`settle`]).
     reread_due: bool,
@@ -871,6 +882,7 @@ pub fn follow_settings_file(app: &mut AppState) -> bool {
     }
     app.rules.settings_stamp = stamp;
     let settings = own_settings::read(&file);
+    crate::screens::settings::follow_notice_privacy(app);
     app.rules.bound_paths = bound_paths_of(Some(&settings));
     offer::refresh(app, Some(&settings));
     if let Ok(settings) = &settings {
@@ -968,6 +980,18 @@ fn loaded(app: &mut AppState, result: Result<RulesListResponse, Failure>) {
         if app.rules.load_error.is_none() && matches!(app.rules.mode, Mode::List) {
             open_form(app, *form);
         }
+    }
+    if let Some(purpose) = app.rules.pending_search_input.take() {
+        if app.rules.load_error.is_none() && matches!(app.rules.mode, Mode::List) {
+            start_search_input(app, purpose);
+        }
+    }
+    if std::mem::take(&mut app.rules.pending_search_gateway)
+        && app.rules.load_error.is_none()
+        && matches!(app.rules.mode, Mode::List)
+        && app.screen == ScreenId::Rules
+    {
+        gateway::start(app);
     }
     // The edits now stand on the rules in force; the review shows the result.
     if rebased {
@@ -1342,7 +1366,9 @@ fn refile_row(row: &mut table::Row) -> bool {
 }
 
 fn ask(app: &mut AppState, purpose: ChoicePurpose) {
-    app.rules.unreviewed_next = false;
+    if !matches!(purpose, ChoicePurpose::ImportPreference { .. }) {
+        app.rules.unreviewed_next = false;
+    }
     let cursor = match &purpose {
         ChoicePurpose::Filter => RouteFilter::ALL
             .iter()
@@ -1361,6 +1387,7 @@ fn ask(app: &mut AppState, purpose: ChoicePurpose) {
             .iter()
             .position(|set| set.selection_key() == list.selected)
             .unwrap_or(0),
+        ChoicePurpose::ImportPreference { default_active, .. } => usize::from(!default_active),
         // The destructive answer is listed first but never preselected.
         ChoicePurpose::Delete(_)
         | ChoicePurpose::Reload
@@ -1437,7 +1464,9 @@ fn start_input(app: &mut AppState, purpose: InputPurpose) {
     let text = match purpose {
         InputPurpose::Search => app.rules.table.search.clone(),
         InputPurpose::Import | InputPurpose::Export => files_input_start(app),
-        InputPurpose::ExportRoute(route) => files_input_start(app) + files::file_name(route),
+        InputPurpose::ExportRoute(route) | InputPurpose::ImportRoute(route) => {
+            files_input_start(app) + files::file_name(route)
+        }
         InputPurpose::RulesFolder => folder::prompt_text(app),
         InputPurpose::VerdictFolder => String::new(),
     };
@@ -1518,6 +1547,7 @@ fn set_list_of(settings: &UserSettings) -> SetList {
 /// Remembers a picked set in the shared settings; only a failure is said.
 fn remember_set(app: &mut AppState, set: &Preset) {
     let Some(file) = app.rules.settings_file.as_deref() else {
+        app.rules.unreviewed_next = false;
         return;
     };
     if let Err(error) = own_settings::remember_set(file, &set.selection_key()) {
@@ -1567,10 +1597,14 @@ fn commit_input(app: &mut AppState, input: Input) {
             table.search = search_box_text(&input.text);
             table.set_cursor(0);
         }
-        InputPurpose::Import => {
+        InputPurpose::Import | InputPurpose::ImportRoute(_) => {
             let path = path_of(&input.text);
             let shown = path.display().to_string();
-            match files::read_set(&path) {
+            let result = match input.purpose {
+                InputPurpose::ImportRoute(route) => files::read_files(&[(route, path)]),
+                _ => files::read_set(&path),
+            };
+            match result {
                 Err((file, error)) => app.rules.note = Some(read_failed(&file, error)),
                 Ok(set) if set.files == 0 => {
                     app.rules.note = Some(Note::with(text::IMPORT_NOTHING, vec![("path", shown)]));
@@ -1619,7 +1653,46 @@ fn read_failed(file: &std::path::Path, error: files::ReadError) -> Note {
 /// A set whose sections need a decision is asked about first, one question
 /// at a time, as the window's import review; Esc drops the import.
 fn offer_import(app: &mut AppState, set: RuleSet, path: String) {
+    let Some(file) = app.rules.settings_file.as_deref() else {
+        app.rules.note = Some(Note::new(text::FOLDER_UNAVAILABLE));
+        return;
+    };
+    match own_settings::read(file) {
+        Ok(settings) => match settings.import_only_active() {
+            Some(active_only) => ask(
+                app,
+                ChoicePurpose::ImportPreference {
+                    set: Box::new(set),
+                    path,
+                    persist: false,
+                    default_active: active_only,
+                },
+            ),
+            None => ask(
+                app,
+                ChoicePurpose::ImportPreference {
+                    set: Box::new(set),
+                    path,
+                    persist: true,
+                    default_active: true,
+                },
+            ),
+        },
+        Err(error) => {
+            app.rules.unreviewed_next = false;
+            app.rules.note = Some(Note::with(
+                text::SETTINGS_NOT_WRITTEN,
+                vec![("error", error.to_string())],
+            ));
+        }
+    }
+}
+
+fn offer_import_with_policy(app: &mut AppState, mut set: RuleSet, path: String, active_only: bool) {
     if set.questions.is_empty() {
+        if active_only {
+            set.rows.retain(|row| row.enabled);
+        }
         offer_reviewed_import(app, set, path);
         return;
     }
@@ -1629,6 +1702,7 @@ fn offer_import(app: &mut AppState, set: RuleSet, path: String) {
         at: 0,
         duplicates: BTreeMap::new(),
         unknown: BTreeMap::new(),
+        active_only,
     };
     ask(app, ChoicePurpose::ImportReview(Box::new(flow)));
 }
@@ -1668,9 +1742,13 @@ fn review_answered(app: &mut AppState, mut flow: Box<ReviewFlow>, answer: usize)
         path,
         duplicates,
         unknown,
+        active_only,
         ..
     } = *flow;
     set.apply_review(&duplicates, &unknown);
+    if active_only {
+        set.rows.retain(|row| row.enabled);
+    }
     offer_reviewed_import(app, set, path);
 }
 
@@ -2005,6 +2083,9 @@ fn cancel_choice(app: &mut AppState, choice: Choice) {
     if matches!(choice.purpose, ChoicePurpose::Quit) {
         app.rules.quit_after_apply = false;
     }
+    if matches!(choice.purpose, ChoicePurpose::ImportPreference { .. }) {
+        app.rules.unreviewed_next = false;
+    }
 }
 
 /// The option under the cursor was chosen.
@@ -2045,6 +2126,32 @@ fn pick(app: &mut AppState, choice: Choice) {
             _ => {}
         },
         ChoicePurpose::ImportMode { set, path } if at < 2 => import(app, *set, path, at == 0),
+        ChoicePurpose::ImportPreference {
+            set, path, persist, ..
+        } if at < 2 => {
+            let active_only = at == 0;
+            if !persist {
+                offer_import_with_policy(app, *set, path, active_only);
+                return;
+            }
+            let Some(file) = app.rules.settings_file.clone() else {
+                app.rules.note = Some(Note::new(text::FOLDER_UNAVAILABLE));
+                return;
+            };
+            match nrr_shared::user_settings::UserSettingsStore::at(file)
+                .update(|settings| settings.set_import_only_active(active_only))
+            {
+                Ok(_) => offer_import_with_policy(app, *set, path, active_only),
+                Err(error) => {
+                    app.rules.unreviewed_next = false;
+                    app.rules.note = Some(Note::with(
+                        text::SETTINGS_NOT_WRITTEN,
+                        vec![("error", error.to_string())],
+                    ));
+                }
+            }
+        }
+        ChoicePurpose::ImportPreference { .. } => app.rules.unreviewed_next = false,
         ChoicePurpose::Preset(list) => {
             if let Some(preset) = list.sets.get(at) {
                 match files::read_set(&preset.dir) {
@@ -2207,18 +2314,97 @@ pub fn add_prefilled(app: &mut AppState, rule_type: RuleType, value: String) -> 
         return false;
     }
     app.open(ScreenId::Rules);
+    if app.screen != ScreenId::Rules {
+        return false;
+    }
     if !matches!(app.rules.mode, Mode::List) {
         return true;
     }
     let mut form = Form::add();
     form.set_type(rule_type);
     form.value = value;
+    open_when_loaded(app, form);
+    true
+}
+
+/// Open the regular add form after the rules and edit permission have loaded.
+pub(crate) fn add_from_search(app: &mut AppState) {
+    app.open(ScreenId::Rules);
+    if app.screen == ScreenId::Rules && matches!(app.rules.mode, Mode::List) {
+        open_when_loaded(app, Form::add());
+    }
+}
+
+pub(crate) fn cancel_pending_add(app: &mut AppState) {
+    app.rules.prefilled = None;
+    app.rules.pending_search_input = None;
+    app.rules.pending_search_gateway = false;
+}
+
+/// Open the read-only first step of the existing VPN gateway wizard.
+pub(crate) fn open_gateway_from_search(app: &mut AppState) {
+    app.open(ScreenId::Rules);
+    if app.screen != ScreenId::Rules || !matches!(app.rules.mode, Mode::List) {
+        return;
+    }
+    if matches!(app.rules.busy, Some(Busy::Loading)) {
+        app.rules.pending_search_gateway = true;
+    } else {
+        gateway::start(app);
+    }
+}
+
+/// Search opens the existing input, waiting for a rules read when necessary.
+pub(crate) fn open_route_file_from_search(
+    app: &mut AppState,
+    route: nrr_client_logic::Route,
+    import: bool,
+) {
+    app.open(ScreenId::Rules);
+    if app.screen != ScreenId::Rules || !matches!(app.rules.mode, Mode::List) {
+        return;
+    }
+    let purpose = if import {
+        InputPurpose::ImportRoute(route)
+    } else {
+        InputPurpose::ExportRoute(route)
+    };
+    if matches!(app.rules.busy, Some(Busy::Loading)) {
+        app.rules.pending_search_input = Some(purpose);
+    } else {
+        start_search_input(app, purpose);
+    }
+}
+
+pub(crate) fn open_rules_folder_from_search(app: &mut AppState) {
+    app.open(ScreenId::Rules);
+    if app.screen != ScreenId::Rules || !matches!(app.rules.mode, Mode::List) {
+        return;
+    }
+    if matches!(app.rules.busy, Some(Busy::Loading)) {
+        app.rules.pending_search_input = Some(InputPurpose::RulesFolder);
+    } else {
+        start_search_input(app, InputPurpose::RulesFolder);
+    }
+}
+
+fn start_search_input(app: &mut AppState, purpose: InputPurpose) {
+    if purpose == InputPurpose::RulesFolder {
+        start_folder_input(app);
+        return;
+    }
+    if matches!(purpose, InputPurpose::ImportRoute(_)) && refuse_when_admin_locked(app) {
+        return;
+    }
+    start_input(app, purpose);
+}
+
+fn open_when_loaded(app: &mut AppState, form: Form) {
     if matches!(app.rules.busy, Some(Busy::Loading)) {
         app.rules.prefilled = Some(Box::new(form));
     } else {
         open_form(app, form);
     }
-    true
 }
 
 /// `u`: only the rules the app added, or every rule again.

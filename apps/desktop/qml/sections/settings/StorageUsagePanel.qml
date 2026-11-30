@@ -92,6 +92,7 @@ GroupBox {
         RowLayout {
             Layout.fillWidth: true
             ThemedButton {
+                property string searchTargetId: "action.storage-refresh"
                 theme: root.uiTheme
                 text: root.tr("settings.storage.refresh", "Refresh")
                 icon.source: root.uiIconSource("refresh")

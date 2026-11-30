@@ -29,24 +29,28 @@ GroupBox {
         anchors.right: parent.right
         spacing: root.uiTheme.spacingSm
         CheckBox {
+            property string searchTargetId: "setting.action.launch-on-startup"
             Layout.fillWidth: true
             text: root.tr("action.launch-on-startup", "Launch window on startup")
             checked: root.prefs.launchWindowOnStartup
             onToggled: root.updatePrefs({ launchWindowOnStartup: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.action.minimize-to-tray"
             Layout.fillWidth: true
             text: root.tr("action.minimize-to-tray", "Minimize to tray instead of close")
             checked: root.prefs.minimizeToTrayInsteadOfClose
             onToggled: root.updatePrefs({ minimizeToTrayInsteadOfClose: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.reopen-last-section"
             Layout.fillWidth: true
             text: root.tr("settings.field.reopen-last-section", "Open last section on startup")
             checked: root.prefs.reopenLastSectionOnStartup
             onToggled: root.updatePrefs({ reopenLastSectionOnStartup: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.auto-confirm-adapter-id"
             Layout.fillWidth: true
             text: root.tr("settings.field.auto-confirm-adapter-id",
                 "Auto-confirm a reinstalled additional adapter when its name matches")
@@ -69,6 +73,7 @@ GroupBox {
         // user's own sign-in entry, carried in the initial snapshot.
         CheckBox {
             id: autostartCheckbox
+            property string searchTargetId: "setting.settings.general.autostart.label"
             Layout.fillWidth: true
             text: root.tr("settings.general.autostart.label",
                 "Start NetRuleRouter tray automatically at sign-in")
@@ -123,6 +128,7 @@ GroupBox {
         // `firstRunCompleted` and the UAC decline budget, then opens
         // whichever dialog the cold-start gate would choose.
         ThemedButton {
+            property string searchTargetId: "action.show-welcome"
             theme: root.uiTheme
             Layout.fillWidth: false
             text: root.tr("settings.general.show-welcome.label",
@@ -155,6 +161,7 @@ GroupBox {
             font.bold: true
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.general.autoload.label"
             Layout.fillWidth: true
             text: root.tr("settings.general.autoload.label",
                 "Load rules from the last-used files automatically at startup")
@@ -183,6 +190,7 @@ GroupBox {
         }
         ThemedComboBox {
             id: mergeConflictCombo
+            property string searchTargetId: "setting.settings.general.merge-conflict.title"
             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.general.merge-conflict.title", "Merging file and app rules") : ""
             theme: root.uiTheme
             Layout.fillWidth: true
@@ -213,6 +221,7 @@ GroupBox {
             font.bold: true
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.general.import-only-active.label"
             Layout.fillWidth: true
             text: root.tr("settings.general.import-only-active.label",
                 "Import only active rules")
@@ -230,6 +239,7 @@ GroupBox {
                 "When on, rules that are turned off in the file you load are skipped instead of added as turned-off rules. Turn it off to load everything.")
         }
         ThemedButton {
+            property string searchTargetId: "action.forget-binding"
             theme: root.uiTheme
             Layout.fillWidth: false
             // Only meaningful when a binding exists (save target OR the

@@ -748,6 +748,7 @@ ScrollView {
                         // boundary), filling the gap for sites visited before the
                         // service ran.
                         ThemedButton {
+                            property string searchTargetId: "action.cache-seed-browser"
                             theme: root.uiTheme
                             text: root.tr("diag.cache.seed-browser-history.button",
                                 "Seed cache from browser history")
@@ -778,6 +779,7 @@ ScrollView {
                             }
                         }
                         ThemedButton {
+                            property string searchTargetId: "action.cache-clear-os"
                             theme: root.uiTheme
                             text: root.tr("diag.cache.clear-os-dns-button", "Clear OS DNS cache")
                             onClicked: {
@@ -807,6 +809,7 @@ ScrollView {
                         // DNS resolver cache. Each drives the same cache.clear RPC
                         // with a different flag set.
                         ThemedButton {
+                            property string searchTargetId: "action.cache-clear-app"
                             theme: root.uiTheme
                             text: root.tr("diag.cache.clear-app-button", "Clear app cache")
                             onClicked: {
@@ -844,6 +847,7 @@ ScrollView {
                 // Per-user, off by default; the manual button works regardless.
                 CheckBox {
                     id: browserHistoryAutoSeedCheckbox
+                    property string searchTargetId: "setting.diag.cache.auto-seed-label"
                     text: root.tr("diag.cache.auto-seed-label",
                         "Seed the cache from browser history automatically at service start")
                     checked: root.uiRevision >= 0

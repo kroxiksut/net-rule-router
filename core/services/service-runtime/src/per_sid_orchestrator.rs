@@ -103,15 +103,19 @@ const PACKET_BLOCKS: bool = false;
 
 mod types;
 pub use types::{
-    ActiveRulesSnapshot, NoopPerSidApplyAudit, NoopRulesProvider, OrchestratorError,
-    PerSidApplyAudit, PerSidApplyAuditKind, PerSidApplyAuditRecord, PerSidBehaviorMode,
-    PerSidBinding, PerSidPolicySnapshot, RoutePolicySource, RulesProvider, RulesRead,
+    ActivationBookIdentity, ActiveRulesSnapshot, BookSource, NoopPerSidApplyAudit,
+    NoopRulesProvider, OrchestratorError, PerSidApplyAudit, PerSidApplyAuditKind,
+    PerSidApplyAuditRecord, PerSidBehaviorMode, PerSidBinding, PerSidPolicySnapshot,
+    RoutePolicySource, RulesProvider, RulesRead, SourcedRulesSnapshot,
 };
 
 mod compute;
 use compute::*;
 pub(crate) use compute::{behavior_mode_for_codegen, protects_everything};
-pub use compute::{behavior_mode_of, PerSidFilterSet, SidApplyPreview};
+pub use compute::{
+    behavior_mode_of, FilterReconcileDisposition, FilterWithdrawalObservation, PerSidFilterSet,
+    SidApplyPreview, SidFilterReconcileReport,
+};
 
 mod state;
 use state::*;

@@ -647,6 +647,65 @@ fn found_but_down_bound_adapter_does_not_heal_to_same_name_sibling() {
     assert!(c.is_empty(), "the sibling id must not be persisted");
 }
 
+#[test]
+fn a_down_primary_does_not_move_to_another_adapter_with_the_same_name() {
+    let api = Arc::new(MockWindowsApi::new());
+    let mut selected = adapter("selected", 1, false, false, None);
+    selected.friendly_name = "Office link".into();
+    selected.description = "Office network adapter".into();
+    let mut other = adapter("other", 2, true, true, Some([192, 0, 2, 1]));
+    other.friendly_name = "Office link".into();
+    other.description = "Office network adapter".into();
+    let infos = vec![selected, other];
+    api.set_adapter_infos(infos.clone());
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&captured);
+    let coord =
+        coordinator_with_policy(api, Arc::new(FakeRules::new()), Arc::new(FakePolicy::new()))
+            .with_binding_heal_persist(Arc::new(move |_, role, id, _| {
+                seen.lock().unwrap().push(format!("{role}|{id}"));
+            }));
+    let binding = crate::per_sid_orchestrator::PerSidBinding {
+        stable_id: "win-adapter:selected".into(),
+        display_name: "Office link".into(),
+        user_confirmed: true,
+        known_stable_ids: Vec::new(),
+    };
+
+    assert!(
+        coord
+            .resolve_binding_target("S-PRIMARY", &binding, None, &infos, "primary", None)
+            .is_none(),
+        "a matching name does not authorize changing the primary"
+    );
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "the other adapter must not be persisted"
+    );
+}
+
+#[test]
+fn a_primary_recovers_the_same_physical_adapter_by_its_mac_anchor() {
+    let api = Arc::new(MockWindowsApi::new());
+    let mut original = adapter("original", 1, false, false, None);
+    original.mac = Some([0x00, 0x11, 0x22, 0x33, 0x44, 0xAA]);
+    let mut restored = adapter("restored", 2, true, true, Some([192, 0, 2, 1]));
+    restored.mac = original.mac;
+    let infos = vec![original, restored];
+    api.set_adapter_infos(infos.clone());
+    let coord =
+        coordinator_with_policy(api, Arc::new(FakeRules::new()), Arc::new(FakePolicy::new()));
+    let binding = crate::per_sid_orchestrator::PerSidBinding {
+        stable_id: "win-adapter:original".into(),
+        display_name: "Original provider".into(),
+        user_confirmed: true,
+        known_stable_ids: vec!["win-mac:00-11-22-33-44-AA".into()],
+    };
+
+    let target = coord.resolve_binding_target("S-PRIMARY", &binding, None, &infos, "primary", None);
+    assert_eq!(target.map(|target| target.interface_index), Some(2));
+}
+
 /// The GUI decides "adapter not found" with its own copy of the name matcher,
 /// and a copy that lagged behind this one told a user their re-matched VPN was
 /// gone. The token list is the part that drifts silently.

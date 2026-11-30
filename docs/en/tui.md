@@ -66,6 +66,7 @@ Changes to rules are applied the same way as in the application: you first see a
 
 - **Deny.** In the rule form the route can also be *Deny*: the destination is not let through any connection, and the rules file shows it as `!value`. `f` can show only the denied rules.
 - **Programs by folder.** An application rule can name a program file or a folder (`C:\Apps\Tool\*`, `/opt/tool/*`). `Ctrl+F` in the form switches a folder rule between "with subfolders" and "this folder only"; a rule the protection of system programs refuses is refused before it is saved, with the reason.
+- **Application rules on Linux.** The program's destinations are learned by observing its connections. The first connection may use the primary connection before its destination is learned, and a short connection may go unnoticed. An application rule does not guarantee protection of the first packet.
 - **Several rules at once.** `Shift+A`, or `F2` in the add form, takes lines of a rules file typed or pasted (`!`, `?`, `#` and `--- Section` lines work as in the file). Each line is checked before anything is added; lines that were not taken stay in the form. Everything added goes in one step, so one apply sends it together.
 - **Recent changes.** `Shift+R` shows the rules you added or changed in the last hour, today or the last 7 days, newest first, and the ones you deleted; `Shift+U` puts a deleted rule back with the route and switch it had.
 - **A value in the wrong section.** `Shift+T` gives the chosen rule the type its value is (a program name written as a domain, say); `Shift+M` does it for every such rule. `Ctrl+T` does the same in the form.
@@ -92,6 +93,7 @@ Everything works from the keyboard; a mouse is never needed. A key means the sam
 | Key | Action |
 |-----|--------|
 | `F1` or `?` | Help for the screen you are on — always available |
+| `Ctrl+K` | Search the available navigation entries; use the arrows and Enter to open a result, or Esc to cancel |
 | `1`–`9`, `0` | Jump to a screen |
 | `Tab`, `Shift+Tab` | Move between the panels of a screen |
 | Arrows, `Enter` | Move within a list, open or confirm |
@@ -101,7 +103,33 @@ Everything works from the keyboard; a mouse is never needed. A key means the sam
 | `Ctrl+S` | Apply your rule changes |
 | `q` | Quit. With changes not yet applied, it asks whether to apply, discard or stay |
 
-In line mode (`--plain`) the same actions are offered as numbered choices: type a number and press `Enter`; `h` or `?` prints the help, `q` quits.
+In line mode (`--plain`), `search <text>` prints numbered search results; the next number opens the chosen result. Other actions are offered as numbered choices: type a number and press `Enter`; `h` or `?` prints the help, `q` quits.
+
+Search uses the current interface language. While a form or confirmation is open, finish or cancel it first. If rule changes have not been applied, search keeps the result open and reports that the rules are not applied; return to Rules and apply or discard them before leaving.
+
+The legacy routing method appears in search as “In development”; the terminal does not offer it while its enforcement is being reverified.
+
+Searching for the license agreement opens its read-only text in the interface language; use the arrow keys or Page Up/Page Down to scroll and Esc to return. In line mode, enter `b` to return. Viewing the agreement does not accept or decline it.
+
+Search for “Emergency network reset script” to see the script's location when it is included beside the installed program. If it is absent, the terminal says so. Viewing the location never runs the script; the usual recovery action is in Settings → Service management → Restore network.
+
+Selecting a setting opens its section and places the cursor on that setting when its data arrives. If the setting is hidden by the current state, the screen explains that it is unavailable; search does not change other settings to reveal it. Moving away while the section loads cancels the pending focus.
+
+The “Add a rule” result opens the normal rule form after the rules and edit permission have loaded. If an administrator has locked editing, the form stays closed. Leaving Rules while the load is in progress cancels the pending form.
+
+Search can open the file prompt for importing or exporting rules for one connection. Import uses the normal review for file sections; opening the prompt does not import or write a file. The diagnostic archive result opens its options without starting an export.
+
+Before an import, choose whether to include disabled rules. Once a default has been chosen in Settings, the import question starts with that choice; changing it for one import does not change the default. If the shared settings are damaged, the import is refused until they can be read safely.
+
+In Settings → Routing, the connection name fields are shared with the graphical interface for the current user. Leave a name empty to use the default in the interface language. Changes made in either interface are reflected in the other.
+
+Settings → Presets also controls whether the graphical window loads linked rules on startup; it does not change terminal startup. A full settings reset restores this option and the import default to their defaults and clears the custom connection names.
+
+For screen actions without a separate form, search opens the relevant screen; use the command shown there to run the action. For example, Cache uses `c` or `o` to ask before clearing and `b` to seed from browser history.
+
+Settings → Notifications also controls which notifications the graphical window and tray show. These choices are shared with the desktop and do not change the terminal's own notice mutes. A choice not yet migrated from desktop preferences remains unset until you choose it or start the graphical window.
+
+Hiding addresses in block notifications is shared by the graphical window, tray and terminal after you choose it. If earlier desktop and terminal choices differ, each remains in effect until you choose one for both; neither older choice is discarded.
 
 ## Accessibility
 

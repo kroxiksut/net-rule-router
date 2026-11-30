@@ -81,6 +81,508 @@ fn every_key_is_in_both_locale_files() {
 }
 
 #[test]
+fn every_static_setting_row_has_a_search_destination() {
+    // Stable settings exposed by the TUI, independent of current visibility.
+    // Runtime list entries and fields in temporary forms are not settings.
+    let expected = [
+        ("notifications", "desktop-notice:show"),
+        ("notifications", "desktop-notice:suggestions"),
+        ("notifications", "desktop-notice:block"),
+        ("notifications", "desktop-notice:duplicates"),
+        ("notifications", "pref:hide-block-addresses"),
+        ("notifications", "hide-kind:block-notices"),
+        ("routing", "policy:mode"),
+        ("routing", "rules-pause"),
+        ("routing", "policy:include-subdomains"),
+        ("routing", "policy:app-rules-take-all-addresses"),
+        ("routing", "policy:doh-lockdown-auto"),
+        ("routing", "policy:doh-lockdown-enabled"),
+        ("routing", "policy:doh-lockdown-scope"),
+        ("routing", "policy:browser-history-auto-seed"),
+        ("routing", "policy:resolve-hosts-bypass"),
+        ("routing", "policy:local-networks-auto-accept"),
+        ("routing", "policy:forwarded-outage"),
+        ("routing", "policy:external-address-auto-check"),
+        ("routing", "short-toggle"),
+        ("routing", "short-suffix"),
+        ("routing", "policy:primary-probe-auto"),
+        ("routing", "policy:primary-probe-timeout-ms"),
+        ("routing", "policy:primary-probe-max-targets"),
+        ("routing", "policy:primary-probe-repeat-secs"),
+        ("routing", "policy:auto-rules-mode"),
+        ("routing", "policy:auto-rules-eager-delivery-names"),
+        ("routing", "rule-lock"),
+        ("routing", "stop-persist"),
+        ("routing", "stability:rule-scope-service-driven"),
+        ("routing", "policy:allow-dns-over-primary"),
+        ("routing", "policy:shared-ip-policy"),
+        ("routing", "policy:kill-switch-strict-shared-ips"),
+        ("routing", "stability:enforcement-mode"),
+        ("routing", "stability:dns-via-secondary"),
+        ("routing", "stability:dns-fast-answers"),
+        ("routing", "stability:fake-ip-enabled"),
+        ("routing", "stability:fake-ip-udp-relay"),
+        ("routing", "stability:fake-ip-instant-rst"),
+        ("routing", "stability:secondary-liveness-window-secs"),
+        ("failure-policy", "failure-policy"),
+        ("presets", "merge-policy"),
+        ("logs", "stability:conn-trace-gui"),
+        ("logs", "log-window:verbose-logging-change"),
+        ("logs", "log-window:conn-trace-ndjson-change"),
+        ("logs", "ipc-policy"),
+        ("logs", "ipc:max-restarts"),
+        ("logs", "ipc:backoff-base-ms"),
+        ("logs", "ipc:backoff-cap-secs"),
+        ("logs", "cache-refresh"),
+        ("logs", "logs:age"),
+        ("logs", "logs:size"),
+        ("logs", "audit:age"),
+        ("logs", "audit:size"),
+        ("logs", "history-enabled"),
+        ("logs", "history-retention"),
+        ("logs", "revisions:superseded-days"),
+        ("logs", "revisions:superseded-count"),
+        ("logs", "revisions:rejected-days"),
+        ("logs", "revisions:rolledback-days"),
+        ("logs", "revisions:rolledback-count"),
+        ("logs", "pin-lkg"),
+        ("traffic", "traffic:enabled"),
+        ("traffic", "traffic:loopback"),
+        ("traffic", "traffic:virtual"),
+        ("traffic", "traffic-retention"),
+        ("terminal", "pref:plain"),
+        ("terminal", "pref:no-color"),
+        ("terminal", "pref:ascii"),
+    ];
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    let mut missing: Vec<_> = expected
+        .into_iter()
+        .filter(|(category, item)| {
+            !catalog.iter().any(|d| {
+                d.surfaces.iter().any(|surface| surface == "tui")
+                    && d.tui_category == *category
+                    && d.tui_item == *item
+            })
+        })
+        .map(|(category, item)| format!("{category}/{item}"))
+        .collect();
+    for bit in [1, 2, 4, 8, 16, 32] {
+        let id = format!("protocol:{bit}");
+        if !catalog.iter().any(|d| {
+            d.tui_category == "routing" && d.tui_item == id && d.surfaces.iter().any(|s| s == "tui")
+        }) {
+            missing.push(format!("routing/{id}"));
+        }
+    }
+    for kind in nrr_client_logic::notice_mutes::MUTABLE_NOTICE_KINDS {
+        let id = format!("hide-kind:{}", kind.slug);
+        if !catalog.iter().any(|d| {
+            d.tui_category == "notifications"
+                && d.tui_item == id
+                && d.surfaces.iter().any(|s| s == "tui")
+        }) {
+            missing.push(format!("notifications/{id}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "TUI settings missing from search: {missing:?}"
+    );
+}
+
+#[test]
+fn every_static_settings_action_has_a_search_destination() {
+    let actions = [
+        ("routing", "probe-reset"),
+        ("routing", "doh-manage"),
+        ("routing", "dns-compatibility-recheck"),
+        ("routing", "dns-compatibility-help"),
+        ("routing", "dns-compatibility-secondary"),
+        ("routing", "dns-compatibility-site"),
+        ("routing", "rollback-lookup"),
+        ("service", "service-start"),
+        ("service", "service-stop"),
+        ("service", "service-restart"),
+        ("service", "console-path"),
+        ("service", "safe-disable-run"),
+        ("presets", "export-run"),
+        ("presets", "reset:run"),
+        ("logs", "clear-logs"),
+        ("logs", "history-clear"),
+        ("logs", "revisions-reset"),
+        ("traffic", "traffic-export"),
+        ("traffic", "traffic-reset"),
+    ];
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    let missing: Vec<_> = actions
+        .into_iter()
+        .filter(|(category, item)| {
+            !catalog.iter().any(|d| {
+                d.kind == "action"
+                    && d.tui_category == *category
+                    && d.tui_item == *item
+                    && d.surfaces.iter().any(|s| s == "tui")
+            })
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "TUI actions missing from search: {missing:?}"
+    );
+}
+
+#[test]
+fn searching_for_clear_logs_does_not_clear_them_or_skip_confirmation() {
+    let descriptor = nrr_client_logic::search_navigation::catalog()
+        .iter()
+        .find(|entry| entry.tui_category == "logs" && entry.tui_item == "clear-logs")
+        .expect("clear logs is searchable");
+    for language in ["en", "ru"] {
+        let texts = Texts::load(Some(language), &[]);
+        let title = texts.dynamic(&descriptor.title_key, &descriptor.title_fallback);
+        let target = PlainSession::<Vec<u8>>::search_targets(&title, &texts).into_iter()
+            .find(|target| matches!(target, crate::plain::SearchTarget::Setting(entry) if entry.id == descriptor.id))
+            .expect("clear logs search result");
+        let fake = service();
+        let mut app = on_settings();
+        target.open(&mut app);
+        drain(&mut app, &fake);
+        assert_eq!(
+            focused_item(&app).map(|item| item.id),
+            Some(ItemId::ClearLogs)
+        );
+        assert!(matches!(app.settings.mode, Mode::Browse));
+        assert!(
+            fake.sent(IpcOperationName::LogsClear).is_empty(),
+            "search must never clear logs"
+        );
+    }
+}
+
+#[test]
+fn help_search_opens_the_terminal_information_without_running_an_action() {
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    for id in [
+        "action.about",
+        "action.licenses",
+        "action.documentation",
+        "action.check-updates",
+    ] {
+        let descriptor = catalog
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(
+            descriptor.surfaces.iter().any(|surface| surface == "tui"),
+            "{id}"
+        );
+        let mut app = on_settings();
+        crate::plain::SearchTarget::Setting(descriptor).open(&mut app);
+        assert_eq!(app.settings.open, Some(Category::Updates), "{id}");
+        assert!(matches!(app.settings.mode, Mode::Browse), "{id}");
+    }
+}
+
+#[test]
+fn search_opens_the_actual_new_network_suffix_and_resolver_fields() {
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    for (id, expected) in [
+        ("action.local-network-add", ItemId::LocalNetworkNew),
+        ("action.local-suffix-add", ItemId::LocalSuffixNew),
+        ("action.resolver-add", ItemId::DohNewTarget),
+        (
+            "action.provider-add",
+            ItemId::Provider(providers::ProviderRow::New),
+        ),
+    ] {
+        let descriptor = catalog
+            .iter()
+            .find(|entry| entry.id == id)
+            .expect("catalog entry");
+        let mut app = on_settings();
+        app.settings.supports = PlatformProfile::windows().supports;
+        app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+        app.settings.data.local_suffixes =
+            Loadable::Ready(serde_json::from_value(json!({})).expect("suffixes"));
+        app.settings.data.local_networks =
+            Loadable::Ready(serde_json::from_value(json!({})).expect("networks"));
+        app.settings.data.doh_resolvers =
+            Loadable::Ready(serde_json::from_value(json!({"resolvers":[]})).expect("resolvers"));
+        crate::plain::SearchTarget::Setting(descriptor).open(&mut app);
+        assert_eq!(
+            focused_item(&app).map(|item| item.id),
+            Some(expected),
+            "{id}"
+        );
+        assert!(
+            matches!(app.settings.mode, Mode::Browse),
+            "{id} must not submit anything"
+        );
+    }
+}
+
+#[test]
+fn provider_search_does_not_add_an_application() {
+    let descriptor = nrr_client_logic::search_navigation::catalog()
+        .iter()
+        .find(|entry| entry.id == "action.provider-add")
+        .expect("provider action");
+    let fake = service();
+    let mut app = on_settings();
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    crate::plain::SearchTarget::Setting(descriptor).open(&mut app);
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::Provider(providers::ProviderRow::New))
+    );
+    drain(&mut app, &fake);
+    assert!(
+        fake.sent(IpcOperationName::RoutePolicyUpdate).is_empty(),
+        "search must not add a program"
+    );
+    assert!(
+        fake.sent(IpcOperationName::RouteLinkProviderSet).is_empty(),
+        "search must not change provider registration"
+    );
+}
+
+#[test]
+fn resolver_search_waits_for_the_list_before_focusing_the_new_field() {
+    let mut app = on_settings();
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    open_search_item(&mut app, Category::Routing, "doh-new-target");
+    assert!(app.settings.doh_open);
+    assert!(app.settings.search_item_pending.is_some());
+    app.settings.data.doh_resolvers =
+        Loadable::Ready(serde_json::from_value(json!({"resolvers":[]})).expect("resolvers"));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::DohNewTarget)
+    );
+}
+
+#[test]
+fn every_protocol_and_notice_search_finds_its_own_real_row_in_both_languages() {
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    assert_eq!(
+        catalog
+            .iter()
+            .filter(|entry| entry.tui_item.starts_with("protocol:")
+                || entry.tui_item.starts_with("hide-kind:"))
+            .count(),
+        7 + nrr_client_logic::notice_mutes::MUTABLE_NOTICE_KINDS.len()
+    );
+    for language in ["en", "ru"] {
+        let texts = Texts::load(Some(language), &[]);
+        for descriptor in catalog.iter().filter(|entry| {
+            entry.tui_item.starts_with("protocol:") || entry.tui_item.starts_with("hide-kind:")
+        }) {
+            let title = texts.dynamic(&descriptor.title_key, &descriptor.title_fallback);
+            let target = PlainSession::<Vec<u8>>::search_targets(&title, &texts).into_iter()
+                .find(|target| matches!(target, crate::plain::SearchTarget::Setting(entry) if entry.id == descriptor.id))
+                .unwrap_or_else(|| panic!("{language}: {} absent from search", descriptor.id));
+            let mut app = on_settings();
+            app.settings.supports = PlatformProfile::windows().supports;
+            app.settings.supports.kill_switch = true;
+            app.settings.supports.block_notices = true;
+            app.settings.supports.site_notice_without_tray = true;
+            app.settings.data.mutes = Loadable::Ready(Vec::new());
+            app.settings.data.policy = Loadable::Ready(policy_of(json!({
+                "mode":"prefer-primary", "leak-protection":"sites"
+            })));
+            target.open(&mut app);
+            assert_eq!(
+                focused_item(&app).and_then(|item| item.id.search_id()),
+                Some(descriptor.tui_item.clone()),
+                "{language}: {} focused a different row",
+                descriptor.id
+            );
+        }
+    }
+}
+
+#[test]
+fn search_focus_waits_for_policy_and_selects_the_protection_row() {
+    let mut app = on_settings();
+    app.settings.supports.kill_switch = true;
+    open_leak_protection(&mut app);
+    assert!(app.settings.search_focus_pending);
+    app.settings.data.policy = Loadable::Ready(policy_of(
+        json!({"mode":"prefer-primary", "leak-protection":"sites"}),
+    ));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::Policy(route_policy::LEAK_PROTECTION_KEY))
+    );
+    assert!(!app.settings.search_focus_pending);
+}
+
+#[test]
+fn search_waits_for_policy_and_selects_the_named_setting_not_its_neighbour() {
+    let mut app = on_settings();
+    open_search_item(&mut app, Category::Routing, "policy:include-subdomains");
+    assert!(app.settings.search_item_pending.is_some());
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::Policy("include-subdomains"))
+    );
+    assert!(app.settings.search_item_pending.is_none());
+}
+
+#[test]
+fn catalogue_search_opens_the_matching_real_setting() {
+    let descriptor = nrr_client_logic::search_navigation::catalog()
+        .iter()
+        .find(|entry| entry.tui_item == "policy:include-subdomains")
+        .expect("subdomain setting is searchable");
+    let texts = texts_en();
+    let title = texts.dynamic(&descriptor.title_key, &descriptor.title_fallback);
+    let target = PlainSession::<Vec<u8>>::search_targets(&title, &texts).into_iter()
+        .find(|target| matches!(target, crate::plain::SearchTarget::Setting(entry) if entry.id == descriptor.id))
+        .expect("search result");
+    let mut app = on_settings();
+    target.open(&mut app);
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::Policy("include-subdomains"))
+    );
+}
+
+#[test]
+fn stale_search_item_does_not_steal_focus_after_leaving_or_moving() {
+    let mut app = on_settings();
+    open_search_item(&mut app, Category::Routing, "policy:include-subdomains");
+    app.open(ScreenId::Rules);
+    app.open(ScreenId::Settings);
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    apply_search_focus(&mut app);
+    assert!(app.settings.search_item_pending.is_none());
+    assert_eq!(app.settings.cursor, 0);
+}
+
+#[test]
+fn a_hidden_setting_does_not_focus_a_neighbour_or_appear_later() {
+    let mut app = app_at(Link::Offline, Some(&Fixture::healthy()));
+    app.open(ScreenId::Settings);
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"auto-rules-mode":"off"})));
+    open_search_item(
+        &mut app,
+        Category::Routing,
+        "policy:auto-rules-eager-delivery-names",
+    );
+    assert!(app.settings.search_item_pending.is_none());
+    assert!(said(&app).contains("unavailable"));
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"auto-rules-mode":"suggest"})));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        app.settings.cursor, 0,
+        "a later state change must not focus an old search"
+    );
+}
+
+#[test]
+fn late_search_focus_does_not_move_a_different_screen() {
+    let mut app = on_settings();
+    open_leak_protection(&mut app);
+    app.open(ScreenId::Rules);
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    apply_search_focus(&mut app);
+    assert_eq!(app.screen, ScreenId::Rules);
+    assert_eq!(app.settings.cursor, 0);
+}
+
+#[test]
+fn leaving_and_returning_before_policy_arrives_cancels_search_focus() {
+    let mut app = on_settings();
+    app.settings.supports.kill_switch = true;
+    open_leak_protection(&mut app);
+    app.open(ScreenId::Rules);
+    app.open(ScreenId::Settings);
+    app.settings.data.policy = Loadable::Ready(policy_of(json!({"mode":"prefer-primary"})));
+    apply_search_focus(&mut app);
+    assert_eq!(
+        app.settings.cursor, 0,
+        "a stale search must not steal the new screen's focus"
+    );
+    assert!(!app.settings.search_focus_pending);
+}
+
+#[test]
+fn dns_help_gives_chrome_users_a_direct_settings_address() {
+    let texts = texts_en();
+    let instructions = texts.get(crate::dns_compatibility::INSTRUCTIONS);
+    assert!(
+        instructions.contains("chrome://settings/security"),
+        "users who cannot find Secure DNS need the fixed Chrome settings address: {instructions}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn dns_help_offers_to_open_chrome_settings_alongside_manual_instructions() {
+    use nrr_shared::ipc_payloads::DnsCompatibilityAction;
+
+    let mut app = on_settings();
+    app.dns_compatibility.available_actions = vec![DnsCompatibilityAction::BrowserInstructions];
+    let closed = section_text(&mut app, Category::Routing);
+    assert!(!closed.contains("Open Chrome"), "{closed}");
+
+    app.settings.dns_help_open = true;
+    let open = section_text(&mut app, Category::Routing);
+    assert!(
+        open.contains("Open Chrome"),
+        "expanded browser help should offer to open the settings directly: {open}"
+    );
+    assert!(open.contains("chrome://settings/security"), "{open}");
+}
+
+#[test]
+fn chrome_dns_launch_reports_the_request_or_the_manual_address() {
+    use nrr_platform_api::browser_settings_launcher::BrowserSettingsLaunchError;
+
+    struct Launcher(Result<(), BrowserSettingsLaunchError>);
+
+    impl BrowserSettingsLauncher for Launcher {
+        fn open_chrome_dns_settings(&self) -> Result<(), BrowserSettingsLaunchError> {
+            self.0
+        }
+    }
+
+    let mut app = on_settings();
+    open_chrome_settings(&mut app.settings, &Launcher(Ok(())));
+    assert_eq!(
+        said(&app),
+        "Chrome launch was requested. In Chrome, open chrome://settings/security."
+    );
+
+    open_chrome_settings(
+        &mut app.settings,
+        &Launcher(Err(BrowserSettingsLaunchError::LaunchFailed)),
+    );
+    assert!(
+        said(&app).contains("Open chrome://settings/security in Chrome."),
+        "{}",
+        said(&app)
+    );
+}
+
+#[test]
+fn dns_block_label_does_not_claim_the_application_used_dns() {
+    let texts = texts_en();
+    let label = texts.get(crate::i18n::key("block-reason.dns-lockdown", ""));
+    assert!(
+        !label.contains("using their own DNS"),
+        "a blocked shared endpoint alone cannot prove the program used DNS: {label}"
+    );
+}
+
+#[test]
 fn a_service_restart_keeps_the_dns_problem_visible_until_fresh_browser_evidence() {
     let mut app = on_settings();
     app.settings.data.policy = Loadable::Ready(policy_of(json!({
@@ -768,7 +1270,7 @@ fn the_full_export_names_the_bound_rules_files() {
         json!({ "yaml-bytes-b64": "bnJyX3NldHRpbmdzX2V4cG9ydDoK", "content-hash": "" }),
     );
     let mut app = on_settings();
-    app.rules.settings_file = Some(file);
+    app.rules.settings_file = Some(file.clone());
     app.settings.export_path = dir.path().join("out.yaml").display().to_string();
     answer(&mut app, "c5");
     let row = row_of(&app, Category::Presets, ItemId::ExportRun);
@@ -1950,6 +2452,373 @@ fn the_service_section_names_the_commands_the_terminal_cannot_run() {
         !stopped.contains("Reason (required)"),
         "safe disable needs a live service:
 {stopped}"
+    );
+}
+
+#[test]
+fn start_mode_search_selects_read_only_information_not_an_unrelated_action() {
+    use nrr_platform_api::service_control::{
+        ServiceRunState, ServiceStartMode, ServiceStatusReport,
+    };
+    let mut app = on_settings();
+    app.settings.supports.service_start_on_app_launch = false;
+    app.settings.data.service = Loadable::Ready(ServiceInfo::Registered(ServiceStatusReport {
+        run_state: ServiceRunState::Running,
+        start_mode: Some(ServiceStartMode::WithWindows),
+        binary_path: None,
+        running_since: None,
+    }));
+    open_search_item(&mut app, Category::Service, "service-start-info");
+    assert_eq!(
+        focused_item(&app).map(|item| item.id),
+        Some(ItemId::ServiceStartInfo)
+    );
+    let item = focused_item(&app).expect("start mode");
+    begin(&mut app, &item);
+    assert!(
+        matches!(app.settings.mode, Mode::Browse),
+        "read-only information must not start a change"
+    );
+}
+
+#[test]
+fn unsupported_on_demand_start_is_not_described_as_starting_with_the_app() {
+    use nrr_platform_api::service_control::{
+        ServiceRunState, ServiceStartMode, ServiceStatusReport,
+    };
+    let mut app = on_settings();
+    app.settings.supports.service_start_on_app_launch = false;
+    app.settings.data.service = Loadable::Ready(ServiceInfo::Registered(ServiceStatusReport {
+        run_state: ServiceRunState::Stopped,
+        start_mode: Some(ServiceStartMode::OnAppLaunch),
+        binary_path: None,
+        running_since: None,
+    }));
+    open_search_item(&mut app, Category::Service, "service-start-info");
+    let label = focused_item(&app)
+        .expect("service mode")
+        .label
+        .resolve(&texts_en());
+    assert!(label.to_lowercase().contains("unknown"), "{label}");
+    assert!(!label.to_lowercase().contains("app opens"), "{label}");
+}
+
+#[test]
+fn app_launch_mode_cannot_be_selected_without_tui_demand_start() {
+    use nrr_platform_api::service_control::{
+        ServiceRunState, ServiceStartMode, ServiceStatusReport,
+    };
+    let mut app = on_settings();
+    app.settings.supports.service_start_on_app_launch = true;
+    app.link = Link::Offline;
+    app.settings.service_probe = registered_elsewhere::probe;
+    app.settings.data.service = Loadable::Ready(ServiceInfo::Registered(ServiceStatusReport {
+        run_state: ServiceRunState::Stopped,
+        start_mode: Some(ServiceStartMode::WithWindows),
+        binary_path: None,
+        running_since: None,
+    }));
+    open_search_item(&mut app, Category::Service, "service-start-info");
+    let item = focused_item(&app).expect("service mode");
+    assert!(matches!(item.kind, Kind::Info));
+    begin(&mut app, &item);
+    assert!(matches!(app.settings.mode, Mode::Browse));
+}
+
+#[test]
+fn graphical_startup_preference_is_available_from_the_terminal() {
+    let dir = Scratch::new("graphical-startup");
+    let mut app = on_settings();
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    app.rules.settings_file = Some(file.clone());
+    let rows = items::items(&app, Category::Presets);
+    assert!(rows
+        .iter()
+        .any(|item| item.id.search_id().as_deref() == Some("gui-autoload")));
+    let row = rows
+        .into_iter()
+        .find(|item| item.id.search_id().as_deref() == Some("gui-autoload"))
+        .expect("startup setting");
+    activate(&mut app, &row, Input::Pick("no"));
+    assert_eq!(
+        UserSettingsStore::at(file)
+            .load()
+            .expect("read")
+            .expect("file")
+            .auto_load_rules_on_launch(),
+        Some(false)
+    );
+}
+
+#[test]
+fn connection_names_are_editable_from_shared_settings() {
+    let dir = Scratch::new("connection-names");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file.clone());
+    let rows = items::items(&app, Category::Routing);
+    assert!(rows
+        .iter()
+        .any(|item| item.id.search_id().as_deref() == Some("route-primary-label")));
+    assert!(rows
+        .iter()
+        .any(|item| item.id.search_id().as_deref() == Some("route-secondary-label")));
+    let row = rows
+        .into_iter()
+        .find(|item| item.id.search_id().as_deref() == Some("route-primary-label"))
+        .expect("primary label");
+    activate(&mut app, &row, Input::Text("Home".into()));
+    let store = UserSettingsStore::at(file);
+    let saved = store.load().expect("read").expect("file");
+    assert_eq!(saved.route_primary_label(), Some("Home"));
+    let mut texts = texts_en();
+    assert!(texts.follow_route_labels(&app));
+    assert_eq!(texts.get(crate::keys::ROLE_PRIMARY), "Home");
+    assert_eq!(
+        texts.get(crate::i18n::key(
+            "diag.explain.route.primary",
+            "main connection"
+        )),
+        "Home"
+    );
+    activate(&mut app, &row, Input::Text("bad\nname".into()));
+    assert_eq!(
+        store
+            .load()
+            .expect("read")
+            .expect("file")
+            .route_primary_label(),
+        Some("Home")
+    );
+    store
+        .update(|settings| {
+            settings.set_route_secondary_label("VPN");
+        })
+        .expect("other surface");
+    assert!(texts.follow_route_labels(&app));
+    assert_eq!(texts.get(crate::keys::ROLE_SECONDARY), "VPN");
+    activate(&mut app, &row, Input::Text(String::new()));
+    assert!(texts.follow_route_labels(&app));
+    assert_ne!(texts.get(crate::keys::ROLE_PRIMARY), "Home");
+    assert_eq!(texts.get(crate::keys::ROLE_SECONDARY), "VPN");
+    for language in ["ru", "en"] {
+        let mut localized = Texts::load(Some(language), &[]);
+        let default_primary = localized.get(crate::keys::ROLE_PRIMARY);
+        assert!(localized.follow_route_labels(&app));
+        assert_eq!(localized.get(crate::keys::ROLE_PRIMARY), default_primary);
+        assert_eq!(localized.get(crate::keys::ROLE_SECONDARY), "VPN");
+        assert_eq!(
+            localized.get(crate::i18n::key(
+                "diag.explain.route.secondary",
+                "additional connection"
+            )),
+            "VPN"
+        );
+    }
+}
+
+#[test]
+fn import_default_setting_uses_the_shared_file_and_preserves_unrelated_keys() {
+    let dir = Scratch::new("import-default-setting");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let store = UserSettingsStore::at(file.clone());
+    store
+        .update(|settings| {
+            settings.set_import_only_active(true);
+            settings.set_rules_folder("kept");
+        })
+        .expect("seed");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    open_search_item(&mut app, Category::Presets, "import-only-active");
+    let item = focused_item(&app).expect("import setting");
+    assert_eq!(item.id, ItemId::ImportOnlyActive);
+    activate(&mut app, &item, Input::Pick("all"));
+    let settings = store.load().expect("read").expect("file");
+    assert_eq!(settings.import_only_active(), Some(false));
+    assert_eq!(settings.rules_folder, "kept");
+}
+
+#[test]
+fn desktop_notice_setting_uses_shared_file_without_changing_other_kinds() {
+    let dir = Scratch::new("desktop-notice-setting");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let store = UserSettingsStore::at(file.clone());
+    store
+        .update(|s| {
+            s.other
+                .insert("desktop-show-notifications".into(), json!(true));
+            s.other
+                .insert("desktop-notify-block-notices".into(), json!(true));
+            s.set_rules_folder("kept");
+        })
+        .expect("seed");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    open_search_item(&mut app, Category::Notifications, "desktop-notice:show");
+    let item = focused_item(&app).expect("desktop notification setting");
+    assert_eq!(item.id.search_id().as_deref(), Some("desktop-notice:show"));
+    activate(&mut app, &item, Input::Pick("no"));
+    let settings = store.load().expect("read").expect("file");
+    assert_eq!(
+        settings.other.get("desktop-show-notifications"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        settings.other.get("desktop-notify-block-notices"),
+        Some(&json!(true))
+    );
+    assert_eq!(settings.rules_folder, "kept");
+}
+
+#[test]
+fn explicitly_shared_address_privacy_follows_gui_without_changing_other_preferences() {
+    let dir = Scratch::new("shared-privacy-follow");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    UserSettingsStore::at(file.clone())
+        .update(|s| {
+            s.other
+                .insert("hide-block-addresses-shared".into(), json!(true));
+        })
+        .expect("write GUI choice");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    app.settings.prefs.hide_block_addresses = false;
+    crate::screens::rules::follow_settings_file(&mut app);
+    assert!(
+        app.settings.prefs.hide_block_addresses,
+        "the terminal must hide addresses after an explicit shared choice"
+    );
+}
+
+#[test]
+fn a_damaged_shared_privacy_file_never_exposes_addresses() {
+    let dir = Scratch::new("damaged-shared-privacy");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    std::fs::write(&file, "{ broken").expect("write");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file.clone());
+    app.settings.prefs.hide_block_addresses = false;
+    crate::screens::rules::follow_settings_file(&mut app);
+    assert!(
+        app.settings.prefs.hide_block_addresses,
+        "unknown shared privacy must not expose addresses"
+    );
+    assert_eq!(std::fs::read_to_string(file).expect("read"), "{ broken");
+}
+
+#[test]
+fn damaged_terminal_preferences_are_not_overridden_by_unhidden_shared_value() {
+    let dir = Scratch::new("damaged-local-vs-shared");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let tui_file = dir.path().join("tui.json");
+    std::fs::write(&tui_file, "{broken").expect("damage terminal preferences");
+    UserSettingsStore::at(file.clone())
+        .update(|s| {
+            s.other
+                .insert("hide-block-addresses-shared".into(), json!(false));
+        })
+        .expect("shared choice");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    app.settings.prefs_path = Some(tui_file);
+    initialise_notice_privacy(&mut app);
+    assert!(
+        app.settings.prefs.hide_block_addresses,
+        "a damaged local source must not expose addresses"
+    );
+}
+
+#[test]
+fn damaged_terminal_preferences_cannot_unhide_addresses_for_all_clients() {
+    let dir = Scratch::new("damaged-local-privacy");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let tui_file = dir.path().join("tui.json");
+    std::fs::write(&tui_file, "{ broken").expect("damage terminal preferences");
+    let store = UserSettingsStore::at(file.clone());
+    store
+        .update(|s| {
+            s.other
+                .insert("hide-block-addresses-shared".into(), json!(true));
+        })
+        .expect("shared privacy");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    app.settings.prefs_path = Some(tui_file.clone());
+    app.settings.prefs.hide_block_addresses = true;
+    assert!(set_notice_privacy(&mut app, false).is_err());
+    assert!(app.settings.prefs.hide_block_addresses);
+    assert_eq!(
+        store
+            .load()
+            .expect("read")
+            .expect("file")
+            .other
+            .get("hide-block-addresses-shared"),
+        Some(&json!(true))
+    );
+    assert_eq!(std::fs::read_to_string(tui_file).expect("read"), "{ broken");
+}
+
+#[test]
+fn conflicting_historical_address_choices_wait_for_an_explicit_resolution() {
+    let dir = Scratch::new("privacy-conflict");
+    let file = dir.path().join(USER_SETTINGS_FILE_NAME);
+    let tui_file = dir.path().join("tui.json");
+    std::fs::write(&tui_file, r#"{"hide-block-addresses":false}"#).expect("terminal preference");
+    let store = UserSettingsStore::at(file.clone());
+    store
+        .update(|s| {
+            s.other
+                .insert("hide-block-addresses-desktop-observed".into(), json!(true));
+        })
+        .expect("window preference");
+    let mut app = on_settings();
+    app.rules.settings_file = Some(file);
+    app.settings.prefs_path = Some(tui_file);
+    app.settings.prefs.hide_block_addresses = false;
+    initialise_notice_privacy(&mut app);
+    let before = store.load().expect("read").expect("file");
+    assert_eq!(
+        before.other.get("hide-block-addresses-desktop-observed"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        before.other.get("hide-block-addresses-tui-observed"),
+        Some(&json!(false))
+    );
+    assert_eq!(before.other.get("hide-block-addresses-shared"), None);
+    assert!(
+        !app.settings.prefs.hide_block_addresses,
+        "terminal choice stays in effect until resolved"
+    );
+    let text = items::items(&app, Category::Notifications)
+        .iter()
+        .map(|item| item.label.resolve(&texts_en()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("currently differ"),
+        "the discrepancy must be explained: {text}"
+    );
+    let item = items::items(&app, Category::Notifications)
+        .into_iter()
+        .find(|item| item.id == ItemId::Pref(PrefField::HideBlockAddresses))
+        .expect("privacy row");
+    activate(&mut app, &item, Input::Pick("no"));
+    let after = store.load().expect("read").expect("file");
+    assert_eq!(
+        after.other.get("hide-block-addresses-shared"),
+        Some(&json!(false)),
+        "choosing the existing terminal value still resolves the conflict"
+    );
+    assert_eq!(
+        after.other.get("hide-block-addresses-desktop-observed"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        after.other.get("hide-block-addresses-tui-observed"),
+        Some(&json!(false))
     );
 }
 

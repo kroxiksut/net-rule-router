@@ -58,7 +58,7 @@ Per-user, and the place your personal preferences live. On a domain PC with roam
 | What | Why it is there |
 |---|---|
 | `managed\ui-preferences.conf` | Theme, language, font and accessibility settings, window size, the section you had open, your route labels |
-| `user-settings.json` | Where your rule sets live, which two rules files are yours and which set is picked, the licence you accepted, the notices you muted, and your own choices on settings the service keeps. The window and the terminal interface both read it, so they agree even when the service is not running |
+| `user-settings.json` | Where your rule sets live, which two rules files are yours and which set is picked, your default for importing active rules, whether the graphical interface loads linked rules at startup, connection names, the licence you accepted, the notices you muted, and your own choices on settings the service keeps. The window and the terminal interface both read it, so they agree even when the service is not running |
 | `tui.json` | The terminal interface's own options — line mode, colours, frame lines — how you grouped the connection trace, and when it last told you about a site that does not open |
 
 These files are plain text, and none of them holds the rules themselves. Deleting `tui.json` only resets the terminal interface's own options. Deleting `ui-preferences.conf` gives you a fresh-looking app with your routing untouched. Deleting `user-settings.json` makes the app forget where your rules files are and which set you picked, so it asks again — keep it unless you mean to start over.

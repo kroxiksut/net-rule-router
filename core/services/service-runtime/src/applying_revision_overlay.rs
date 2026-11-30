@@ -14,10 +14,18 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use rusqlite::Connection;
 
+use crate::per_sid_orchestrator::ActivationBookIdentity;
+
 struct Entry {
     principal: String,
-    rules_json: Arc<str>,
-    generation: u64,
+    input: ApplyingInput,
+}
+
+#[derive(Clone)]
+pub(crate) struct ApplyingInput {
+    pub(crate) rules_json: Arc<str>,
+    pub(crate) activation: Option<Arc<ActivationBookIdentity>>,
+    pub(crate) generation: u64,
 }
 
 /// Moves on every publish and withdrawal, on any database.
@@ -53,7 +61,10 @@ impl Drop for OverlayGuard {
         };
         let mut map = registry().write().unwrap_or_else(PoisonError::into_inner);
         // Only our own entry: a newer publish on the same database must survive.
-        if map.get(&key).is_some_and(|e| e.generation == generation) {
+        if map
+            .get(&key)
+            .is_some_and(|e| e.input.generation == generation)
+        {
             map.remove(&key);
             CHANGES.fetch_add(1, Ordering::AcqRel);
         }
@@ -61,7 +72,26 @@ impl Drop for OverlayGuard {
 }
 
 /// Serve `rules_json` as `principal`'s rules until the guard drops.
+#[cfg(test)]
 pub(crate) fn publish(conn: &Connection, principal: &str, rules_json: &str) -> OverlayGuard {
+    publish_input(conn, principal, rules_json, None)
+}
+
+pub(crate) fn publish_activation(
+    conn: &Connection,
+    principal: &str,
+    rules_json: &str,
+    activation: ActivationBookIdentity,
+) -> OverlayGuard {
+    publish_input(conn, principal, rules_json, Some(activation))
+}
+
+fn publish_input(
+    conn: &Connection,
+    principal: &str,
+    rules_json: &str,
+    activation: Option<ActivationBookIdentity>,
+) -> OverlayGuard {
     static GENERATION: AtomicU64 = AtomicU64::new(0);
     let Some(key) = key_of(conn) else {
         return OverlayGuard { slot: None };
@@ -74,8 +104,11 @@ pub(crate) fn publish(conn: &Connection, principal: &str, rules_json: &str) -> O
             key.clone(),
             Entry {
                 principal: principal.to_owned(),
-                rules_json: Arc::from(rules_json),
-                generation,
+                input: ApplyingInput {
+                    rules_json: Arc::from(rules_json),
+                    activation: activation.map(Arc::new),
+                    generation,
+                },
             },
         );
     CHANGES.fetch_add(1, Ordering::AcqRel);
@@ -141,12 +174,20 @@ pub(crate) fn previewing() -> bool {
 /// The rules-JSON being applied for exactly `principal`, if any; on a thread
 /// previewing a revision, that one.
 pub(crate) fn applying_for(conn: &Connection, principal: &str) -> Option<Arc<str>> {
+    applying_input_for(conn, principal).map(|input| input.rules_json)
+}
+
+pub(crate) fn applying_input_for(conn: &Connection, principal: &str) -> Option<ApplyingInput> {
     let key = key_of(conn)?;
     let previewed = PREVIEW.with(|p| {
         p.borrow()
             .as_ref()
             .filter(|v| v.key == key && v.principal == principal)
-            .map(|v| Arc::clone(&v.rules_json))
+            .map(|v| ApplyingInput {
+                rules_json: Arc::clone(&v.rules_json),
+                activation: None,
+                generation: 0,
+            })
     });
     if previewed.is_some() {
         return previewed;
@@ -154,7 +195,7 @@ pub(crate) fn applying_for(conn: &Connection, principal: &str) -> Option<Arc<str
     let map = registry().read().unwrap_or_else(PoisonError::into_inner);
     map.get(&key)
         .filter(|e| e.principal == principal)
-        .map(|e| Arc::clone(&e.rules_json))
+        .map(|e| e.input.clone())
 }
 
 #[cfg(test)]

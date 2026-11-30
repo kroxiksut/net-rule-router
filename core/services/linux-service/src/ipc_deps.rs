@@ -32,14 +32,15 @@ use nrr_diagnostics::audit::alert::SecurityAlertsRepository;
 use nrr_platform_api::key_store::KeyStore;
 use nrr_platform_linux::logind::LogindActivePrincipals;
 use nrr_service_runtime::activation_coordinator::{
-    ActivationCoordinator, ApplyFailurePolicy, DispatchFailure, PreFlightWarning,
-    RulesApplyDispatcher, SidActionPlanSummary,
+    ActivationCoordinator, ApplyDispatchContext, ApplyDispatchReceipt, ApplyDispatchReport,
+    ApplyFailurePolicy, DispatchFailure, LinuxDispatchReport, ObservedApplyDispatch,
+    PreFlightWarning, RulesApplyDispatcher, SidActionPlanSummary,
 };
 use nrr_service_runtime::boot_integrity::AuditTrail;
 use nrr_service_runtime::browser_history_seeder::BrowserHistorySeeder;
 use nrr_service_runtime::ipc_handlers::event_bus::EventBus;
 use nrr_service_runtime::ipc_handlers::IpcHandlerDeps;
-use nrr_service_runtime::principal_enforcement::PrincipalEnforcementCycle;
+use nrr_service_runtime::principal_enforcement::{CycleOutcome, PrincipalEnforcementCycle};
 use nrr_service_runtime::production_coordinator::{
     ProductionActivationAuditEmitter, ProductionApplyMarkerStore, ProductionIdGenerator,
     ProductionRecoveryAuditSink,
@@ -180,6 +181,23 @@ impl RulesApplyDispatcher for CycleApplyDispatcher {
         self.run_pass(sid)
     }
 
+    fn apply_for_sid_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        _rules_json: &str,
+    ) -> ObservedApplyDispatch {
+        let outcome = observe_pass_now(&self.cycle, "apply");
+        let result = apply_pass_result(&outcome, &context.target_sid);
+        let report = LinuxDispatchReport::from_cycle(context, &outcome);
+        ObservedApplyDispatch {
+            result,
+            receipt: ApplyDispatchReceipt::Reported {
+                context: context.clone(),
+                report: ApplyDispatchReport::LinuxCycle(Box::new(report)),
+            },
+        }
+    }
+
     fn revert_for_sid(&self, sid: &str, _previous_rules_json: &str) -> Result<(), DispatchFailure> {
         // Revert is the same primitive: the overlay is withdrawn by now, so
         // the pass reads the stored revision, which never moved.
@@ -189,22 +207,26 @@ impl RulesApplyDispatcher for CycleApplyDispatcher {
 
 impl CycleApplyDispatcher {
     fn run_pass(&self, sid: &str) -> Result<(), DispatchFailure> {
-        pass_now(&self.cycle, "apply").map_err(|message| DispatchFailure {
-            sid: sid.to_string(),
-            message,
-        })
+        apply_pass_result(&observe_pass_now(&self.cycle, "apply"), sid)
     }
+}
+
+fn apply_pass_result(outcome: &CycleOutcome, sid: &str) -> Result<(), DispatchFailure> {
+    outcome.landed().map_err(|message| DispatchFailure {
+        sid: sid.to_string(),
+        message,
+    })
 }
 
 /// One pass, now, for a change the user just asked for. Attempted even with
 /// plans refused before: the fix may be one the plans do not show.
-///
-/// Every outcome but an applied pass means the machine does NOT match what was
-/// just approved; reporting success there would leave the user believing a
-/// policy is in force that is not.
-fn pass_now(cycle: &PrincipalEnforcementCycle, trigger: &'static str) -> Result<(), String> {
+fn observe_pass_now(cycle: &PrincipalEnforcementCycle, trigger: &'static str) -> CycleOutcome {
     cycle.request_retry();
-    cycle.tick_logged(trigger).landed()
+    cycle.tick_logged(trigger)
+}
+
+fn pass_now(cycle: &PrincipalEnforcementCycle, trigger: &'static str) -> Result<(), String> {
+    observe_pass_now(cycle, trigger).landed()
 }
 
 /// Routing pause on this platform: the pass is the whole mechanism.
@@ -265,6 +287,12 @@ fn ipc_audit_emitter(
     }
 }
 
+pub(crate) type DnsRecoverySource = Arc<
+    std::sync::OnceLock<
+        std::sync::Weak<nrr_service_runtime::dns_resolver_service::DnsResolverController>,
+    >,
+>;
+
 /// Assemble the full IPC surface over the open state database.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ipc_surface(
@@ -280,6 +308,7 @@ pub(crate) fn build_ipc_surface(
     route_table: Arc<dyn nrr_platform_api::route_table::RouteTablePort>,
     cycle: Arc<PrincipalEnforcementCycle>,
     health: Arc<nrr_service_runtime::HealthAggregator>,
+    recovery_source: DnsRecoverySource,
     event_bus: Arc<EventBus>,
     gui_binary: PathBuf,
     auto_rules: Option<Arc<nrr_service_runtime::auto_rules::AutoRulesEngine>>,
@@ -521,6 +550,13 @@ pub(crate) fn build_ipc_surface(
                 Arc::clone(&alerts_repo),
                 Some(Arc::clone(&state_conn)),
             )
+            .with_application_recovery_provider(Arc::new(move |_| {
+                recovery_source
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .map(|controller| controller.application_recovery(Default::default))
+                    .unwrap_or_default()
+            }))
             .with_log_writer(log_writer)
             // Restarts the service sealed are honoured; any other is an event.
             .with_chain_restart_key(coordinator.audit_restart_key()),

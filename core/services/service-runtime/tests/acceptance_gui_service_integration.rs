@@ -130,7 +130,7 @@ use std::collections::HashSet;
 // ── Gate 1: catalog consistency ──────────────────────────────────────────────
 
 /// Pin the full privileged surface so every new operation needs explicit review.
-const PINNED_OPERATION_SLUGS: [&str; 88] = [
+const PINNED_OPERATION_SLUGS: [&str; 89] = [
     "audit.list",
     "autorules.candidates.accept",
     "autorules.candidates.dismiss",
@@ -162,6 +162,7 @@ const PINNED_OPERATION_SLUGS: [&str; 88] = [
     "diagnostics.seed-from-browser-history",
     "diagnostics.site-check.result",
     "diagnostics.site-check.run",
+    "diagnostics.site-check.run-only",
     "dns.compatibility.recheck",
     "dns.local-suffixes.get",
     "dns.local-suffixes.set",

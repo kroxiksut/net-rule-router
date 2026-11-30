@@ -24,11 +24,33 @@ ScrollView {
     readonly property var securityStatus: diag.securityStatus || ({})
     readonly property var cacheHealth: diag.cacheHealth || ({})
     readonly property var logHealth: diag.logHealth || ({})
+    readonly property var applicationRecovery: diag.applicationRecovery || ({})
+    readonly property string recoveryFreshness: Pure.applicationRecoveryFreshness(
+        !!diag.applicationRecovery && diag.origin === "service",
+        Pure.diagnosticsSnapshotIsLive(diag),
+        (root.backendStatus || {}).kind === "connected",
+        root.diagnosticsSnapshotReadFailed || root._diagnosticsReadInFlight)
+    readonly property bool recoveryCurrent: recoveryFreshness === "current"
+    readonly property string recoveryOutcome: recoveryCurrent
+        ? (applicationRecovery.outcome || "unknown") : recoveryFreshness
+    readonly property bool showRecoveryDetails: recoveryCurrent && recoveryOutcome !== "stale"
     // The service could not be asked: every card is a placeholder, and a
     // placeholder's `false` is not a verdict.
     readonly property bool statusUnknown: diag.origin === "unavailable" || diag.origin === "preview"
     readonly property string noDataText: root.tr("diag.status.no-data",
         "No data from the service yet")
+
+    function recoveryStateText(state) {
+        switch (state) {
+        case "in-progress": return root.tr("diag.application-recovery.in-progress", "In progress")
+        case "applied": return root.tr("diag.application-recovery.applied", "Applied")
+        case "incomplete": return root.tr("diag.application-recovery.incomplete", "Incomplete")
+        case "stale": return root.tr("diag.application-recovery.stale", "Outdated")
+        case "restored": return root.tr("diag.application-recovery.restored", "Restored")
+        case "not-required": return root.tr("diag.application-recovery.not-required", "Not required")
+        default: return root.tr("diag.application-recovery.unknown", "Unknown")
+        }
+    }
 
     // The mutable alert list lives on the window so the integrity banner
     // and this section read one state: an Acknowledge here must take the
@@ -386,14 +408,20 @@ ScrollView {
         var nc = root.notificationsController
         var host = String(nc.pendingSiteCheckHost || "").trim()
         if (host === "" && !nc.pendingSiteCheckFocus) return
+        var searchFocus = nc.pendingSiteCheckFocus
         nc.pendingSiteCheckHost = ""
         nc.pendingSiteCheckFocus = false
         if (host !== "") siteCheckPanel.check(host)
         Qt.callLater(function() {
+            // The user can leave while the diagnostics page is still loading.
+            // A stale request must not pull focus back from the current page.
+            if (root.section !== "diagnostics") return
             var flick = section.contentItem
             flick.contentY = Math.max(0,
                 Math.min(siteCheckPanel.y, flick.contentHeight - flick.height))
-            siteCheckPanel.focusInput()
+            var target = siteCheckPanel.focusInput()
+            if (searchFocus && typeof root.highlightSearchTarget === "function")
+                root.highlightSearchTarget(target)
         })
     }
     Connections {
@@ -422,7 +450,10 @@ ScrollView {
         interval: 5000
         running: section.visible && Qt.application.state === Qt.ApplicationActive
         repeat: true
-        onTriggered: section._refreshServiceHealth()
+        onTriggered: {
+            section._refreshServiceHealth()
+            root.refreshDiagnosticsOnPageOpen()
+        }
     }
 
 
@@ -621,6 +652,42 @@ ScrollView {
                     text: root.tr("diag.service.pending-changes-label", "Pending changes")
                         + ": " + String(_pending)
                     color: root.mutedTextColor
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: root.tr("diag.application-recovery.result", "Application and recovery: %1")
+                        .replace("%1", section.recoveryStateText(section.recoveryOutcome))
+                    color: section.recoveryOutcome === "incomplete" || section.recoveryOutcome === "stale"
+                        ? root.uiTheme.colorAccent : root.textColor
+                }
+                Label {
+                    readonly property string attempt: section.applicationRecovery.attempt || ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    visible: section.showRecoveryDetails && (attempt === "apply" || attempt === "restore")
+                    text: attempt === "apply"
+                        ? root.tr("diag.application-recovery.attempt-apply", "Current attempt: apply rules")
+                        : root.tr("diag.application-recovery.attempt-restore", "Current attempt: restore network")
+                    color: root.mutedTextColor
+                }
+                Label {
+                    readonly property var outcomes: section.applicationRecovery.components || ({})
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    visible: section.showRecoveryDetails && Pure.applicationRecoveryHasComponentResult(outcomes)
+                    text: root.tr("diag.application-recovery.components", "Filters: %1 · Routes: %2 · DNS: %3")
+                        .replace("%1", section.recoveryStateText(outcomes.filters))
+                        .replace("%2", section.recoveryStateText(outcomes.routes))
+                        .replace("%3", section.recoveryStateText(outcomes.dns))
+                    color: root.mutedTextColor
+                }
+                ThemedButton {
+                    theme: root.uiTheme
+                    visible: section.showRecoveryDetails
+                        && section.applicationRecovery.recoveryAction === "restore-network"
+                    text: root.tr("settings.service.recovery.action", "Restore network")
+                    onClicked: root.focusSetting("restore-network", {})
                 }
                 Label {
                     Layout.fillWidth: true
@@ -980,6 +1047,7 @@ ScrollView {
                         color: section._auditChainBroken ? root.uiTheme.colorAccent : root.mutedTextColor
                     }
                     ThemedButton {
+                        property string searchTargetId: "action.audit-restart"
                         theme: root.uiTheme
                         visible: section._auditChainBroken && root.supports("auditChainRestart")
                         text: root.tr("diag.audit.restart.open", "Restart audit chain…")

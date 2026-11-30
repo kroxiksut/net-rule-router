@@ -550,6 +550,7 @@ ColumnLayout {
         }
         Item { Layout.fillWidth: true; visible: section._logsError === "" }
         ThemedButton {
+            property string searchTargetId: "action.logs-refresh"
             theme: root.uiTheme
             enabled: !section._logsLoading
             text: section._logsLoading

@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import QtTest
 import "../../../qml/components" as Product
 import "../../../qml/theme" as ProductTheme
+import "../../../qml/lib/search_navigation.js" as SearchNavigation
 
 Item {
     id: canvas
@@ -21,6 +22,7 @@ Item {
     property color accentColor: tokens.colorAccent
     property bool sidebarCollapsed: false
     property int uiRevision: 1
+    property var activeFocusItem: canvas.Window.window ? canvas.Window.window.activeFocusItem : null
     property string section: "settings"
     property string settingsCategory: "routing"
     property var prefs: ({
@@ -31,6 +33,27 @@ Item {
     property var context: ({
             windowTitle: "NetRuleRouter"
         })
+    property var platformProfile: ({ supports: { killSwitch: true } })
+    property var settingsFocusRequest: ({ id: "", serial: 0 })
+    property var interfacesRolesController: ({ refreshInterfacesFromService: function() { canvas.refreshed++ } })
+    property var notificationsController: ({ pendingSiteCheckFocus: false })
+    property bool ruleEditsLocked: false
+    property int editingRule: 0
+    property bool ruleDialogOpened: false
+    property var ruleDialog: ({ resetForEdit: function() {}, open: function() { canvas.ruleDialogOpened = true } })
+    function openAppGroupRouting() {}
+    function openChildWindow(child) {}
+    function openLoadRuleListWindow() {}
+    function refreshBackendStatus() {}
+    property var aboutAction: ({ trigger: function() {} })
+    property var logsFolderAction: ({ enabled: true, trigger: function() {} })
+    property var notificationCenterPopup: ({ open: function() {} })
+    property var licenseWindow: ({ openOnEulaTab: function() {}, openOnThirdPartyTab: function() {} })
+    property var settingsExportController: ({ chooseAndExport: function() {} })
+    property var updateCheckController: ({ checkNow: function() {} })
+    property var boundFilesController: ({ openSafeRollback: function() {}, exportCurrentRulesInteractive: function(x) {} })
+    property int refreshed: 0
+    property string statusLine: ""
     property string appIconSource: ""
     property bool updateCheckAvailable: true
     property bool _brokerSessionElevated: false
@@ -66,9 +89,10 @@ Item {
             revokeAdminApproval: function () {}
         })
     property int transitions: 0
-    function requestSectionChange(id) {
+    function requestSectionChange(id, onArrival) {
         section = id;
         transitions++;
+        if (onArrival) onArrival();
         console.log("NAVIGATED", id);
     }
     function openSettingsCategory(id) {
@@ -292,6 +316,244 @@ Item {
             compare(buttons.length, 3);
             for (i = 0; i < buttons.length; i++)
                 activate(buttons[i], buttons[i].sectionId, "");
+        }
+        function test_06_search_finds_and_opens_a_section() {
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: [{
+                id: "section.rules", kind: "section", requires: [], surfaces: ["gui", "tui"],
+                title_key: "section.rules", title_fallback: "Rules", path_key: "", path_fallback: "",
+                description_key: "", description_fallback: "", aliases_key: "", aliases_fallback: ""
+            }] };
+            canvas.uiRevision++;
+            var fields = [];
+            canvas.descendants(sidebar, function (item) {
+                return item.placeholderText === canvas.tr("navigation-search.placeholder", "Search and navigate…");
+            }, fields);
+            compare(fields.length, 1, "the navigation search field is available");
+            canvas.section = "settings";
+            fields[0].forceActiveFocus();
+            fields[0].text = canvas.tr("section.rules", "Rules");
+            wait(100);
+            compare(sidebar.searchMatches().length, 1, "the translated section is found");
+            keyClick(Qt.Key_Return);
+            wait(100);
+            compare(canvas.section, "rules", "Enter opens the matching section");
+        }
+
+        function test_legacy_mode_search_explains_why_it_cannot_be_opened() {
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: [{
+                id: "setting.settings.experimental.allow-mode-a.label", kind: "setting",
+                gui_category: "experimental", gui_when: ["notImplemented"], requires: [], surfaces: ["gui"],
+                title_key: "settings.experimental.allow-mode-a.label", title_fallback: "Allow the legacy routing method",
+                path_key: "", path_fallback: "", description_key: "", description_fallback: "",
+                aliases_key: "", aliases_fallback: ""
+            }] };
+            canvas.uiRevision++;
+            var entry = sidebar.searchEntries()[0];
+            verify(entry !== undefined);
+            verify(!entry.available, "the legacy method remains disabled");
+            compare(entry.unavailableReason, canvas.tr("settings.experimental.in-development", "In development"));
+            var oldSection = canvas.section;
+            sidebar.activateSearchResult(entry);
+            compare(canvas.section, oldSection, "choosing it must not switch or enable the method");
+            compare(canvas.statusLine, canvas.tr("settings.experimental.in-development", "In development"));
+        }
+
+        function test_search_opens_result_with_native_sequence_requirements_by_mouse() {
+            if (typeof nrrNativeContext === "undefined") {
+                skip("requires the Qt native-context test runner");
+                return;
+            }
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: [{
+                id: "section.rules", kind: "section", requires: nrrNativeContext.requires,
+                surfaces: nrrNativeContext.surfaces, title_key: "section.rules", title_fallback: "Rules",
+                path_key: "", path_fallback: "", description_key: "", description_fallback: "",
+                aliases_key: "", aliases_fallback: ""
+            }] };
+            canvas.uiRevision++;
+            canvas.section = "settings";
+            var fields = [];
+            canvas.descendants(sidebar, function(item) {
+                return item.placeholderText === canvas.tr("navigation-search.placeholder", "Search and navigate…");
+            }, fields);
+            compare(fields.length, 1);
+            fields[0].forceActiveFocus();
+            fields[0].text = canvas.tr("section.rules", "Rules");
+            tryCompare(sidebar, "searchOpen", true);
+            compare(sidebar.searchMatches().length, 1);
+            verify(sidebar.searchMatches()[0].available, "a native empty sequence must not disable the result");
+            verify(!SearchNavigation.supportsRequirements(undefined, {}), "missing requirements remain unavailable");
+            verify(!SearchNavigation.supportsRequirements({ length: 0 }, {}), "an object pretending to be a list remains unavailable");
+            verify(!SearchNavigation.supportsRequirements(nrrNativeContext.requiresKill, { killSwitch: false }),
+                   "a native capability requirement must still be enforced");
+            verify(SearchNavigation.supportsRequirements(nrrNativeContext.requiresKill, { killSwitch: true }),
+                   "a native capability requirement is available when confirmed");
+            var buttons = [];
+            canvas.descendants(canvas.Window.window.contentItem, function(item) {
+                return item.visible && item.text === canvas.tr("section.rules", "Rules") && item !== fields[0];
+            }, buttons);
+            var result = buttons.filter(function(item) { return typeof item.clicked === "function"; });
+            compare(result.length, 1, "the visible result has a hit target");
+            verify(result[0].enabled);
+            mouseClick(result[0], result[0].width / 2, result[0].height / 2);
+            tryCompare(canvas, "section", "rules", 3000);
+            canvas.section = "settings";
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: [{
+                id: "section.rules", kind: "section", requires: nrrNativeContext.requiresKill,
+                surfaces: nrrNativeContext.surfaces, title_key: "section.rules", title_fallback: "Rules",
+                path_key: "", path_fallback: "", description_key: "", description_fallback: "",
+                aliases_key: "", aliases_fallback: ""
+            }] };
+            canvas.platformProfile = { supports: { killSwitch: true } };
+            fields[0].forceActiveFocus();
+            fields[0].text = canvas.tr("section.rules", "Rules");
+            tryCompare(sidebar, "searchOpen", true);
+            keyClick(Qt.Key_Return);
+            tryCompare(canvas, "section", "rules", 3000);
+        }
+
+        function test_search_finds_custom_connection_name_in_a_setting() {
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: testSettings.searchCatalog };
+            canvas.prefs.routePrimaryLabel = "Home{secondary}";
+            canvas.prefs.routeSecondaryLabel = "VPN{name}";
+            var matches = sidebar.searchEntries().filter(function(entry) {
+                return entry.id === "setting.settings.routing.kill-switch.allow-dns-label";
+            });
+            compare(matches.length, 1);
+            var expected = canvas.tr("tui.settings.custom-allow-dns", "")
+                .replace("{primary}", "Home{secondary}");
+            compare(matches[0].title, expected, "GUI and TUI render the same localized title");
+            var fields = [];
+            canvas.descendants(sidebar, function(item) {
+                return item.placeholderText === canvas.tr("navigation-search.placeholder", "Search and navigate…");
+            }, fields);
+            compare(fields.length, 1);
+            fields[0].text = "Home{secondary}";
+            wait(100);
+            verify(sidebar.searchMatches().some(function(entry) { return entry.id === matches[0].id; }),
+                   "the displayed custom name is searchable");
+            fields[0].text = "";
+            canvas.prefs.routePrimaryLabel = "";
+            canvas.prefs.routeSecondaryLabel = "";
+        }
+
+        function test_search_escape_returns_focus_to_the_previous_control() {
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', canvas);
+            previous.forceActiveFocus();
+            verify(previous.activeFocus);
+            keyClick(Qt.Key_K, Qt.ControlModifier);
+            var fields = [];
+            descendants(sidebar, function(item) { return typeof item.placeholderText === "string"; }, fields);
+            compare(fields.length, 1);
+            tryVerify(function() { return fields[0].activeFocus; }, 3000);
+            keyClick(Qt.Key_Escape);
+            tryVerify(function() { return previous.activeFocus; }, 3000,
+                      "Escape returns focus to the control used before search");
+            previous.destroy();
+        }
+
+        function test_search_escape_after_mouse_click_returns_focus() {
+            sidebar.searchPreviousFocus = null;
+            var previous = Qt.createQmlObject('import QtQuick; import QtQuick.Controls; TextField { width: 120; height: 30 }', canvas);
+            previous.forceActiveFocus();
+            verify(previous.activeFocus);
+            var fields = [];
+            descendants(sidebar, function(item) { return typeof item.placeholderText === "string"; }, fields);
+            compare(fields.length, 1);
+            mouseClick(fields[0], fields[0].width / 2, fields[0].height / 2);
+            tryVerify(function() { return fields[0].activeFocus; }, 3000);
+            keyClick(Qt.Key_Escape);
+            tryVerify(function() { return previous.activeFocus; }, 3000,
+                      "Escape returns focus after opening search with the mouse");
+            previous.destroy();
+        }
+        function test_07_every_catalog_destination_has_a_gui_handler() {
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: testSettings.searchCatalog };
+            canvas.uiRevision++;
+            var entries = sidebar.searchEntries();
+            compare(entries.length, testSettings.searchCatalog.filter(function(e) { return e.surfaces.indexOf("gui") >= 0 }).length);
+            var destinations = {
+                "section.interfaces": "interfaces-routes", "section.rules": "rules",
+                "section.diagnostics": "diagnostics", "section.logs": "logs",
+                "section.settings": "settings", "setting.leak-protection": "settings",
+                "section.trace": "conn-trace", "section.outage-blocks": "outage-blocks",
+                "section.cache": "cache", "section.suggestions": "rule-suggestions",
+                "section.overlaps": "rule-overlaps",
+                "section.app-groups": "interfaces-routes",
+                "section.virtual-machines": "rule-virtual-machines",
+                "action.check-rules-sync": "none",
+                "action.about": "none", "action.project-information": "none", "action.licenses": "none",
+                "action.license-eula": "none", "action.license-third-party": "none", "action.emergency-reset-script": "none",
+                "action.documentation": "none", "action.check-updates": "none",
+                "action.load-rules": "none", "action.export-settings": "none",
+                "action.safe-rollback": "none", "action.export-rules": "rules",
+                "action.check-service": "diagnostics",
+                "action.open-logs-folder": "none", "action.open-community": "none",
+                "action.open-notification-center": "none",
+                "setting.language": "settings",
+                "action.refresh-connections": "interfaces-routes", "action.check-site": "diagnostics",
+                "action.add-rule": "rules"
+            };
+            for (var i = 0; i < entries.length; i++) {
+                var entry = entries[i];
+                var expected = destinations[entry.id] || (entry.gui_category ? "settings" : entry.gui_section);
+                verify(expected !== undefined, "unhandled GUI destination: " + entry.id);
+                canvas.section = "none";
+                canvas.settingsFocusRequest = { id: "", serial: 0 };
+                canvas.refreshed = 0;
+                canvas.ruleDialogOpened = false;
+                canvas.notificationsController.pendingSiteCheckFocus = false;
+                // The documentation entry opens the real external URL; its
+                // route is checked by the pure catalogue test instead.
+                if (entry.id === "action.documentation" || entry.id === "action.open-community") continue;
+                sidebar.activateSearchResult(entry);
+                if (!entry.available) {
+                    compare(canvas.section, "none", "unavailable setting must not navigate: " + entry.id);
+                    continue;
+                }
+                compare(canvas.section, expected, entry.id);
+                if (entry.gui_category) {
+                    compare(canvas.settingsCategory, entry.gui_category, entry.id);
+                    if (entry.kind !== "section") compare(canvas.settingsFocusRequest.id, entry.id);
+                }
+                if (entry.id === "setting.leak-protection")
+                    compare(canvas.settingsFocusRequest.id, "leak-protection");
+                if (entry.id === "setting.language")
+                    compare(canvas.settingsFocusRequest.id, "language");
+                if (entry.id === "action.refresh-connections") compare(canvas.refreshed, 1);
+                if (entry.id === "action.check-site") verify(canvas.notificationsController.pendingSiteCheckFocus);
+                if (entry.id === "action.add-rule") {
+                    verify(canvas.ruleDialogOpened);
+                    compare(canvas.editingRule, -1);
+                }
+            }
+        }
+        function test_08_search_rechecks_capability_before_opening() {
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: testSettings.searchCatalog };
+            canvas.platformProfile = { supports: { killSwitch: true } };
+            canvas.uiRevision++;
+            var entries = sidebar.searchEntries();
+            var target = null;
+            for (var i = 0; i < entries.length; i++)
+                if (entries[i].id === "setting.leak-protection") target = entries[i];
+            verify(target !== null, "leak protection is indexed");
+            canvas.section = "none";
+            canvas.statusLine = "";
+            canvas.platformProfile = { supports: { killSwitch: false } };
+            sidebar.activateSearchResult(target);
+            compare(canvas.section, "none", "a stale result must not open an unavailable setting");
+            compare(canvas.statusLine, canvas.tr("navigation-search.unavailable", "Unavailable on this platform"));
+            canvas.platformProfile = { supports: { killSwitch: true } };
+        }
+        function test_09_unknown_destination_is_not_offered() {
+            var unknown = {
+                id: "setting.unhandled", kind: "setting", requires: [], surfaces: ["gui"],
+                title_key: "test.unhandled", title_fallback: "Unreachable option", path_key: "", path_fallback: "",
+                description_key: "", description_fallback: "", aliases_key: "", aliases_fallback: ""
+            };
+            canvas.context = { windowTitle: "NetRuleRouter", searchCatalog: testSettings.searchCatalog.concat([unknown]) };
+            var entries = sidebar.searchEntries();
+            verify(!entries.some(function(entry) { return entry.id === unknown.id; }),
+                   "a destination without a GUI handler must not be presented as actionable");
         }
     }
 }

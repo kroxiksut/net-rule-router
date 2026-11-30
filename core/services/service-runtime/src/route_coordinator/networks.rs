@@ -484,12 +484,34 @@ impl SecondaryRouteCoordinator {
         // The same check the leak-protection banner makes (`bound_adapter_usable`).
         // Historical ids may have been recorded by an older heuristic that
         // adopted an unrelated VPN. Only the selected secondary is trusted.
-        let known_ids = if role == "secondary" {
-            &[][..]
+        let anchors: Vec<String> = binding
+            .known_stable_ids
+            .iter()
+            .filter(|id| role == "primary" && id.starts_with("win-mac:"))
+            .cloned()
+            .collect();
+        let by_id = bound_adapter(infos, &binding.stable_id, &[]);
+        let recovered_by_anchor = if role == "primary" && !anchors.is_empty() {
+            let mut matches = infos.iter().filter(|info| {
+                BoundCandidate::usable(*info)
+                    && super::binding_resolver::mac_is_independent_identity(info)
+                    && anchors
+                        .iter()
+                        .any(|anchor| adapter_binding_matches(info, anchor))
+            });
+            let first = matches.next();
+            if matches.next().is_none() {
+                first
+            } else {
+                None
+            }
         } else {
-            &binding.known_stable_ids
+            None
         };
-        let by_id = bound_adapter(infos, &binding.stable_id, known_ids);
+        let by_id = by_id
+            .filter(|info| BoundCandidate::usable(*info))
+            .or(recovered_by_anchor)
+            .or(by_id);
         let info = match by_id.filter(|i| BoundCandidate::usable(*i)) {
             Some(i) => {
                 self.refresh_renamed_binding(sid, role, binding, i);
@@ -565,7 +587,7 @@ impl SecondaryRouteCoordinator {
                 let mut asked = ambiguous || refused_only;
                 // A matching name is not an adapter identity. Another VPN can
                 // use the same name even when it is the only live match.
-                if let (true, Some(candidate)) = (role == "secondary" && !asked, first) {
+                if let (true, Some(candidate)) = (!asked, first) {
                     self.publish_enforcement_status(
                         sid,
                         "adapter-choice-needed",
@@ -595,7 +617,7 @@ impl SecondaryRouteCoordinator {
                     }
                     _ => Vec::new(),
                 };
-                if role == "secondary" && !asked {
+                if !asked {
                     let candidates: Vec<String> = copy
                         .into_iter()
                         .chain(tunnels.iter().copied())
@@ -611,15 +633,18 @@ impl SecondaryRouteCoordinator {
                         asked = true;
                     }
                 }
-                // Preserve the existing primary recovery; Secondary must wait
-                // for an explicit choice instead of adopting another tunnel.
-                let moved = if role == "secondary" { None } else { copy };
+                // A similar name or driver needs an explicit choice.
+                let moved = if role == "primary" && !asked {
+                    copy
+                } else {
+                    None
+                };
                 match (first, moved) {
                     (_, Some(moved)) => {
                         self.follow_vpn(sid, role, binding, moved, copy.is_some());
                         moved
                     }
-                    (Some(only), None) if !ambiguous && role != "secondary" => {
+                    (Some(only), None) if !ambiguous && !asked => {
                         let healed_id = format!(
                             "win-adapter:{}",
                             only.adapter_name.trim().to_ascii_lowercase()

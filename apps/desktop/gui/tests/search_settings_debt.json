@@ -1,0 +1,226 @@
+[
+  {
+    "file": "ApplyFailurePolicySettings.qml",
+    "line": 70,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "25d97eed79512de6",
+    "reason": "Options belong to the indexed apply failure policy group."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 967,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "238d05cda64e8e59",
+    "reason": "Temporary archive export privacy choice, not a saved setting."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 979,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "3cd83b8fdd11b698",
+    "reason": "Temporary archive export privacy choice, not a saved setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 2094,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "c19db25442097935",
+    "reason": "Option belongs to the indexed leak protection setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 2123,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "27b2abe0043d9745",
+    "reason": "Option belongs to the indexed leak protection setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 2153,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "c219ce44cfc780c1",
+    "reason": "Option belongs to the indexed leak protection setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 3282,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "1b7cb5871267c1e6",
+    "reason": "Option belongs to the indexed forwarded traffic setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 3311,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "d801d5d527ffcdeb",
+    "reason": "Option belongs to the indexed forwarded traffic setting."
+  },
+  {
+    "file": "ServiceManagementSettings.qml",
+    "line": 550,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "fd4037a809a48b67",
+    "reason": "Option belongs to the indexed service start mode setting."
+  },
+  {
+    "file": "TrafficStatsSettings.qml",
+    "line": 317,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "3fb35ec46ac239b4",
+    "reason": "Temporary statistics period filter, not a saved setting."
+  },
+  {
+    "file": "TrafficStatsSettings.qml",
+    "line": 336,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "042373d1549f1c36",
+    "reason": "Temporary statistics period filter, not a saved setting."
+  },
+  {
+    "file": "TrafficStatsSettings.qml",
+    "line": 354,
+    "kind": "ThemedRadioButton",
+    "fingerprint": "5ac0a9adc300166f",
+    "reason": "Temporary statistics period filter, not a saved setting."
+  },
+  {
+    "file": "ConsolePathSettings.qml",
+    "line": 213,
+    "kind": "ThemedTextField",
+    "fingerprint": "026e8012b4d7b29f",
+    "reason": "Read-only console folder display, not an editable setting."
+  },
+  {
+    "file": "ConsolePathSettings.qml",
+    "line": 292,
+    "kind": "ThemedTextField",
+    "fingerprint": "dc9b4dd422ca5af6",
+    "reason": "Read-only example command for an existing terminal, not an editable setting."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 830,
+    "kind": "ThemedComboBox",
+    "fingerprint": "0fe56157556e2155",
+    "reason": "Unit selector for the indexed maximum log storage setting."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 894,
+    "kind": "ThemedComboBox",
+    "fingerprint": "776b2f2fed637cd0",
+    "reason": "Unit selector for the indexed maximum audit storage setting."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 1000,
+    "kind": "CheckBox",
+    "fingerprint": "f6efb6b0a39625e0",
+    "reason": "Temporary scope for the diagnostic archive export form."
+  },
+  {
+    "file": "DiagnosticsLogsSettings.qml",
+    "line": 1029,
+    "kind": "ThemedTextField",
+    "fingerprint": "0b1fe6d222280eae",
+    "reason": "Read-only location of the last exported diagnostic archive."
+  },
+  {
+    "file": "NotificationSettings.qml",
+    "line": 529,
+    "kind": "ThemedComboBox",
+    "fingerprint": "856aec020e68fa38",
+    "reason": "Temporary scope field in the create-mute form."
+  },
+  {
+    "file": "NotificationSettings.qml",
+    "line": 542,
+    "kind": "ThemedTextField",
+    "fingerprint": "51b03425cd1f84e4",
+    "reason": "Temporary target field in the create-mute form."
+  },
+  {
+    "file": "NotificationSettings.qml",
+    "line": 563,
+    "kind": "ThemedSpinBox",
+    "fingerprint": "130661e07940eb12",
+    "reason": "Temporary duration field in the create-mute form."
+  },
+  {
+    "file": "NotificationSettings.qml",
+    "line": 574,
+    "kind": "ThemedComboBox",
+    "fingerprint": "8da41b8d179ea02f",
+    "reason": "Temporary duration unit in the create-mute form."
+  },
+  {
+    "file": "NotificationSettings.qml",
+    "line": 589,
+    "kind": "CheckBox",
+    "fingerprint": "3e436dfeb110f9c2",
+    "reason": "Temporary indefinite-duration choice in the create-mute form."
+  },
+  {
+    "file": "PresetSettings.qml",
+    "line": 293,
+    "kind": "CheckBox",
+    "fingerprint": "bbe4c86a91faf1b5",
+    "reason": "Draft checkbox in the save confirmation; submitting also saves a specific pending rule set."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 1588,
+    "kind": "ThemedComboBox",
+    "fingerprint": "cefb715d96e58c0b",
+    "reason": "Temporary duration field for the pause-rules action."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 3172,
+    "kind": "ThemedSpinBox",
+    "fingerprint": "61eba4bf30fc4b88",
+    "reason": "Custom numerical value of the indexed liveness-window setting."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 3375,
+    "kind": "CheckBox",
+    "fingerprint": "62f7a06d2226cef0",
+    "reason": "A dynamic local network entry; individual objects are covered by block 54.4."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 4525,
+    "kind": "ThemedTextField",
+    "fingerprint": "1f2d9ffd50c700c9",
+    "reason": "Temporary filter of the encrypted DNS resolver list."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 4557,
+    "kind": "CheckBox",
+    "fingerprint": "0825894a01e6b282",
+    "reason": "A dynamic resolver entry; individual objects require stable identity in block 54.4."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 4638,
+    "kind": "ThemedTextField",
+    "fingerprint": "2058386cb6e7419d",
+    "reason": "Temporary note input in the add-resolver form."
+  },
+  {
+    "file": "RoutingSettings.qml",
+    "line": 4954,
+    "kind": "ThemedTextField",
+    "fingerprint": "2255822ce132e01b",
+    "reason": "Read-only operating-system hosts-file path."
+  },
+  {
+    "file": "ServiceManagementSettings.qml",
+    "line": 596,
+    "kind": "CheckBox",
+    "fingerprint": "954ea73568ce1f4b",
+    "reason": "Duplicate view of the indexed application autostart setting."
+  }
+]

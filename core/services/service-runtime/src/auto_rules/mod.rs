@@ -323,6 +323,27 @@ fn automatic_suffix_target(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// These two independent findings authorize the same suffix rule. Do not fold
+/// unrelated exact rules, different routes, or findings with different health.
+fn www_offer_pair(apex: &AutoRuleCandidateDto, www: &AutoRuleCandidateDto) -> bool {
+    let target = automatic_suffix_target(&www.anchor);
+    apex.match_kind == AUTO_RULE_MATCH_KIND_EXACT
+        && www.match_kind == AUTO_RULE_MATCH_KIND_SUFFIX
+        && target != www.anchor
+        && apex.anchor == target
+        && apex.proposed_match == target
+        && automatic_suffix_target(&www.proposed_match) == target
+        && apex.route == www.route
+        && apex.signal == www.signal
+        && apex.primary_behavior == www.primary_behavior
+        && apex.secondary_reach == www.secondary_reach
+        && apex.less_certain == www.less_certain
+        && apex.any_zone_site == www.any_zone_site
+        && apex.consumers.is_empty()
+        && www.consumers.is_empty()
+        && (is_self_signed_signal(&apex.signal) || independent_finding(apex))
+}
+
 /// Per-principal announcement bookkeeping — the debounce state.
 #[derive(Clone, Debug, Default)]
 struct PublishState {

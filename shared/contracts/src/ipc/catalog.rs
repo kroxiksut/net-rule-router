@@ -53,7 +53,7 @@ const CLIENTS_POLICY_SURFACES: [IpcClientProfile; 3] = [
     IpcClientProfile::Tui,
 ];
 
-const IPC_OPERATION_CATALOG: [IpcOperationSpec; 88] = [
+const IPC_OPERATION_CATALOG: [IpcOperationSpec; 89] = [
     IpcOperationSpec {
         name: IpcOperationName::AutoRuleDiscoveryFeedback,
         class: IpcInteractionClass::Command,
@@ -737,8 +737,15 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 88] = [
     },
     IpcOperationSpec {
         name: IpcOperationName::SiteCheckRun,
-        // Connects out on the caller's behalf over their own routes; changes
-        // no state. The tray's notice opens it in the window.
+        // The caller's own site check with discovery enabled.
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::SiteCheckRunOnly,
+        // A distinct operation prevents an older server from running discovery.
         class: IpcInteractionClass::Command,
         execution: IpcExecutionModel::SyncReply,
         allowed_clients: &CLIENTS_GUI_AND_TUI,

@@ -48,6 +48,7 @@ pub fn contract_fingerprint() -> String {
 
 pub mod app_identity;
 pub mod app_path;
+pub mod application_recovery;
 pub mod auto_rule;
 pub mod client_error_codes;
 pub mod diagnostics_dto;
@@ -57,6 +58,7 @@ pub mod docs_location;
 pub mod eula;
 pub mod first_run_sheet;
 pub mod glob;
+pub mod initiator_evidence;
 pub mod ip_block;
 pub mod ipc;
 pub mod ipc_dto;
@@ -71,6 +73,7 @@ pub mod pagination;
 pub mod platform_profile;
 pub mod preset_parser;
 pub mod product_identity;
+pub mod recovery_script;
 pub mod rule_value_class;
 pub mod rules_json;
 pub mod rules_overlap;

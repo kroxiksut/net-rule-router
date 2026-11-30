@@ -36,6 +36,55 @@ fn file_url(path: &Path) -> String {
     )
 }
 
+fn native_context_runner(root: &Path, scratch: &Path, qt_runner: &Path) -> PathBuf {
+    let build = scratch.join("native-context-build");
+    let qt_prefix = qt_runner
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| panic!("Qt runner prefix"));
+    let source = root.join("apps/desktop/gui/tests/qml/native_context");
+    let source_text = source.to_string_lossy();
+    let source_text = source_text.strip_prefix("\\\\?\\").unwrap_or(&source_text);
+    let configure = Command::new("cmake")
+        .arg("-S")
+        .arg(source_text)
+        .arg("-B")
+        .arg(&build)
+        .arg(format!("-DCMAKE_PREFIX_PATH={}", qt_prefix.display()))
+        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .output()
+        .unwrap_or_else(|error| panic!("configure Qt native-context test: {error}"));
+    assert!(
+        configure.status.success(),
+        "configure native-context test: {}",
+        String::from_utf8_lossy(&configure.stderr)
+    );
+    let compiled = Command::new("cmake")
+        .args(["--build"])
+        .arg(&build)
+        .args(["--config", "Release", "--parallel", "2"])
+        .output()
+        .unwrap_or_else(|error| panic!("build Qt native-context test: {error}"));
+    assert!(
+        compiled.status.success(),
+        "build native-context test: {}\n{}",
+        String::from_utf8_lossy(&compiled.stdout),
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let executable = if cfg!(windows) {
+        "nrr_search_native_context_test.exe"
+    } else {
+        "nrr_search_native_context_test"
+    };
+    [
+        build.join("Release").join(executable),
+        build.join(executable),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| panic!("Qt native-context test executable"))
+}
+
 #[test]
 fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
     let Some(runner) = runner() else {
@@ -57,17 +106,21 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
     let scratch = std::env::temp_dir().join(format!("nrr-sidebar-{}-{nonce}", std::process::id()));
     std::fs::create_dir_all(&scratch)
         .unwrap_or_else(|error| panic!("create test directory: {error}"));
+    let context_runner = native_context_runner(&root, &scratch, &runner);
     let locale: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root.join("locales/ru.json"))
             .unwrap_or_else(|error| panic!("read Russian locale: {error}")),
     )
     .unwrap_or_else(|error| panic!("parse Russian locale: {error}"));
+    let search_catalog: serde_json::Value =
+        serde_json::from_str(nrr_client_logic::search_navigation::catalog_source())
+            .unwrap_or_else(|error| panic!("parse search catalog: {error}"));
     for mode in ["light", "dark"] {
         for scale in [100, 160] {
             let case = scratch.join(format!("{mode}-{scale}"));
             std::fs::create_dir_all(&case).unwrap_or_else(|error| panic!("create case: {error}"));
             let settings = serde_json::json!({
-                "mode": mode, "scale": scale, "locale": locale,
+                "mode": mode, "scale": scale, "locale": locale, "searchCatalog": search_catalog,
                 "assets": file_url(&root.join("assets")),
                 "output": case.join("capture").to_string_lossy().replace('\\', "/"),
             });
@@ -84,8 +137,49 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                     ),
                 );
             }
+            fixture = fixture.replace(
+                "\"../../../qml/lib/search_navigation.js\"",
+                &format!(
+                    "\"{}\"",
+                    file_url(&root.join("apps/desktop/qml/lib/search_navigation.js"))
+                ),
+            );
             std::fs::write(case.join("tst_navigation.qml"), fixture)
                 .unwrap_or_else(|error| panic!("write fixture: {error}"));
+            let window_fixture = include_str!("qml/tst_search_window.qml")
+                .replace(
+                    "property var testSettings: ({})",
+                    &format!("property var testSettings: ({settings})"),
+                )
+                .replace(
+                    "\"../../../qml\"",
+                    &format!("\"{}\"", file_url(&root.join("apps/desktop/qml"))),
+                );
+            std::fs::write(case.join("tst_search_window.qml"), window_fixture)
+                .unwrap_or_else(|error| panic!("write window fixture: {error}"));
+            let service_fixture = include_str!("qml/tst_service_start_unknown.qml")
+                .replace(
+                    "property var testSettings: ({})",
+                    &format!("property var testSettings: ({settings})"),
+                )
+                .replace(
+                    "\"../../../qml\"",
+                    &format!("\"{}\"", file_url(&root.join("apps/desktop/qml"))),
+                );
+            std::fs::write(case.join("tst_service_start_unknown.qml"), service_fixture)
+                .unwrap_or_else(|error| panic!("write service fixture: {error}"));
+            let mut dns_fixture = include_str!("qml/tst_dns_compatibility_card.qml").to_owned();
+            for directory in ["components", "theme"] {
+                dns_fixture = dns_fixture.replace(
+                    &format!("\"../../../qml/{directory}\""),
+                    &format!(
+                        "\"{}\"",
+                        file_url(&root.join("apps/desktop/qml").join(directory))
+                    ),
+                );
+            }
+            std::fs::write(case.join("tst_dns_compatibility_card.qml"), dns_fixture)
+                .unwrap_or_else(|error| panic!("write DNS compatibility fixture: {error}"));
             let output = case.join("runner.log");
             let log = std::fs::File::create(&output)
                 .unwrap_or_else(|error| panic!("create log: {error}"));
@@ -130,6 +224,33 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                 case.display(),
                 std::fs::read_to_string(&output).unwrap_or_default()
             );
+            if mode == "light" && scale == 100 {
+                let mut command = Command::new(&context_runner);
+                command.arg("-input").arg(case.join("tst_navigation.qml"))
+                    .arg("EntireNavigationRail::test_search_opens_result_with_native_sequence_requirements_by_mouse")
+                    .env("QT_QPA_PLATFORM", "offscreen")
+                    .env("QT_QUICK_BACKEND", "software")
+                    .env("QT_QUICK_CONTROLS_STYLE", "Fusion");
+                if cfg!(windows) {
+                    let paths = std::iter::once(runner.parent().expect("Qt bin").to_path_buf())
+                        .chain(
+                            std::env::var_os("PATH").into_iter().flat_map(|paths| {
+                                std::env::split_paths(&paths).collect::<Vec<_>>()
+                            }),
+                        );
+                    command.env("PATH", std::env::join_paths(paths).expect("Qt PATH"));
+                    if let Some(windows) = std::env::var_os("WINDIR") {
+                        command.env("QT_QPA_FONTDIR", PathBuf::from(windows).join("Fonts"));
+                    }
+                }
+                let output = command.output().expect("run Qt native-context test");
+                assert!(
+                    output.status.success(),
+                    "native QVariant context and mouse navigation failed:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
     std::fs::remove_dir_all(&scratch)

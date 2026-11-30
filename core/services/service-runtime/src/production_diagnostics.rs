@@ -67,13 +67,16 @@ use nrr_diagnostics::taxonomy::{EventCategory, EventLevel};
 
 // ── ProductionDiagnosticsFacade ──────────────────────────────────────────────
 
-/// Production wiring of the [`DiagnosticsFacade`] trait.
-///
-/// Both `state_conn` and `cache_conn` are `Option` because the
-/// service can boot in degraded mode without either DB open (recovery
-/// path). In that case the facade returns conservative defaults
-/// (0 entries, no active revision, healthy = false where applicable).
+/// Caller-scoped, read-only evidence from the running mechanisms.
+pub type ApplicationRecoveryProvider = Arc<
+    dyn Fn(&DiagnosticsAudience) -> nrr_shared::application_recovery::ApplicationRecoveryCard
+        + Send
+        + Sync,
+>;
+
+/// Missing stores and observation providers remain unknown during degraded boot.
 pub struct ProductionDiagnosticsFacade {
+    application_recovery: Option<ApplicationRecoveryProvider>,
     logs_dir: PathBuf,
     audit_dir: PathBuf,
     /// Shared lock on the FQDN/IP cache SQLite connection. Used for
@@ -135,12 +138,21 @@ impl ProductionDiagnosticsFacade {
             cache_conn,
             alerts_repo,
             state_conn,
+            application_recovery: None,
             log_writer: None,
             log_index: LogFileIndex::new(),
             chain_verifier: Mutex::new(nrr_diagnostics::AuditChainVerifier::new()),
             system_event_log: None,
             started_at_ms: None,
         }
+    }
+
+    pub fn with_application_recovery_provider(
+        mut self,
+        provider: ApplicationRecoveryProvider,
+    ) -> Self {
+        self.application_recovery = Some(provider);
+        self
     }
 
     /// Attach the host log and this process's start moment, so the card can

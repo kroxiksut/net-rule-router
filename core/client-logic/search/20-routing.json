@@ -1,0 +1,3 @@
+[
+  {"owner":"20-routing","id":"setting.leak-protection","kind":"setting","requires":["killSwitch"],"title_key":"settings.routing.kill-switch.title","title_fallback":"Leak protection","path_key":"navigation-search.settings-path","path_fallback":"Settings → Routing","description_key":"settings.routing.leak-protection.note-sites","description_fallback":"Keep traffic from using the wrong connection","aliases_key":"navigation-search.aliases-leak-protection","aliases_fallback":"leak,kill switch","surfaces":["gui","tui"]}
+]

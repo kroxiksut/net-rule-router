@@ -48,7 +48,9 @@ use nrr_storage::BASELINE_PRINCIPAL;
 use rusqlite::Connection;
 
 use crate::applying_revision_overlay;
-use crate::per_sid_orchestrator::{ActiveRulesSnapshot, RulesProvider, RulesRead};
+use crate::per_sid_orchestrator::{
+    ActiveRulesSnapshot, BookSource, RulesProvider, RulesRead, SourcedRulesSnapshot,
+};
 
 /// Production [`RulesProvider`] backed by `nrr_service_state.db`.
 ///
@@ -135,7 +137,7 @@ enum Source {
     /// Identity is the published blob itself: every publish allocates anew.
     Applying {
         principal: String,
-        rules_json: Arc<str>,
+        input: applying_revision_overlay::ApplyingInput,
     },
     Stored {
         principal: String,
@@ -150,13 +152,13 @@ impl PartialEq for Source {
             (
                 Self::Applying {
                     principal: a,
-                    rules_json: x,
+                    input: x,
                 },
                 Self::Applying {
                     principal: b,
-                    rules_json: y,
+                    input: y,
                 },
-            ) => a == b && Arc::ptr_eq(x, y),
+            ) => a == b && Arc::ptr_eq(&x.rules_json, &y.rules_json),
             (
                 Self::Stored {
                     principal: a,
@@ -186,6 +188,7 @@ impl PartialEq for ReadKey {
 
 struct DecodedRead {
     key: ReadKey,
+    generation: u64,
     snapshot: Option<ActiveRulesSnapshot>,
     /// Stored rules kept out of `snapshot` by the protection of system
     /// programs and folders.
@@ -193,6 +196,47 @@ struct DecodedRead {
     /// When the earliest confirmation this decode honoured ends: from then on
     /// the decode is stale, whether or not the confirmation's timer ran.
     stale_at_ms: Option<i64>,
+}
+
+// Several production providers may share the same DB. Their decode identities
+// must not collide merely because each instance starts its own decode count.
+static NEXT_DECODE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn sourced_snapshot(
+    snapshot: ActiveRulesSnapshot,
+    key: &ReadKey,
+    generation: u64,
+) -> SourcedRulesSnapshot {
+    let source = if applying_revision_overlay::previewing() {
+        // A thread-local preflight is not the stored or applying policy.
+        BookSource::Untracked
+    } else {
+        match &key.source {
+            Source::Applying { principal, input } => BookSource::Applying {
+                owner: principal.clone(),
+                generation,
+                activation: input.activation.as_deref().cloned(),
+            },
+            Source::Stored {
+                principal,
+                revision_id,
+                content_hash,
+            } => BookSource::Stored {
+                owner: principal.clone(),
+                revision_id: revision_id.clone(),
+                content_hash: content_hash.clone(),
+                include_subdomains: key.include_subdomains,
+                verify_generation: key.verify_generation,
+                any_zone_generation: key.any_zone_generation,
+                override_generation: key.override_generation,
+            },
+        }
+    };
+    SourcedRulesSnapshot {
+        snapshot,
+        source,
+        decode_generation: generation,
+    }
 }
 
 impl ProductionRulesProvider {
@@ -216,7 +260,7 @@ impl ProductionRulesProvider {
     }
 
     /// Record that `principal`'s book could not be read, and say so once.
-    fn unreadable(&self, principal: &str, reason: String) -> RulesRead {
+    fn unreadable<T>(&self, principal: &str, reason: String) -> RulesRead<T> {
         let (first, accounts) = {
             let mut map = self
                 .unreadable
@@ -247,7 +291,7 @@ impl ProductionRulesProvider {
 
     /// The stored book itself does not decode (damaged row, newer format):
     /// unlike a database error, that is the user's news, not only health's.
-    fn undecodable(&self, principal: &str, reason: String) -> RulesRead {
+    fn undecodable<T>(&self, principal: &str, reason: String) -> RulesRead<T> {
         // Every time, not on this provider's first: another one may have seen
         // the book read in between.
         self.notices.raise(principal);
@@ -300,6 +344,25 @@ impl ProductionRulesProvider {
     /// decode cache; a writer gets the book exactly as stored. Tells "no
     /// policy" from "could not read": only the first may remove enforcement.
     fn read_rules_outcome(&self, principal: &str, for_enforcement: bool) -> RulesRead {
+        self.read_rules_outcome_as(principal, for_enforcement, |snapshot, _, _| snapshot)
+    }
+
+    fn read_rules_with_source_outcome(
+        &self,
+        principal: &str,
+        for_enforcement: bool,
+    ) -> RulesRead<SourcedRulesSnapshot> {
+        self.read_rules_outcome_as(principal, for_enforcement, sourced_snapshot)
+    }
+
+    // Unsourced readers include every DNS query. They must not allocate three
+    // identity strings just to discard them; both APIs still share ONE read.
+    fn read_rules_outcome_as<T>(
+        &self,
+        principal: &str,
+        for_enforcement: bool,
+        wrap: impl FnOnce(ActiveRulesSnapshot, &ReadKey, u64) -> T,
+    ) -> RulesRead<T> {
         let guard = match self.conn.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -310,10 +373,10 @@ impl ProductionRulesProvider {
         // A revision mid-activation wins over the stored pointer, which still
         // names the previous one until phase 3a commits.
         let resolve = |p: &str| -> Result<Option<Source>, String> {
-            if let Some(rules_json) = applying_revision_overlay::applying_for(&guard, p) {
+            if let Some(input) = applying_revision_overlay::applying_input_for(&guard, p) {
                 return Ok(Some(Source::Applying {
                     principal: p.to_owned(),
-                    rules_json,
+                    input,
                 }));
             }
             match repo.active_identity_for(p) {
@@ -373,13 +436,17 @@ impl ProductionRulesProvider {
                 self.readable(principal);
             }
             return match hit.snapshot.clone() {
-                Some(snapshot) => RulesRead::Rules(snapshot),
+                Some(snapshot) => RulesRead::Rules(wrap(snapshot, &hit.key, hit.generation)),
                 None => RulesRead::NoPolicy,
             };
         }
         self.decodes.fetch_add(1, Ordering::Relaxed);
+        let generation = NEXT_DECODE_GENERATION.fetch_add(1, Ordering::Relaxed);
         let (key, bare) = match key.source {
-            Source::Applying { ref rules_json, .. } => {
+            Source::Applying {
+                input: applying_revision_overlay::ApplyingInput { ref rules_json, .. },
+                ..
+            } => {
                 let bare = decode_rules_snapshot(rules_json, "applying-revision");
                 (key, bare)
             }
@@ -446,7 +513,7 @@ impl ProductionRulesProvider {
             snapshot.rule_book = snapshot.rule_book.with_subdomain_coverage();
         }
         if !for_enforcement {
-            return RulesRead::Rules(snapshot);
+            return RulesRead::Rules(wrap(snapshot, &key, generation));
         }
         // After the coverage, so a `*.` twin of an exact rule counts as naming
         // its zone outright.
@@ -461,16 +528,19 @@ impl ProductionRulesProvider {
         if changed {
             crate::protected_rules::report_withheld(principal, &withheld);
         }
+        let cached_snapshot = snapshot.clone();
+        let sourced = wrap(snapshot, &key, generation);
         decoded.insert(
             principal.to_owned(),
             DecodedRead {
                 key,
-                snapshot: Some(snapshot.clone()),
+                generation,
+                snapshot: Some(cached_snapshot),
                 withheld,
                 stale_at_ms: crate::override_grants::earliest_end_for(principal),
             },
         );
-        RulesRead::Rules(snapshot)
+        RulesRead::Rules(sourced)
     }
 
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
@@ -702,6 +772,9 @@ fn first_report_of(rules_json: &str) -> bool {
 }
 
 impl RulesProvider for ProductionRulesProvider {
+    fn rules_read_with_source_for(&self, principal: &str) -> RulesRead<SourcedRulesSnapshot> {
+        self.read_rules_with_source_outcome(principal, true)
+    }
     fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
         // Back-compat: the no-principal entry point reads the baseline
         // principal's active revision.
@@ -837,6 +910,37 @@ mod tests {
         let runner = SqliteMigrationRunner::for_state_db(conn);
         runner.run_pending_migrations().expect("migrate");
         Arc::new(Mutex::new(runner.into_connection()))
+    }
+
+    #[test]
+    fn sourced_read_names_the_baseline_owner_not_the_consumer_and_survives_replacement() {
+        use crate::per_sid_orchestrator::BookSource;
+        let conn = make_state_conn();
+        insert_active_revision(&conn, &single_rule_json("203.0.113.5"));
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        let RulesRead::Rules(first) = provider.rules_read_with_source_for("S-consumer") else {
+            panic!("readable baseline");
+        };
+        assert!(
+            matches!(&first.source, BookSource::Stored { owner, revision_id, content_hash, .. }
+            if owner == BASELINE_PRINCIPAL && revision_id == "rev-test-001" && content_hash == "abc")
+        );
+        let RulesRead::Rules(cached) = provider.rules_read_with_source_for("S-consumer") else {
+            panic!("readable cached baseline");
+        };
+        assert_eq!(first.decode_generation, cached.decode_generation);
+        assert_ne!(first.decode_generation, 0);
+        conn.lock().unwrap().execute("UPDATE revisions SET revision_id='rev-next', content_hash='same-bytes-new-identity'", []).unwrap();
+        let RulesRead::Rules(next) = provider.rules_read_with_source_for("S-consumer") else {
+            panic!("replacement readable");
+        };
+        assert!(
+            matches!(next.source, BookSource::Stored { revision_id, .. } if revision_id == "rev-next")
+        );
+        assert_ne!(first.decode_generation, next.decode_generation);
+        assert!(
+            matches!(first.source, BookSource::Stored { revision_id, .. } if revision_id == "rev-test-001")
+        );
     }
 
     /// Clients hold this name across calls and send it back; its spelling
@@ -1786,15 +1890,34 @@ mod tests {
         insert_active_revision_for(&conn, user, &single_rule_json("203.0.113.5"));
         let provider = ProductionRulesProvider::new(Arc::clone(&conn));
 
+        let activation = crate::per_sid_orchestrator::ActivationBookIdentity {
+            revision_id: nrr_domain::revision::RevisionId::from_prefixed_string(
+                "rev-applying".to_owned(),
+            )
+            .expect("revision ID"),
+            attempt_id: "attempt-applying".to_owned(),
+        };
         let guard = {
             let g = conn.lock().unwrap();
-            applying_revision_overlay::publish(&g, user, &single_rule_json("198.51.100.9"))
+            applying_revision_overlay::publish_activation(
+                &g,
+                user,
+                &single_rule_json("198.51.100.9"),
+                activation.clone(),
+            )
         };
-        let during = provider.active_rules_for(user).expect("rules");
+        let RulesRead::Rules(during) = provider.rules_read_with_source_for(user) else {
+            panic!("applying rules unreadable");
+        };
         assert!(
-            names(&during, "198.51.100.9"),
+            names(&during.snapshot, "198.51.100.9"),
             "the applying revision is served"
         );
+        assert!(matches!(
+            during.source,
+            BookSource::Applying { owner, activation: Some(observed), .. }
+                if owner == user && observed == activation
+        ));
         drop(guard);
         let after = provider.active_rules_for(user).expect("rules");
         assert!(names(&after, "203.0.113.5"), "the stored revision is back");

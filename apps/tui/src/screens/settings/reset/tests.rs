@@ -292,6 +292,14 @@ fn the_shared_settings_file_goes_back_to_a_fresh_install() {
         .update(|s| {
             s.set_rules_folder("/home/me/sets");
             s.set_primary_file("/home/me/p.txt");
+            s.set_route_primary_label("Home");
+            s.set_route_secondary_label("VPN");
+            s.set_import_only_active(false);
+            s.set_auto_load_rules_on_launch(false);
+            s.other
+                .insert("desktop-show-notifications".into(), json!(false));
+            s.other
+                .insert("hide-block-addresses-shared".into(), json!(true));
             s.selected_set = "user:mine".into();
             s.accepted_eula = 1;
             s.rule_set_offer_answered = true;
@@ -306,6 +314,18 @@ fn the_shared_settings_file_goes_back_to_a_fresh_install() {
         ("", "")
     );
     assert!(after.rules_files.primary.is_empty());
+    assert_eq!(after.route_primary_label(), Some(""));
+    assert_eq!(after.route_secondary_label(), Some(""));
+    assert_eq!(after.import_only_active(), Some(true));
+    assert_eq!(after.auto_load_rules_on_launch(), Some(true));
+    assert_eq!(
+        after.other.get("desktop-show-notifications"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        after.other.get("hide-block-addresses-shared"),
+        Some(&json!(false))
+    );
     assert!(after.service_intent.is_empty());
     assert_eq!(after.accepted_eula, UserSettings::default().accepted_eula);
     assert!(

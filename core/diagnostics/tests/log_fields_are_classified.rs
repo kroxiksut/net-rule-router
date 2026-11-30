@@ -147,6 +147,7 @@ const PUBLIC: &[&str] = &[
     "files",
     "filter_count",
     "filter_id",
+    "filter_observation", // Payload-free FilterApplyObservation variant.
     "filters",
     "first_line",
     "flows",

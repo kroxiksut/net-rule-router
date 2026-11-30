@@ -10,14 +10,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use nrr_client_logic::diagnostics::{
-    alert_ack_outcome, security_alert_items, security_alerts_unreadable, AlertItem,
+    alert_ack_outcome, application_recovery_freshness, application_recovery_has_component_result,
+    security_alert_items, security_alerts_unreadable, AlertItem, ApplicationRecoveryFreshness,
 };
 use nrr_client_logic::placeholders::format_log_line;
 use nrr_client_logic::review::{operation_outcome, Outcome};
 use nrr_client_logic::units::format_storage_bytes;
 use nrr_ipc_client::IpcClient;
 use nrr_shared::diagnostics_dto::{
-    AuditEntryDto, DiagnosticsDataOrigin, DiagnosticsStatusDto, LogEntryDto, LogEntryFilter,
+    ApplicationRecoveryAction, ApplicationRecoveryAttempt, ApplicationRecoveryCard,
+    ApplicationRecoveryComponentOutcome, ApplicationRecoveryOutcome, AuditEntryDto,
+    DiagnosticsDataOrigin, DiagnosticsStatusDto, LogEntryDto, LogEntryFilter,
     OTHER_PRINCIPAL_ALERT_ID,
 };
 use nrr_shared::display_text::display_text;
@@ -304,6 +307,7 @@ enum Field {
     LogKind,
     LogCategory,
     Site,
+    SiteOnly,
 }
 
 #[derive(Debug, Default)]
@@ -397,6 +401,7 @@ pub struct DiagState {
     health: Option<Result<ServiceHealthResponse, String>>,
     status: Option<DiagnosticsStatusDto>,
     status_error: Option<String>,
+    application_recovery: Option<ApplicationRecoveryCard>,
     alerts: Vec<AlertItem>,
     alerts_known: bool,
     alerts_unreadable: bool,
@@ -428,6 +433,7 @@ impl Default for DiagState {
             health: None,
             status: None,
             status_error: None,
+            application_recovery: None,
             alerts: Vec::new(),
             alerts_known: false,
             alerts_unreadable: false,
@@ -470,6 +476,15 @@ fn apply_status(state: &mut DiagState, read: StatusRead) {
         Ok(status) => {
             state.status_error = None;
             state.status = serde_json::from_value(status.clone()).ok();
+            if let Some(current) = state.status.as_ref().filter(|current| {
+                current.origin == DiagnosticsDataOrigin::Service
+                    && (!current.stale || state.application_recovery.is_none())
+            }) {
+                state.application_recovery = status
+                    .get("application_recovery")
+                    .filter(|value| !value.is_null())
+                    .map(|_| current.application_recovery.clone());
+            }
             if let Some(items) = security_alert_items(&status) {
                 // The cursor stays on its alert, wherever the new list puts it.
                 let chosen = state.alerts.get(state.alert_pager.selected);
@@ -1082,6 +1097,42 @@ fn switch_part(app: &mut AppState) {
     }
 }
 
+/// Search navigation opens the actual log view, independent of the previous tab.
+pub fn open_log(app: &mut AppState) {
+    app.open(crate::screens::ScreenId::Diagnostics);
+    if app.screen != crate::screens::ScreenId::Diagnostics {
+        return;
+    }
+    app.inspect.diag.typing = None;
+    app.inspect.diag.part = Part::Log;
+    if app.link.is_connected() && !app.inspect.diag.log.loading {
+        load_log(app, true);
+    }
+}
+
+/// Show archive options without starting the export.
+pub fn open_archive(app: &mut AppState) {
+    app.open(crate::screens::ScreenId::Diagnostics);
+    if app.screen != crate::screens::ScreenId::Diagnostics {
+        return;
+    }
+    app.inspect.diag.typing = None;
+    app.inspect.diag.part = Part::Overview;
+    app.focus = crate::state::Focus::Feed;
+}
+
+/// Open the existing site input without starting a network check.
+pub fn open_site_check(app: &mut AppState) {
+    app.open(crate::screens::ScreenId::Diagnostics);
+    if app.screen != crate::screens::ScreenId::Diagnostics {
+        return;
+    }
+    app.inspect.diag.part = Part::Overview;
+    let host = app.inspect.site.host().to_owned();
+    app.inspect.diag.typing = Some((Field::Site, host));
+    app.focus = crate::state::Focus::Feed;
+}
+
 // ── Screen ───────────────────────────────────────────────────────────────────
 
 pub struct DiagnosticsScreen;
@@ -1112,7 +1163,8 @@ impl Screen for DiagnosticsScreen {
                         app,
                         texts,
                         match &state.typing {
-                            Some((Field::Site, buffer)) => Some(buffer.as_str()),
+                            Some((Field::Site, buffer)) => Some((buffer.as_str(), false)),
+                            Some((Field::SiteOnly, buffer)) => Some((buffer.as_str(), true)),
                             _ => None,
                         },
                     ),
@@ -1202,7 +1254,9 @@ impl Screen for DiagnosticsScreen {
 
     fn captures_keys(&self, app: &AppState) -> bool {
         let state = &app.inspect.diag;
-        state.typing.is_some() || matches!(state.ack, Ack::Review { .. })
+        state.typing.is_some()
+            || matches!(state.ack, Ack::Review { .. })
+            || state.restart.reviewing()
     }
 
     fn text_target(&self, app: &AppState) -> crate::paste::TextTarget {
@@ -1240,6 +1294,7 @@ impl Screen for DiagnosticsScreen {
                     match field {
                         Field::Explain => probe(app, &text, "", ""),
                         Field::Site => super::site_check::start(app, &text),
+                        Field::SiteOnly => super::site_check::start_with_mode(app, &text, true),
                         Field::LogKind => {
                             app.inspect.diag.log.kind = text.trim().to_owned();
                             load_log(app, true);
@@ -1282,6 +1337,12 @@ impl Screen for DiagnosticsScreen {
             }
             return true;
         }
+        if let Some((field @ (Field::Site | Field::SiteOnly), _)) = &app.inspect.diag.typing {
+            let diagnostic_only = *field == Field::SiteOnly;
+            app.inspect.diag.typing = None;
+            super::site_check::start_with_mode(app, line, diagnostic_only);
+            return true;
+        }
         if command(line) == ("l", "") {
             switch_part(app);
             return true;
@@ -1308,9 +1369,14 @@ fn overview_key(app: &mut AppState, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Char('a') => acknowledge_selected(app),
         KeyCode::Char('e') => state.typing = Some((Field::Explain, state.explain.input.clone())),
-        KeyCode::Char('c') => {
+        KeyCode::Char('c' | 'v') => {
             let host = app.inspect.site.host().to_owned();
-            app.inspect.diag.typing = Some((Field::Site, host));
+            let field = if key.code == KeyCode::Char('v') {
+                Field::SiteOnly
+            } else {
+                Field::Site
+            };
+            app.inspect.diag.typing = Some((field, host));
         }
         KeyCode::Char('m') => return super::site_check::move_sign_in(app),
         KeyCode::Char('t') => return super::site_check::open_trace(app),
@@ -1348,6 +1414,7 @@ fn overview_line(app: &mut AppState, line: &str) -> bool {
         }
         ("e", host) => probe(app, host, "", ""),
         ("c", host) => super::site_check::start(app, host),
+        ("v", host) => super::site_check::start_with_mode(app, host, true),
         ("m", "") => return super::site_check::move_sign_in(app),
         ("t", "") => return super::site_check::open_trace(app),
         ("k", "") if offered => super::audit_restart::start(app),
@@ -1573,6 +1640,7 @@ fn service_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
     if state.loading && state.status.is_none() {
         lines.push(ViewLine::text(texts.get(keys::LOADING)));
     }
+    lines.extend(application_recovery_lines(app, texts));
     let live = state
         .status
         .as_ref()
@@ -1626,6 +1694,87 @@ fn service_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
     }
     lines.push(ViewLine::text(texts.get(keys::DIAG_HELP_SWITCH)));
     lines
+}
+
+fn application_recovery_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
+    use ApplicationRecoveryFreshness::{Current, Stale, Unknown};
+    use ApplicationRecoveryOutcome as Outcome;
+
+    let state = &app.inspect.diag;
+    let status = state
+        .status
+        .as_ref()
+        .filter(|s| s.origin == DiagnosticsDataOrigin::Service);
+    let freshness = application_recovery_freshness(
+        state.application_recovery.is_some(),
+        status.is_some_and(|s| !s.stale),
+        app.link.is_connected(),
+        state.status_error.is_some() || state.reread || state.loading,
+    );
+    let current = state
+        .application_recovery
+        .as_ref()
+        .filter(|_| freshness == Current);
+    let outcome = match freshness {
+        Current => current.map_or(Outcome::Unknown, |card| card.outcome),
+        Stale => Outcome::Stale,
+        Unknown => Outcome::Unknown,
+    };
+    let (key, tone) = match outcome {
+        Outcome::Unknown => (keys::APPLICATION_RECOVERY_UNKNOWN, StateTone::Caution),
+        Outcome::InProgress => (keys::APPLICATION_RECOVERY_IN_PROGRESS, StateTone::Caution),
+        Outcome::Incomplete => (keys::APPLICATION_RECOVERY_INCOMPLETE, StateTone::Bad),
+        Outcome::Stale => (keys::APPLICATION_RECOVERY_STALE, StateTone::Caution),
+        Outcome::Applied => (keys::APPLICATION_RECOVERY_APPLIED, StateTone::Good),
+        Outcome::Restored => (keys::APPLICATION_RECOVERY_RESTORED, StateTone::Good),
+    };
+    let mut lines = vec![ViewLine::new(vec![Segment::state(
+        fill_numbered(
+            &texts.get(keys::APPLICATION_RECOVERY_RESULT),
+            &[&texts.get(key)],
+        ),
+        tone,
+    )])];
+    if let Some(card) = current.filter(|_| outcome != Outcome::Stale) {
+        if let Some(attempt) = card.attempt {
+            let key = match attempt {
+                ApplicationRecoveryAttempt::Apply => keys::APPLICATION_RECOVERY_ATTEMPT_APPLY,
+                ApplicationRecoveryAttempt::Restore => keys::APPLICATION_RECOVERY_ATTEMPT_RESTORE,
+            };
+            lines.push(ViewLine::text(texts.get(key)));
+        }
+        if application_recovery_has_component_result(&card.components) {
+            let component = |outcome| texts.get(application_component_key(outcome));
+            lines.push(ViewLine::text(fill_numbered(
+                &texts.get(keys::APPLICATION_RECOVERY_COMPONENTS),
+                &[
+                    &component(card.components.filters),
+                    &component(card.components.routes),
+                    &component(card.components.dns),
+                ],
+            )));
+        }
+        if card.recovery_action == ApplicationRecoveryAction::RestoreNetwork {
+            let command = crate::link::admin_command("reset-network --confirm --stop-service");
+            lines.push(ViewLine::text(texts.fill(
+                crate::keys::FIX_STOP_AND_RESTORE_NETWORK,
+                &[("command", command)],
+            )));
+        }
+    }
+    lines
+}
+
+fn application_component_key(outcome: ApplicationRecoveryComponentOutcome) -> Key {
+    use ApplicationRecoveryComponentOutcome as Outcome;
+    match outcome {
+        Outcome::Unknown => keys::APPLICATION_RECOVERY_UNKNOWN,
+        Outcome::InProgress => keys::APPLICATION_RECOVERY_IN_PROGRESS,
+        Outcome::Applied => keys::APPLICATION_RECOVERY_APPLIED,
+        Outcome::Incomplete => keys::APPLICATION_RECOVERY_INCOMPLETE,
+        Outcome::Stale => keys::APPLICATION_RECOVERY_STALE,
+        Outcome::NotRequired => keys::APPLICATION_RECOVERY_NOT_REQUIRED,
+    }
 }
 
 /// What this machine cannot do and what that costs: silent while nothing is
@@ -2043,6 +2192,44 @@ fn audit_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
 mod verdict_tests {
     use super::*;
     use crate::testing::texts_en;
+
+    #[test]
+    fn search_opens_log_even_if_audit_was_previously_shown() {
+        let mut app = crate::state::AppState::new(crate::screens::ScreenId::Status, false);
+        app.inspect.diag.part = Part::Audit;
+        open_log(&mut app);
+        assert_eq!(app.inspect.diag.part, Part::Log);
+    }
+
+    #[test]
+    fn archive_search_opens_overview_without_starting_an_export() {
+        let mut app = crate::state::AppState::new(crate::screens::ScreenId::Status, false);
+        app.inspect.diag.part = Part::Audit;
+        open_archive(&mut app);
+        assert!(matches!(app.inspect.diag.part, Part::Overview));
+        assert!(!matches!(app.inspect.diag.archive, Archive::Busy));
+    }
+
+    #[test]
+    fn search_site_check_opens_input_without_starting_probe() {
+        let mut app = crate::state::AppState::new(crate::screens::ScreenId::Status, false);
+        app.inspect.diag.part = Part::Log;
+        open_site_check(&mut app);
+        assert_eq!(app.inspect.diag.part, Part::Overview);
+        assert!(matches!(app.inspect.diag.typing, Some((Field::Site, _))));
+    }
+
+    #[test]
+    fn plain_site_check_accepts_the_site_after_search_opens_its_input() {
+        let mut app = crate::testing::app_at(
+            crate::link::Link::Connected,
+            Some(&crate::testing::Fixture::healthy()),
+        );
+        open_site_check(&mut app);
+        assert!(DiagnosticsScreen.on_line(&mut app, "example.test"));
+        assert_eq!(app.inspect.site.host(), "example.test");
+        assert!(app.inspect.diag.typing.is_none());
+    }
 
     fn probe(route: &str, enforcement: &str) -> Probe {
         Probe {

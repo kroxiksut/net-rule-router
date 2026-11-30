@@ -17,6 +17,7 @@ impl SecondaryRouteCoordinator {
         Self {
             reconciler: SecondaryRouteReconciler::new(Arc::clone(&api)),
             pass_lock: Mutex::new(()),
+            last_route_application: Mutex::new(None),
             api,
             rules_provider,
             route_source,

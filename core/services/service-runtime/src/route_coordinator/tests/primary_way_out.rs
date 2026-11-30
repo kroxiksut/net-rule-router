@@ -53,7 +53,7 @@ fn a_gateway_less_pppoe_link_still_has_a_way_out() {
 }
 
 #[test]
-fn a_host_only_main_link_gives_way_to_the_os_default_and_says_so() {
+fn a_host_only_main_link_does_not_silently_switch_to_the_os_default() {
     let api = Arc::new(MockWindowsApi::new());
     api.set_adapter_infos(vec![
         adapter("uplink", UPLINK, true, true, Some([10, 0, 2, 2])),
@@ -77,11 +77,10 @@ fn a_host_only_main_link_gives_way_to_the_os_default_and_says_so() {
         .with_event_bus(Arc::clone(&bus));
 
     let resolution = coord.resolve(SID);
-    let primary = resolution
-        .primary
-        .expect("derived from the OS default route");
-    assert_eq!(primary.interface_index, UPLINK);
-    assert_eq!(primary.gateway, Ipv4Addr::new(10, 0, 2, 2));
+    assert!(
+        resolution.primary.is_none(),
+        "an explicitly chosen unusable primary must not silently switch to another link"
+    );
     assert_eq!(
         resolution.secondary.map(|t| t.interface_index),
         Some(TUNNEL)

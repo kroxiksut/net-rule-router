@@ -18,6 +18,14 @@ impl SecondaryRouteCoordinator {
         &self,
         active_sids: &[String],
     ) -> Result<RouteReconcileDelta, PlatformError> {
+        self.recompute_active_observed(active_sids)
+            .map(|report| report.delta)
+    }
+
+    pub fn recompute_active_observed(
+        &self,
+        active_sids: &[String],
+    ) -> Result<RouteCoordinatorReport, PlatformError> {
         self.drop_machine_memo();
         let result = self.recompute_active_pass(active_sids);
         self.arm_machine_memo();
@@ -27,10 +35,11 @@ impl SecondaryRouteCoordinator {
     fn recompute_active_pass(
         &self,
         active_sids: &[String],
-    ) -> Result<RouteReconcileDelta, PlatformError> {
+    ) -> Result<RouteCoordinatorReport, PlatformError> {
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.forget_route_application();
         // A user this pass does not plan leaves no book for first contacts.
-        let _inputs = self.pass_inputs.pass();
+        let inputs = self.pass_inputs.pass();
         // The pass's one reading of the links: everything below, and the
         // enforcement apply that follows, reads it back.
         let adapters = self.adapters_for_pass();
@@ -52,7 +61,15 @@ impl SecondaryRouteCoordinator {
                         .map(|(sid, _)| sid),
                 );
                 self.publish_no_machine_facts(&known);
-                return self.reconciler.clear();
+                return self
+                    .reconciler
+                    .reconcile_observed(&[], None, None)
+                    .map(|result| {
+                        RouteCoordinatorReport::from_table(
+                            RouteCoordinatorDisposition::NoServedUsers,
+                            result,
+                        )
+                    });
             }
             [sid] => sid.clone(),
             several => {
@@ -83,7 +100,16 @@ impl SecondaryRouteCoordinator {
                     );
                     self.publish_served_nobody();
                     self.publish_no_machine_facts(std::slice::from_ref(&sid));
-                    return self.reconciler.clear();
+                    let result = self.reconciler.reconcile_observed(&[], None, None)?;
+                    let mut report = RouteCoordinatorReport::from_table(
+                        RouteCoordinatorDisposition::PausedClear,
+                        result,
+                    );
+                    report.users.push(RouteUserObservation::new(
+                        &sid,
+                        RouteUserDisposition::PausedClear,
+                    ));
+                    return Ok(report);
                 }
                 PausedRouteDisposition::KeepSecondaryHosts => {
                     tracing::info!(
@@ -95,7 +121,16 @@ impl SecondaryRouteCoordinator {
                     // Served alone: nobody else's tunnel carries them.
                     self.note_traffic_carried(&[], &[]);
                     self.publish_no_machine_facts(std::slice::from_ref(&sid));
-                    return self.reconciler.retain_rule_routes();
+                    let result = self.reconciler.retain_rule_routes_observed()?;
+                    let mut report = RouteCoordinatorReport::from_table(
+                        RouteCoordinatorDisposition::PausedRetain,
+                        result,
+                    );
+                    report.users.push(RouteUserObservation::new(
+                        &sid,
+                        RouteUserDisposition::PausedRetain,
+                    ));
+                    return Ok(report);
                 }
             }
         }
@@ -110,12 +145,24 @@ impl SecondaryRouteCoordinator {
         );
         crate::kept_direct::retain_only(std::slice::from_ref(&sid));
         self.keep_machine_reads(std::slice::from_ref(&sid));
-        let resolution = self.resolve_inner(&sid, None, adapters.as_deref().ok());
+        let policy = self.route_source.load_for_sid(&sid);
+        let resolution =
+            self.resolve_with_policy(&sid, None, adapters.as_deref().ok(), policy.as_ref());
         // First contacts plan from this link from now on, not from the one the
         // last pass saw: the cache snapshot ahead takes long enough for a
         // tunnel recreated just now to be answered on its old interface.
         self.remember_resolution(&sid, &resolution);
-        self.recompute_for_with(&sid, &resolution, adapters.ok())
+        let report = self.recompute_for_with_observed(
+            &sid,
+            &resolution,
+            adapters.as_deref().ok(),
+            policy.as_ref(),
+        )?;
+        drop(inputs);
+        if let (Ok(adapters), Some(secondary)) = (adapters, resolution.secondary) {
+            self.record_route_application(&sid, &report, adapters, secondary);
+        }
+        Ok(report)
     }
 
     /// A pass that returns before reading the machine leaves no foreign tunnel
@@ -183,6 +230,7 @@ impl SecondaryRouteCoordinator {
     /// service must restore pristine networking in BOTH scopes.
     pub fn teardown(&self) -> Result<RouteReconcileDelta, PlatformError> {
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.forget_route_application();
         self.drop_machine_memo();
         self.reconciler.clear()
     }
@@ -192,6 +240,7 @@ impl SecondaryRouteCoordinator {
     /// [`SecondaryRouteReconciler::retain_rule_routes`].
     pub fn teardown_keep_rule_routes(&self) -> Result<RouteReconcileDelta, PlatformError> {
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.forget_route_application();
         self.drop_machine_memo();
         self.reconciler.retain_rule_routes()
     }
@@ -200,13 +249,8 @@ impl SecondaryRouteCoordinator {
     /// after `wait` has wedged, and the routes then go by their signature,
     /// past the pass and the owned set it may be holding.
     pub fn teardown_within(&self, wait: Duration) -> Result<RouteReconcileDelta, PlatformError> {
-        match crate::lifecycle_matrix::lock_within(&self.pass_lock, wait) {
-            Some(_pass) => {
-                self.drop_machine_memo();
-                self.reconciler.clear()
-            }
-            None => self.sweep_signed_past_the_pass(false),
-        }
+        self.teardown_observed_within(wait, false)
+            .map(|report| report.delta)
     }
 
     /// [`Self::teardown_keep_rule_routes`] under the same bound as
@@ -215,12 +259,42 @@ impl SecondaryRouteCoordinator {
         &self,
         wait: Duration,
     ) -> Result<RouteReconcileDelta, PlatformError> {
+        self.teardown_observed_within(wait, true)
+            .map(|report| report.delta)
+    }
+
+    pub fn teardown_observed_within(
+        &self,
+        wait: Duration,
+        keep_rules: bool,
+    ) -> Result<RouteCoordinatorReport, PlatformError> {
         match crate::lifecycle_matrix::lock_within(&self.pass_lock, wait) {
             Some(_pass) => {
+                self.forget_route_application();
                 self.drop_machine_memo();
-                self.reconciler.retain_rule_routes()
+                let (disposition, result) = if keep_rules {
+                    (
+                        RouteCoordinatorDisposition::RetainRuleRoutes,
+                        self.reconciler.retain_rule_routes_observed()?,
+                    )
+                } else {
+                    (
+                        RouteCoordinatorDisposition::Teardown,
+                        self.reconciler.reconcile_observed(&[], None, None)?,
+                    )
+                };
+                Ok(RouteCoordinatorReport::from_table(disposition, result))
             }
-            None => self.sweep_signed_past_the_pass(true),
+            None => {
+                self.forget_route_application();
+                let delta = self.sweep_signed_past_the_pass(keep_rules)?;
+                let disposition = if keep_rules {
+                    RouteCoordinatorDisposition::EmergencyOverlaySweep
+                } else {
+                    RouteCoordinatorDisposition::EmergencySweep
+                };
+                Ok(RouteCoordinatorReport::without_table(disposition, delta))
+            }
         }
     }
 

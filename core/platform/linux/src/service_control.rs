@@ -335,15 +335,11 @@ fn run_state_from_active_state(active_state: &str) -> ServiceRunState {
 
 /// Map systemd's `UnitFileState` onto the neutral start mode.
 ///
-/// "Enabled" is exactly "starts with the operating system". Everything that is
-/// installed but not wired into the boot target is "starts when asked" —
-/// including `static` and `masked`, which cannot be enabled at all.
+/// Only persistent `enabled` establishes boot activation. Other states do not
+/// establish that the application starts the service or that it starts at boot.
 fn start_mode_from_unit_file_state(unit_file_state: &str) -> Option<ServiceStartMode> {
     match unit_file_state {
-        "enabled" | "enabled-runtime" | "alias" | "indirect" => Some(ServiceStartMode::WithWindows),
-        "disabled" | "static" | "masked" | "masked-runtime" | "linked" | "linked-runtime" => {
-            Some(ServiceStartMode::OnAppLaunch)
-        }
+        "enabled" => Some(ServiceStartMode::WithWindows),
         _ => None,
     }
 }
@@ -1210,13 +1206,33 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_unit_reports_start_on_demand() {
-        // Installed but not wired into the boot target: the neutral vocabulary
-        // for that is "starts when the application asks".
+    fn non_boot_systemd_states_do_not_claim_application_start() {
+        for state in [
+            "disabled",
+            "static",
+            "masked",
+            "masked-runtime",
+            "linked",
+            "linked-runtime",
+            "alias",
+            "indirect",
+            "enabled-runtime",
+        ] {
+            let text = format!("LoadState=loaded\nActiveState=inactive\nUnitFileState={state}\n");
+            assert_eq!(
+                parse_show_output(&text).expect("installed").start_mode,
+                None,
+                "UnitFileState={state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_unit_does_not_claim_application_start() {
         let text = "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n";
         let report = parse_show_output(text).expect("installed");
         assert_eq!(report.run_state, ServiceRunState::Stopped);
-        assert_eq!(report.start_mode, Some(ServiceStartMode::OnAppLaunch));
+        assert_eq!(report.start_mode, None);
         assert_eq!(report.binary_path, None);
     }
 

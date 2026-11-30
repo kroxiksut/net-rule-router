@@ -96,6 +96,7 @@ pub mod rule_sets;
 pub mod rule_value_class;
 pub mod rules_overlaps;
 pub mod rules_table;
+pub mod search_navigation;
 pub mod service_loss;
 pub mod site_notice;
 pub mod stability;

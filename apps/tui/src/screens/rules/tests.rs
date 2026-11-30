@@ -244,6 +244,129 @@ fn on_rules(fake: &FakeService) -> AppState {
     app
 }
 
+#[test]
+fn search_add_rule_opens_the_form_after_the_rules_are_read() {
+    let fake = service(vec![]);
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"allow-user-rule-edits": true}),
+    );
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    let mut session = PlainSession::new(Vec::new());
+    session
+        .input("search add a rule", &mut app, &texts)
+        .expect("search");
+    session.input("1", &mut app, &texts).expect("select");
+    assert_eq!(app.screen, ScreenId::Rules);
+    drain(&mut app, &fake);
+    assert!(
+        matches!(app.rules.mode, Mode::Form(_)),
+        "the add form must open after loading"
+    );
+}
+
+#[test]
+fn search_add_rule_obeys_the_administrators_lock_after_loading() {
+    let fake = service(vec![]);
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"allow-user-rule-edits": false}),
+    );
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    app.rules.elevated = false;
+    let mut session = PlainSession::new(Vec::new());
+    session
+        .input("search add a rule", &mut app, &texts)
+        .expect("search");
+    session.input("1", &mut app, &texts).expect("select");
+    assert_eq!(app.screen, ScreenId::Rules);
+    drain(&mut app, &fake);
+    assert!(
+        matches!(app.rules.mode, Mode::List),
+        "administrator lock must keep the form closed"
+    );
+    assert!(screen_text(&app, ScreenId::Rules).contains("administrator"));
+}
+
+#[test]
+fn leaving_rules_cancels_a_prefilled_add_waiting_for_the_service() {
+    let fake = service(vec![]);
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"allow-user-rule-edits": true}),
+    );
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    super::add_prefilled(&mut app, RuleType::Domain, "example.test".into());
+    assert_eq!(app.screen, ScreenId::Rules);
+    app.open(ScreenId::Status);
+    drain(&mut app, &fake);
+    app.open(ScreenId::Rules);
+    assert!(
+        matches!(app.rules.mode, Mode::List),
+        "the old add intent must not reopen later"
+    );
+}
+
+#[test]
+fn search_import_waiting_for_rules_rechecks_lock_and_is_cancelled_on_exit() {
+    let fake = service(vec![]);
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"allow-user-rule-edits": false}),
+    );
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    app.rules.elevated = false;
+    super::open_route_file_from_search(&mut app, nrr_client_logic::Route::Primary, true);
+    drain(&mut app, &fake);
+    assert!(
+        matches!(app.rules.mode, Mode::List),
+        "administrator lock must prevent importing"
+    );
+
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    super::open_route_file_from_search(&mut app, nrr_client_logic::Route::Primary, true);
+    app.open(ScreenId::Status);
+    drain(&mut app, &fake);
+    app.open(ScreenId::Rules);
+    assert!(
+        matches!(app.rules.mode, Mode::List),
+        "leaving must cancel the pending search"
+    );
+}
+
+#[test]
+fn interactive_search_add_rule_opens_the_same_form() {
+    let fake = service(vec![]);
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"allow-user-rule-edits": true}),
+    );
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    crate::full::handle_key(
+        &mut app,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('k'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &texts,
+    );
+    crate::full::handle_paste(&mut app, "add a rule", &texts);
+    crate::full::handle_key(
+        &mut app,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &texts,
+    );
+    assert_eq!(app.screen, ScreenId::Rules);
+    drain(&mut app, &fake);
+    assert!(matches!(app.rules.mode, Mode::Form(_)));
+}
+
 /// Line-mode answers, as `--plain` hands them to the screen.
 fn answer(app: &mut AppState, lines: &[&str]) {
     for line in lines {
@@ -1699,6 +1822,7 @@ mod rules_folder {
     fn a_set_read_from_a_folder_becomes_the_bound_files() {
         let dir = Scratch::new("folder-import");
         let (mut app, sets) = rules_with_settings(&dir, Vec::new());
+        seed(&app, |settings| settings.set_import_only_active(false));
         let set = sets.join("trip");
         std::fs::create_dir_all(&set).expect("set");
         std::fs::write(
@@ -1707,7 +1831,7 @@ mod rules_folder {
         )
         .expect("rules file");
 
-        answer(&mut app, &["i", &set.display().to_string()]);
+        answer(&mut app, &["i", &set.display().to_string(), "2"]);
 
         let stored = settings(&app);
         assert_eq!(
@@ -1906,6 +2030,7 @@ old.example
         use nrr_client_logic::Route;
         let dir = Scratch::new("take-hand-edited");
         let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        seed(&app, |settings| settings.set_import_only_active(false));
         let other_os = if cfg!(target_os = "linux") {
             "MacOS"
         } else {
@@ -1941,6 +2066,7 @@ old.example
             (Route::Secondary, secondary.clone()),
         ];
         super::super::take_hand_edited(&mut app, &held);
+        answer(&mut app, &["2"]);
         let mode = std::mem::replace(&mut app.rules.mode, super::super::Mode::List);
         let super::super::Mode::Choice(super::super::Choice {
             purpose: super::super::ChoicePurpose::ImportMode { set, path },
@@ -2099,6 +2225,235 @@ old.example
         );
     }
 
+    #[test]
+    fn search_file_import_requires_the_normal_review_and_a_read_failure_changes_nothing() {
+        let dir = Scratch::new("search-import-route");
+        let (mut app, sets) = rules_with_settings(&dir, Vec::new());
+        seed(&app, |settings| settings.set_import_only_active(false));
+        super::super::on_texts(&mut app, &texts_en());
+        let missing = sets.join("missing.txt");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&missing.display().to_string()]);
+        assert!(
+            app.rules.table.rows.is_empty(),
+            "missing file changed rules"
+        );
+        let file = sets.join("route.txt");
+        std::fs::write(&file, "--- Domains\na.example\n--- Corp\nintra.example\n").expect("file");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        assert!(matches!(app.rules.mode, super::super::Mode::Input(_)));
+        assert!(
+            app.rules.table.rows.is_empty(),
+            "opening search imported rules"
+        );
+        answer(&mut app, &[&file.display().to_string(), "2"]);
+        assert!(
+            matches!(app.rules.mode, super::super::Mode::Choice(_)),
+            "missing review"
+        );
+        assert!(app.rules.table.rows.is_empty(), "imported before review");
+        crate::screens::screen(ScreenId::Rules).on_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert!(
+            app.rules.table.rows.is_empty(),
+            "cancelled review imported rules"
+        );
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string(), "2", "3"]);
+        assert!(app
+            .rules
+            .table
+            .rows
+            .iter()
+            .all(|row| row.rule.target_route == nrr_client_logic::Route::Secondary.into()));
+        assert!(
+            !app.rules.table.rows.is_empty(),
+            "reviewed file did not import"
+        );
+    }
+
+    #[test]
+    fn active_only_filters_disabled_rules_before_the_final_import_review() {
+        let dir = Scratch::new("import-active-review");
+        let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        seed(&app, |settings| settings.set_import_only_active(true));
+        let file = sets.join("route.txt");
+        std::fs::write(&file, "--- Domains\nactive.example\n# disabled.example\n").expect("file");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string(), "1"]);
+        match &app.rules.mode {
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportMode { set, .. },
+                ..
+            }) => {
+                assert!(set
+                    .rows
+                    .iter()
+                    .any(|row| row.match_value == "active.example"));
+                assert!(
+                    set.rows.iter().all(|row| row.enabled),
+                    "review included a disabled rule"
+                );
+            }
+            other => panic!("expected import review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_import_asks_and_persists_the_explicit_default_before_review() {
+        let dir = Scratch::new("import-first-choice");
+        let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        let file = sets.join("route.txt");
+        std::fs::write(&file, "--- Domains\nactive.example\n# disabled.example\n").expect("file");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string()]);
+        assert!(matches!(
+            app.rules.mode,
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportPreference { .. },
+                ..
+            })
+        ));
+        assert_eq!(settings(&app).import_only_active(), None);
+        answer(&mut app, &["1"]);
+        assert_eq!(settings(&app).import_only_active(), Some(true));
+        match &app.rules.mode {
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportMode { set, .. },
+                ..
+            }) => assert!(set.rows.iter().all(|row| row.enabled)),
+            other => panic!("expected import review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn damaged_import_preference_refuses_import_without_overwriting_the_file() {
+        let dir = Scratch::new("import-damaged-preference");
+        let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        let path = app.rules.settings_file.clone().expect("settings");
+        std::fs::write(&path, b"{broken").expect("bad settings");
+        let file = sets.join("route.txt");
+        std::fs::write(&file, "--- Domains\nactive.example\n").expect("rules");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string()]);
+        assert!(!app
+            .rules
+            .table
+            .rows
+            .iter()
+            .any(|row| row.rule.match_value == "active.example"));
+        assert_eq!(std::fs::read(&path).expect("settings intact"), b"{broken");
+    }
+
+    #[test]
+    fn import_review_keeps_the_original_policy_when_another_client_changes_it() {
+        let dir = Scratch::new("import-policy-snapshot");
+        let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        seed(&app, |settings| settings.set_import_only_active(true));
+        let file = sets.join("route.txt");
+        std::fs::write(
+            &file,
+            "--- Domains\nactive.example\n# disabled.example\n--- Corp\nintra.example\n",
+        )
+        .expect("rules");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string(), "1"]);
+        assert!(matches!(
+            app.rules.mode,
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportReview(_),
+                ..
+            })
+        ));
+        seed(&app, |settings| settings.set_import_only_active(false));
+        answer(&mut app, &["3"]);
+        match &app.rules.mode {
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportMode { set, .. },
+                ..
+            }) => assert!(set.rows.iter().all(|row| row.enabled)),
+            other => panic!("expected final review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn per_import_override_keeps_the_saved_default_and_reviews_the_selected_rules() {
+        let dir = Scratch::new("import-override");
+        let (mut app, sets) = rules_with_settings(&dir, one_rule());
+        seed(&app, |settings| settings.set_import_only_active(true));
+        let file = sets.join("route.txt");
+        std::fs::write(&file, "--- Domains\nactive.example\n# disabled.example\n").expect("rules");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            true,
+        );
+        answer(&mut app, &[&file.display().to_string(), "2"]);
+        assert_eq!(settings(&app).import_only_active(), Some(true));
+        match &app.rules.mode {
+            super::super::Mode::Choice(super::super::Choice {
+                purpose: super::super::ChoicePurpose::ImportMode { set, .. },
+                ..
+            }) => assert!(set.rows.iter().any(|row| !row.enabled)),
+            other => panic!("expected final review, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_route_export_does_not_create_a_file_before_the_user_answers() {
+        let dir = Scratch::new("search-export-route");
+        let (mut app, sets) = rules_with_settings(&dir, two_routes());
+        let target = sets.join("rules_secondary.txt");
+        super::super::open_route_file_from_search(
+            &mut app,
+            nrr_client_logic::Route::Secondary,
+            false,
+        );
+        assert!(matches!(
+            app.rules.mode,
+            super::super::Mode::Input(super::super::Input {
+                purpose: super::super::InputPurpose::ExportRoute(
+                    nrr_client_logic::Route::Secondary
+                ),
+                ..
+            })
+        ));
+        assert!(!target.exists(), "search must not write a file");
+    }
+
     /// A save into the sets shipped with the program, which the next update
     /// replaces, is asked about; cancelled, nothing is written there.
     #[test]
@@ -2159,6 +2514,7 @@ old.example
     fn an_import_asks_about_doubled_and_unknown_sections_and_loses_nothing() {
         let dir = Scratch::new("import-review");
         let (mut app, sets) = rules_with_settings(&dir, Vec::new());
+        seed(&app, |settings| settings.set_import_only_active(false));
         super::super::on_texts(&mut app, &texts_en());
         let set = sets.join("mixed");
         std::fs::create_dir_all(&set).expect("set");
@@ -2168,7 +2524,7 @@ old.example
              --- MacOS\nsecond.app\n--- Domains\nb.example\n",
         )
         .expect("rules file");
-        answer(&mut app, &["i", &set.display().to_string()]);
+        answer(&mut app, &["i", &set.display().to_string(), "2"]);
         assert!(
             matches!(app.rules.mode, super::super::Mode::Choice(_)),
             "imported without asking"
@@ -2208,6 +2564,7 @@ old.example
     fn leaving_the_import_review_imports_nothing() {
         let dir = Scratch::new("import-review-cancel");
         let (mut app, sets) = rules_with_settings(&dir, Vec::new());
+        seed(&app, |settings| settings.set_import_only_active(false));
         super::super::on_texts(&mut app, &texts_en());
         let set = sets.join("odd");
         std::fs::create_dir_all(&set).expect("set");
@@ -2216,7 +2573,7 @@ old.example
             "--- Domains\na.example\n--- Corp\nintra.example\n",
         )
         .expect("rules file");
-        answer(&mut app, &["i", &set.display().to_string()]);
+        answer(&mut app, &["i", &set.display().to_string(), "2"]);
         crate::screens::screen(ScreenId::Rules).on_key(
             &mut app,
             crossterm::event::KeyEvent::new(
@@ -2459,6 +2816,27 @@ old.example
 mod gateway {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn search_opens_gateway_form_after_loading_without_applying_rules() {
+        let fake = service(vec![]);
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        let mut session = PlainSession::new(Vec::new());
+        let texts = texts_en();
+        session
+            .input("search Other VPNs (corporate)", &mut app, &texts)
+            .expect("search");
+        session.input("1", &mut app, &texts).expect("select");
+        drain(&mut app, &fake);
+        assert!(
+            matches!(app.rules.mode, Mode::Gateway(_)),
+            "search opens the gateway form"
+        );
+        assert!(
+            fake.sent(IpcOperationName::MutationSubmit).is_empty(),
+            "opening a form must not apply rules"
+        );
+    }
 
     fn with_candidates(rows: Vec<Value>, candidates: Value) -> FakeService {
         let fake = service(rows);

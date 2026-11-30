@@ -638,6 +638,7 @@ GroupBox {
             spacing: root.uiTheme.spacingXxs
             CheckBox {
                 id: showAuditTabBox
+                property string searchTargetId: "setting.settings.diagnostics.show-audit-tab.label"
                 Layout.fillWidth: true
                 onToggled: {
                     root.updatePrefs({ showAuditTab: checked })
@@ -788,6 +789,7 @@ GroupBox {
                 }
                 ThemedSpinBox {
                     id: logsMaxAge
+                    property string searchTargetId: "setting.diag.retention.logs-max-age-label"
                     accessibleLabel: root.uiRevision >= 0 ? root.tr("diag.retention.logs-max-age-label", "Keep logs for") : ""
                     theme: root.uiTheme
                     Layout.preferredWidth: 140
@@ -812,6 +814,7 @@ GroupBox {
                 }
                 ThemedSpinBox {
                     id: logsMaxSize
+                    property string searchTargetId: "setting.diag.retention.logs-max-size-label"
                     accessibleLabel: root.uiRevision >= 0 ? root.tr("diag.retention.logs-max-size-label", "Maximum log storage") : ""
                     theme: root.uiTheme
                     Layout.preferredWidth: 140
@@ -849,6 +852,7 @@ GroupBox {
                 }
                 ThemedSpinBox {
                     id: auditMaxAge
+                    property string searchTargetId: "setting.diag.retention.audit-max-age-label"
                     accessibleLabel: root.uiRevision >= 0 ? root.tr("diag.retention.audit-max-age-label", "Keep audit trail for") : ""
                     theme: root.uiTheme
                     Layout.preferredWidth: 140
@@ -875,6 +879,7 @@ GroupBox {
                 }
                 ThemedSpinBox {
                     id: auditMaxSize
+                    property string searchTargetId: "setting.diag.retention.audit-max-size-label"
                     accessibleLabel: root.uiRevision >= 0 ? root.tr("diag.retention.audit-max-size-label", "Maximum audit storage") : ""
                     theme: root.uiTheme
                     Layout.preferredWidth: 140
@@ -1041,6 +1046,7 @@ GroupBox {
                     Layout.fillWidth: true
                     spacing: root.uiTheme.spacingSm
                     ThemedButton {
+                        property string searchTargetId: "action.archive-export"
                         theme: root.uiTheme
                         enabled: !exportState.busy
                         text: root.tr("diag.logs.export-button", "Export diagnostic archive")
@@ -1077,6 +1083,7 @@ GroupBox {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingSm
             ThemedButton {
+                property string searchTargetId: "action.clear-logs"
                 theme: root.uiTheme
                 text: root.tr("diag.logs.clear-button", "Clear logs")
                 icon.source: root.uiIconSource("icon_log_clear")
@@ -1116,6 +1123,7 @@ GroupBox {
                     }
                     LogWindowDurationCombo {
                         id: verboseLoggingCombo
+                        property string searchTargetId: "setting.settings.diagnostics.service-stability.verbose.label"
                         root: group.root
                         theme: group.root.uiTheme
                         labelFor: function(change) { return group.root.verboseLoggingChangeLabel(change) }
@@ -1298,6 +1306,7 @@ GroupBox {
                     }
                     ThemedComboBox {
                         id: stabilityPolicyCombo
+                        property string searchTargetId: "setting.settings.diagnostics.service-stability.ipc.policy.label"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.diagnostics.service-stability.ipc.policy.label", "Control-channel failure policy") : ""
                         theme: root.uiTheme
                         Layout.preferredWidth: 340
@@ -1362,6 +1371,7 @@ GroupBox {
                         Layout.alignment: Qt.AlignVCenter
                     }
                     ThemedSpinBox {
+                        property string searchTargetId: "setting.settings.diagnostics.service-stability.ipc.max-restarts.label"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.diagnostics.service-stability.ipc.max-restarts.label", "Max restart attempts") : ""
                         theme: root.uiTheme
                         Layout.preferredWidth: 140
@@ -1388,6 +1398,7 @@ GroupBox {
                     }
                     ThemedSpinBox {
                         id: stabilityBackoffBaseField
+                        property string searchTargetId: "setting.settings.diagnostics.service-stability.ipc.backoff-base.label"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.diagnostics.service-stability.ipc.backoff-base.label", "Initial backoff (ms)") : ""
                         theme: root.uiTheme
                         Layout.preferredWidth: 140
@@ -1415,6 +1426,7 @@ GroupBox {
                     }
                     ThemedSpinBox {
                         id: stabilityBackoffCapField
+                        property string searchTargetId: "setting.settings.diagnostics.service-stability.ipc.backoff-cap.label"
                         accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.diagnostics.service-stability.ipc.backoff-cap.label", "Max backoff (s)") : ""
                         theme: root.uiTheme
                         Layout.preferredWidth: 140
@@ -1485,6 +1497,7 @@ GroupBox {
                         }
                         ThemedSpinBox {
                             id: cacheRefreshSpin
+                            property string searchTargetId: "setting.settings.diagnostics.cache-refresh.label"
                             accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.diagnostics.cache-refresh.label", "Re-resolve routed sites every") : ""
                             theme: root.uiTheme
                             editable: true
@@ -1563,6 +1576,7 @@ GroupBox {
                         }
                         ThemedSpinBox {
                             id: autosaveSpin
+                            property string searchTargetId: "setting.settings.autosave.label"
                             theme: root.uiTheme
                             editable: true
                             from: group._autosaveMinSecs
@@ -1607,6 +1621,7 @@ GroupBox {
                     spacing: root.uiTheme.spacingSm
 
                     ThemedButton {
+                        property string searchTargetId: "action.stability-reset"
                         theme: root.uiTheme
                         text: root.tr(
                             "settings.diagnostics.service-stability.reset", "Reset")

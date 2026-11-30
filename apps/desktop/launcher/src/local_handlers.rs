@@ -1,7 +1,6 @@
 //! Launcher-side handlers for `local.*` RPC operations.
 //!
-//! These operations are pure functions over their input payloads —
-//! no service hop, no sidecar state, no I/O beyond CPU. The
+//! These operations run in the launcher without a service hop. The
 //! dispatcher in `rpc_dispatcher.rs` matches request operations by
 //! the `local.` prefix and routes them through
 //! [`handle_local_request`] instead of the IPC client.
@@ -28,16 +27,12 @@
 //! | `local.rule-values-verdicts`    | The verdict on each value of a pasted list of rules, in one call. |
 //! | `local.hosts-file.has-entries`  | Whether the OS hosts file holds a real mapping right now, asked   |
 //! |                                 | when Routing settings opens.                                      |
+//! | `local.open-chrome-dns-settings` | Request Chrome's DNS settings page on the current OS.             |
 //! | `local.user-settings.intent-*`  | What the user decided about the service's settings, read from and |
 //! |                                 | recorded in their own settings file, for "Restore my settings".   |
 //!
 //! `local.user-settings.follow` is not here: the launcher's loop answers it,
 //! since it holds the window's preferences (`prefs_persistence`).
-//!
-//! Slug shape mirrors the IpcOperationName convention
-//! (`<domain>.<resource>.<verb>`) — though `local.*` has no verb tier
-//! today, the prefix is reserved for future pure-local ops (e.g. a
-//! `local.config-validate` that lints rules without applying).
 //!
 //! Errors fold into the same [`LocalHandlerError`] shape used by
 //! `preset_handlers.rs` so callers see consistent envelope codes.
@@ -48,6 +43,9 @@ use thiserror::Error;
 
 use crate::launcher::sibling_service_binary;
 use nrr_ipc_client::IpcClient;
+use nrr_platform_api::browser_settings_launcher::{
+    BrowserSettingsLaunchError, BrowserSettingsLauncher,
+};
 use nrr_shared::client_error_codes as codes;
 use nrr_shared::rules_json::{to_canonical_string, CanonicalRulesJsonV1, RulesJsonCodecError};
 
@@ -71,6 +69,8 @@ pub enum LocalHandlerError {
     UnknownOperation(String),
     #[error("missing required payload field: {0}")]
     MissingField(&'static str),
+    #[error("the Chrome DNS settings action requires an empty object")]
+    ChromeDnsSettingsPayload,
     #[error("malformed rules-json: {0}")]
     MalformedRulesJson(#[from] serde_json::Error),
     #[error("canonicalization failed: {0}")]
@@ -97,6 +97,7 @@ impl LocalHandlerError {
         match self {
             LocalHandlerError::UnknownOperation(_) => codes::UNKNOWN_OPERATION,
             LocalHandlerError::MissingField(_) => codes::MISSING_FIELD,
+            LocalHandlerError::ChromeDnsSettingsPayload => codes::MALFORMED_INPUT,
             LocalHandlerError::MalformedRulesJson(_) => codes::MALFORMED_INPUT,
             LocalHandlerError::CanonicalisationFailed(_) => codes::CANONICALISATION_FAILED,
             LocalHandlerError::UserSettings { code, .. } => code,
@@ -127,6 +128,7 @@ pub fn handle_local_request(
         "local.vm-nat.bind" => handle_vm_nat_bind(payload),
         "local.system-theme" => Ok(handle_system_theme()),
         "local.hosts-file.has-entries" => Ok(handle_hosts_file_has_entries()),
+        "local.open-chrome-dns-settings" => handle_open_chrome_dns_settings(payload),
         "local.user-settings.intent-get" => Ok(crate::user_settings_bridge::intent_get()?),
         "local.user-settings.intent-record" => {
             Ok(crate::user_settings_bridge::intent_record(payload)?)
@@ -142,6 +144,26 @@ pub fn handle_local_request(
         }
         other => Err(LocalHandlerError::UnknownOperation(other.to_string())),
     }
+}
+
+fn handle_open_chrome_dns_settings(payload: &Value) -> LocalHandlerResult {
+    if !payload.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(LocalHandlerError::ChromeDnsSettingsPayload);
+    }
+
+    #[cfg(windows)]
+    let launcher = nrr_platform_windows::browser_settings_launcher::WindowsBrowserSettingsLauncher;
+    #[cfg(not(windows))]
+    let launcher = nrr_platform_api::browser_settings_launcher::UnsupportedBrowserSettingsLauncher;
+
+    let status = match launcher.open_chrome_dns_settings() {
+        Ok(()) => "launch-requested",
+        Err(BrowserSettingsLaunchError::Unsupported) => "unsupported",
+        Err(BrowserSettingsLaunchError::ElevatedOrUnknown) => "elevated-or-unknown",
+        Err(BrowserSettingsLaunchError::TrustedChromeUnavailable) => "trusted-chrome-unavailable",
+        Err(BrowserSettingsLaunchError::LaunchFailed) => "launch-failed",
+    };
+    Ok(json!({ "status": status }))
 }
 
 /// The system appearance as this process's [`SystemThemePort`] reports it now.
@@ -648,6 +670,35 @@ mod tests {
 
     fn empty_client() -> FakeClient {
         FakeClient { negotiate: None }
+    }
+
+    #[test]
+    fn chrome_dns_settings_rejects_request_controlled_launch_parameters() {
+        for payload in [
+            json!({ "url": "https://example.com" }),
+            json!({ "executable": "other.exe" }),
+            json!({ "arguments": [] }),
+            json!(null),
+            json!([]),
+            json!(""),
+        ] {
+            let error =
+                handle_local_request("local.open-chrome-dns-settings", &payload, &empty_client())
+                    .expect_err("the action takes only an empty object");
+            assert_eq!(error.wire_code(), codes::MALFORMED_INPUT);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn chrome_dns_settings_reports_unsupported_without_service() {
+        let response = handle_local_request(
+            "local.open-chrome-dns-settings",
+            &json!({}),
+            &empty_client(),
+        )
+        .expect("the local action reports its availability");
+        assert_eq!(response, json!({ "status": "unsupported" }));
     }
 
     /// The dialog's gate answers with the verdict the rules table shows.

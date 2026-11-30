@@ -1,0 +1,23 @@
+[
+  {"key":"settings.routing.primary-probe.auto","template":"custom-primary-probe","when":"primary"},
+  {"key":"settings.routing.kill-switch.allow-dns-label","template":"custom-allow-dns","when":"primary"},
+  {"key":"settings.routing.vpn-client.external-address-auto","template":"custom-external-address-auto","when":"secondary"},
+  {"key":"settings.routing.vpn-client.external-address-auto-note","template":"custom-external-address-auto-note","when":"secondary"},
+  {"key":"settings.diagnostics.routing-stop.persist.label","template":"custom-routing-persist","when":"secondary"},
+  {"key":"settings.routing.fake-ip-instant-rst.label","template":"custom-instant-rst","when":"secondary"},
+  {"key":"settings.routing.kill-switch.shared-strict-label","template":"custom-shared-strict-label","when":"secondary"},
+  {"key":"settings.routing.liveness-window.label","template":"custom-liveness-label","when":"secondary"},
+  {"key":"diag.outage-blocks.title","template":"custom-outage-title","when":"secondary"},
+  {"key":"settings.routing.forwarded-traffic.choice","template":"custom-forwarded-choice","when":"secondary"},
+  {"key":"settings.routing-behavior.include-subdomains.note","template":"custom-subdomains-note","when":"secondary"},
+  {"key":"settings.routing-behavior.shared-ip.note","template":"custom-shared-ip-note","when":"secondary"},
+  {"key":"settings.routing.doh-lockdown.note","template":"custom-doh-note","when":"secondary"},
+  {"key":"settings.routing.dns-compatibility.check-secondary","template":"custom-dns-check-secondary","when":"secondary"},
+  {"key":"tray.external-address.title","template":"custom-external-address-title","when":"secondary"},
+  {"key":"notifications.unassigned-tunnel.title","template":"custom-unassigned-title","when":"secondary"},
+  {"key":"notifications.enforcement.secondary-down.title","template":"custom-secondary-down-title","when":"secondary"},
+  {"key":"settings.routing.leak-protection.note-sites","template":"custom-leak-sites","when":"either"},
+  {"key":"settings.routing.kill-switch.allow-dns-note","template":"custom-allow-dns-note","when":"either"},
+  {"key":"settings.routing.dns-via-secondary.note","template":"custom-dns-secondary-note","when":"either"},
+  {"key":"settings.routing.liveness-window.note","template":"custom-liveness-note","when":"either"}
+]

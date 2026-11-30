@@ -31,7 +31,7 @@ impl PerSidApplyOrchestrator {
         &self,
         sid: &str,
         log_unresolved: bool,
-        rules_override: Option<&ActiveRulesSnapshot>,
+        rules_override: Option<RulesOverride<'_>>,
         intent: ComputeIntent,
     ) -> Result<ComputedFilterSet, OrchestratorError> {
         // The pass that dominates the periodic path (67% of it, measured) is
@@ -92,19 +92,11 @@ impl PerSidApplyOrchestrator {
         // revision. The dispatcher passes the revision content it is applying;
         // every other caller reads the active pointer as before.
         timings.mark("cache");
-        let rules = match rules_override
-            .cloned()
-            .map_or_else(|| self.rules_provider.rules_read_for(sid), RulesRead::Rules)
-        {
-            RulesRead::Rules(r) => r,
-            // Not "no rules": whatever is installed stays until the book reads.
-            RulesRead::Unreadable(reason) => {
-                return Err(OrchestratorError::RulesUnreadable(reason));
-            }
-            // Settings but no revision: protection asks nothing of the rules,
-            // so it holds exactly as over an emptied book.
-            RulesRead::NoPolicy => ActiveRulesSnapshot::default(),
-        };
+        let SourcedRulesSnapshot {
+            snapshot: rules,
+            source: book_source,
+            decode_generation: book_decode_generation,
+        } = self.read_rules_for_compute(sid, rules_override)?;
         // surface the DELIVERED app-match patterns (exactly what
         // reached this SID's ACTIVE rule set). A "no exe matched" report can then
         // be triaged: pattern ABSENT here ⇒ the GUI edit never reached the service
@@ -1497,9 +1489,39 @@ impl PerSidApplyOrchestrator {
         );
         Ok(ComputedFilterSet::Install(ComputedPlan {
             filters,
+            book_source,
+            book_decode_generation,
             without_route_policy: false,
             unresolved_apps,
         }))
+    }
+
+    pub(super) fn read_rules_for_compute(
+        &self,
+        sid: &str,
+        rules_override: Option<RulesOverride<'_>>,
+    ) -> Result<SourcedRulesSnapshot, OrchestratorError> {
+        if let Some(RulesOverride::Sourced(rules)) = rules_override {
+            return Ok(rules.clone());
+        }
+        if let Some(RulesOverride::Supplied(snapshot)) = rules_override {
+            // A supplied candidate or revert blob has no identity from storage.
+            return Ok(SourcedRulesSnapshot {
+                snapshot: snapshot.clone(),
+                source: BookSource::Untracked,
+                decode_generation: 0,
+            });
+        }
+        match self.rules_provider.rules_read_with_source_for(sid) {
+            RulesRead::Rules(rules) => Ok(rules),
+            RulesRead::Unreadable(reason) => Err(OrchestratorError::RulesUnreadable(reason)),
+            // A user's settings still take effect over an empty book.
+            RulesRead::NoPolicy => Ok(SourcedRulesSnapshot {
+                snapshot: ActiveRulesSnapshot::default(),
+                source: BookSource::NoPolicy,
+                decode_generation: 0,
+            }),
+        }
     }
 
     /// Says, once per change, that networks of other tunnels passed the cap and

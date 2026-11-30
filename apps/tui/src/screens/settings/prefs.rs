@@ -66,6 +66,17 @@ pub(crate) fn damaged(path: &Path) -> Option<Damaged> {
     read_file(path).err()
 }
 
+/// The historical privacy key only when it was actually recorded. A missing
+/// file or key is unknown, not evidence that the user selected the default.
+pub(crate) fn explicit_hide_block_addresses(path: &Path) -> Result<Option<bool>, Damaged> {
+    let object = read_file(path)?;
+    match object.get("hide-block-addresses") {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(Damaged::Malformed),
+    }
+}
+
 /// Why a write was refused over the file there, if that was the reason.
 pub(crate) fn damage_of(error: &io::Error) -> Option<Damaged> {
     error

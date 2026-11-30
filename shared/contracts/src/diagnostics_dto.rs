@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::application_recovery::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ipc_payloads::{FakeIpDatapathDto, SnapshotInterfacesResponse};
@@ -55,6 +56,8 @@ impl DiagnosticsDataOrigin {
 /// Top-level health and status overview for the Diagnostics screen.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiagnosticsStatusDto {
+    #[serde(default)]
+    pub application_recovery: ApplicationRecoveryCard,
     /// Whether service, logs, and audit are all operational.
     pub overall_healthy: bool,
     /// Service health card.
@@ -132,6 +135,7 @@ impl DiagnosticsStatusDto {
             stale: true,
             origin: DiagnosticsDataOrigin::Unavailable,
             missing_capabilities: Vec::new(),
+            application_recovery: Default::default(),
             dns_tamper: DnsTamperCard::default(),
         }
     }
@@ -549,6 +553,7 @@ mod tests {
             stale: false,
             origin: DiagnosticsDataOrigin::Service,
             missing_capabilities: vec!["user-routes".into()],
+            application_recovery: Default::default(),
             dns_tamper: DnsTamperCard {
                 affected_hosts: 3,
                 examples: vec!["a.example".into()],

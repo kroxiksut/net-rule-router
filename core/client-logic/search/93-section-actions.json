@@ -1,0 +1,285 @@
+[
+  {
+    "owner": "93-section-actions",
+    "id": "action.cache-seed-browser",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.cache.seed-browser-history.button",
+    "title_fallback": "Seed cache from browser history",
+    "path_key": "diag.cache.title",
+    "path_fallback": "Cache",
+    "description_key": "diag.cache.seed-browser-history.note",
+    "description_fallback": "Resolves hosts from your browser history that match your rules (closes the gap for sites visited before the service started). Privacy: only names matching your rules are processed.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "cache",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.cache-clear-os",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.cache.clear-os-dns-button",
+    "title_fallback": "Clear OS DNS cache",
+    "path_key": "diag.cache.title",
+    "path_fallback": "Cache",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "cache",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.cache-clear-app",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.cache.clear-app-button",
+    "title_fallback": "Clear app cache",
+    "path_key": "diag.cache.title",
+    "path_fallback": "Cache",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "cache",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.trace-entries",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.conn-trace.entries-button",
+    "title_fallback": "Show recent connections",
+    "path_key": "diag.conn-trace.title",
+    "path_fallback": "Connection trace",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "conn-trace",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.trace-refresh-entries",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.conn-trace.entries-refresh",
+    "title_fallback": "Refresh",
+    "path_key": "diag.conn-trace.title",
+    "path_fallback": "Connection trace",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "conn-trace",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.audit-restart",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.audit.restart.open",
+    "title_fallback": "Restart audit chain…",
+    "path_key": "section.diagnostics",
+    "path_fallback": "Diagnostics",
+    "description_key": "diag.audit.restart.help",
+    "description_fallback": "The audit journal is a tamper-evident record of every privileged change. If a record was altered or lost, the check keeps reporting it until an administrator acknowledges it. Restarting records that acknowledgement in the journal itself and continues checking from that point: the old break stays visible in the history, and any new break is reported again.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "diagnostics",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.external-address-probe",
+    "kind": "action",
+    "requires": [],
+    "title_key": "interfaces.external-ip.probe-button",
+    "title_fallback": "Check external address",
+    "path_key": "section.interfaces-routes",
+    "path_fallback": "Connections",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "interfaces-routes",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.logs-refresh",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.refresh",
+    "title_fallback": "Refresh",
+    "path_key": "section.logs",
+    "path_fallback": "Logs",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "logs",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.outage-open-routes",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.outage-blocks.open-routes",
+    "title_fallback": "Open Connections",
+    "path_key": "diag.outage-blocks.title",
+    "path_fallback": "Blocked while the additional connection was down",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "outage-blocks",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.outage-refresh",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.refresh",
+    "title_fallback": "Refresh",
+    "path_key": "diag.outage-blocks.title",
+    "path_fallback": "Blocked while the additional connection was down",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "outage-blocks",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.rules-traffic",
+    "kind": "action",
+    "requires": [],
+    "title_key": "rules.action.where-traffic-goes",
+    "title_fallback": "Where traffic is going",
+    "path_key": "section.rules",
+    "path_fallback": "Rules",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "rules",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.rules-primary-probe",
+    "kind": "action",
+    "requires": [],
+    "title_key": "rules.main-route.action-check",
+    "title_fallback": "Check the main connection",
+    "path_key": "section.rules",
+    "path_fallback": "Rules",
+    "description_key": "rules.main-route.action-check-tooltip",
+    "description_fallback": "Tries to reach the addresses of your additional-connection rules over the main connection, and shows the result in the Main connection column. Answering there does not mean the site works there — a rule may still be earning its place.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "rules",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.rules-apply-review",
+    "kind": "action",
+    "requires": [],
+    "title_key": "rules.action.save-and-review",
+    "title_fallback": "Apply…",
+    "path_key": "section.rules",
+    "path_fallback": "Rules",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "rules",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.rules-save",
+    "kind": "action",
+    "requires": [],
+    "title_key": "rules.action.save-rules",
+    "title_fallback": "Save rules...",
+    "path_key": "section.rules",
+    "path_fallback": "Rules",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "rules",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "93-section-actions",
+    "id": "action.rules-more",
+    "kind": "action",
+    "requires": [],
+    "title_key": "rules.action.more",
+    "title_fallback": "More...",
+    "path_key": "section.rules",
+    "path_fallback": "Rules",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_section": "rules",
+    "surfaces": [
+      "gui"
+    ]
+  }
+]

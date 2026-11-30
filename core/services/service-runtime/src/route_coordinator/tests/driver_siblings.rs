@@ -423,12 +423,73 @@ fn a_stale_binding_never_heals_to_another_numbered_local_connection() {
 /// adapters answered to the saved name and how many were someone else's.
 #[test]
 fn the_down_binding_log_line_counts_namesakes_and_refusals() {
+    if in_route_log_test_child(concat!(
+        "route_coordinator::tests::driver_siblings::",
+        "the_down_binding_log_line_counts_namesakes_and_refusals"
+    )) {
+        assert_down_binding_log_lines(false);
+    }
+}
+
+#[test]
+fn the_down_binding_warning_survives_a_background_resolve_reaching_it_first() {
+    if in_route_log_test_child(concat!(
+        "route_coordinator::tests::driver_siblings::",
+        "the_down_binding_warning_survives_a_background_resolve_reaching_it_first"
+    )) {
+        assert_down_binding_log_lines(true);
+    }
+}
+
+fn in_route_log_test_child(test: &str) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "NRR_ROUTE_LOG_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start isolated routing log test");
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("check isolated routing log test") {
+            let output = child.wait_with_output().expect("read isolated test result");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated routing log test failed: {status}\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return false;
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            child
+                .wait()
+                .expect("reap timed-out isolated routing log test");
+            panic!("isolated routing log test timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_down_binding_log_lines(background_first: bool) {
     use tracing_subscriber::layer::SubscriberExt;
 
     let api = Arc::new(MockWindowsApi::new());
     api.set_adapter_infos(vec![tap("tap3", 3, false, 3), nic()]);
     let policy = Arc::new(FakePolicy::new());
     bound_to_tap3(&policy);
+    const BACKGROUND_SID: &str = "S-ROUTE-LOG-BACKGROUND";
+    if background_first {
+        policy.bind_secondary_named(BACKGROUND_SID, "win-adapter:tap3", "Ethernet 3");
+    }
     let coord = coordinator_with_policy(
         Arc::clone(&api),
         Arc::new(FakeRules::new()),
@@ -440,9 +501,27 @@ fn the_down_binding_log_line_counts_namesakes_and_refusals() {
     ));
     let subscriber =
         tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
-    tracing::subscriber::with_default(subscriber, || {
-        let _ = coord.resolve("S-TAP");
-    });
+    // Match the service's process-wide subscriber. Scoped dispatchers can
+    // leave the shared callsite cache disabled if another test thread hits
+    // this warning first. Only the isolated child installs this subscriber.
+    tracing::subscriber::set_global_default(subscriber).expect("install logging in test child");
+    if background_first {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert!(coord.resolve(BACKGROUND_SID).secondary.is_none()))
+                .join()
+                .expect("background resolver");
+        });
+    }
+    assert!(coord.resolve("S-TAP").secondary.is_none());
+    assert!(
+        coord
+            .not_usable_logged
+            .lock()
+            .expect("warning latch")
+            .contains_key("S-TAP|secondary"),
+        "the foreground resolver reached the down-binding warning"
+    );
     let mut lines = Vec::new();
     for entry in std::fs::read_dir(dir.path()).expect("logs dir") {
         let text = std::fs::read_to_string(entry.expect("entry").path()).expect("read");
@@ -452,8 +531,25 @@ fn the_down_binding_log_line_counts_namesakes_and_refusals() {
                 .map(str::to_owned),
         );
     }
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    for field in ["name_matched", "refused_foreign"] {
-        assert!(lines[0].contains(field), "{field} missing: {}", lines[0]);
+    let foreground_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains(r#""principal":"S-TAP""#))
+        .collect();
+    assert_eq!(foreground_lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        lines.len(),
+        if background_first { 2 } else { 1 },
+        "{lines:?}"
+    );
+    if background_first {
+        assert!(
+            lines.iter().any(|line| line.contains(BACKGROUND_SID)),
+            "{lines:?}"
+        );
+    }
+    for line in &lines {
+        for field in ["name_matched", "refused_foreign"] {
+            assert!(line.contains(field), "{field} missing: {line}");
+        }
     }
 }

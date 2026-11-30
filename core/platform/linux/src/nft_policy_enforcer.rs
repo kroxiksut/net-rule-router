@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use nrr_platform_api::adapters::{replacement_candidates, AdapterEventSource};
 use nrr_platform_api::enforcement::{
     ApplyNote, ApplyReport, ChannelAvailability, ChannelReport, ChannelState, EgressBindingSource,
-    EnforcementFailure, EnforcementPlan, PolicyEnforcer, UserPrincipal,
+    EnforcementFailure, EnforcementPlan, FilterApplyObservation, ObservedApplyReport,
+    PolicyEnforcer, UserPrincipal,
 };
 use nrr_platform_api::fake_ip::stale_flows::FlowLinks;
 
@@ -328,6 +329,13 @@ impl PolicyEnforcer for NftPolicyEnforcer {
     }
 
     fn enforce(&self, plans: &[EnforcementPlan]) -> Result<ApplyReport, EnforcementFailure> {
+        self.enforce_observed(plans).map(|outcome| outcome.report)
+    }
+
+    fn enforce_observed(
+        &self,
+        plans: &[EnforcementPlan],
+    ) -> Result<ObservedApplyReport, EnforcementFailure> {
         let started = Instant::now();
         let lowered = self.lower(plans)?;
         let lowered_at = Instant::now();
@@ -358,11 +366,18 @@ impl PolicyEnforcer for NftPolicyEnforcer {
                     }
                     let mut notes = notes_for_unsupported();
                     notes.extend(last.refused_notes.iter().cloned().map(ApplyNote::machine));
-                    return Ok(ApplyReport {
-                        applied: last.rules,
-                        skipped: lowered.unsupported.len() + last.refused_notes.len(),
-                        failed: 0,
-                        notes,
+                    return Ok(ObservedApplyReport {
+                        report: ApplyReport {
+                            applied: last.rules,
+                            skipped: lowered.unsupported.len() + last.refused_notes.len(),
+                            failed: 0,
+                            notes,
+                        },
+                        observation: if verify {
+                            FilterApplyObservation::RuleCountMatched
+                        } else {
+                            FilterApplyObservation::Cached
+                        },
                     });
                 }
             }
@@ -408,11 +423,14 @@ impl PolicyEnforcer for NftPolicyEnforcer {
         let mut notes = notes_for_unsupported();
         notes.extend(refused_notes.into_iter().map(ApplyNote::machine));
 
-        Ok(ApplyReport {
-            applied: outcome.applied,
-            skipped: lowered.unsupported.len() + outcome.skipped.len(),
-            failed: 0,
-            notes,
+        Ok(ObservedApplyReport {
+            report: ApplyReport {
+                applied: outcome.applied,
+                skipped: lowered.unsupported.len() + outcome.skipped.len(),
+                failed: 0,
+                notes,
+            },
+            observation: FilterApplyObservation::Submitted,
         })
     }
 
@@ -607,6 +625,69 @@ mod tests {
                 .checked_sub(UNCHANGED_RECHECK)
                 .expect("the clock is past one window");
         }
+    }
+
+    #[test]
+    fn cached_counts_and_partial_results_are_not_a_new_filter_submission() {
+        use nrr_platform_api::enforcement::FilterApplyObservation;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("runs");
+        let listing = dir.path().join("listing");
+        let enforcer = counting(&log, &listing);
+
+        let first = enforcer.enforce_observed(&[]).expect("first submission");
+        assert_eq!(first.observation, FilterApplyObservation::Submitted);
+        assert_eq!(logged(&log, "run"), 1);
+        put_listing(&listing, installed_rules(&enforcer));
+
+        let cached = enforcer.enforce_observed(&[]).expect("cached result");
+        assert_eq!(cached.observation, FilterApplyObservation::Cached);
+        assert_eq!(cached.report, first.report);
+        assert_eq!(logged(&log, "list"), 0);
+        assert_eq!(logged(&log, "run"), 1);
+
+        age_past_recheck(&enforcer);
+        let counted = enforcer.enforce_observed(&[]).expect("count recheck");
+        assert_eq!(
+            counted.observation,
+            FilterApplyObservation::RuleCountMatched
+        );
+        assert_eq!(logged(&log, "list"), 1);
+        assert_eq!(logged(&log, "run"), 1, "a count match did not submit rules");
+
+        enforcer
+            .applied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .expect("applied")
+            .refused_notes = vec!["kernel refused a filter".to_owned()];
+        let partial = enforcer
+            .enforce_observed(&[])
+            .expect("cached partial result");
+        assert_eq!(partial.observation, FilterApplyObservation::Cached);
+        assert_eq!(partial.report.skipped, 1);
+        assert!(partial
+            .report
+            .notes
+            .iter()
+            .any(|note| note.text == "kernel refused a filter"));
+
+        enforcer.distrust_installed();
+        let retried = enforcer
+            .enforce_observed(&[])
+            .expect("retry refused filter");
+        assert_eq!(retried.observation, FilterApplyObservation::Submitted);
+        assert_eq!(retried.report.skipped, 0);
+        assert_eq!(logged(&log, "run"), 2);
+
+        std::fs::remove_file(&listing).expect("table disappeared");
+        enforcer.distrust_installed();
+        let restored = enforcer
+            .enforce_observed(&[])
+            .expect("restore missing table");
+        assert_eq!(restored.observation, FilterApplyObservation::Submitted);
+        assert_eq!(logged(&log, "run"), 3);
     }
 
     /// An unchanged pass inside the window costs no `nft` run at all; past it,

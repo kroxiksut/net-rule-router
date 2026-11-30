@@ -9,6 +9,10 @@ import "../../components"
 GroupBox {
     id: group
     property var root
+    property string searchTargetId: "setting.settings.routing.failure-policy.title"
+    function focusSearchTarget() {
+        if (policyGroup.checkedButton) policyGroup.checkedButton.forceActiveFocus()
+    }
     title: root.tr("settings.routing.failure-policy.title", "Apply failure policy")
     Layout.fillWidth: true
 

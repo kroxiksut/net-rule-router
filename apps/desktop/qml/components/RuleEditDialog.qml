@@ -1232,7 +1232,7 @@ Dialog {
                 text: root.uiRevision >= 0
                     ? (ruleDialog.applicationPlatformKey() === "application-linux"
                         ? root.tr("rules.application-routing-note-linux",
-                            "Routes everything this program connects to through the additional connection. NetRuleRouter learns the program's destinations by watching its connections, so routing fills in as it connects. Enter the process name, e.g. browser.")
+                            "NetRuleRouter learns this program's destinations by watching its connections. The first connection may use the primary connection before its destination is learned; short connections may not be observed. Enter the process name, e.g. browser.")
                         : root.tr("rules.application-routing-note",
                             "Sends everything this program connects to through the additional connection. NetRuleRouter learns where the program goes as it connects, so the rule fills in over time. Enter the program's file name, e.g. chrome.exe."))
                     : ""

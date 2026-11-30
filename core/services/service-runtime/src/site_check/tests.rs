@@ -546,9 +546,44 @@ fn nov10_a_redirect_cannot_escape_the_application_rule_guard() {
 }
 
 #[test]
-fn nov10_a_tls_answer_followed_by_http_reset_still_produces_a_reviewable_site_offer() {
+fn a_diagnostic_check_keeps_an_existing_browser_dns_confirmation() {
+    use crate::dns_compatibility::{now_ms, DnsCompatibilityCenter};
+    use nrr_shared::RouteRole;
+
+    let center = Arc::new(DnsCompatibilityCenter::default());
+    center.set_network_watch_available(true);
+    assert!(center.arm_browser_confirmation(ALICE, "confirmed.example", RouteRole::Primary));
+    assert!(center.confirm_browser_path(
+        ALICE,
+        "browser",
+        "confirmed.example",
+        RouteRole::Primary,
+        now_ms(),
+    ));
+    let before = center.snapshot(Some(ALICE), now_ms());
+    assert_eq!(before.verified_program.as_deref(), Some("browser"));
+    assert!(!before.recovery_pending);
+
+    let fixture = Fixture::new();
+    fixture.cache.set_ips("other.example", vec![ip(1)]);
+    let checker = fixture.checker(covering(&["other.example"]));
+    checker.attach_diagnostics(None, Some(Arc::clone(&center)));
+    let report = checker.check_in_mode(ALICE, "other.example", SiteCheckMode::DiagnosticOnly);
+    assert_eq!(report.verdict, SITE_CHECK_VERDICT_FINE);
+
+    let after = center.snapshot(Some(ALICE), now_ms());
+    assert_eq!(after.verified_program, before.verified_program);
+    assert_eq!(after.sequence, before.sequence);
+    assert!(!after.recovery_pending);
+}
+
+#[test]
+fn http_path_comparison_only_changes_suggestions_in_discovery_mode() {
     use crate::auto_rules::{AutoRulesEngine, InMemoryDismissalStore, InMemoryPendingStore};
-    struct ResetOnMain(Mutex<Vec<Ipv4Addr>>);
+    struct ResetOnMain {
+        sources: Mutex<Vec<Ipv4Addr>>,
+        recovered: AtomicBool,
+    }
     impl HttpsHead for ResetOnMain {
         fn fetch(
             &self,
@@ -558,11 +593,11 @@ fn nov10_a_tls_answer_followed_by_http_reset_still_produces_a_reviewable_site_of
             _: &[u8],
             _: Duration,
         ) -> Result<Vec<u8>, HeadFailure> {
-            self.0
+            self.sources
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(source);
-            if source == TUNNEL {
+            if source == TUNNEL || self.recovered.load(Ordering::Relaxed) {
                 Ok(b"HTTP/1.1 200 OK\r\n\r\n".to_vec())
             } else {
                 Err(HeadFailure::NoAnswer)
@@ -580,7 +615,10 @@ fn nov10_a_tls_answer_followed_by_http_reset_still_produces_a_reviewable_site_of
     let f = Fixture::new();
     let host = "manual-http-reset.example";
     f.cache.set_ips(host, vec![ip(1)]);
-    let https = Arc::new(ResetOnMain(Mutex::new(Vec::new())));
+    let https = Arc::new(ResetOnMain {
+        sources: Mutex::new(Vec::new()),
+        recovered: AtomicBool::new(false),
+    });
     let checker = SiteChecker::new(SiteCheckWiring {
         probe: f.probe.clone(),
         egress: Arc::new(Links(Some(MAIN), Some(TUNNEL))),
@@ -598,8 +636,30 @@ fn nov10_a_tls_answer_followed_by_http_reset_still_produces_a_reviewable_site_of
         os_cache: Arc::new(nrr_platform_api::dns::NoopDnsCacheRead),
         resolver_for: Arc::new(|_| panic!("cached")),
     });
+    let before = engine.discovery_episodes(ALICE);
+    let diagnostic_report = checker.check_in_mode(ALICE, host, SiteCheckMode::DiagnosticOnly);
+    assert_eq!(diagnostic_report.verdict, "not-answering");
+    assert_eq!(diagnostic_report.names[0].status, None);
+    assert_eq!(diagnostic_report.secondary_http_status, Some(200));
+    assert_eq!(
+        diagnostic_report.request_sender,
+        Some(SiteCheckRequestSender::Service)
+    );
+    assert!(diagnostic_report.diagnostic_only);
+    assert!(
+        engine.candidates(ALICE).is_empty(),
+        "the diagnostic run published a suggestion"
+    );
+    assert_eq!(engine.discovery_episodes(ALICE), before);
+    https
+        .sources
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+
     let report = checker.check(ALICE, host);
     assert_eq!(report.verdict, "not-answering");
+    assert!(!report.diagnostic_only);
     let offers = engine.candidates(ALICE);
     assert!(
         offers.iter().any(|c| c.proposed_match == host
@@ -608,12 +668,25 @@ fn nov10_a_tls_answer_followed_by_http_reset_still_produces_a_reviewable_site_of
         "a TLS handshake must not suppress the confirmed HTTP path difference: {offers:?}"
     );
     assert!(engine.candidates(BOB).is_empty());
-    let calls = https.0.lock().unwrap_or_else(|p| p.into_inner());
+    let calls = std::mem::take(&mut *https.sources.lock().unwrap_or_else(|p| p.into_inner()));
     assert!(
         calls.iter().filter(|ip| **ip == MAIN).count() <= 2,
         "TLS plus HTTP may not exceed three primary connections"
     );
     assert_eq!(calls.iter().filter(|ip| **ip == TUNNEL).count(), 1);
+
+    https.recovered.store(true, Ordering::Relaxed);
+    let before = engine.discovery_episodes(ALICE);
+    let diagnostic_report = checker.check_in_mode(ALICE, host, SiteCheckMode::DiagnosticOnly);
+    assert_eq!(diagnostic_report.names[0].status, Some(200));
+    assert_eq!(diagnostic_report.secondary_http_status, None);
+    assert_eq!(engine.candidates(ALICE)[0].id, offers[0].id);
+    assert_eq!(engine.discovery_episodes(ALICE), before);
+    checker.check(ALICE, host);
+    assert!(
+        engine.candidates(ALICE).is_empty(),
+        "discovery can withdraw the recovered offer"
+    );
 }
 
 #[test]
@@ -902,10 +975,17 @@ fn a_check_runs_once_per_caller_at_a_time_and_its_result_is_the_callers() {
     }
     let done = checker.status(ALICE);
     assert_eq!(done.host, "site.example");
+    assert!(started.check_id.is_some());
+    assert_eq!(done.check_id, started.check_id);
     assert_eq!(
         done.report.map(|r| r.verdict).as_deref(),
         Some(SITE_CHECK_VERDICT_FINE)
     );
+    let next = checker
+        .start(ALICE, "site.example".to_owned())
+        .expect("another check of the same site");
+    assert_ne!(next.check_id, started.check_id);
+    assert_eq!(checker.status(ALICE).check_id, next.check_id);
     assert_eq!(
         checker.status(BOB).state,
         SITE_CHECK_STATE_IDLE,
@@ -922,6 +1002,7 @@ fn a_second_start_while_running_is_refused() {
         SiteCheckStatus {
             state: SITE_CHECK_STATE_RUNNING.to_owned(),
             host: "site.example".to_owned(),
+            check_id: Some("active-check".to_owned()),
             report: None,
         },
     );

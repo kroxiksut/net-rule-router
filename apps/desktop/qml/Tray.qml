@@ -226,7 +226,7 @@ SystemTrayIcon {
         _verifyVerdictOnScreen = false
         // An unanswered confirmation leaves the level as it was.
         _leakConfirmLevel = ""
-        // A block notice nobody answered is not quieted: unseen is not seen.
+        if (_blockNoticeListIsCurrent()) _quietShownBlockNotices("dns-lockdown")
         _blockNoticeShown = []
         _blockNoticeRows = []
         _blockNoticeListSerial = -1
@@ -366,11 +366,49 @@ SystemTrayIcon {
     // and focused, and which files back the user's rules.
     property var guiPresence: GuiPresence {}
     property var readableToolTips: ReadableToolTips {}
+    property var _sharedNoticeOwned: ({})
+    // Until the shared file has been read, an older GUI presence snapshot is
+    // not evidence that addresses may be shown.
+    property bool _sharedPrivacyUnreadable: true
+    property bool _localPrivacyUnreadable: false
+    readonly property bool effectiveHideBlockNoticeAddresses: hideBlockNoticeAddresses || _sharedPrivacyUnreadable || _localPrivacyUnreadable
+    function _noticeValues() {
+        return { showNotifications: showNotifications, notifySuggestionChanges: notifySuggestionChanges,
+                 notifyBlockNotices: notifyBlockNotices, notifyRuleDuplicates: notifyRuleDuplicates,
+                 hideBlockNoticeAddresses: hideBlockNoticeAddresses }
+    }
+    function _applyNoticeValues(n) {
+        showNotifications = n.showNotifications
+        notifySuggestionChanges = n.notifySuggestionChanges
+        notifyBlockNotices = n.notifyBlockNotices
+        notifyRuleDuplicates = n.notifyRuleDuplicates
+        hideBlockNoticeAddresses = n.hideBlockNoticeAddresses
+    }
     // The bound files in the user's settings file: once the window is gone, a
     // set bound in the terminal is where the tray's file work goes.
     property var userSettingsFollower: UserSettingsFollower {
         rpc: tray.rpc
-        onFollowed: function(preferences, rulesFiles) { tray.guiPresence.sharedBound = rulesFiles }
+        // Keep the launcher's baseline in step, so changing a name back to
+        // what the tray started with is still delivered as a change.
+        adopt: true
+        onFollowed: function(preferences, rulesFiles) {
+            tray.guiPresence.sharedBound = rulesFiles
+            var names = Pure.sharedRouteLabels(tray.routePrimaryLabel, tray.routeSecondaryLabel, preferences)
+            tray.routePrimaryLabel = names.primary
+            tray.routeSecondaryLabel = names.secondary
+            var notices = Pure.sharedDesktopNotices(tray._noticeValues(), preferences, tray._sharedNoticeOwned)
+            tray._sharedNoticeOwned = notices.owned
+            tray._applyNoticeValues(notices.values)
+        }
+        onAnswered: function(payload) {
+            tray._sharedPrivacyUnreadable = Pure.privacyUnreadableAfter(tray._sharedPrivacyUnreadable, payload)
+            if (payload && payload.changed === true) tray._localPrivacyUnreadable = payload["privacy-read-only"] === true
+            if (payload && payload.changed === true && payload["notice-preferences"]) {
+                var notices = Pure.sharedDesktopNotices(tray._noticeValues(), payload["notice-preferences"], tray._sharedNoticeOwned)
+                tray._sharedNoticeOwned = notices.owned
+                tray._applyNoticeValues(notices.values)
+            }
+        }
     }
 
     // Notification settings changed in the window after this tray started.
@@ -397,8 +435,9 @@ SystemTrayIcon {
     }
 
     function _takeNoticePrefs(presence) {
-        var n = presence ? presence.notices : null
-        if (!n || presence.at <= _startedAtMs || presence.at <= _noticePrefsTakenAt) return
+        var incoming = presence ? presence.notices : null
+        if (!incoming || presence.at <= _startedAtMs || presence.at <= _noticePrefsTakenAt) return
+        var n = Object.assign({}, incoming, Pure.windowDesktopNotices(_noticeValues(), _sharedNoticeOwned, incoming))
         _noticePrefsTakenAt = presence.at
         _takeAppearance(presence.appearance)
         showNotifications = n.showNotifications
@@ -1986,9 +2025,7 @@ SystemTrayIcon {
     readonly property var _blockNoticeGroupableReasons:
         ["dns-lockdown", "ipv6-blocked", "route-unavailable"]
 
-    /// (program, reason) -> epoch ms until which it raises no NEW window. In
-    /// memory only: a tray that restarts may say it once more, which is the
-    /// cheaper failure than persisting a quiet nobody can see or lift.
+    /// Local cooldowns survive service reconnects for this tray session.
     property var _blockNoticeQuietUntil: ({})
     /// A dismissed notice means "I have seen this"; the same program failing
     /// the same way a minute later is the same news.
@@ -2040,12 +2077,15 @@ SystemTrayIcon {
         }
         console.log("tray block-notice: joining the notice on screen:", entry.destination)
         var before = _blockNoticeShown
+        var keepRetireDeadline = entry.reason === "dns-lockdown" && before.some(function(shown) {
+            return _blockNoticeQuietKey(shown) === _blockNoticeQuietKey(entry)
+        })
         _blockNoticeShown = _foldBlockNotice(before, entry)
         // A one-block notice had no checkboxes: its block was what the button
         // meant, so it stays chosen once the window turns into a list.
         var carried = before.length === 1
             ? [Pure.groupBlockNotices(before, _blockNoticeGroupableReasons)[0].key] : []
-        _renderBlockNotice(true, carried)
+        _renderBlockNotice(true, carried, keepRetireDeadline)
         return true
     }
 
@@ -2062,7 +2102,9 @@ SystemTrayIcon {
                     destination: entry.destination,
                     app: entry.app,
                     reason: entry.reason,
-                    attempts: Math.max(Number(out[i].attempts || 0), entry.attempts),
+                    attempts: entry.reason === "dns-lockdown"
+                        ? Number(out[i].attempts || 0) + entry.attempts
+                        : Math.max(Number(out[i].attempts || 0), entry.attempts),
                     // The latest episode's parents: a second one may come from
                     // another shell, and what the user sees should be current.
                     launchedBy: entry.launchedBy.length > 0
@@ -2123,7 +2165,7 @@ SystemTrayIcon {
     /// In place, the window keeps its ticks and is never re-shown — closing
     /// and reopening it inside one pass is the Qt assert the drain timer
     /// exists to avoid.
-    function _renderBlockNotice(inPlace, carriedKeys) {
+    function _renderBlockNotice(inPlace, carriedKeys, keepRetireDeadline) {
         var shown = _blockNoticeShown
         var config = shown.length === 1
             ? _singleBlockNoticeConfig(shown[0])
@@ -2131,7 +2173,7 @@ SystemTrayIcon {
         _activeNoticeId = ""
         if (inPlace) {
             config.preCheckedKeys = carriedKeys || []
-            promptWindow.replaceContent(config)
+            promptWindow.replaceContent(config, keepRetireDeadline)
         } else {
             _presentPrompt(config)
         }
@@ -2169,10 +2211,8 @@ SystemTrayIcon {
         return Date.now() < Number(_blockNoticeQuietUntil[_blockNoticeQuietKey(entry)] || 0)
     }
 
-    /// The user closed the notice having seen it: its (program, reason) pairs
-    /// raise no new window for the next hour. Expired pairs are dropped here
-    /// so the map cannot grow with the session.
-    function _quietShownBlockNotices() {
+    /// Defer repeats of a dismissed notice or an auto-retired DNS notice.
+    function _quietShownBlockNotices(onlyReason) {
         var now = Date.now()
         var next = {}
         for (var known in _blockNoticeQuietUntil) {
@@ -2180,8 +2220,16 @@ SystemTrayIcon {
                 next[known] = _blockNoticeQuietUntil[known]
             }
         }
+        var tracked = Object.keys(next).length
         for (var i = 0; i < _blockNoticeShown.length; i += 1) {
-            next[_blockNoticeQuietKey(_blockNoticeShown[i])] = now + _blockNoticeQuietMs
+            var entry = _blockNoticeShown[i]
+            if (onlyReason && entry.reason !== onlyReason) continue
+            var key = _blockNoticeQuietKey(entry)
+            if (next[key] === undefined) {
+                if (onlyReason && tracked >= 256) break
+                tracked += 1
+            }
+            next[key] = now + _blockNoticeQuietMs
         }
         _blockNoticeQuietUntil = next
     }
@@ -2312,7 +2360,7 @@ SystemTrayIcon {
                     + "connection, and this IPv6 address could not. No rule blocked it — the switch is in Settings.")
             case "dns-lockdown":
                 return tr("tray.block-notice.reason.dns-lockdown",
-                    "Our DNS protection blocked a connection to a known resolver endpoint. This does not prove encrypted DNS use or explain a particular site's failure. Check DNS compatibility in Routing settings; keep your routing rules enabled.")
+                    "Our DNS protection blocked a connection to a known resolver address. The same address may also serve ordinary websites; this does not prove encrypted DNS use or explain a particular site's failure. Check DNS compatibility in Routing settings; keep your routing rules enabled.")
             case "unattributed":
                 return tr("tray.block-notice.reason.unattributed",
                     "NetRuleRouter blocked this address, but could not tell what exactly stopped it.")
@@ -2326,7 +2374,7 @@ SystemTrayIcon {
     /// field the "hide addresses" preference covers — a screen being shared
     /// must not leak it, here or in the mute chooser's buttons.
     function _blockNoticeDestinationText() {
-        return hideBlockNoticeAddresses
+        return effectiveHideBlockNoticeAddresses
             ? tr("notifications.block-notice.destination-hidden", "a hidden destination")
             : Pure.displayText(_blockNoticeDestination)
     }
@@ -2503,6 +2551,13 @@ SystemTrayIcon {
         var reasonPart = sharedReason === "" ? _blockNoticeReasonShort(first.reason) : ""
         if (row.grouped && entries.length > 1) {
             var countText = _blockNoticeCountNoun(first.reason, entries.length)
+            if (first.reason === "dns-lockdown") {
+                var total = entries.reduce(function(sum, entry) {
+                    return sum + Number(entry.attempts || 0)
+                }, 0)
+                countText += " · " + tr("tray.block-notice.attempts", "{count} attempts")
+                    .replace("{count}", String(total))
+            }
             var addresses = entries.map(function(e) { return Pure.displayText(e.destination) })
             return {
                 key: row.key,
@@ -2515,7 +2570,7 @@ SystemTrayIcon {
                     })).concat(reasonPart !== "" ? [reasonPart] : []).join(", "),
                 accessibleText: _appChainAccessible(app, chain) + ", " + countText
                     + (reasonPart !== "" ? ", " + reasonPart : ""),
-                detailText: hideBlockNoticeAddresses ? "" : addresses.join(", ")
+                detailText: effectiveHideBlockNoticeAddresses ? "" : addresses.join(", ")
             }
         }
         var appText = app !== ""
@@ -2524,7 +2579,7 @@ SystemTrayIcon {
             ? tr("tray.block-notice.attempts", "{count} attempts")
                 .replace("{count}", String(first.attempts))
             : ""
-        var destination = hideBlockNoticeAddresses
+        var destination = effectiveHideBlockNoticeAddresses
             ? tr("notifications.block-notice.destination-hidden", "a hidden destination")
             : Pure.displayText(first.destination)
         var tail = [attempts, reasonPart].filter(function(s) { return s !== "" })
@@ -2607,7 +2662,7 @@ SystemTrayIcon {
         // are one press away, never while addresses are to stay hidden.
         if (sharedReason === "route-unavailable") {
             config.dismissAction = _outageListAction()
-        } else if (folded && !hideBlockNoticeAddresses) {
+        } else if (folded && !effectiveHideBlockNoticeAddresses) {
             config.dismissAction = {
                 label: detailsOpen
                     ? tr("action.hide-details", "Hide details")
@@ -2661,14 +2716,14 @@ SystemTrayIcon {
             var dest = String(e.destination || "")
             if (dest !== "" && addresses.indexOf(dest) < 0) addresses.push(dest)
         }
-        var listedAddresses = hideBlockNoticeAddresses ? [] : addresses.slice(0, 5)
+        var listedAddresses = effectiveHideBlockNoticeAddresses ? [] : addresses.slice(0, 5)
         return {
             id: reason === "dns-lockdown" ? "doh-lockdown" : "leak-protection",
             context: {
                 "reason": reason,
                 "apps": apps.slice(0, 3),
                 "addresses": listedAddresses,
-                "more": hideBlockNoticeAddresses ? 0 : addresses.length - listedAddresses.length
+                "more": effectiveHideBlockNoticeAddresses ? 0 : addresses.length - listedAddresses.length
             }
         }
     }
@@ -3926,6 +3981,7 @@ SystemTrayIcon {
     /// same two-step shape as `_confirmAutoRulesAlways`.
     function _confirmBlockNoticeRoute() {
         var targets = _blockNoticeRouteTargets
+        var hideBlockNoticeAddresses = effectiveHideBlockNoticeAddresses
         // Nothing checked is an answer too: the list stays open rather than
         // asking to confirm a change that would write nothing.
         if (targets.length === 0) {
@@ -4096,7 +4152,7 @@ SystemTrayIcon {
             case "ipv6-blocked":
                 return tr("block-reason.ipv6-blocked", "IPv6 blocks")
             case "dns-lockdown":
-                return tr("block-reason.dns-lockdown", "Blocks of apps using their own DNS")
+                return tr("block-reason.dns-lockdown", "Connections blocked by DNS protection")
             case "unattributed":
                 return tr("block-reason.unattributed", "Blocks without an identified filter")
             default:
@@ -5658,6 +5714,7 @@ SystemTrayIcon {
         repeat: false
         onTriggered: tray._drainBlockNoticeJournal()
     }
+    property int _blockNoticeBacklogRequestSerial: 0
 
     function _drainBlockNoticeJournal() {
         if (!blockNoticesSupported) return
@@ -5666,22 +5723,18 @@ SystemTrayIcon {
                 || typeof rpc.rpcBlockNoticeJournalList !== "function") return
         var corr = rpc.rpcBlockNoticeJournalList()
         if (!corr || corr === "") return
+        var serial = ++_blockNoticeBacklogRequestSerial
         rpc.registerRpcCallback(corr, function(ok, p) {
+            if (serial !== tray._blockNoticeBacklogRequestSerial) return
             if (!ok || !p) return
             var summary = Pure.blockNoticeBacklog(p.entries)
             if (!summary) return
             tray._showBlockNoticeBacklog(summary)
-            if (summary.throughId > 0) {
-                var ackCorr = rpc.rpcBlockNoticeJournalAck({ "through-id": summary.throughId })
-                rpc.registerRpcCallback(ackCorr, function(ackOk, ackPayload, code, msg) {
-                    if (!ackOk) console.warn("tray journal ack failed:", code, msg)
-                })
-            }
         })
     }
 
     function _showBlockNoticeBacklog(summary) {
-        var names = hideBlockNoticeAddresses ? [] : summary.shown
+        var names = effectiveHideBlockNoticeAddresses ? [] : summary.shown
         var count = summary.count
         // The sentence holds no other digits, so the first match is the count.
         var body = Plurals.counted(tr, "notifications.block-notice.backlog.counted.", count,
@@ -5699,7 +5752,7 @@ SystemTrayIcon {
                 "Destinations: {list}.").replace("{list}", list)
         }
         _offerNotice("block-notice-backlog", "block-notice-backlog", function() {
-            _presentPrompt({
+            var presented = _presentPrompt({
                 titleText: tr("notifications.block-notice.backlog.title",
                     "Blocked while the app was closed"),
                 bodyText: body,
@@ -5713,6 +5766,14 @@ SystemTrayIcon {
                 dismissActionId: "block-notice-backlog-dismiss",
                 autoRetireMs: _promptAutoRetireMs
             })
+            // The queue can be dropped, muted, or outlive the process. Only
+            // a window that actually opened has delivered this summary.
+            if (presented && summary.throughId > 0) {
+                var ackCorr = rpc.rpcBlockNoticeJournalAck({ "through-id": summary.throughId })
+                if (ackCorr) rpc.registerRpcCallback(ackCorr, function(ackOk, ackPayload, code, msg) {
+                    if (!ackOk) console.warn("tray journal ack failed:", code, msg)
+                })
+            }
         })
     }
 

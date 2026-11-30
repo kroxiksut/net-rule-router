@@ -29,6 +29,17 @@ impl AutoRulesEngine {
         sid: &str,
         snapshot: Option<&ActiveRulesSnapshot>,
     ) -> Vec<AutoRuleCandidateDto> {
+        self.candidate_groups(sid, snapshot)
+            .into_iter()
+            .map(|(dto, _)| dto)
+            .collect()
+    }
+
+    pub(super) fn candidate_groups(
+        &self,
+        sid: &str,
+        snapshot: Option<&ActiveRulesSnapshot>,
+    ) -> Vec<(AutoRuleCandidateDto, Vec<String>)> {
         let refusing: Vec<String> = self
             .refusing_anchors
             .as_ref()
@@ -40,7 +51,8 @@ impl AutoRulesEngine {
         // user accepting the offer itself. `suppressed_ids` only closes the
         // same-session race — this is the check the read path was documented to
         // make and did not, which left an accepted suggestion standing forever.
-        self.pending
+        let visible: Vec<AutoRuleCandidateDto> = self
+            .pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(sid)
@@ -90,7 +102,33 @@ impl AutoRulesEngine {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut groups: Vec<(AutoRuleCandidateDto, Vec<String>)> = Vec::new();
+        for dto in visible
+            .iter()
+            .filter(|dto| dto.match_kind == AUTO_RULE_MATCH_KIND_SUFFIX)
+        {
+            if let Some(apex) = visible.iter().find(|other| www_offer_pair(other, dto)) {
+                let mut shown = dto.clone();
+                for host in [
+                    &apex.anchor,
+                    &apex.proposed_match,
+                    &dto.anchor,
+                    &dto.proposed_match,
+                ] {
+                    if !shown.observed_members.contains(host) {
+                        shown.observed_members.push(host.clone());
+                    }
+                }
+                groups.push((shown, vec![dto.id.clone(), apex.id.clone()]));
+            }
+        }
+        for dto in visible {
+            if !groups.iter().any(|(_, ids)| ids.contains(&dto.id)) {
+                groups.push((dto.clone(), vec![dto.id]));
+            }
+        }
+        groups
     }
 
     /// Durable half of the read-path checks: drop offers with nothing left to
@@ -257,6 +295,11 @@ impl AutoRulesEngine {
         })?;
         let rules: Vec<AuthoredRule> = selected
             .iter()
+            .filter(|candidate| {
+                !selected
+                    .iter()
+                    .any(|other| www_offer_pair(&candidate.dto, &other.dto))
+            })
             .map(|candidate| {
                 let mut rule = candidate.authored_rule();
                 if as_any_zone && !candidate.dto.any_zone_site.is_empty() {
@@ -360,7 +403,7 @@ impl AutoRulesEngine {
             "user declined suggested addresses — they will not be offered again",
         );
         ActionSummary {
-            applied: selected.len() as u32,
+            applied: (ids.len() as u32).saturating_sub(unknown),
             unknown,
             pending: self.pending_count_after_answer(sid),
             anchor_skipped: false,

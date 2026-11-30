@@ -1,0 +1,13 @@
+{
+  "description": "A previous application result cannot authorize a recovery action after the current snapshot becomes unavailable",
+  "cases": [
+    { "name": "new service answer", "input": { "hasCard": true, "live": true, "connected": true, "readFailed": false }, "expected": "current" },
+    { "name": "connected but failed to read", "input": { "hasCard": true, "live": true, "connected": true, "readFailed": true }, "expected": "stale" },
+    { "name": "disconnected after success", "input": { "hasCard": true, "live": true, "connected": false, "readFailed": false }, "expected": "stale" },
+    { "name": "cached application result", "input": { "hasCard": true, "live": false, "connected": true, "readFailed": false }, "expected": "stale" },
+    { "name": "offline cached recovery action", "input": { "hasCard": true, "live": false, "connected": false, "readFailed": true }, "expected": "stale" },
+    { "name": "older service with no application result", "input": { "hasCard": false, "live": true, "connected": true, "readFailed": false }, "expected": "unknown" },
+    { "name": "disconnected before first answer", "input": { "hasCard": false, "live": false, "connected": false, "readFailed": false }, "expected": "unknown" },
+    { "name": "first diagnostics read failed", "input": { "hasCard": false, "live": false, "connected": true, "readFailed": true }, "expected": "unknown" }
+  ]
+}

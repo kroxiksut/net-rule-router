@@ -64,6 +64,7 @@ ColumnLayout {
             Layout.alignment: Qt.AlignVCenter
         }
         LogWindowDurationCombo {
+            property string searchTargetId: "setting.settings.diagnostics.conn-trace.ndjson.label"
             root: block.root
             theme: block.root.uiTheme
             Layout.fillWidth: true
@@ -122,6 +123,7 @@ ColumnLayout {
         }
     }
     CheckBox {
+        property string searchTargetId: "setting.settings.diagnostics.conn-trace.gui.label"
         text: block.root.tr(
             "settings.diagnostics.conn-trace.gui.label",
             "Show connection trace in Diagnostics")

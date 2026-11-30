@@ -611,20 +611,22 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                     registry.register_checked(op, UnimplementedHandler::new(op));
                 }
             },
-            IpcOperationName::SiteCheckRun => match deps.site_check.clone() {
-                Some(checker) => {
-                    checker.attach_diagnostics(
-                        deps.fake_ip_bindings.clone(),
-                        deps.block_notice_center
-                            .as_ref()
-                            .map(|center| center.dns_compatibility()),
-                    );
-                    registry.register_checked(op, SiteCheckRunHandler::new(checker));
+            IpcOperationName::SiteCheckRun | IpcOperationName::SiteCheckRunOnly => {
+                match deps.site_check.clone() {
+                    Some(checker) => {
+                        checker.attach_diagnostics(
+                            deps.fake_ip_bindings.clone(),
+                            deps.block_notice_center
+                                .as_ref()
+                                .map(|center| center.dns_compatibility()),
+                        );
+                        registry.register_checked(op, SiteCheckRunHandler::new(checker));
+                    }
+                    None => {
+                        registry.register_checked(op, UnimplementedHandler::new(op));
+                    }
                 }
-                None => {
-                    registry.register_checked(op, UnimplementedHandler::new(op));
-                }
-            },
+            }
             IpcOperationName::SiteCheckResultGet => match deps.site_check.clone() {
                 Some(checker) => {
                     registry.register(op, SiteCheckResultHandler::new(checker));

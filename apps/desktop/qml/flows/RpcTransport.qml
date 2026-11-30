@@ -280,6 +280,11 @@ QtObject {
             ? bridge.rpcSiteCheckRun(String(host || ""))
             : ""
     }
+    function rpcSiteCheckRunOnly(host) {
+        return (bridgeAvailable && typeof bridge.rpcSiteCheckRunOnly === "function")
+            ? bridge.rpcSiteCheckRunOnly(String(host || ""))
+            : ""
+    }
     function rpcSiteCheckResult() {
         return (bridgeAvailable && typeof bridge.rpcSiteCheckResult === "function")
             ? bridge.rpcSiteCheckResult()

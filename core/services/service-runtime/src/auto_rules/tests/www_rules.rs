@@ -1,6 +1,114 @@
 use super::*;
 
 #[test]
+fn apex_and_www_suffix_offers_are_one_decision_and_one_rule() {
+    for names in [
+        ["notion.so", "www.notion.so"],
+        ["www.notion.so", "notion.so"],
+    ] {
+        let f = fixture(AutoRulesMode::Suggest);
+        for host in names {
+            assert!(f
+                .engine
+                .note_placeholder_answer_host(SID, host, wall_clock()));
+        }
+        let offers = f.engine.candidates(SID);
+        assert_eq!(
+            offers.len(),
+            1,
+            "the same suffix rule must not be offered twice"
+        );
+        let result = f
+            .engine
+            .accept(SID, &[offers[0].id.clone()], false, wall_clock())
+            .expect("accept");
+        assert_eq!(result.unknown, 0);
+        let calls = f.author.calls();
+        assert_eq!(calls[0].1.len(), 1);
+        assert_eq!(calls[0].1[0].value, "notion.so");
+        assert!(f.engine.candidates(SID).is_empty());
+    }
+}
+
+#[test]
+fn apex_and_www_http_path_offers_keep_the_www_anchor_when_accepted() {
+    for names in [
+        ["notion.so", "www.notion.so"],
+        ["www.notion.so", "notion.so"],
+    ] {
+        let f = fixture(AutoRulesMode::Suggest);
+        for host in names {
+            assert!(f
+                .engine
+                .note_http_path_reachability(SID, host, wall_clock()));
+        }
+        let offers = f.engine.candidates(SID);
+        assert_eq!(offers.len(), 1, "one site pair must produce one offer");
+        assert_eq!(offers[0].match_kind, AUTO_RULE_MATCH_KIND_SUFFIX);
+        assert_eq!(offers[0].proposed_match, "notion.so");
+        assert!(offers[0]
+            .observed_members
+            .iter()
+            .any(|host| host == "www.notion.so"));
+
+        f.engine
+            .accept(SID, &[offers[0].id.clone()], false, wall_clock())
+            .expect("accept suggestion");
+        let calls = f.author.calls();
+        assert_eq!(calls[0].1.len(), 1);
+        assert_eq!(calls[0].1[0].value, "notion.so");
+        assert_eq!(calls[0].1[0].match_kind, AuthoredMatchKind::SuffixDomain);
+        assert_eq!(calls[0].1[0].anchor, "www.notion.so");
+    }
+}
+
+#[test]
+fn dismissing_the_group_remembers_both_names() {
+    let f = fixture(AutoRulesMode::Suggest);
+    for host in ["notion.so", "www.notion.so"] {
+        assert!(f
+            .engine
+            .note_placeholder_answer_host(SID, host, wall_clock()));
+    }
+    let offers = f.engine.candidates(SID);
+    assert_eq!(offers.len(), 1);
+    f.engine.dismiss(SID, &[offers[0].id.clone()], wall_clock());
+    assert!(f.engine.candidates(SID).is_empty());
+    for host in ["notion.so", "www.notion.so"] {
+        assert!(!f
+            .engine
+            .note_placeholder_answer_host(SID, host, wall_clock()));
+    }
+}
+
+#[test]
+fn www_offers_with_conflicting_routes_remain_separate() {
+    let f = fixture(AutoRulesMode::Suggest);
+    let mut apex = main_link_dto(
+        "notion.so",
+        "notion.so",
+        AUTO_RULE_SIGNAL_PLACEHOLDER_ANSWER,
+        AUTO_RULE_PRIMARY_BEHAVIOR_STALLS,
+    );
+    apex.id = "apex".into();
+    let mut www = main_link_dto(
+        "www.notion.so",
+        "www.notion.so",
+        AUTO_RULE_SIGNAL_PLACEHOLDER_ANSWER,
+        AUTO_RULE_PRIMARY_BEHAVIOR_STALLS,
+    );
+    www.id = "www".into();
+    www.match_kind = AUTO_RULE_MATCH_KIND_SUFFIX.into();
+    www.route = RouteRole::Primary.slug().into();
+    let candidates = [apex, www]
+        .into_iter()
+        .filter_map(PendingCandidate::from_dto)
+        .collect();
+    f.engine.park(SID, candidates, unix_ms(wall_clock()));
+    assert_eq!(f.engine.candidates(SID).len(), 2);
+}
+
+#[test]
 fn a_www_failure_offers_and_accepts_the_site_without_losing_the_observed_host() {
     let f = fixture(AutoRulesMode::Suggest);
     f.rules.also_route(&["www.manual.example"]);

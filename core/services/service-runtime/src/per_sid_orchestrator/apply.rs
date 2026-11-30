@@ -110,6 +110,15 @@ impl PerSidApplyOrchestrator {
     }
 
     pub fn install_for_sid(&self, sid: &str) -> Result<usize, OrchestratorError> {
+        self.install_for_sid_observed(sid)
+            .map(|report| report.filters_added)
+    }
+
+    /// Install filters and return the observation for the book actually used.
+    pub fn install_for_sid_observed(
+        &self,
+        sid: &str,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.install_for_sid_with(sid, None)
@@ -131,11 +140,15 @@ impl PerSidApplyOrchestrator {
         rules: &ActiveRulesSnapshot,
     ) -> Result<SidApplyPreview, OrchestratorError> {
         let installed_now = self.filter_count_for(sid);
-        let computed =
-            self.compute_filters_for_sid(sid, false, Some(rules), ComputeIntent::Preview)?;
+        let computed = self.compute_filters_for_sid(
+            sid,
+            false,
+            Some(RulesOverride::Supplied(rules)),
+            ComputeIntent::Preview,
+        )?;
         let plan = match computed {
             ComputedFilterSet::Install(plan) => plan,
-            ComputedFilterSet::NoPolicy => {
+            ComputedFilterSet::NoPolicy { .. } => {
                 return Ok(SidApplyPreview {
                     sid: sid.to_string(),
                     enforceable: false,
@@ -239,13 +252,13 @@ impl PerSidApplyOrchestrator {
     fn install_for_sid_with(
         &self,
         sid: &str,
-        rules_override: Option<&ActiveRulesSnapshot>,
-    ) -> Result<usize, OrchestratorError> {
+        rules_override: Option<RulesOverride<'_>>,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         if sid.is_empty() {
             return Err(OrchestratorError::EmptySid);
         }
         if self.adds_refused(sid, "install") || self.engine_pending("install") {
-            return Ok(0);
+            return Ok(SidFilterReconcileReport::skipped(sid));
         }
         // The admin baseline is never enforced as its own machine-wide
         // filter set — it only reaches the wire as a per-user read-through
@@ -279,20 +292,34 @@ impl PerSidApplyOrchestrator {
                     return Err(e);
                 }
             };
-        let (filters, without_route_policy) = match computed {
-            ComputedFilterSet::NoPolicy => {
+        let ComputedPlan {
+            filters,
+            without_route_policy,
+            book_source,
+            book_decode_generation,
+            ..
+        } = match computed {
+            ComputedFilterSet::NoPolicy {
+                book_source,
+                book_decode_generation,
+            } => {
                 // No policy → record the SID as known (so a later on_disconnect
                 // doesn't panic) but install nothing. Anything this SID was
                 // carrying has to come down: the empty state would otherwise
                 // orphan it.
-                self.withdraw_policy_filters(
+                let disposition = self.withdraw_policy_filters(
                     sid,
                     &previously_installed,
                     PerSidApplyAuditKind::Applied,
                 )?;
-                return Ok(0);
+                return Ok(SidFilterReconcileReport::from_book(
+                    sid,
+                    book_source,
+                    book_decode_generation,
+                    FilterDiffReport::no_additions(disposition),
+                ));
             }
-            ComputedFilterSet::Install(plan) => (plan.filters, plan.without_route_policy),
+            ComputedFilterSet::Install(plan) => plan,
         };
         // Route before block — same ordering invariant the reconcile enforces
         // (see `reconcile_to_desired`). A cold install lands the whole pin set
@@ -304,7 +331,12 @@ impl PerSidApplyOrchestrator {
             .unwrap_or_else(|p| p.into_inner());
         // Check after waiting for teardown's filter-state lock as well.
         if self.adds_refused(sid, "install-apply") {
-            return Ok(0);
+            return Ok(SidFilterReconcileReport::from_book(
+                sid,
+                book_source,
+                book_decode_generation,
+                FilterDiffReport::no_additions(FilterReconcileDisposition::Skipped),
+            ));
         }
         // A lost response still owes these keys to retry and crash cleanup.
         if let Some(ledger) = self.ledger.as_ref() {
@@ -312,7 +344,7 @@ impl PerSidApplyOrchestrator {
             ledger.record(&planned);
         }
         let mode = (self.failure_mode)();
-        let apply_outcome =
+        let (apply_outcome, submitted) =
             match self.execute_owned_replacement(sid, &filters, &previously_installed, mode) {
                 Ok(o) => o,
                 Err(e) => {
@@ -364,6 +396,7 @@ impl PerSidApplyOrchestrator {
         let (tracked_ids, uncertain_ids): (Vec<_>, Vec<_>) = tracked_ids
             .into_iter()
             .partition(|id| !replay_required || !skipped.contains(&id.raw));
+        let live_total = tracked_ids.len();
         self.upsert_state_with_destinations(
             sid,
             tracked_ids,
@@ -407,7 +440,26 @@ impl PerSidApplyOrchestrator {
                 &format!("ok ({n} rule(s) skipped — not enforceable on this host)"),
             );
         }
-        Ok(count)
+        let disposition = if submitted {
+            FilterReconcileDisposition::Submitted {
+                skipped_filters: apply_outcome.skipped.len(),
+                retirement_held: apply_outcome.retire_held.is_some(),
+            }
+        } else if previously_installed.is_empty() {
+            FilterReconcileDisposition::NoFiltersRequired
+        } else {
+            FilterReconcileDisposition::OwnershipOnly
+        };
+        Ok(SidFilterReconcileReport::from_book(
+            sid,
+            book_source,
+            book_decode_generation,
+            FilterDiffReport {
+                added: count,
+                live_total,
+                disposition,
+            },
+        ))
     }
 
     /// Wire the narrow route sync tried before the full one; see
@@ -458,8 +510,17 @@ impl PerSidApplyOrchestrator {
     /// Refresh one held SID's coverage and adapter-dependent permits atomically.
     /// Unconfirmed sets replay in full; confirmed sets use the ID diff.
     pub fn reconcile_secondary_coverage(&self, sid: &str) -> Result<usize, OrchestratorError> {
+        self.reconcile_secondary_coverage_with_source(sid)
+            .map(|report| report.filters_added)
+    }
+
+    /// Reconcile a held SID and report the book actually used for its plan.
+    pub fn reconcile_secondary_coverage_with_source(
+        &self,
+        sid: &str,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         if self.adds_refused(sid, "leak-guard-coverage") {
-            return Ok(0);
+            return Ok(SidFilterReconcileReport::skipped(sid));
         }
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -468,33 +529,49 @@ impl PerSidApplyOrchestrator {
             let g = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match g.get(sid) {
                 Some(s) => (s.owned_ids(), s.replay_required),
-                None => return Ok(0),
+                None => return Ok(SidFilterReconcileReport::skipped(sid)),
             }
         };
         let desired = match self.compute_filters_for_sid(sid, false, None, ComputeIntent::Apply)? {
             ComputedFilterSet::Install(f) => f,
-            ComputedFilterSet::NoPolicy => {
-                if !tracked.is_empty() || replay_required {
-                    self.withdraw_policy_filters(sid, &tracked, PerSidApplyAuditKind::Updated)?;
-                }
-                return Ok(0);
+            ComputedFilterSet::NoPolicy {
+                book_source,
+                book_decode_generation,
+            } => {
+                let disposition = if !tracked.is_empty() || replay_required {
+                    self.withdraw_policy_filters(sid, &tracked, PerSidApplyAuditKind::Updated)?
+                } else {
+                    FilterReconcileDisposition::NoFiltersRequired
+                };
+                return Ok(SidFilterReconcileReport::from_book(
+                    sid,
+                    book_source,
+                    book_decode_generation,
+                    FilterDiffReport::no_additions(disposition),
+                ));
             }
         };
-        self.reconcile_to_desired(
+        let outcome = self.reconcile_to_desired_with_disposition(
             sid,
             tracked,
             desired.filters,
             desired.without_route_policy,
             "LUID-aware permit refresh",
             false,
-        )
-        .map(|(added, _live_total)| added)
+        )?;
+        Ok(SidFilterReconcileReport::from_book(
+            sid,
+            desired.book_source,
+            desired.book_decode_generation,
+            outcome,
+        ))
     }
 
     /// Shared add-before-retire reconciliation; unchanged IDs stay installed.
     /// Returns `(added, live_total)` for incremental and full-apply callers.
     /// `audit_note` names the intent; `audit_no_op` records quiet user applies
     /// while keeping unchanged periodic passes silent.
+    #[cfg(test)]
     pub(super) fn reconcile_to_desired(
         &self,
         sid: &str,
@@ -504,10 +581,32 @@ impl PerSidApplyOrchestrator {
         audit_note: &str,
         audit_no_op: bool,
     ) -> Result<(usize, usize), OrchestratorError> {
+        self.reconcile_to_desired_with_disposition(
+            sid,
+            tracked,
+            desired,
+            without_route_policy,
+            audit_note,
+            audit_no_op,
+        )
+        .map(|report| (report.added, report.live_total))
+    }
+
+    fn reconcile_to_desired_with_disposition(
+        &self,
+        sid: &str,
+        tracked: Vec<WfpFilterId>,
+        desired: Vec<WfpFilterSpec>,
+        without_route_policy: bool,
+        audit_note: &str,
+        audit_no_op: bool,
+    ) -> Result<FilterDiffReport, OrchestratorError> {
         // Entered before the latch flipped, still running after it. Leave the
         // tracked set exactly as it is: the stop strip deletes by tracked id.
         if self.adds_refused(sid, "reconcile-to-desired") {
-            return Ok((0, 0));
+            return Ok(FilterDiffReport::no_additions(
+                FilterReconcileDisposition::Skipped,
+            ));
         }
         let tracked_ids: std::collections::HashSet<u64> = tracked.iter().map(|id| id.raw).collect();
         let replay_required = self
@@ -550,7 +649,11 @@ impl PerSidApplyOrchestrator {
                     &format!("reconcile: +0 -0 ({audit_note})"),
                 );
             }
-            return Ok((0, tracked.len()));
+            return Ok(FilterDiffReport {
+                added: 0,
+                live_total: tracked.len(),
+                disposition: FilterReconcileDisposition::MatchedTrackedIds,
+            });
         }
 
         // A destination pin needs its route before the block can land.
@@ -561,7 +664,9 @@ impl PerSidApplyOrchestrator {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if self.adds_refused(sid, "reconcile-apply") {
-            return Ok((0, 0));
+            return Ok(FilterDiffReport::no_additions(
+                FilterReconcileDisposition::Skipped,
+            ));
         }
 
         // Add before retiring; a missing guard holds retirement back. Retained
@@ -572,15 +677,16 @@ impl PerSidApplyOrchestrator {
             ledger.record(&planned);
         }
         let mode = (self.failure_mode)();
-        let replaced = match self.execute_owned_replacement(sid, &to_add, &to_remove, mode) {
-            Ok(o) => o,
-            Err(e) => {
-                self.remember_replacement_failure(sid, &tracked, &to_add, &e);
-                let msg = format!("reconcile coverage for {sid}: {e:?}");
-                self.emit_audit(sid, PerSidApplyAuditKind::Failed, 0, &msg);
-                return Err(OrchestratorError::WfpFailed(msg));
-            }
-        };
+        let (replaced, submitted) =
+            match self.execute_owned_replacement(sid, &to_add, &to_remove, mode) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.remember_replacement_failure(sid, &tracked, &to_add, &e);
+                    let msg = format!("reconcile coverage for {sid}: {e:?}");
+                    self.emit_audit(sid, PerSidApplyAuditKind::Failed, 0, &msg);
+                    return Err(OrchestratorError::WfpFailed(msg));
+                }
+            };
         let skipped: std::collections::HashSet<u64> =
             replaced.skipped.iter().map(|s| s.id.raw).collect();
         let installed_ids: Vec<WfpFilterId> = to_add
@@ -613,6 +719,7 @@ impl PerSidApplyOrchestrator {
         // Anything not retired stays tracked: a filter nobody tracks is one
         // `cleanup_wfp` cannot delete by id, and a retry of a delete that
         // already happened is idempotent.
+        let retirement_held = replaced.retire_held.is_some();
         let removed: Vec<WfpFilterId> = match replaced.retire_held {
             None => replaced.retired,
             Some(RetireHeld::ReplacementSkipped) => {
@@ -693,7 +800,18 @@ impl PerSidApplyOrchestrator {
             added as u32,
             &format!("reconcile: +{added} -{removed_count} ({audit_note})"),
         );
-        Ok((added, live_total))
+        Ok(FilterDiffReport {
+            added,
+            live_total,
+            disposition: if submitted {
+                FilterReconcileDisposition::Submitted {
+                    skipped_filters: replaced.skipped.len(),
+                    retirement_held,
+                }
+            } else {
+                FilterReconcileDisposition::OwnershipOnly
+            },
+        })
     }
 
     /// Remove every filter the orchestrator previously installed for
@@ -704,13 +822,16 @@ impl PerSidApplyOrchestrator {
         }
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.remove_for_sid_locked(sid)
+        self.remove_for_sid_locked(sid).map(|(count, _)| count)
     }
 
     /// [`Self::remove_for_sid`] for a caller already holding the SID's apply
     /// lock. The lock is not reentrant: taking it again from inside a recompile
     /// wedged the SID for good.
-    fn remove_for_sid_locked(&self, sid: &str) -> Result<usize, OrchestratorError> {
+    fn remove_for_sid_locked(
+        &self,
+        sid: &str,
+    ) -> Result<(usize, FilterReconcileDisposition), OrchestratorError> {
         let _filter_state = self
             .filter_state_lock
             .lock()
@@ -723,12 +844,18 @@ impl PerSidApplyOrchestrator {
                 .unwrap_or_default()
         };
         let count = installed.len();
+        let mut disposition = FilterReconcileDisposition::NoFiltersRequired;
         if count > 0 {
             let actions: Vec<WfpFilterAction> = self
                 .unshared_filter_ids(sid, &installed)
                 .into_iter()
                 .map(WfpFilterAction::DeleteFilter)
                 .collect();
+            disposition = if actions.is_empty() {
+                FilterReconcileDisposition::OwnershipOnly
+            } else {
+                FilterReconcileDisposition::Withdrawn
+            };
             if let Err(e) = self.session.execute_wfp_plan(&actions) {
                 self.remember_uncertain_filters(sid, &installed, &[]);
                 let msg = format!("remove for {sid}: {e:?}");
@@ -742,10 +869,10 @@ impl PerSidApplyOrchestrator {
         // role-verifying against ids that are gone.
         self.forget_sid_state(sid);
         if count == 0 {
-            return Ok(0);
+            return Ok((0, disposition));
         }
         self.emit_audit(sid, PerSidApplyAuditKind::Withdrawn, count as u32, "ok");
-        Ok(count)
+        Ok((count, disposition))
     }
 
     /// Strip owned keys before sweeping enumerated orphans. Keep tracking and
@@ -1052,6 +1179,15 @@ impl PerSidApplyOrchestrator {
     /// Reuses the add-before-retire diff for a tracked SID and the install
     /// path otherwise. Removing the policy withdraws its tracked filters.
     pub fn recompile_for_sid(&self, sid: &str) -> Result<usize, OrchestratorError> {
+        self.recompile_for_sid_observed(sid)
+            .map(|report| report.live_total)
+    }
+
+    /// Recompile with the observed source of the book used to build filters.
+    pub fn recompile_for_sid_observed(
+        &self,
+        sid: &str,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         self.settle_if_untracked(sid)?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1090,6 +1226,32 @@ impl PerSidApplyOrchestrator {
         sid: &str,
         rules: &ActiveRulesSnapshot,
     ) -> Result<usize, OrchestratorError> {
+        self.recompile_for_sid_with_rules_observed(sid, rules)
+            .map(|report| report.live_total)
+    }
+
+    /// Recompile using the caller's snapshot, which has no source from storage.
+    pub fn recompile_for_sid_with_rules_observed(
+        &self,
+        sid: &str,
+        rules: &ActiveRulesSnapshot,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        self.recompile_for_sid_with_override_observed(sid, RulesOverride::Supplied(rules))
+    }
+
+    pub(crate) fn recompile_for_sid_with_sourced_rules_observed(
+        &self,
+        sid: &str,
+        rules: &SourcedRulesSnapshot,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        self.recompile_for_sid_with_override_observed(sid, RulesOverride::Sourced(rules))
+    }
+
+    fn recompile_for_sid_with_override_observed(
+        &self,
+        sid: &str,
+        rules: RulesOverride<'_>,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         self.settle_if_untracked(sid)?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1132,8 +1294,8 @@ impl PerSidApplyOrchestrator {
     fn recompile_for_sid_impl(
         &self,
         sid: &str,
-        rules_override: Option<&ActiveRulesSnapshot>,
-    ) -> Result<usize, OrchestratorError> {
+        rules_override: Option<RulesOverride<'_>>,
+    ) -> Result<SidFilterReconcileReport, OrchestratorError> {
         if sid.is_empty() {
             return Err(OrchestratorError::EmptySid);
         }
@@ -1152,27 +1314,49 @@ impl PerSidApplyOrchestrator {
                     sid,
                     "recompile asked for a user who holds no filter set and is not enforced right now — nothing installed",
                 );
-                return Ok(0);
+                return Ok(SidFilterReconcileReport::skipped(sid));
             }
             return self.install_for_sid_with(sid, rules_override);
         };
         match self.compute_filters_for_sid(sid, true, rules_override, ComputeIntent::Apply)? {
             // Policy gone → a real teardown; the full-replace path re-records
             // the empty state and emits the same audits as before.
-            ComputedFilterSet::NoPolicy => {
-                let _ = self.remove_for_sid_locked(sid)?;
-                self.install_for_sid_with(sid, rules_override)
+            ComputedFilterSet::NoPolicy {
+                book_source,
+                book_decode_generation,
+            } => {
+                let (_, disposition) = self.remove_for_sid_locked(sid)?;
+                SidFilterReconcileReport::from_book(
+                    sid,
+                    book_source.clone(),
+                    book_decode_generation,
+                    FilterDiffReport::no_additions(disposition),
+                )
+                .log_observation("recompile-withdraw");
+                let mut report = self.install_for_sid_with(sid, rules_override)?;
+                report.prior_withdrawal = Some(Box::new(FilterWithdrawalObservation {
+                    book_source,
+                    book_decode_generation,
+                    disposition,
+                }));
+                Ok(report)
             }
-            ComputedFilterSet::Install(desired) => self
-                .reconcile_to_desired(
+            ComputedFilterSet::Install(desired) => {
+                let report = self.reconcile_to_desired_with_disposition(
                     sid,
                     tracked,
                     desired.filters,
                     desired.without_route_policy,
                     "window-free recompile",
                     true,
-                )
-                .map(|(_added, live_total)| live_total),
+                )?;
+                Ok(SidFilterReconcileReport::from_book(
+                    sid,
+                    desired.book_source,
+                    desired.book_decode_generation,
+                    report,
+                ))
+            }
         }
     }
 
@@ -1310,8 +1494,9 @@ impl PerSidApplyOrchestrator {
             }
         };
         for sid in want.difference(&have) {
-            match self.install_for_sid(sid) {
-                Ok(_) => {
+            match self.install_for_sid_observed(sid) {
+                Ok(report) => {
+                    report.log_observation("membership-install");
                     fresh.insert(sid.clone());
                 }
                 Err(e) => note(sid, "install", e),
@@ -1348,17 +1533,23 @@ impl PerSidApplyOrchestrator {
         sid: &str,
         previous: &[WfpFilterId],
         kind: PerSidApplyAuditKind,
-    ) -> Result<(), OrchestratorError> {
+    ) -> Result<FilterReconcileDisposition, OrchestratorError> {
         let _filter_state = self
             .filter_state_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        self.delete_superseded_filters(sid, previous, &[])?;
+        let submitted = self.delete_superseded_filters(sid, previous, &[])?;
         self.publish_withdrawn_route_policy(sid, &[]);
         Self::publish_enforced_addresses(sid, &[]);
         self.upsert_state(sid, Vec::new());
         self.emit_audit(sid, kind, 0, "no-policy");
-        Ok(())
+        Ok(if submitted {
+            FilterReconcileDisposition::Withdrawn
+        } else if previous.is_empty() {
+            FilterReconcileDisposition::NoFiltersRequired
+        } else {
+            FilterReconcileDisposition::OwnershipOnly
+        })
     }
 
     /// Release obsolete ownership references, physically deleting only keys
@@ -1368,7 +1559,7 @@ impl PerSidApplyOrchestrator {
         sid: &str,
         previous: &[WfpFilterId],
         kept: &[WfpFilterId],
-    ) -> Result<(), OrchestratorError> {
+    ) -> Result<bool, OrchestratorError> {
         let kept_ids: std::collections::HashSet<u64> = kept.iter().map(|id| id.raw).collect();
         let superseded: Vec<WfpFilterId> = previous
             .iter()
@@ -1376,7 +1567,7 @@ impl PerSidApplyOrchestrator {
             .filter(|id| !kept_ids.contains(&id.raw))
             .collect();
         if superseded.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let actions: Vec<WfpFilterAction> = self
             .unshared_filter_ids(sid, &superseded)
@@ -1399,7 +1590,7 @@ impl PerSidApplyOrchestrator {
                 return Err(OrchestratorError::WfpFailed(message));
             }
         }
-        Ok(())
+        Ok(!actions.is_empty())
     }
 
     /// Log an install's retire pass and return what the SID now carries: the
@@ -1585,7 +1776,7 @@ impl PerSidApplyOrchestrator {
         adds: &[WfpFilterSpec],
         retire: &[WfpFilterId],
         mode: FilterFailureMode,
-    ) -> Result<WfpReplaceOutcome, WfpReplaceError> {
+    ) -> Result<(WfpReplaceOutcome, bool), WfpReplaceError> {
         let adding: HashSet<u64> = adds.iter().map(|spec| spec.id.raw).collect();
         let retired: Vec<WfpFilterId> = retire
             .iter()
@@ -1593,12 +1784,14 @@ impl PerSidApplyOrchestrator {
             .filter(|id| !adding.contains(&id.raw))
             .collect();
         let physical = self.unshared_filter_ids(sid, &retired);
+        // The session does not start a transaction when both lists are empty.
+        let submitted = !adds.is_empty() || !physical.is_empty();
         let mut outcome = self.session.execute_replacement(adds, &physical, mode)?;
         if outcome.retire_held.is_none() {
             // Other owners retain the physical key; this owner's reference goes.
             outcome.retired = retired;
         }
-        Ok(outcome)
+        Ok((outcome, submitted))
     }
 
     fn retirement_failure(&self, sid: &str) -> OrchestratorError {

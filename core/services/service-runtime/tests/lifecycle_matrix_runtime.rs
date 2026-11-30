@@ -135,6 +135,7 @@ impl PrincipalPlanSource for OnePlan {
         _availability: ChannelAvailability,
     ) -> Option<PlannedPolicy> {
         Some(PlannedPolicy {
+            book_input: None,
             plan: plan_of(principal),
             protection_complete: true,
             fail_closed_blocks: 0,

@@ -257,6 +257,7 @@ GroupBox {
             font.bold: true
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.show-notifications"
             Layout.fillWidth: true
             text: root.tr("settings.field.show-notifications", "Show notifications")
             checked: root.prefs.showNotifications
@@ -264,6 +265,7 @@ GroupBox {
         }
         // Per-kind mute, indented under the master switch it lives beneath.
         CheckBox {
+            property string searchTargetId: "setting.settings.field.notify-suggestion-changes"
             Layout.fillWidth: true
             Layout.leftMargin: root.uiTheme.spacingLg
             enabled: root.prefs.showNotifications !== false
@@ -273,6 +275,7 @@ GroupBox {
             onToggled: { root.updatePrefs({ notifySuggestionChanges: checked }); root.emitPrefs() }
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.notify-block-notices"
             Layout.fillWidth: true
             Layout.leftMargin: root.uiTheme.spacingLg
             enabled: root.prefs.showNotifications !== false
@@ -283,6 +286,7 @@ GroupBox {
             onToggled: root.updatePrefs({ notifyBlockNotices: checked })
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.notify-rule-duplicates"
             Layout.fillWidth: true
             Layout.leftMargin: root.uiTheme.spacingLg
             enabled: root.prefs.showNotifications !== false
@@ -305,6 +309,7 @@ GroupBox {
                 color: root.textColor
             }
             ThemedSpinBox {
+                property string searchTargetId: "setting.settings.field.tray-notice-opacity"
                 accessibleLabel: root.uiRevision >= 0 ? root.tr("settings.field.tray-notice-opacity", "Tray notification opacity, %") : ""
                 theme: root.uiTheme
                 Layout.preferredWidth: 140
@@ -369,6 +374,10 @@ GroupBox {
                 }
                 ThemedComboBox {
                     id: hiddenKindChoice
+                    property string searchTargetId: hiddenKindRow.modelData === "block-notices"
+                        ? "setting.settings.block-notices.mutes.row-all"
+                        : (Pure.MUTABLE_NOTICE_KINDS[hiddenKindRow.modelData]
+                            ? "setting." + Pure.MUTABLE_NOTICE_KINDS[hiddenKindRow.modelData][0] : "")
                     theme: root.uiTheme
                     Layout.preferredWidth: 260
                     enabled: group._serviceReachable
@@ -413,6 +422,7 @@ GroupBox {
             text: root.platformUnsupportedText
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.field.hide-block-notice-addresses"
             Layout.fillWidth: true
             visible: group._blockNoticesSupported
             enabled: root.prefs.notifyBlockNotices !== false

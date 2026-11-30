@@ -107,8 +107,11 @@ fn a_user_with_no_rules_is_offered_the_set_and_nothing_is_loaded_unasked() {
 fn l_applies_the_offered_set_without_a_review_and_answers_the_offer() {
     let dir = Scratch::new("offer-load");
     let fake = service(Vec::new());
-    let mut app = app(&dir, &fake, |_| {});
+    let mut app = app(&dir, &fake, |settings| {
+        settings.set_import_only_active(true)
+    });
     assert!(press(&mut app, 'l'));
+    assert!(screen(ScreenId::Rules).on_line(&mut app, "1"));
     drain(&mut app, &fake);
     assert!(
         !matches!(app.rules.mode, Mode::Review(_)),
@@ -133,6 +136,22 @@ fn l_applies_the_offered_set_without_a_review_and_answers_the_offer() {
     assert!(answered(&dir), "the window would still offer it");
     let settings = store(&dir).load().expect("read").expect("file");
     assert_eq!(settings.selected_set, "bundled:ru_osnovnoy-i-zarubezh");
+}
+
+#[test]
+fn cancelling_the_import_choice_does_not_skip_a_later_review() {
+    let dir = Scratch::new("offer-policy-cancel");
+    let fake = service(Vec::new());
+    let mut app = app(&dir, &fake, |settings| {
+        settings.set_import_only_active(true)
+    });
+    assert!(press(&mut app, 'l'));
+    assert!(screen(ScreenId::Rules).on_line(&mut app, "3"));
+    assert!(
+        !app.rules.unreviewed_next,
+        "cancelled choice must not bypass a later review"
+    );
+    assert!(app.rules.table.rows.is_empty());
 }
 
 /// `n` is the window's "Not now": gone here, recorded for the window, and the

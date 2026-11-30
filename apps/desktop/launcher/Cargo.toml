@@ -37,6 +37,7 @@ nrr-qt-host = { path = "../qt-host" }
 # types; production wiring of `NamedPipeIpcClient` runs through the
 # BackendFacadeHandle switch.
 nrr-ipc-client = { path = "../../../core/ipc-client" }
+nrr-client-logic = { path = "../../../core/client-logic" }
 # GUI-only sidecar SQLite for rule comments, foreign-OS passthrough
 # sections, and pending-apply state. The launcher owns the singleton handle
 # and dispatches `sidecar.*` RPC operations locally (they don't cross the
@@ -91,7 +92,6 @@ embed-resource = "2"
 jiff.workspace = true
 # The Rust twin of the rules-file writer, so the import round trip is checked
 # down to the exported bytes.
-nrr-client-logic = { path = "../../../core/client-logic" }
 tempfile = "3"
 
 [lints]

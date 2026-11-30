@@ -1,6 +1,194 @@
 use super::*;
 
 #[test]
+fn install_and_supplied_recompile_report_their_own_filter_inputs() {
+    let (_, orch, policies, rules, _) = fixture();
+    let sid = "S-1-5-21-filter-report-a";
+    policies.set(sid, snap_primary_only("Wi-Fi"));
+    let supplied_book = rules_with_n_primary_ips(3);
+    let mut initial_book = supplied_book.clone();
+    let mut primary = initial_book.rule_book.primary.rules().to_vec();
+    // Use the lower slots first so recompile only appends a filter weight.
+    primary.sort_by_key(|rule| match rule.address_match {
+        Some(CanonicalAddressMatch::ExactIp(IpAddr::V4(ip))) => {
+            nrr_platform_api::wfp_slotting::slot_of(ip)
+        }
+        _ => panic!("the fixture contains only exact IPv4 rules"),
+    });
+    primary.pop().expect("three initial candidates");
+    initial_book.rule_book.primary = CanonicalRuleSet::from_rules(primary);
+    rules.set(initial_book);
+    let source = BookSource::Applying {
+        owner: nrr_storage::BASELINE_PRINCIPAL.to_owned(),
+        generation: 6,
+        activation: None,
+    };
+    *rules.source.lock().unwrap() = Some((source.clone(), 6));
+
+    let installed = orch.install_for_sid_observed(sid).expect("install book");
+    assert_eq!(installed.book_source, Some(source));
+    assert_eq!(installed.book_decode_generation, 6);
+    assert_eq!(installed.filters_added, 2);
+    assert!(matches!(
+        installed.disposition,
+        FilterReconcileDisposition::Submitted { .. }
+    ));
+
+    let supplied = orch
+        .recompile_for_sid_with_rules_observed(sid, &supplied_book)
+        .expect("install caller's book");
+    assert_eq!(supplied.book_source, Some(BookSource::Untracked));
+    assert_eq!(supplied.book_decode_generation, 0);
+    assert_eq!(supplied.filters_added, 1);
+    assert_eq!(supplied.live_total, 3);
+    assert!(matches!(
+        supplied.disposition,
+        FilterReconcileDisposition::Submitted { .. }
+    ));
+}
+
+#[test]
+fn recompile_reports_earlier_withdrawal_with_its_own_book_source() {
+    use std::collections::VecDeque;
+
+    struct SequentialBooks(Mutex<VecDeque<(BookSource, u64)>>);
+    impl RulesProvider for SequentialBooks {
+        fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
+            Some(rules_with_n_primary_ips(2))
+        }
+
+        fn rules_read_with_source_for(&self, _: &str) -> RulesRead<SourcedRulesSnapshot> {
+            let (source, decode_generation) = self.0.lock().unwrap().pop_front().unwrap();
+            RulesRead::Rules(SourcedRulesSnapshot {
+                snapshot: rules_with_n_primary_ips(2),
+                source,
+                decode_generation,
+            })
+        }
+    }
+
+    let sid = "S-1-5-21-withdrawal-report";
+    let book_source = |generation| BookSource::Applying {
+        owner: if generation == 3 {
+            sid.to_owned()
+        } else {
+            nrr_storage::BASELINE_PRINCIPAL.to_owned()
+        },
+        generation,
+        activation: None,
+    };
+    let books = [
+        (book_source(1), 1),
+        (book_source(2), 2),
+        (book_source(3), 3),
+    ];
+    let api = Arc::new(MockWindowsApi::new());
+    let session = Arc::new(WfpSession::open(Arc::clone(&api) as Arc<dyn WindowsApiPort>).unwrap());
+    let policies = Arc::new(ScriptedSource::default());
+    policies.set(sid, snap_primary_only("Wi-Fi"));
+    let orch = PerSidApplyOrchestrator::new(
+        session,
+        Arc::clone(&policies) as Arc<dyn RoutePolicySource>,
+        Arc::new(SequentialBooks(Mutex::new(VecDeque::from(books)))),
+        Arc::new(MockFqdnCacheLookup::new()),
+        Arc::new(CollectAudit::default()),
+    );
+    assert_eq!(orch.install_for_sid(sid).expect("initial filters"), 2);
+    policies.per_sid.lock().unwrap().remove(sid);
+
+    api.record_wfp_history();
+    let report = orch.recompile_for_sid_observed(sid).expect("recompile");
+    assert!(api.wfp_filters.lock().unwrap().is_empty());
+    assert!(!api.wfp_history().is_empty());
+    assert_eq!(
+        report.disposition,
+        FilterReconcileDisposition::NoFiltersRequired
+    );
+    assert_eq!(report.book_source, Some(book_source(3)));
+    assert_eq!(report.book_decode_generation, 3);
+    assert_eq!(report.live_total, 0);
+    let withdrawal = report
+        .prior_withdrawal
+        .expect("report the earlier WFP withdrawal");
+    assert_eq!(
+        withdrawal.disposition,
+        FilterReconcileDisposition::Withdrawn
+    );
+    assert_eq!(withdrawal.book_source, book_source(2));
+    assert_eq!(withdrawal.book_decode_generation, 2);
+}
+
+#[test]
+fn periodic_filter_reconcile_reports_the_book_used_to_build_its_replacement() {
+    use super::super::{compute::FilterReconcileDisposition, types::BookSource};
+
+    let sid = "S-1-5-21-A";
+    let (api, orch, policies, rules, _) = fixture();
+    policies.set(sid, snap_primary_only("Wi-Fi"));
+    let newer = rules_with_n_primary_ips(3);
+    let mut initial = newer.rule_book.primary.rules().to_vec();
+    // Windows IDs include the packed slot's weight. Append the highest slot
+    // so this fixture adds ONE filter without reweighting existing slots.
+    initial.sort_by_key(|rule| match rule.address_match {
+        Some(CanonicalAddressMatch::ExactIp(IpAddr::V4(ip))) => {
+            nrr_platform_api::wfp_slotting::slot_of(ip)
+        }
+        _ => panic!("the fixture contains only exact IPv4 rules"),
+    });
+    initial.pop().expect("three initial candidates");
+    rules.set(ActiveRulesSnapshot {
+        rule_book: CanonicalRuleBook {
+            primary: CanonicalRuleSet::from_rules(initial),
+            secondary: CanonicalRuleSet::default(),
+        },
+    });
+    orch.install_for_sid(sid).expect("install initial filters");
+
+    let baseline = BookSource::Stored {
+        owner: nrr_storage::BASELINE_PRINCIPAL.to_owned(),
+        revision_id: "rev-baseline".to_owned(),
+        content_hash: "content-hash".to_owned(),
+        include_subdomains: true,
+        verify_generation: 3,
+        any_zone_generation: 5,
+        override_generation: 7,
+    };
+    *rules.source.lock().unwrap() = Some((baseline.clone(), 19));
+    rules.set(newer);
+    let applied = orch
+        .reconcile_secondary_coverage_with_source(sid)
+        .expect("reconcile the newer book");
+    assert_eq!(applied.sid, sid);
+    assert_eq!(applied.book_source, Some(baseline.clone()));
+    assert_eq!(applied.book_decode_generation, 19);
+    assert_eq!(applied.filters_added, 1);
+    assert_eq!(
+        applied.disposition,
+        FilterReconcileDisposition::Submitted {
+            skipped_filters: 0,
+            retirement_held: false,
+        }
+    );
+    assert_eq!(api.wfp_filters.lock().unwrap().len(), 3);
+
+    let unchanged = orch
+        .reconcile_secondary_coverage_with_source(sid)
+        .expect("reconcile unchanged filters");
+    assert_eq!(unchanged.book_source, Some(baseline));
+    assert_eq!(unchanged.book_decode_generation, 19);
+    assert_eq!(
+        unchanged.disposition,
+        FilterReconcileDisposition::MatchedTrackedIds
+    );
+
+    let skipped = orch
+        .reconcile_secondary_coverage_with_source("S-1-5-21-B")
+        .expect("untracked user is left alone");
+    assert_eq!(skipped.book_source, None);
+    assert_eq!(skipped.disposition, FilterReconcileDisposition::Skipped);
+}
+
+#[test]
 fn a_skipped_guard_does_not_report_success_while_an_obsolete_permit_remains() {
     for periodic in [false, true] {
         let sid = "S-1-5-21-A";

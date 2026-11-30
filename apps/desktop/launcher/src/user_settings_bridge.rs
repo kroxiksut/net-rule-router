@@ -18,7 +18,8 @@ use nrr_shared::preset_parser::{
 };
 use nrr_shared::user_settings::{
     portable_path, read_rules_file_bytes, UserSettings, UserSettingsError, UserSettingsStore,
-    INTENT_NOTICE_MUTES, INTENT_ROUTE_POLICY, MAX_RULES_FILE_BYTES,
+    DESKTOP_NOTICE_KEYS, INTENT_NOTICE_MUTES, INTENT_ROUTE_POLICY, MAX_RULES_FILE_BYTES,
+    NOTICE_PRIVACY_DESKTOP, NOTICE_PRIVACY_SHARED,
 };
 use nrr_ui_support::ui_preferences::{
     is_storable_json_blob, UiPreferences, MERGE_CONFLICT_POLICIES, MERGE_CONFLICT_POLICY_DEFAULT,
@@ -41,7 +42,23 @@ pub(crate) fn settings_from_preferences(preferences: &UiPreferences) -> UserSett
     settings.set_rules_folder(&preferences.user_presets_dir);
     settings.set_primary_file(&bound(&preferences.last_saved_path_primary));
     settings.set_secondary_file(&bound(&preferences.last_saved_path_secondary));
+    settings.set_import_only_active(preferences.import_only_active);
+    settings.set_auto_load_rules_on_launch(preferences.auto_load_rules_on_launch);
+    settings.set_route_primary_label(&preferences.route_primary_label);
+    settings.set_route_secondary_label(&preferences.route_secondary_label);
+    for (key, value) in desktop_notice_values(preferences) {
+        settings.set_desktop_notice(key, value);
+    }
     settings
+}
+
+fn desktop_notice_values(p: &UiPreferences) -> [(&'static str, bool); 4] {
+    [
+        (DESKTOP_NOTICE_KEYS[0], p.show_notifications),
+        (DESKTOP_NOTICE_KEYS[1], p.notify_suggestion_changes),
+        (DESKTOP_NOTICE_KEYS[2], p.notify_block_notices),
+        (DESKTOP_NOTICE_KEYS[3], p.notify_rule_duplicates),
+    ]
 }
 
 /// One path in two spellings (`\` or `/`, a trailing separator) is one path.
@@ -61,6 +78,33 @@ fn intent_object(json: &str) -> Map<String, Value> {
 /// Puts the shared fields over `preferences`. A value the preferences file
 /// cannot hold (a line break, an oversized intent) leaves the field as it was.
 pub(crate) fn overlay(preferences: &mut UiPreferences, settings: &UserSettings) {
+    if let Some(hide) = settings.notice_privacy(NOTICE_PRIVACY_SHARED) {
+        preferences.hide_block_notice_addresses = hide;
+    }
+    if let Some(v) = settings.desktop_notice(DESKTOP_NOTICE_KEYS[0]) {
+        preferences.show_notifications = v;
+    }
+    if let Some(v) = settings.desktop_notice(DESKTOP_NOTICE_KEYS[1]) {
+        preferences.notify_suggestion_changes = v;
+    }
+    if let Some(v) = settings.desktop_notice(DESKTOP_NOTICE_KEYS[2]) {
+        preferences.notify_block_notices = v;
+    }
+    if let Some(v) = settings.desktop_notice(DESKTOP_NOTICE_KEYS[3]) {
+        preferences.notify_rule_duplicates = v;
+    }
+    if let Some(label) = settings.route_primary_label() {
+        preferences.route_primary_label = label.to_owned();
+    }
+    if let Some(label) = settings.route_secondary_label() {
+        preferences.route_secondary_label = label.to_owned();
+    }
+    if let Some(value) = settings.import_only_active() {
+        preferences.import_only_active = value;
+    }
+    if let Some(value) = settings.auto_load_rules_on_launch() {
+        preferences.auto_load_rules_on_launch = value;
+    }
     let folder = &settings.rules_folder;
     if one_line(folder) && !same_path(folder, &preferences.user_presets_dir) {
         preferences.user_presets_dir = folder.clone();
@@ -143,7 +187,52 @@ pub(crate) fn preference_changes(
     before: &UiPreferences,
     after: &UiPreferences,
 ) -> Map<String, Value> {
-    let fields: [(&str, Value, Value); 10] = [
+    let fields: [(&str, Value, Value); 19] = [
+        (
+            "hideBlockNoticeAddresses",
+            before.hide_block_notice_addresses.into(),
+            after.hide_block_notice_addresses.into(),
+        ),
+        (
+            "showNotifications",
+            before.show_notifications.into(),
+            after.show_notifications.into(),
+        ),
+        (
+            "notifySuggestionChanges",
+            before.notify_suggestion_changes.into(),
+            after.notify_suggestion_changes.into(),
+        ),
+        (
+            "notifyBlockNotices",
+            before.notify_block_notices.into(),
+            after.notify_block_notices.into(),
+        ),
+        (
+            "notifyRuleDuplicates",
+            before.notify_rule_duplicates.into(),
+            after.notify_rule_duplicates.into(),
+        ),
+        (
+            "routePrimaryLabel",
+            before.route_primary_label.clone().into(),
+            after.route_primary_label.clone().into(),
+        ),
+        (
+            "routeSecondaryLabel",
+            before.route_secondary_label.clone().into(),
+            after.route_secondary_label.clone().into(),
+        ),
+        (
+            "importOnlyActive",
+            before.import_only_active.into(),
+            after.import_only_active.into(),
+        ),
+        (
+            "autoLoadRulesOnLaunch",
+            before.auto_load_rules_on_launch.into(),
+            after.auto_load_rules_on_launch.into(),
+        ),
         (
             "userPresetsDir",
             before.user_presets_dir.clone().into(),
@@ -210,6 +299,7 @@ pub(crate) struct UserSettingsMirror {
     /// The file did not read when the session opened, so it was never seeded:
     /// the first write that finds it absent writes it whole.
     unseeded: bool,
+    known_privacy: bool,
 }
 
 impl UserSettingsMirror {
@@ -218,6 +308,7 @@ impl UserSettingsMirror {
             store,
             known: settings_from_preferences(preferences),
             unseeded: false,
+            known_privacy: preferences.hide_block_notice_addresses,
         }
     }
 
@@ -239,6 +330,7 @@ impl UserSettingsMirror {
     /// not its own change when its next snapshot carries it back.
     pub(crate) fn adopt(&mut self, preferences: &UiPreferences) {
         self.known = settings_from_preferences(preferences);
+        self.known_privacy = preferences.hide_block_notice_addresses;
     }
 
     /// Merges into the file each shared field `preferences` holds differently
@@ -248,7 +340,8 @@ impl UserSettingsMirror {
         preferences: &UiPreferences,
     ) -> Result<bool, UserSettingsError> {
         let mine = settings_from_preferences(preferences);
-        if !self.known.clone().adopt_changes(&self.known, &mine) {
+        let privacy_changed = preferences.hide_block_notice_addresses != self.known_privacy;
+        if !privacy_changed && !self.known.clone().adopt_changes(&self.known, &mine) {
             return Ok(false);
         }
         if self.unseeded {
@@ -258,8 +351,15 @@ impl UserSettingsMirror {
         let known = &self.known;
         self.store.update(|current| {
             current.adopt_changes(known, &mine);
+            if privacy_changed {
+                current.set_notice_privacy(
+                    NOTICE_PRIVACY_SHARED,
+                    preferences.hide_block_notice_addresses,
+                );
+            }
         })?;
         self.known = mine;
+        self.known_privacy = preferences.hide_block_notice_addresses;
         Ok(true)
     }
 }
@@ -587,13 +687,21 @@ pub(crate) fn open_session_in(
     writable: bool,
 ) -> Option<UserSettingsMirror> {
     if !writable {
+        // The legacy choice did not read; an explicit shared value may still
+        // be authoritative, but an absent one must not reveal addresses.
+        preferences.hide_block_notice_addresses = true;
         match store.load() {
             Ok(Some(settings)) => overlay(preferences, &settings),
             Ok(None) => {}
-            Err(error) => eprintln!("nrr-launcher: user settings not read: {error}"),
+            Err(error) => {
+                preferences.hide_block_notice_addresses = true;
+                eprintln!("nrr-launcher: user settings not read: {error}");
+            }
         }
+        preferences.hide_block_notice_addresses = true;
         return None;
     }
+    let observed_desktop_privacy = preferences.hide_block_notice_addresses;
     match store.load_or_seed(|| settings_from_preferences(preferences)) {
         Ok(outcome) => {
             if outcome.seeded {
@@ -607,6 +715,67 @@ pub(crate) fn open_session_in(
                 );
             } else {
                 overlay(preferences, &outcome.settings);
+                if DESKTOP_NOTICE_KEYS
+                    .iter()
+                    .any(|key| outcome.settings.desktop_notice(key).is_none())
+                {
+                    let values = desktop_notice_values(preferences);
+                    if let Err(error) = store.update(|settings| {
+                        for (key, value) in values {
+                            if settings.desktop_notice(key).is_none() {
+                                settings.set_desktop_notice(key, value);
+                            }
+                        }
+                    }) {
+                        eprintln!(
+                            "nrr-launcher: desktop notification preferences not migrated: {error}"
+                        );
+                    } else if let Ok(Some(current)) = store.load() {
+                        overlay(preferences, &current);
+                    }
+                }
+                if outcome.settings.route_primary_label().is_none()
+                    || outcome.settings.route_secondary_label().is_none()
+                {
+                    let primary = preferences.route_primary_label.clone();
+                    let secondary = preferences.route_secondary_label.clone();
+                    if let Err(error) = store.update(|settings| {
+                        if settings.route_primary_label().is_none() {
+                            settings.set_route_primary_label(&primary);
+                        }
+                        if settings.route_secondary_label().is_none() {
+                            settings.set_route_secondary_label(&secondary);
+                        }
+                    }) {
+                        eprintln!("nrr-launcher: connection names not migrated: {error}");
+                    } else if let Ok(Some(current)) = store.load() {
+                        overlay(preferences, &current);
+                    }
+                }
+                if outcome.settings.import_only_active().is_none() {
+                    let value = preferences.import_only_active;
+                    if let Err(error) = store.update(|settings| {
+                        if settings.import_only_active().is_none() {
+                            settings.set_import_only_active(value);
+                        }
+                    }) {
+                        eprintln!("nrr-launcher: import default not migrated: {error}");
+                    } else if let Ok(Some(current)) = store.load() {
+                        overlay(preferences, &current);
+                    }
+                }
+                if outcome.settings.auto_load_rules_on_launch().is_none() {
+                    let value = preferences.auto_load_rules_on_launch;
+                    if let Err(error) = store.update(|settings| {
+                        if settings.auto_load_rules_on_launch().is_none() {
+                            settings.set_auto_load_rules_on_launch(value);
+                        }
+                    }) {
+                        eprintln!("nrr-launcher: GUI autoload preference not migrated: {error}");
+                    } else if let Ok(Some(current)) = store.load() {
+                        overlay(preferences, &current);
+                    }
+                }
                 // An agreement accepted before the file carried it: the
                 // terminal client reads it only from here.
                 let accepted = preferences.accepted_eula_version;
@@ -634,9 +803,24 @@ pub(crate) fn open_session_in(
                     let _ = store.update(|settings| settings.window_parked = parked);
                 }
             }
+            if outcome
+                .settings
+                .notice_privacy(NOTICE_PRIVACY_DESKTOP)
+                .is_none()
+            {
+                if let Err(error) = store.update(|settings| {
+                    if settings.notice_privacy(NOTICE_PRIVACY_DESKTOP).is_none() {
+                        settings
+                            .set_notice_privacy(NOTICE_PRIVACY_DESKTOP, observed_desktop_privacy);
+                    }
+                }) {
+                    eprintln!("nrr-launcher: desktop privacy observation not recorded: {error}");
+                }
+            }
             Some(UserSettingsMirror::new(store, preferences))
         }
         Err(error) => {
+            preferences.hide_block_notice_addresses = true;
             // A file we cannot read is the user's copy; it is not rewritten
             // until it reads again.
             eprintln!("nrr-launcher: user settings not read, not written until they read: {error}");
@@ -663,6 +847,313 @@ mod tests {
             service_intent_json: r#"{"stability":{"verbose-logging":true}}"#.to_string(),
             ..UiPreferences::default()
         }
+    }
+
+    #[test]
+    fn existing_shared_file_preserves_and_migrates_both_connection_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| s.selected_set = "user:existing".into())
+            .expect("seed");
+        let mut prefs = preferences();
+        prefs.route_primary_label = "Work".into();
+        prefs.route_secondary_label = "".into();
+        open_session_in(store_in(&dir), &mut prefs, true).expect("session");
+        let state = store.load().expect("read").expect("file");
+        assert_eq!(
+            state.other.get("route-primary-label"),
+            Some(&Value::String("Work".into()))
+        );
+        assert_eq!(
+            state.other.get("route-secondary-label"),
+            Some(&Value::String("".into()))
+        );
+        assert_eq!(state.selected_set, "user:existing");
+    }
+
+    #[test]
+    fn a_terminal_name_wins_over_stale_desktop_and_other_writes_do_not_erase_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut prefs = preferences();
+        prefs.route_primary_label = "Old desktop".into();
+        let mut mirror = open_session_in(store_in(&dir), &mut prefs, true).expect("session");
+        let store = store_in(&dir);
+        store
+            .update(|s| {
+                s.other.insert(
+                    "route-primary-label".into(),
+                    Value::String("Terminal".into()),
+                );
+            })
+            .expect("terminal edit");
+        prefs.route_secondary_label = "VPN".into();
+        mirror.publish(&prefs).expect("publish");
+        let state = store.load().expect("read").expect("file");
+        assert_eq!(
+            state.other.get("route-primary-label"),
+            Some(&Value::String("Terminal".into()))
+        );
+        assert_eq!(
+            state.other.get("route-secondary-label"),
+            Some(&Value::String("VPN".into()))
+        );
+        overlay(&mut prefs, &state);
+        assert_eq!(prefs.route_primary_label, "Terminal");
+    }
+
+    #[test]
+    fn desktop_privacy_migration_keeps_terminal_choice_and_requires_explicit_resolution() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| {
+                s.other.insert(
+                    "hide-block-addresses-tui-observed".into(),
+                    Value::Bool(false),
+                );
+            })
+            .expect("terminal first");
+        let mut prefs = preferences();
+        prefs.hide_block_notice_addresses = true;
+        let mut mirror = open_session_in(store_in(&dir), &mut prefs, true).expect("session");
+        let initial = store.load().expect("read").expect("file");
+        assert_eq!(
+            initial.other.get("hide-block-addresses-desktop-observed"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            initial.other.get("hide-block-addresses-tui-observed"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            initial.other.get("hide-block-addresses-shared"),
+            None,
+            "migration cannot choose on behalf of the user"
+        );
+        prefs.hide_block_notice_addresses = false;
+        mirror.publish(&prefs).expect("explicit choice");
+        let after = store.load().expect("read").expect("file");
+        assert_eq!(
+            after.other.get("hide-block-addresses-shared"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            after.other.get("hide-block-addresses-tui-observed"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn unreadable_desktop_preferences_remain_private_even_if_shared_says_show() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| {
+                s.other
+                    .insert("hide-block-addresses-shared".into(), Value::Bool(false));
+            })
+            .expect("shared choice");
+        let mut prefs = preferences();
+        assert!(open_session_in(store_in(&dir), &mut prefs, false).is_none());
+        assert!(
+            prefs.hide_block_notice_addresses,
+            "unreadable desktop preferences must not expose addresses"
+        );
+    }
+
+    #[test]
+    fn unreadable_desktop_preferences_without_a_shared_choice_hide_addresses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut prefs = preferences();
+        prefs.hide_block_notice_addresses = false;
+        assert!(open_session_in(store_in(&dir), &mut prefs, false).is_none());
+        assert!(
+            prefs.hide_block_notice_addresses,
+            "unknown legacy privacy must not expose addresses"
+        );
+    }
+
+    #[test]
+    fn damaged_shared_privacy_does_not_expose_desktop_addresses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        std::fs::write(store.path(), "{broken").expect("damage");
+        let mut prefs = preferences();
+        prefs.hide_block_notice_addresses = false;
+        assert!(open_session_in(store_in(&dir), &mut prefs, true).is_some());
+        assert!(prefs.hide_block_notice_addresses);
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("read"),
+            "{broken"
+        );
+    }
+
+    #[test]
+    fn desktop_notices_migrate_and_terminal_changes_do_not_get_lost() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| s.selected_set = "user:existing".into())
+            .expect("existing");
+        let mut prefs = preferences();
+        prefs.show_notifications = false;
+        prefs.notify_block_notices = false;
+        let mut mirror = open_session_in(store_in(&dir), &mut prefs, true).expect("session");
+        let migrated = store.load().expect("read").expect("file");
+        assert_eq!(
+            migrated.other.get("desktop-show-notifications"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            migrated.other.get("desktop-notify-block-notices"),
+            Some(&Value::Bool(false))
+        );
+        store
+            .update(|s| {
+                s.other
+                    .insert("desktop-show-notifications".into(), Value::Bool(true));
+            })
+            .expect("terminal change");
+        prefs.notify_rule_duplicates = false;
+        mirror.publish(&prefs).expect("publish");
+        let after = store.load().expect("read").expect("file");
+        assert_eq!(
+            after.other.get("desktop-show-notifications"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            after.other.get("desktop-notify-rule-duplicates"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn desktop_notifications_adopt_terminal_choice_before_gui_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| {
+                s.other
+                    .insert("desktop-show-notifications".into(), Value::Bool(false));
+            })
+            .expect("terminal choice");
+        let mut prefs = preferences();
+        prefs.show_notifications = true;
+        assert!(open_session_in(store_in(&dir), &mut prefs, true).is_some());
+        assert!(!prefs.show_notifications);
+    }
+
+    #[test]
+    fn existing_shared_file_migrates_gui_autoload_without_clobbering_other_data() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| s.selected_set = "user:existing".into())
+            .expect("existing");
+        let mut prefs = preferences();
+        prefs.auto_load_rules_on_launch = false;
+        assert!(open_session_in(store_in(&dir), &mut prefs, true).is_some());
+        let settings = store.load().expect("read").expect("file");
+        assert_eq!(
+            settings.other.get("auto-load-rules-on-launch"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(settings.selected_set, "user:existing");
+    }
+
+    #[test]
+    fn terminal_gui_autoload_choice_wins_over_stale_gui_preference() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|s| {
+                s.other
+                    .insert("auto-load-rules-on-launch".into(), Value::Bool(false));
+            })
+            .expect("choice");
+        let mut prefs = preferences();
+        prefs.auto_load_rules_on_launch = true;
+        assert!(open_session_in(store_in(&dir), &mut prefs, true).is_some());
+        assert!(!prefs.auto_load_rules_on_launch);
+    }
+
+    #[test]
+    fn existing_shared_file_migrates_the_users_disabled_import_filter() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|settings| settings.selected_set = "user:existing".into())
+            .expect("existing settings");
+        let mut prefs = preferences();
+        prefs.import_only_active = false;
+        let mirror = open_session_in(store_in(&dir), &mut prefs, true);
+        assert!(mirror.is_some());
+        let settings = store.load().expect("read").expect("file");
+        assert_eq!(
+            settings.other.get("import-only-active"),
+            Some(&Value::Bool(false)),
+            "existing preference must reach the shared file without replacing unrelated fields"
+        );
+        assert_eq!(settings.selected_set, "user:existing");
+    }
+
+    #[test]
+    fn terminal_choice_before_gui_start_is_not_replaced_by_older_gui_preferences() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        store
+            .update(|settings| {
+                settings
+                    .other
+                    .insert("import-only-active".into(), Value::Bool(false));
+            })
+            .expect("terminal choice");
+        let mut prefs = preferences();
+        prefs.import_only_active = true;
+        assert!(open_session_in(store_in(&dir), &mut prefs, true).is_some());
+        assert!(
+            !prefs.import_only_active,
+            "the shared choice must override old GUI prefs"
+        );
+        assert_eq!(
+            store
+                .load()
+                .expect("read")
+                .expect("file")
+                .other
+                .get("import-only-active"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn unrelated_gui_change_does_not_undo_a_terminal_import_choice() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut prefs = preferences();
+        let mut mirror = open_session_in(store_in(&dir), &mut prefs, true).expect("mirror");
+        let store = store_in(&dir);
+        store
+            .update(|settings| {
+                settings
+                    .other
+                    .insert("import-only-active".into(), Value::Bool(false));
+            })
+            .expect("terminal choice");
+        prefs.selected_preset_set = "user:changed".into();
+        mirror.publish(&prefs).expect("publish");
+        let settings = store.load().expect("read").expect("file");
+        assert_eq!(
+            settings.other.get("import-only-active"),
+            Some(&Value::Bool(false)),
+            "an unrelated GUI write must not clobber the terminal choice"
+        );
+        assert_eq!(settings.selected_set, "user:changed");
+        overlay(&mut prefs, &settings);
+        assert!(
+            !prefs.import_only_active,
+            "the open GUI must learn the terminal choice"
+        );
     }
 
     #[test]
@@ -1227,8 +1718,10 @@ mod tests {
         let path = store_in(&dir).path().to_path_buf();
         std::fs::write(&path, "{broken").expect("seed");
         let mut prefs = preferences();
+        prefs.hide_block_notice_addresses = true;
+        let before = prefs.clone();
         let mirror = open_session_in(store_in(&dir), &mut prefs, true);
-        assert_eq!(prefs, preferences());
+        assert_eq!(prefs, before);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "{broken");
 
         let mut mirror = mirror.expect("written once the file reads again");

@@ -113,6 +113,7 @@ pub mod foreign_tunnels;
 pub mod fqdn_cache_lookup;
 pub mod health;
 pub mod hosts_bypass;
+pub mod initiator_evidence;
 pub mod integrity_review;
 pub mod ipc;
 pub mod ipc_handlers;

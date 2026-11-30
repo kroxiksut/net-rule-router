@@ -88,8 +88,8 @@ pub struct EnforcedRevisionStamp {
 pub struct ActiveRevisionPointer {
     pub revision_id: String,
     pub activated_at: i64,
-    /// Always `None`: no writer records an attempt here. Kept because the
-    /// column is part of the pointer's signed fields.
+    /// Activation that committed this pointer, covered by the pointer's HMAC.
+    /// `None` for legacy pointers and realignment without an activation.
     pub apply_attempt_id: Option<String>,
 }
 

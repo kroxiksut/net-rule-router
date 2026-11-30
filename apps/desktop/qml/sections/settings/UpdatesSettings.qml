@@ -25,6 +25,7 @@ GroupBox {
 
         CheckBox {
             id: updateCheckBox
+            property string searchTargetId: "setting.settings.updates.auto-check.label"
             Layout.fillWidth: true
             onToggled: root.updatePrefs({ updateCheckEnabled: checked })
             // A `checked:` binding dies on the first click; this one keeps
@@ -58,6 +59,7 @@ GroupBox {
             }
             ThemedComboBox {
                 id: intervalCombo
+                property string searchTargetId: "setting.settings.updates.auto-check.interval"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 enabled: updateCheckBox.checked

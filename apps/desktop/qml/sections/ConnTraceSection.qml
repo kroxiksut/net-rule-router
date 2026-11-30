@@ -895,6 +895,7 @@ ScrollView {
                     Layout.fillWidth: true
                     spacing: root.uiTheme.spacingSm
                     ThemedButton {
+                        property string searchTargetId: "action.trace-entries"
                         theme: root.uiTheme
                         visible: !section._connTraceShown
                         enabled: !section._connTraceLoading
@@ -943,6 +944,7 @@ ScrollView {
                         font.pixelSize: root.uiTheme.baseFontSizePx - 1
                     }
                     ThemedButton {
+                        property string searchTargetId: "action.trace-refresh-entries"
                         theme: root.uiTheme
                         visible: section._connTraceShown
                         enabled: !section._connTraceLoading

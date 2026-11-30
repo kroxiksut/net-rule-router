@@ -1,0 +1,16 @@
+{
+  "cases": [
+    {"name":"exact title","input":{"query":"dns","entries":[{"id":"dns","title":"DNS","path":"Settings","description":"Resolvers"},{"id":"dns-compatibility","title":"DNS compatibility","path":"Settings","description":"Avoid conflicts"}]},"expected":["dns","dns-compatibility"]},
+    {"name":"title word","input":{"query":"compat","entries":[{"id":"dns","title":"DNS compatibility","path":"Settings","description":"Resolvers"},{"id":"logs","title":"Logs","path":"Diagnostics","description":"Compatibility history"}]},"expected":["dns","logs"]},
+    {"name":"description","input":{"query":"resolver","entries":[{"id":"dns","title":"DNS servers","path":"Settings","description":"Choose resolvers"},{"id":"logs","title":"Logs","path":"Diagnostics","description":"Events"}]},"expected":["dns"]},
+    {"name":"case and whitespace","input":{"query":"  DNS   servers ","entries":[{"id":"dns","title":"DNS servers","path":"Settings","description":"Resolvers"}]},"expected":["dns"]},
+    {"name":"empty","input":{"query":"","entries":[{"id":"dns","title":"DNS","path":"Settings","description":"Resolvers"}]},"expected":[]},
+    {"name":"no match","input":{"query":"proxy","entries":[{"id":"dns","title":"DNS","path":"Settings","description":"Resolvers"}]},"expected":[]},
+    {"name":"stable order","input":{"query":"dns","entries":[{"id":"first","title":"DNS log","path":"Settings","description":""},{"id":"second","title":"DNS cache","path":"Settings","description":""}]},"expected":["first","second"]},
+    {"name":"path","input":{"query":"diagnostics","entries":[{"id":"logs","title":"Logs","path":"Diagnostics","description":"Events"}]},"expected":["logs"]},
+    {"name":"russian synonym","input":{"query":"утечка","entries":[{"id":"leak","title":"Защита от утечки","path":"Настройки","description":"","aliases":["утечка","kill switch"]}]},"expected":["leak"]},
+    {"name":"english synonym","input":{"query":"KILL SWITCH","entries":[{"id":"leak","title":"Leak protection","path":"Settings","description":"","aliases":["leak","kill switch"]}]},"expected":["leak"]},
+    {"name":"unicode whitespace","input":{"query":" DNS\uFEFFservers ","entries":[{"id":"dns","title":"DNS servers","path":"Settings","description":""}]},"expected":["dns"]},
+    {"name":"final sigma","input":{"query":"ΟΣ","entries":[{"id":"greek","title":"ος","path":"","description":""}]},"expected":["greek"]}
+  ]
+}

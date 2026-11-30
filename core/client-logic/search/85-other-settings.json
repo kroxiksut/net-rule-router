@@ -1,0 +1,456 @@
+[
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.superseded-days",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.superseded-days",
+    "title_fallback": "Keep superseded revisions for (days)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.superseded-days-tooltip",
+    "description_fallback": "Earlier versions of your rules that you can roll back to. Keep them longer for a longer history, or shorter to save disk space.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "revisions:superseded-days"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.superseded-count",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.superseded-count",
+    "title_fallback": "Maximum superseded revisions",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.superseded-count-tooltip",
+    "description_fallback": "The most earlier versions kept, whatever their age. Once there are more, the oldest go first.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "revisions:superseded-count"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.rejected-days",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.rejected-days",
+    "title_fallback": "Keep rejected revisions for (days)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.rejected-days-tooltip",
+    "description_fallback": "Rule sets the service refused to apply are kept this long, so the history still shows why they were refused.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "revisions:rejected-days"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.rolledback-days",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.rolledback-days",
+    "title_fallback": "Keep rolled-back revisions for (days)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.rolledback-days-tooltip",
+    "description_fallback": "Rule sets that were undone, by you or after a failed apply, are kept this long so you can return to them.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "revisions:rolledback-days"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.rolledback-count",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.rolledback-count",
+    "title_fallback": "Maximum rolled-back revisions",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.rolledback-count-tooltip",
+    "description_fallback": "The most undone rule sets kept, whatever their age. Once there are more, the oldest go first.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "revisions:rolledback-count"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.revisions.retention.pin-lkg",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.revisions.retention.pin-lkg",
+    "title_fallback": "Always keep last known-good revision",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.revisions.retention.pin-lkg-hint",
+    "description_fallback": "The most recent superseded revision is pinned and excluded from age and count limits.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "logs",
+    "tui_item": "pin-lkg"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.experimental.detailed-mode.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.experimental.detailed-mode.label",
+    "title_fallback": "Detailed mode",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.experimental.detailed-mode.note",
+    "description_fallback": "Shows extra fine-tuning switches under Settings → Routing behavior. Off by default: without it, NetRuleRouter uses sensible defaults for them. The main routing switches stay visible either way.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "experimental",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.experimental.vm-section.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.experimental.vm-section.label",
+    "title_fallback": "Virtual machines screen",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.experimental.vm-section.note",
+    "description_fallback": "Adds a Virtual machines screen under Rules that sends a hypervisor's traffic over the connection you pick. Not verified on real hardware yet: the screen may be incomplete and the choice may not apply to every machine.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "experimental",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.experimental.allow-mode-a.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.experimental.allow-mode-a.label",
+    "title_fallback": "Allow the legacy routing method (watching system DNS)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.experimental.allow-mode-a.note",
+    "description_fallback": "Watching system DNS is the legacy routing method, kept for reference only. It is not maintained, may not work, and may be removed in a future release; the supported method is the local DNS resolver. Turn this on only if you specifically need to choose it in the routing settings.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "experimental",
+    "tui_category": "routing",
+    "tui_unavailable_reason": "in-development",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "gui_when": [
+      "notImplemented"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.service.offer-install.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.service.offer-install.label",
+    "title_fallback": "Offer to install the service when it is missing",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.service.offer-install.description",
+    "description_fallback": "Without the background service the app applies no rules at all, so it offers to install one. Dismissing the offer holds it back for a week; turning this off stops it entirely.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.service.admin-auto-revoke.disable-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.service.admin-auto-revoke.disable-label",
+    "title_fallback": "Do not revoke administrator approval automatically",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.service.admin-auto-revoke.note",
+    "description_fallback": "After you approve administrator access, it stays available without new prompts. If it sits unused for this long, the app gives it up on its own; the next administrative action will ask again.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.service.admin-auto-revoke.minutes-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.service.admin-auto-revoke.minutes-label",
+    "title_fallback": "Revoke after this long unused (minutes)",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.service.admin-auto-revoke.note",
+    "description_fallback": "After you approve administrator access, it stays available without new prompts. If it sits unused for this long, the app gives it up on its own; the next administrative action will ask again.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.presets.bundled-presets.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.presets.bundled-presets.label",
+    "title_fallback": "Show ready-made rule sets above the rules list",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.presets.bundled-presets.description",
+    "description_fallback": "Shows a list of ready-made rule sets (by country, plus an example) above the rules list, to load one with a click. The \"Hide\" button on that row also turns this off.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.presets.user-folder.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.presets.user-folder.title",
+    "title_fallback": "My rule sets",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.presets.user-folder.description",
+    "description_fallback": "Point the quick-load dropdown at your own folder instead of the sets that come with the app. The folder can hold \"rules_primary.txt\" and \"rules_secondary.txt\" directly, or one subfolder per set — each subfolder's name becomes the entry in the dropdown.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.updates.auto-check.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.updates.auto-check.label",
+    "title_fallback": "Check for a new version automatically",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.updates.auto-check.description",
+    "description_fallback": "The app asks the project's release page on GitHub whether a newer version is out and shows a notice if it is. Nothing is downloaded or installed, and routing is not touched. The count starts at the first start and restarts after every check, including one from the Help menu. Turned off, the app sends no such request. Takes effect at the next start.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "updates",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_when": [
+      "updateCheckAvailable"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.updates.auto-check.interval",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.updates.auto-check.interval",
+    "title_fallback": "How often",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.updates.auto-check.description",
+    "description_fallback": "The app asks the project's release page on GitHub whether a newer version is out and shows a notice if it is. Nothing is downloaded or installed, and routing is not touched. The count starts at the first start and restarts after every check, including one from the Help menu. Turned off, the app sends no such request. Takes effect at the next start.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "updates",
+    "surfaces": [
+      "gui"
+    ],
+    "gui_when": [
+      "updateCheckAvailable"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.updates.compat-banner-mode.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.updates.compat-banner-mode.label",
+    "title_fallback": "Compatibility banner",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.updates.compat-banner-mode.description",
+    "description_fallback": "Controls when the GUI shows the version-mismatch banner. \"Automatic\" only warns on an incompatible protocol.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.traffic.export-unit",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.export-unit",
+    "title_fallback": "Export units",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "traffic",
+    "tui_item": "traffic-export-unit"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.traffic.export-include-virtual",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.export-include-virtual",
+    "title_fallback": "Include virtual adapters in export",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "traffic",
+    "tui_item": "traffic-export-include-virtual"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.routing.failure-policy.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.failure-policy.title",
+    "title_fallback": "Apply failure policy",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.routing.failure-policy.description",
+    "description_fallback": "Choose how the service handles partial failures during multi-step rule application.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "failure-policy",
+    "tui_item": "failure-policy"
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.diagnostics.show-audit-tab.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.show-audit-tab.label",
+    "title_fallback": "Show security audit tab",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.diagnostics.show-audit-tab.help",
+    "description_fallback": "The security audit trail is always recorded, regardless of this setting. This only shows or hides the audit viewing tab in the Logs view.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.autosave.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.autosave.label",
+    "title_fallback": "Save changes automatically after",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.autosave.help",
+    "description_fallback": "Changes on this page are saved automatically once you stop editing, when you press Apply, and when you leave the page. Reset restores the factory defaults.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "85-other-settings",
+    "id": "setting.settings.routing.kill-switch.block-all-warn-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.block-all-warn-label",
+    "title_fallback": "Warn while leak protection is holding all traffic",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui"
+    ]
+  }
+]

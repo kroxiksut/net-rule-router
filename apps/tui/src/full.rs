@@ -68,6 +68,7 @@ fn event_loop(
 ) -> io::Result<()> {
     // Replaced when the user picks another language.
     let mut current = texts.clone();
+    current.follow_route_labels(app);
     // Building the whole screen model is the cost; it is paid when something
     // happened, not on every wake-up.
     let mut dirty = true;
@@ -76,8 +77,12 @@ fn event_loop(
     while !app.quit {
         if let Some(language) = app.language_change.take() {
             current = Texts::load(Some(&language), &[]);
+            current.follow_route_labels(app);
             crate::screens::rules::on_texts(app, &current);
             dirty = true;
+        }
+        if followed_at.elapsed() >= IDLE_REDRAW {
+            dirty |= current.follow_route_labels(app);
         }
         let texts = &current;
         while let Some(request) = backend.take_prompt_request() {
@@ -159,6 +164,18 @@ fn bracketed_paste(on: bool) {
 
 /// A paste is text for the focused field and nothing else: never a command.
 pub fn handle_paste(app: &mut AppState, text: &str, texts: &Texts) {
+    if let Some((query, selected)) = &mut app.navigation_search {
+        for c in text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256_usize.saturating_sub(query.chars().count()))
+        {
+            query.push(c);
+        }
+        *selected = 0;
+        app.navigation_search_blocked = false;
+        return;
+    }
     if app.help_open {
         return;
     }
@@ -182,6 +199,63 @@ fn ring_bell() {
 pub fn handle_key(app: &mut AppState, key: KeyEvent, texts: &Texts) {
     let current = screen(app.screen);
     let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl_c {
+        app.navigation_search = None;
+    }
+    if app.navigation_search.is_some() && !ctrl_c {
+        let (mut query, mut selected) = app.navigation_search.take().unwrap_or_default();
+        let results = crate::plain::PlainSession::<Vec<u8>>::search_targets(&query, texts);
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Backspace | KeyCode::Char(_)
+        ) {
+            app.navigation_search_blocked = false;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                if let Some(target) = results.get(selected).copied() {
+                    if !target.available(app) {
+                        app.navigation_search = Some((query, selected));
+                    } else if crate::screens::rules::holds_unapplied(app)
+                        && !target.stays_in_rules(app)
+                    {
+                        app.navigation_search_blocked = true;
+                        app.navigation_search = Some((query, selected));
+                    } else {
+                        target.open(app);
+                    }
+                } else {
+                    app.navigation_search = Some((query, selected));
+                }
+                return;
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(results.len().saturating_sub(1)),
+            KeyCode::Backspace => {
+                query.pop();
+                selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && query.chars().count() < 256 =>
+            {
+                query.push(c);
+                selected = 0;
+            }
+            _ => {}
+        }
+        app.navigation_search = Some((query, selected));
+        return;
+    }
+    if key.code == KeyCode::Char('k')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !current.captures_keys(app)
+    {
+        app.navigation_search = Some((String::new(), 0));
+        app.navigation_search_blocked = false;
+        return;
+    }
     // Typed text and pending questions take every key; the content takes the
     // keys it knows once it has the focus.
     if !ctrl_c
@@ -396,6 +470,37 @@ pub fn draw(
 ) {
     let area = frame.area();
     let palette = Palette::new(options);
+    if let Some((query, selected)) = &app.navigation_search {
+        let mut lines = vec![Line::from(format!(
+            "{}: {}",
+            texts.get(keys::NAVIGATION_SEARCH_TITLE),
+            query
+        ))];
+        if app.navigation_search_blocked {
+            lines.push(Line::from(texts.get(keys::RULES_NOT_APPLIED)));
+        }
+        let results = crate::plain::PlainSession::<Vec<u8>>::search_targets(query, texts);
+        for (index, target) in results.iter().enumerate() {
+            lines.push(Line::from(format!(
+                "{} {}",
+                if index == *selected { ">" } else { " " },
+                target.display(app, texts)
+            )));
+        }
+        if results.is_empty() && !query.is_empty() {
+            lines.push(Line::from(texts.get(keys::NAVIGATION_SEARCH_EMPTY)));
+        }
+        draw_panel(
+            frame,
+            area,
+            texts.get(keys::NAVIGATION_SEARCH_TITLE),
+            lines,
+            true,
+            0,
+            options,
+        );
+        return;
+    }
     let header = header_lines(app, texts, options);
     let mut notice = footer_lines(app, texts, options, now);
     let hint: Vec<Line<'static>> = notice.pop().into_iter().collect();

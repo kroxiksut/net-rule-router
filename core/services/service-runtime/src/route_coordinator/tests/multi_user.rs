@@ -110,6 +110,25 @@ fn a_second_user_adds_their_routes_and_removes_nothing_of_the_first() {
 }
 
 #[test]
+fn coordinator_merged_result_reports_a_conflict_without_claiming_both_paths() {
+    let m = machine();
+    m.user(VASYA, &m.vpn_a, &[1]);
+    m.user(PETYA, &m.vpn_b, &[1, 2]);
+    m.signed_in(&[VASYA]);
+    m.coord.recompute_active(&[]).unwrap();
+    m.signed_in(&[VASYA, PETYA]);
+    let report = m.coord.recompute_active_observed(&[]).unwrap();
+    assert_eq!(report.disposition, RouteCoordinatorDisposition::Merged);
+    assert_eq!(report.conflicts, 1);
+    assert_eq!(report.users.len(), 2);
+    assert_eq!(report.table.as_ref().expect("merged pass").newly_owned, 1);
+    assert_eq!(m.links_to(1), vec![9]);
+    assert_eq!(m.links_to(2), vec![11]);
+    assert!(!format!("{report:?}").contains(VASYA));
+    assert!(!format!("{report:?}").contains(PETYA));
+}
+
+#[test]
 fn the_same_address_through_the_same_link_is_one_route() {
     let m = machine();
     m.user(VASYA, &m.vpn_a, &[1]);

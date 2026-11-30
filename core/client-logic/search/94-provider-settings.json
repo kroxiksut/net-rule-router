@@ -1,0 +1,3 @@
+[
+  {"owner":"94-provider-settings","id":"action.provider-add","kind":"action","requires":[],"title_key":"settings.routing.providers.new","title_fallback":"Program to add (full path)","path_key":"settings.group.routing-behavior","path_fallback":"Routing behavior","description_key":"","description_fallback":"","aliases_key":"","aliases_fallback":"","gui_category":"routing","tui_category":"routing","tui_item":"provider:new","surfaces":["gui","tui"]}
+]

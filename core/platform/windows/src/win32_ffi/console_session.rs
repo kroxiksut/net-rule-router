@@ -317,11 +317,16 @@ pub(crate) fn current_process_user_sid() -> Option<String> {
 /// administrator"). Any failure answers `false`: the caller then shows a
 /// lock the service would also enforce.
 pub fn current_process_elevated() -> bool {
+    current_process_elevation().unwrap_or(false)
+}
+
+/// Read the current process token's elevation, preserving query failures.
+pub(crate) fn current_process_elevation() -> Option<bool> {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is a valid
     // out-param filled with a query token on success.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
+        return None;
     }
     let mut elevation = TOKEN_ELEVATION::default();
     let mut written = 0u32;
@@ -339,7 +344,7 @@ pub fn current_process_elevated() -> bool {
     .is_ok();
     // SAFETY: close the token exactly once.
     let _ = unsafe { CloseHandle(token) };
-    ok && elevation.TokenIsElevated != 0
+    ok.then_some(elevation.TokenIsElevated != 0)
 }
 
 /// The SID of the user process `pid` runs as. `None` when the process is gone

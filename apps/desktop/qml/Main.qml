@@ -27,7 +27,7 @@ ApplicationWindow {
     // emitted into the QML context by the launcher. Windows-all-supported
     // default so mock/preview (which emits no context) still renders every
     // section; the real profile loads from `context.platformProfile` below.
-    property var platformProfile: ({ os: "windows", enforcementBackend: "wfp", serviceModel: "scm", elevationModel: "uac", supports: { killSwitch: true, appRouting: true, dnsObserve: true, dnsResolver: true, fakeIp: true, hostsPin: true, backgroundService: true, autostart: true, serviceStabilityConfig: true, verboseLogging: true, localNetworkExceptions: true, forwardedTrafficGuard: true, blockNotices: true, auditChainRestart: true, connTraceLog: true, serviceStartOnAppLaunch: true, siteNoticeWithoutTray: true, perUserRouting: false, perAppBlockLeakproof: true, perUserAllProtocolScoping: false, appPathRules: false, appPathScripts: false } })
+    property var platformProfile: ({ os: "windows", enforcementBackend: "wfp", serviceModel: "scm", elevationModel: "uac", supports: { killSwitch: true, appRouting: true, dnsObserve: true, dnsResolver: true, fakeIp: true, hostsPin: true, backgroundService: true, autostart: true, serviceStabilityConfig: true, verboseLogging: true, localNetworkExceptions: true, forwardedTrafficGuard: true, blockNotices: true, auditChainRestart: true, connTraceLog: true, serviceStartOnAppLaunch: true, siteNoticeWithoutTray: true, perUserRouting: false, perAppBlockLeakproof: true, perUserAllProtocolScoping: false, appPathRules: false, appPathScripts: false, openChromeSettings: false } })
     // Capability query for declarative, OS-agnostic section gating: a
     // feature-keyed section renders only when the running OS supports it.
     // Unknown feature or missing profile → true (show it), which is why the
@@ -35,6 +35,8 @@ ApplicationWindow {
     // inversion silently read as "supported" on the very platform that lacks
     // it. `platform_profile_stub_matches_the_contract` pins the two together.
     function supports(feature) {
+        if (feature === "openChromeSettings")
+            return !!(platformProfile && platformProfile.supports && platformProfile.supports[feature] === true)
         if (!platformProfile || !platformProfile.supports) return true
         return platformProfile.supports[feature] !== false
     }
@@ -67,6 +69,7 @@ ApplicationWindow {
             + "Nothing here is sent to the background service.")
         : ""
     property var prefs: ({ launchWindowOnStartup: true, minimizeToTrayInsteadOfClose: true, showNotifications: true, notifySuggestionChanges: true, notifyBlockNotices: true, notifyRuleDuplicates: true, hideBlockNoticeAddresses: false, trayNoticeOpacityPercent: 100, routingDetailedMode: false, showVirtualMachinesSection: false, appGroupsOfferDismissed: false, reopenLastSectionOnStartup: true, firstRunCompleted: false, acceptedEulaVersion: 0, themeMode: "system", effectiveThemeMode: "light", accessibilityHighContrast: false, fontScalePercent: 100, systemFont: "system-default", enhancedFocus: false, simplifiedLabels: false, tooltipsEnabled: true, language: Qt.locale().name, routePrimaryLabel: "", routeSecondaryLabel: "", selectedPrimaryInterfaceId: "", selectedPrimaryInterfaceName: "", primaryRoleUserConfirmed: false, selectedSecondaryInterfaceId: "", selectedSecondaryInterfaceName: "", secondaryRoleUserConfirmed: false, routeBehaviorMode: "prefer-primary", routeIncludeSubdomains: true, routeSharedIpPolicy: "majority-of-ip", routeEnforcementMode: "resolver", showBluetoothAdapters: false, showRememberedAdapters: true, autoConfirmAdapterIdChange: true, warnKillSwitchBlockAll: true, killSwitchBannerAcknowledged: false, missingSecondaryBannerAcknowledged: false, trafficStatsPeriod: "today", trafficExportUnit: "mb", connTraceGroupBy: "program", diagnosticsArchiveRedactionLevel: "standard", diagnosticsArchiveSessionOnly: true, archiveLogBudgetMib: 0, updateCheckEnabled: true, updateCheckIntervalDays: 14, userPresetsDir: "", selectedPresetSet: "", serviceBackedMirrorJson: "", serviceIntentJson: "", lastOpenedSection: "interfaces-routes" })
+    property bool sharedPrivacyUnreadable: false
     property string section: "interfaces-routes"
     // The section open at launch loads synchronously: an asynchronous first
     // load could stall with an empty pane until the user clicked something.
@@ -550,7 +553,16 @@ ApplicationWindow {
         // live state and clears itself; a push describes something that already
         // happened, so it is held until the user answers it (here or in the
         // tray). Appended last so a standing warning stays on top.
-        for (var p = 0; p < notificationsController._pushNotices.length; p += 1) out.push(notificationsController._pushNotices[p])
+        var hideNoticeAddresses = sharedPrivacyUnreadable || context.preferencesUnreadable === true || prefs.hideBlockNoticeAddresses === true
+        for (var p = 0; p < notificationsController._pushNotices.length; p += 1) {
+            var notice = notificationsController._pushNotices[p]
+            if (notice.privacyBodyHidden !== undefined) {
+                notice = Object.assign({}, notice, { "body": hideNoticeAddresses ? notice.privacyBodyHidden : notice.privacyBodyShown })
+                delete notice.privacyBodyHidden
+                delete notice.privacyBodyShown
+            }
+            out.push(notice)
+        }
         return Pure.noticesWarningsFirst(out)
     }
 
@@ -1371,6 +1383,22 @@ ApplicationWindow {
     // connection trace). They live here rather than in each window because two
     // copies of "how a value is copied" is how the status line and the clipboard
     // start disagreeing.
+    function openChromeDnsSettings() {
+        var failed = tr("settings.routing.dns-compatibility.open-chrome-settings-failed",
+            "Could not start Chrome settings. Open {url} in Chrome.")
+            .replace("{url}", "chrome://settings/security")
+        if (typeof nrrNativeBridge === "undefined" || !nrrNativeBridge
+                || typeof nrrNativeBridge.rpcOpenChromeDnsSettings !== "function" || !rpc) {
+            statusLine = failed
+            return
+        }
+        var corr = nrrNativeBridge.rpcOpenChromeDnsSettings()
+        rpc.registerRpcCallback(corr, function(ok, payload) {
+            statusLine = ok && payload && payload.status === "launch-requested"
+                ? tr("settings.routing.dns-compatibility.open-chrome-settings-started", "Chrome launch was requested. In Chrome, open chrome://settings/security.")
+                : failed
+        })
+    }
     function copyToClipboard(text) {
         if (typeof nrrNativeBridge !== "undefined" && nrrNativeBridge
                 && typeof nrrNativeBridge.copyToClipboard === "function") {
@@ -1480,6 +1508,26 @@ ApplicationWindow {
     /// that owns the id scrolls to it and says why; `serial` makes a repeat of
     /// the same request a new one. `context` is display-only text.
     property var settingsFocusRequest: ({ id: "", context: ({}), serial: 0 })
+    // One input-transparent outline follows the actual control selected by
+    // search, including controls created later by a lazy section.
+    property var searchHighlightTarget: null
+    property int searchHighlightDuration: 4000
+    readonly property bool searchHighlightActive: searchHighlightTimer.running
+    function highlightSearchTarget(target) {
+        if (!target) return
+        searchHighlightTimer.stop()
+        searchHighlightTarget = target
+        searchHighlightTimer.restart()
+    }
+    SettingFocusHighlight {
+        objectName: "search-result-highlight"
+        parent: window.searchHighlightTarget || window.contentItem
+        theme: window.uiTheme
+        shown: window.searchHighlightActive && window.searchHighlightTarget !== null
+        visible: window.searchHighlightTarget !== null && opacity > 0
+    }
+    Timer { id: searchHighlightTimer; interval: window.searchHighlightDuration; repeat: false }
+    SearchSectionFocus { root: window }
 
     /// Focus id -> Settings category holding it.
     readonly property var _settingsFocusCategories: ({
@@ -2940,6 +2988,7 @@ ApplicationWindow {
     // The Diagnostics cards (service, audit chain, cache, logs), seeded from the
     // launch context in `loadContext` and replaced by every live re-read.
     property var diagnosticsSnapshot: ({})
+    property bool diagnosticsSnapshotReadFailed: false
     property double _diagnosticsLiveAt: 0
     readonly property int _diagnosticsPageOpenThrottleMs: 30000
 
@@ -2974,6 +3023,7 @@ ApplicationWindow {
     }
     function _readDiagnosticsSnapshot(isForced, waiters) {
         if (!bridgeAvailable || typeof nrrNativeBridge.rpcSnapshotDiagnosticsGet !== "function") {
+            diagnosticsSnapshotReadFailed = true
             _notifyDiagnosticsWaiters(waiters, false, null, "")
             return
         }
@@ -2991,6 +3041,7 @@ ApplicationWindow {
         }
         var corr = nrrNativeBridge.rpcSnapshotDiagnosticsGet()
         if (!corr) {
+            diagnosticsSnapshotReadFailed = true
             _notifyDiagnosticsWaiters(waiters, false, null, "")
             return
         }
@@ -2998,6 +3049,7 @@ ApplicationWindow {
         rpcTransport.registerRpcCallback(corr, function(ok, p, code) {
             window._diagnosticsReadInFlight = false
             var status = ok && p ? p.status : null
+            window.diagnosticsSnapshotReadFailed = !Pure.diagnosticsSnapshotIsLive(status)
             var merged = Pure.diagnosticsSnapshotMerged(window.diagnosticsSnapshot, status)
             if (merged !== null) {
                 window.diagnosticsSnapshot = merged
@@ -3269,7 +3321,10 @@ ApplicationWindow {
         rpc: rpcTransport
         adopt: true
         onFollowed: function(preferences, rulesFiles) { window.adoptSharedPrefs(preferences) }
-        onAnswered: function(payload) { notificationsController.noteUserSettingsAnswer(payload) }
+        onAnswered: function(payload) {
+            window.sharedPrivacyUnreadable = Pure.privacyUnreadableAfter(window.sharedPrivacyUnreadable, payload)
+            notificationsController.noteUserSettingsAnswer(payload)
+        }
     }
     // Helper for the VPN-onboarding handlers. Writes the confirmed
     // link-provider app set to the service (role "secondary"; an empty array
@@ -3945,6 +4000,7 @@ ApplicationWindow {
                 kind = Pure.offlineBackendKind(kind, window._serviceStatusSlug())
             }
             var prevKind = (window.backendStatus || {}).kind
+            window.diagnosticsSnapshotReadFailed = true
             window.backendStatus = {
                 kind: kind,
                 lastError: (typeof window.ipcErrorLabel === "function")
@@ -5049,7 +5105,7 @@ ApplicationWindow {
                     "With leak protection set to Everything, IPv6 goes out only through the additional connection, so this connection did not go out.")
             case "dns-lockdown":
                 return tr("notifications.block-notice.reason.dns-lockdown",
-                    "Our DNS protection blocked a connection to a known resolver endpoint. This does not prove encrypted DNS use or explain a particular site's failure. Check DNS compatibility in Routing settings; keep your routing rules enabled.")
+                    "Our DNS protection blocked a connection to a known resolver address. The same address may also serve ordinary websites; this does not prove encrypted DNS use or explain a particular site's failure. Check DNS compatibility in Routing settings; keep your routing rules enabled.")
             case "unattributed":
                 return tr("notifications.block-notice.reason.unattributed",
                     "NetRuleRouter blocked this connection, but could not identify which filter did it.")
@@ -5066,6 +5122,17 @@ ApplicationWindow {
     ///
     /// Acknowledged by the largest id actually read, so an episode raised
     /// while this call was in flight survives to be shown next time.
+    // A card in the bell is still only in this process's memory. Keep its
+    // acknowledgement until the card actually enters the visible viewport.
+    property var _blockNoticeBacklogAcks: ({})
+
+    function _onBacklogCardVisible(id) {
+        var pending = _blockNoticeBacklogAcks[String(id || "")]
+        if (!pending) return
+        delete _blockNoticeBacklogAcks[String(id || "")]
+        pending()
+    }
+
     function _drainBlockNoticeJournal() {
         if (!blockNoticesSupported) return
         if (!bridgeAvailable || !rpcTransport
@@ -5078,28 +5145,41 @@ ApplicationWindow {
             if (!summary) return
             // Muted kind: still acknowledged. Keeping entries nobody will ever
             // be shown would just age out silently a week later.
-            if (notificationsController.noticeKindEnabled("block-notice")) {
-                _addBlockNoticeBacklogCard(summary)
-            }
-            if (summary.throughId > 0) {
+            var acknowledge = function(delivered) {
+                if (!delivered || summary.throughId <= 0) return
                 var ackCorr = rpcTransport.rpcBlockNoticeJournalAck({ "through-id": summary.throughId })
-                rpcTransport.registerRpcCallback(ackCorr, function(ackOk, ackPayload, code, msg) {
+                if (ackCorr) rpcTransport.registerRpcCallback(ackCorr, function(ackOk, ackPayload, code, msg) {
                     if (!ackOk) console.warn("block-notice journal ack failed:", code, msg)
                 })
+            }
+            if (notificationsController.noticeKindEnabled("block-notice")) {
+                _addBlockNoticeBacklogCard(summary, function(result) {
+                    if (result === "muted" || result === "decided") {
+                        acknowledge(true)
+                    } else if (result === true) {
+                        var id = "block-notice-backlog:" + String(summary.throughId)
+                        _blockNoticeBacklogAcks[id] = function() { acknowledge(true) }
+                        if (notificationCenterPopup.visible) {
+                            Qt.callLater(function() { notificationCenterPopup._scheduleBacklogVisibilityCheck() })
+                        }
+                    }
+                })
+            } else {
+                acknowledge(true)
             }
         })
     }
 
-    function _addBlockNoticeBacklogCard(summary) {
-        var hide = prefs.hideBlockNoticeAddresses === true
-        var list = hide ? "" : Pure.displayTextList(summary.shown).join(", ")
-        if (!hide && summary.more > 0) {
+    function _addBlockNoticeBacklogCard(summary, onSettled) {
+        var list = Pure.displayTextList(summary.shown).join(", ")
+        if (summary.more > 0) {
             list = list + ", " + tr("notifications.block-notice.backlog.more", "and {count} more")
                 .replace("{count}", String(summary.more))
         }
         var body = Plurals.counted(tr, "notifications.block-notice.backlog.counted.", summary.count,
             "The service blocked {count} connection while NetRuleRouter was not open.",
             "The service blocked {count} connections while NetRuleRouter was not open.")
+        var hiddenBody = body
         if (list !== "") {
             body = body + " " + tr("notifications.block-notice.backlog.destinations",
                 "Destinations: {list}.").replace("{list}", list)
@@ -5113,8 +5193,10 @@ ApplicationWindow {
             "noticeMuteKind": "block-notice-backlog",
             "title": tr("notifications.block-notice.backlog.title",
                 "Blocked while the app was closed"),
-            "body": body
-        })
+            "body": hiddenBody,
+            "privacyBodyHidden": hiddenBody,
+            "privacyBodyShown": body
+        }, null, onSettled)
     }
 
     /// A block episode survived muting — record it in the notification
@@ -5129,17 +5211,18 @@ ApplicationWindow {
         if (!notificationsController.noticeKindEnabled("block-notice")) return
         var app = String(event.app || "")
         var attempts = Number(event.attempts || 0)
-        var destDisplay = prefs.hideBlockNoticeAddresses === true
-            ? tr("notifications.block-notice.destination-hidden", "a hidden destination")
-            : Pure.displayText(destination)
         var appDisplay = app !== "" ? Pure.displayText(app)
             : tr("notifications.block-notice.app-unknown", "unknown application")
-        var body = tr("notifications.block-notice.body",
-                "{reason} Destination: {destination}. Application: {app}. Attempts: {attempts}.")
-            .replace("{reason}", _blockNoticeReasonText(event.reason))
-            .replace("{destination}", destDisplay)
-            .replace("{app}", appDisplay)
-            .replace("{attempts}", String(attempts))
+        function noticeBody(destDisplay) {
+            return tr("notifications.block-notice.body",
+                    "{reason} Destination: {destination}. Application: {app}. Attempts: {attempts}.")
+                .replace("{reason}", _blockNoticeReasonText(event.reason))
+                .replace("{destination}", destDisplay)
+                .replace("{app}", appDisplay)
+                .replace("{attempts}", String(attempts))
+        }
+        var hiddenBody = noticeBody(tr("notifications.block-notice.destination-hidden", "a hidden destination"))
+        var shownBody = noticeBody(Pure.displayText(destination))
         notificationsController._addPushNotice({
             "id": "block-notice:" + String(eventId),
             "severity": "warning",
@@ -5147,7 +5230,9 @@ ApplicationWindow {
             "kind": "block-notice",
             "muteKind": "block-notice",
             "title": tr("notifications.block-notice.title", "Connection blocked"),
-            "body": body,
+            "body": hiddenBody,
+            "privacyBodyHidden": hiddenBody,
+            "privacyBodyShown": shownBody,
             // A blocked connection raises exactly one question, and the tool
             // that answers it was two screens away unless something pointed at
             // it. The address travels with the action, so the probe runs on the
@@ -8352,6 +8437,7 @@ ApplicationWindow {
         id: notificationCenterPopup
         ownerRoot: window
     }
+    property alias notificationCenterPopup: notificationCenterPopup
 
     // Backend connection status banner. Hidden when
     // `backendStatus.kind === "connected"`. Yellow when reconnecting,

@@ -9,6 +9,112 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum RulesOverride<'a> {
+    Supplied(&'a ActiveRulesSnapshot),
+    Sourced(&'a SourcedRulesSnapshot),
+}
+
+/// Which part of a filter reconcile ran for the supplied SID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterReconcileDisposition {
+    Skipped,
+    NoFiltersRequired,
+    Withdrawn,
+    MatchedTrackedIds,
+    /// References were dropped, while their filters stayed with another owner.
+    OwnershipOnly,
+    /// WFP acknowledged the transaction. Skips and held retirement still matter.
+    Submitted {
+        skipped_filters: usize,
+        retirement_held: bool,
+    },
+}
+
+/// The book used to compute a filter reconcile and what the apply path did
+/// with it. Matching tracked IDs does not check the live WFP engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidFilterReconcileReport {
+    pub sid: String,
+    /// `None` when the reconcile did not read a book, as for an untracked SID.
+    pub book_source: Option<BookSource>,
+    pub book_decode_generation: u64,
+    pub filters_added: usize,
+    /// IDs tracked after this operation. Skipped operations report zero.
+    pub live_total: usize,
+    pub disposition: FilterReconcileDisposition,
+    /// A withdrawal earlier in the same recompile, from its own book read.
+    pub prior_withdrawal: Option<Box<FilterWithdrawalObservation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterWithdrawalObservation {
+    pub book_source: BookSource,
+    pub book_decode_generation: u64,
+    pub disposition: FilterReconcileDisposition,
+}
+
+impl SidFilterReconcileReport {
+    pub(super) fn skipped(sid: &str) -> Self {
+        Self {
+            sid: sid.to_owned(),
+            book_source: None,
+            book_decode_generation: 0,
+            filters_added: 0,
+            live_total: 0,
+            disposition: FilterReconcileDisposition::Skipped,
+            prior_withdrawal: None,
+        }
+    }
+
+    pub(super) fn from_book(
+        sid: &str,
+        book_source: BookSource,
+        book_decode_generation: u64,
+        report: FilterDiffReport,
+    ) -> Self {
+        Self {
+            sid: sid.to_owned(),
+            book_source: Some(book_source),
+            book_decode_generation,
+            filters_added: report.added,
+            live_total: report.live_total,
+            disposition: report.disposition,
+            prior_withdrawal: None,
+        }
+    }
+
+    /// Report operation facts without logging rule contents or revision identity.
+    pub fn log_observation(&self, trigger: &'static str) {
+        tracing::debug!(
+            target: "nrr::per_sid_orchestrator",
+            sid = %self.sid,
+            trigger,
+            disposition = ?self.disposition,
+            filters_added = self.filters_added,
+            tracked = self.live_total,
+            book_decode_generation = self.book_decode_generation,
+            "WFP filter operation returned",
+        );
+    }
+}
+
+pub(super) struct FilterDiffReport {
+    pub(super) added: usize,
+    pub(super) live_total: usize,
+    pub(super) disposition: FilterReconcileDisposition,
+}
+
+impl FilterDiffReport {
+    pub(super) fn no_additions(disposition: FilterReconcileDisposition) -> Self {
+        Self {
+            added: 0,
+            live_total: 0,
+            disposition,
+        }
+    }
+}
+
 /// What SHAPE a fail-closed set takes: cut everything, or only the enumerated
 /// destinations (a rule host's v6 addresses among them, blocked by name).
 #[derive(Clone, Copy, Debug)]
@@ -112,14 +218,19 @@ pub(super) enum ComputedFilterSet {
     /// The SID installs `filters` (rule-driven Permit/Block + leak-guard),
     /// alongside what the compute learned while deriving them.
     Install(ComputedPlan),
-    /// The SID has no per-SID policy row → installs nothing.
-    NoPolicy,
+    /// No filters to install. A readable book may still need a route policy.
+    NoPolicy {
+        book_source: BookSource,
+        book_decode_generation: u64,
+    },
 }
 
 /// What one compute produced: the filter set, plus the facts a caller would
 /// otherwise have to re-derive (a pre-flight asks for exactly these).
 pub(super) struct ComputedPlan {
     pub(super) filters: Vec<WfpFilterSpec>,
+    pub(super) book_source: BookSource,
+    pub(super) book_decode_generation: u64,
     /// The routing policy was removed; publish its disarmed posture only
     /// after the old filters have actually been withdrawn.
     pub(super) without_route_policy: bool,

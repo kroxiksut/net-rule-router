@@ -131,6 +131,8 @@ pub struct PlatformSupports {
     /// not open while no surface of theirs is running. Where it cannot, the
     /// notice waits for the next surface and the setting is not offered.
     pub site_notice_without_tray: bool,
+    /// Open the fixed Chrome DNS settings page from an interactive client.
+    pub open_chrome_settings: bool,
 
     // ── Capability INVERSIONS ────────────────────────────────────────────────
     // Unlike the flags above (a Windows superset that other OSes may lack),
@@ -178,7 +180,9 @@ impl PlatformProfile {
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
-            Self::windows()
+            let mut profile = Self::windows();
+            profile.supports.open_chrome_settings = false;
+            profile
         }
     }
 
@@ -208,6 +212,7 @@ impl PlatformProfile {
                 conn_trace_log: true,
                 service_start_on_app_launch: true,
                 site_notice_without_tray: true,
+                open_chrome_settings: true,
                 // Inversions: Windows blocks apps leak-proof (ALE_APP_ID) but
                 // cannot route per-user or scope a per-user block to all
                 // protocols (packet layer forces user_sid = None).
@@ -267,6 +272,7 @@ impl PlatformProfile {
                 service_start_on_app_launch: false,
                 // A system daemon has no agent in the user's session to start.
                 site_notice_without_tray: false,
+                open_chrome_settings: false,
                 // Inversions: Linux routes per-user (ip rule uidrange) and
                 // scopes per-user blocks to all protocols (meta skuid), which
                 // Windows cannot — but its per-app block is NOT leak-proof
@@ -308,6 +314,7 @@ impl PlatformProfile {
                 conn_trace_log: false,
                 service_start_on_app_launch: false,
                 site_notice_without_tray: false,
+                open_chrome_settings: false,
                 // Conservative until the macOS Network Extension backend is
                 // verified: claim none of the inversions (an unverified
                 // capability flag defaults to `false`, never a false promise).
@@ -326,6 +333,23 @@ mod tests {
     // Test assertions unwrap/expect on infallible fixtures.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn open_chrome_settings_is_available_only_on_windows() {
+        for (profile, supported) in [
+            (PlatformProfile::windows(), true),
+            (PlatformProfile::linux(), false),
+            (PlatformProfile::macos(), false),
+        ] {
+            let profile = serde_json::to_value(profile).expect("serialize platform profile");
+            assert_eq!(
+                profile["supports"]["openChromeSettings"].as_bool(),
+                Some(supported),
+                "{} must report whether it can launch Chrome settings",
+                profile["os"]
+            );
+        }
+    }
 
     #[test]
     fn current_matches_the_compiled_target_os() {

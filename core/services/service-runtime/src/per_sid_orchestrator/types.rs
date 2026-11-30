@@ -149,13 +149,51 @@ pub struct ActiveRulesSnapshot {
 /// What a rules read found. A book that could not be read is not an empty
 /// one: nothing is removed on its account.
 #[derive(Clone, Debug)]
-pub enum RulesRead {
-    Rules(ActiveRulesSnapshot),
+pub enum RulesRead<T = ActiveRulesSnapshot> {
+    Rules(T),
     /// The principal has no book, and no baseline to read through to.
     NoPolicy,
     /// The book exists but could not be read or decoded; the reason is for
     /// the log and the health card.
     Unreadable(String),
+}
+
+/// Identity of the book actually read, not proof that packets were enforced.
+/// Generations are process-local input epochs, never persistent attestations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BookSource {
+    #[default]
+    Untracked,
+    /// No stored or applying book; settings may still produce protection.
+    NoPolicy,
+    Applying {
+        owner: String,
+        generation: u64,
+        activation: Option<ActivationBookIdentity>,
+    },
+    Stored {
+        owner: String,
+        revision_id: String,
+        content_hash: String,
+        include_subdomains: bool,
+        verify_generation: u64,
+        any_zone_generation: u64,
+        override_generation: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationBookIdentity {
+    pub revision_id: nrr_domain::revision::RevisionId,
+    pub attempt_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourcedRulesSnapshot {
+    pub snapshot: ActiveRulesSnapshot,
+    pub source: BookSource,
+    /// Stable across cache hits, changes on a real decode (including expiry).
+    pub decode_generation: u64,
 }
 
 pub trait RulesProvider: Send + Sync {
@@ -185,6 +223,20 @@ pub trait RulesProvider: Send + Sync {
         match self.active_rules_for(principal) {
             Some(snapshot) => RulesRead::Rules(snapshot),
             None => RulesRead::NoPolicy,
+        }
+    }
+
+    /// Book and origin from ONE read. Adapters without identity stay untracked;
+    /// querying the active revision separately could label an old book as new.
+    fn rules_read_with_source_for(&self, principal: &str) -> RulesRead<SourcedRulesSnapshot> {
+        match self.rules_read_for(principal) {
+            RulesRead::Rules(snapshot) => RulesRead::Rules(SourcedRulesSnapshot {
+                snapshot,
+                source: BookSource::Untracked,
+                decode_generation: 0,
+            }),
+            RulesRead::NoPolicy => RulesRead::NoPolicy,
+            RulesRead::Unreadable(reason) => RulesRead::Unreadable(reason),
         }
     }
 

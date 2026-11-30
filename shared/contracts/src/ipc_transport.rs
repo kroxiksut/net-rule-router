@@ -790,7 +790,9 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // Connections made on the caller's behalf: audited like the suggestion
         // probe, which is the same kind of act. The reply comes at once, so
         // the mutation slot is held only while the check is handed over.
-        IpcOperationName::SiteCheckRun => IpcOperationClass::UserScopedConfiguration,
+        IpcOperationName::SiteCheckRun | IpcOperationName::SiteCheckRunOnly => {
+            IpcOperationClass::UserScopedConfiguration
+        }
         IpcOperationName::SiteCheckResultGet => IpcOperationClass::ReadSnapshot,
         // Lists the caller's own folder within one rule's bounds; changes nothing.
         IpcOperationName::RulesAppPathCoverageGet => IpcOperationClass::ReadSnapshot,

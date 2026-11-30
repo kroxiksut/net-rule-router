@@ -593,6 +593,7 @@ fn input_lines(input: &Input, texts: &Texts) -> Vec<ViewLine> {
     let question = match input.purpose {
         InputPurpose::Search => text::SEARCH_QUESTION,
         InputPurpose::Import => text::IMPORT_QUESTION,
+        InputPurpose::ImportRoute(_) => text::IMPORT_ROUTE_QUESTION,
         InputPurpose::Export => text::EXPORT_QUESTION,
         InputPurpose::RulesFolder => text::FOLDER_QUESTION,
         InputPurpose::VerdictFolder => text::VERDICTS_FOLDER_QUESTION,
@@ -941,7 +942,9 @@ pub fn choice_len(purpose: &ChoicePurpose) -> usize {
         ChoicePurpose::Filter => RouteFilter::ALL.len(),
         ChoicePurpose::StatusFilter => StatusFilter::ALL.len(),
         ChoicePurpose::TypeFilter => TYPE_FILTERS.len(),
-        ChoicePurpose::Quit | ChoicePurpose::ImportMode { .. } => 3,
+        ChoicePurpose::Quit
+        | ChoicePurpose::ImportMode { .. }
+        | ChoicePurpose::ImportPreference { .. } => 3,
         ChoicePurpose::Preset(list) => list.sets.len(),
         ChoicePurpose::Recent => 4,
         ChoicePurpose::Restore(count) => *count,
@@ -1027,6 +1030,19 @@ fn choice_lines(app: &AppState, choice: &Choice, texts: &Texts) -> Vec<ViewLine>
             vec![
                 get(text::MODE_REPLACE),
                 get(text::MODE_ADD),
+                get(text::CANCEL),
+            ],
+        ),
+        ChoicePurpose::ImportPreference { path, persist, .. } => (
+            get(if *persist {
+                text::IMPORT_POLICY_QUESTION
+            } else {
+                text::IMPORT_POLICY_ONCE_QUESTION
+            }),
+            vec![path.clone()],
+            vec![
+                get(text::IMPORT_POLICY_ACTIVE),
+                get(text::IMPORT_POLICY_ALL),
                 get(text::CANCEL),
             ],
         ),

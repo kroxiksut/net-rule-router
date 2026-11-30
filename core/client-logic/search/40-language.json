@@ -1,0 +1,3 @@
+[
+  {"owner":"40-language","id":"setting.language","kind":"setting","requires":[],"title_key":"settings.group.language","title_fallback":"Language","path_key":"section.settings","path_fallback":"Settings","description_key":"","description_fallback":"","aliases_key":"","aliases_fallback":"","surfaces":["gui"]}
+]

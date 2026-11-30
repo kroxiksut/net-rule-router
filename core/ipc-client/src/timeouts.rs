@@ -205,7 +205,9 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         IpcOperationName::VerifyVerdictsAccept => Duration::from_secs(30),
         // Starting a site check only hands it to a thread, and its result is
         // a read from memory; the check itself is bounded by the service.
-        IpcOperationName::SiteCheckRun | IpcOperationName::SiteCheckResultGet => {
+        IpcOperationName::SiteCheckRun
+        | IpcOperationName::SiteCheckRunOnly
+        | IpcOperationName::SiteCheckResultGet => {
             Duration::from_secs(2)
         }
         // One folder listing within one rule's entry budget.

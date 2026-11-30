@@ -69,6 +69,11 @@ impl DiagnosticsFacade for ProductionDiagnosticsFacade {
             stale: false,
             origin: DiagnosticsDataOrigin::Service,
             missing_capabilities: crate::platform_notices::current(),
+            application_recovery: self
+                .application_recovery
+                .as_ref()
+                .map(|read| read(audience))
+                .unwrap_or_default(),
             dns_tamper: crate::dns_tamper_summary::current(matches!(
                 audience,
                 DiagnosticsAudience::Machine

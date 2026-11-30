@@ -1,0 +1,233 @@
+[
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.diag.retention.logs-max-age-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "diag.retention.logs-max-age-label",
+    "title_fallback": "Keep logs for",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "logs:age",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.diag.retention.logs-max-size-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "diag.retention.logs-max-size-label",
+    "title_fallback": "Maximum log storage",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "logs:size",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.diag.retention.audit-max-age-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "diag.retention.audit-max-age-label",
+    "title_fallback": "Keep audit trail for",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "audit:age",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.diag.retention.audit-max-size-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "diag.retention.audit-max-size-label",
+    "title_fallback": "Maximum audit storage",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "audit:size",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.conn-history.keep",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.conn-history.keep",
+    "title_fallback": "Keep connection history",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.conn-history.help",
+    "description_fallback": "Which of your programs connected where, and over which connection, kept on this computer for the days you choose. Only you can read your history; it is never part of the diagnostic archive.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "history-enabled",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.conn-history.retention-a11y",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.conn-history.retention-a11y",
+    "title_fallback": "Days the connection history is kept",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.conn-history.help",
+    "description_fallback": "Which of your programs connected where, and over which connection, kept on this computer for the days you choose. Only you can read your history; it is never part of the diagnostic archive.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "history-retention",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.diagnostics.service-stability.ipc.policy.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.ipc.policy.label",
+    "title_fallback": "Control-channel failure policy",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "ipc-policy",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.diagnostics.service-stability.ipc.max-restarts.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.ipc.max-restarts.label",
+    "title_fallback": "Max restart attempts",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "ipc:max-restarts",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.diagnostics.service-stability.ipc.backoff-base.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.ipc.backoff-base.label",
+    "title_fallback": "Initial backoff (ms)",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "ipc:backoff-base-ms",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.diagnostics.service-stability.ipc.backoff-cap.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.ipc.backoff-cap.label",
+    "title_fallback": "Max backoff (s)",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "ipc:backoff-cap-secs",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "70-diagnostics-static",
+    "id": "setting.settings.diagnostics.cache-refresh.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.cache-refresh.label",
+    "title_fallback": "Re-resolve routed sites every",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.diagnostics.cache-refresh.help",
+    "description_fallback": "How often a routed site's IP addresses are refreshed (1 min – 24 h). Site IPs rarely change, so a longer interval means less network activity; the last known address is always kept and used for routing and leak-protection until a fresh one is obtained, so lengthening this never weakens blocking.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "cache-refresh",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  }
+]

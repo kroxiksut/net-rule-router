@@ -803,7 +803,8 @@ pub fn run_supervised_runtime(
                 boot_mode = resolver_boot_mode.as_slug(),
                 "enforcement mode at service boot",
             );
-            controller.apply(resolver_boot_mode);
+            let outcome = controller.apply_observed(resolver_boot_mode);
+            tracing::debug!(target: "nrr::dns-resolver", outcome = ?outcome, "DNS boot apply returned");
         }
         spawn_production_tasks(
             &supervisor,
@@ -962,7 +963,8 @@ pub fn run_supervised_runtime(
                     // A sign-in between the boot apply and this subscription
                     // was reported to nobody.
                     if let Some(controller) = resolver_controller.as_ref() {
-                        controller.arm_if_signed_in();
+                        let outcome = controller.arm_if_signed_in_observed();
+                        tracing::debug!(target: "nrr::dns-resolver", outcome = ?outcome, "DNS sign-in arm returned");
                     }
                     if let Some(gate) = deps.sign_in_gate.as_ref() {
                         gate.fire_if_signed_in();
@@ -1054,7 +1056,8 @@ pub fn run_supervised_runtime(
         // resolver (Reactive / never armed).
         if let Some(resolver) = resolver_controller.clone() {
             teardown_step("dns-resolver-stop", RESOLVER_STOP_BUDGET, move || {
-                resolver.shutdown();
+                let outcome = resolver.shutdown_observed();
+                tracing::debug!(target: "nrr::dns-resolver", outcome = ?outcome, "DNS shutdown returned");
             });
         }
         // The TUN adapter is closed by the process that created it; left open,
@@ -1180,14 +1183,22 @@ fn on_signed_in(
 ) -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(move || {
         if let Some(controller) = controller.as_ref() {
+            let epoch = controller.mode_epoch();
             let mode = mode();
             tracing::info!(
                 target: "nrr::dns-resolver",
                 msg_key = "supervised-signed-in-apply-enforcement-mode",
                 mode = mode.as_slug(),
-                "user signed in — applying the persisted enforcement mode",
+                "user signed in — rechecking the persisted enforcement mode",
             );
-            controller.apply(mode);
+            let outcome = controller.apply_mode_snapshot(epoch, mode);
+            let pending = if outcome.is_none() {
+                controller.arm_if_signed_in_observed()
+            } else {
+                None
+            };
+            tracing::debug!(target: "nrr::dns-resolver", accepted = outcome.is_some(), outcome = ?outcome,
+                pending = ?pending, "DNS sign-in mode check returned");
         }
         if let Some(gate) = gate.as_ref() {
             gate.fire();

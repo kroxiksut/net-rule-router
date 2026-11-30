@@ -39,6 +39,7 @@ GroupBox {
                 spacing: root.uiTheme.spacingSm
                 CheckBox {
                     id: detailedModeCheck
+                    property string searchTargetId: "setting.settings.experimental.detailed-mode.label"
                     Layout.fillWidth: true
                     text: root.tr("settings.experimental.detailed-mode.label",
                         "Detailed mode")
@@ -81,6 +82,7 @@ GroupBox {
                     spacing: root.uiTheme.spacingSm
                     CheckBox {
                         id: vmSectionCheck
+                        property string searchTargetId: "setting.settings.experimental.vm-section.label"
                         Layout.fillWidth: true
                         text: root.tr("settings.experimental.vm-section.label",
                             "Virtual machines screen")
@@ -154,6 +156,7 @@ GroupBox {
                     spacing: root.uiTheme.spacingSm
                     CheckBox {
                         id: allowModeACheck
+                        property string searchTargetId: "setting.settings.experimental.allow-mode-a.label"
                         text: root.tr("settings.experimental.allow-mode-a.label",
                             "Allow the legacy routing method (watching system DNS)")
                         checked: root.uiRevision >= 0

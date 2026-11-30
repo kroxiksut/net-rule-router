@@ -90,6 +90,167 @@ fn the_terminals_answer_to_the_rule_set_offer_reaches_an_open_window() {
     );
 }
 
+#[test]
+fn terminal_import_default_reaches_the_open_window_without_clobbering_a_draft() {
+    let mut pure = JsLib::pure();
+    let incoming = json!({"importOnlyActive": false});
+    let live = pure.eval_json(&format!(
+        "userSettingsAdoption({}, null, {}, {})",
+        lit(&json!({"importOnlyActive": true})),
+        lit(&json!({"importOnlyActive": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(
+        live["take"], incoming,
+        "the open window must follow the terminal"
+    );
+    let buffered = pure.eval_json(&format!(
+        "userSettingsAdoption({}, {}, {}, {})",
+        lit(&json!({"importOnlyActive": true})),
+        lit(&json!({"importOnlyActive": false})),
+        lit(&json!({"importOnlyActive": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(
+        buffered["take"],
+        json!({}),
+        "an unsaved GUI choice stays visible"
+    );
+    assert_eq!(
+        buffered["rebase"], incoming,
+        "Cancel returns to the terminal's choice"
+    );
+}
+
+#[test]
+fn unreadable_privacy_stays_hidden_until_a_successful_read() {
+    let mut pure = JsLib::pure();
+    assert_eq!(
+        pure.eval_json("privacyUnreadableAfter(false, {unreadable: true})"),
+        json!(true)
+    );
+    assert_eq!(
+        pure.eval_json("privacyUnreadableAfter(true, {changed: false})"),
+        json!(true)
+    );
+    assert_eq!(
+        pure.eval_json("privacyUnreadableAfter(true, {changed: true})"),
+        json!(false)
+    );
+}
+
+#[test]
+fn tray_does_not_undo_terminal_notice_choice_with_stale_window_presence() {
+    let mut pure = JsLib::pure();
+    let shared = pure.eval_json("sharedDesktopNotices({showNotifications: true, notifyBlockNotices: true}, {showNotifications: false})");
+    assert_eq!(shared["values"]["showNotifications"], false);
+    assert_eq!(shared["values"]["notifyBlockNotices"], true);
+    let merged = pure.eval_json(&format!(
+        "windowDesktopNotices({}, {}, {})",
+        lit(&shared["values"]),
+        lit(&shared["owned"]),
+        lit(&json!({"showNotifications": true, "notifyBlockNotices": false}))
+    ));
+    assert_eq!(
+        merged["showNotifications"], false,
+        "stale GUI presence must not re-enable notices"
+    );
+    assert_eq!(
+        merged["notifyBlockNotices"], false,
+        "unowned legacy value can still follow GUI presence"
+    );
+}
+
+#[test]
+fn terminal_desktop_notice_choice_reaches_open_window_and_keeps_draft() {
+    let mut pure = JsLib::pure();
+    let incoming = json!({"showNotifications": false});
+    let live = pure.eval_json(&format!(
+        "userSettingsAdoption({}, null, {}, {})",
+        lit(&json!({"showNotifications": true})),
+        lit(&json!({"showNotifications": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(live["take"], incoming);
+    let draft = pure.eval_json(&format!(
+        "userSettingsAdoption({}, {}, {}, {})",
+        lit(&json!({"showNotifications": true})),
+        lit(&json!({"showNotifications": false})),
+        lit(&json!({"showNotifications": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(draft["take"], json!({}));
+    assert_eq!(draft["rebase"], incoming);
+}
+
+#[test]
+fn terminal_gui_autoload_choice_reaches_window_without_clobbering_draft() {
+    let mut pure = JsLib::pure();
+    let incoming = json!({"autoLoadRulesOnLaunch": false});
+    let result = pure.eval_json(&format!(
+        "userSettingsAdoption({}, null, {}, {})",
+        lit(&json!({"autoLoadRulesOnLaunch": true})),
+        lit(&json!({"autoLoadRulesOnLaunch": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(result["take"], incoming);
+    let draft = pure.eval_json(&format!(
+        "userSettingsAdoption({}, {}, {}, {})",
+        lit(&json!({"autoLoadRulesOnLaunch": true})),
+        lit(&json!({"autoLoadRulesOnLaunch": false})),
+        lit(&json!({"autoLoadRulesOnLaunch": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(draft["take"], json!({}));
+    assert_eq!(draft["rebase"], incoming);
+}
+
+#[test]
+fn a_renamed_connection_follows_and_an_unsaved_window_name_stays_visible() {
+    let mut pure = JsLib::pure();
+    let incoming = json!({"routePrimaryLabel": "Terminal", "routeSecondaryLabel": ""});
+    let live = pure.eval_json(&format!(
+        "userSettingsAdoption({}, null, {}, {})",
+        lit(&json!({"routePrimaryLabel": "Old", "routeSecondaryLabel": "Work"})),
+        lit(&json!({"routePrimaryLabel": true, "routeSecondaryLabel": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(
+        live["take"], incoming,
+        "an open window must learn both labels"
+    );
+    let buffered = pure.eval_json(&format!(
+        "userSettingsAdoption({}, {}, {}, {})",
+        lit(&json!({"routePrimaryLabel": "Unsaved", "routeSecondaryLabel": "Work"})),
+        lit(&json!({"routePrimaryLabel": "Old", "routeSecondaryLabel": "Work"})),
+        lit(&json!({"routePrimaryLabel": true, "routeSecondaryLabel": true})),
+        lit(&incoming)
+    ));
+    assert_eq!(
+        buffered["take"],
+        json!({"routeSecondaryLabel": ""}),
+        "do not erase the open draft"
+    );
+    assert_eq!(
+        buffered["rebase"], incoming,
+        "Cancel follows the newer shared labels"
+    );
+}
+
+#[test]
+fn tray_follows_each_changed_connection_name_and_accepts_a_return_to_default() {
+    let mut pure = JsLib::pure();
+    let initial =
+        pure.eval_json("sharedRouteLabels('Old main', 'VPN', {routePrimaryLabel: 'Work'})");
+    assert_eq!(initial, json!({"primary": "Work", "secondary": "VPN"}));
+    let returned = pure.eval_json("sharedRouteLabels('Work', 'VPN', {routePrimaryLabel: ''})");
+    assert_eq!(
+        returned,
+        json!({"primary": "", "secondary": "VPN"}),
+        "empty means follow the tray language again"
+    );
+}
+
 /// Only the fields the file carries are taken; an answer naming anything else
 /// cannot reach the rest of the window's preferences.
 #[test]

@@ -295,6 +295,7 @@ public:
     /// list. Wire shapes live in `nrr_shared::ipc_payloads::BlockNoticeMutes*`.
     Q_INVOKABLE QString rpcBlockNoticeMutesList();
     Q_INVOKABLE QString rpcDnsCompatibilityRecheck();
+    Q_INVOKABLE QString rpcOpenChromeDnsSettings();
     Q_INVOKABLE QString rpcBlockNoticeMutesSet(const QVariantMap &payload);
     Q_INVOKABLE QString rpcBlockNoticeMutesRemove(const QVariantMap &payload);
     Q_INVOKABLE QString rpcBlockNoticeMutesClear();
@@ -852,6 +853,7 @@ public:
     // "Is it us or the site?": start checking `host` over the caller's own
     // routes, then read the caller's latest check until it is done.
     Q_INVOKABLE QString rpcSiteCheckRun(const QString &host);
+    Q_INVOKABLE QString rpcSiteCheckRunOnly(const QString &host);
     Q_INVOKABLE QString rpcSiteCheckResult();
 
     // The remote addresses one program connected to recently, most likely

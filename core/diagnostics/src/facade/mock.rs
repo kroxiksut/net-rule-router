@@ -185,6 +185,7 @@ fn healthy_status() -> DiagnosticsStatusDto {
         // Canned content: never let it read as a verdict about this machine.
         origin: DiagnosticsDataOrigin::Preview,
         missing_capabilities: Vec::new(),
+        application_recovery: Default::default(),
         dns_tamper: Default::default(),
     }
 }

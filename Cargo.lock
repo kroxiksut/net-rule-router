@@ -1349,6 +1349,7 @@ dependencies = [
  "boa_engine",
  "nrr-shared",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1357,6 +1358,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "boa_engine",
  "nrr-application",
+ "nrr-client-logic",
  "nrr-platform-api",
  "nrr-shared",
  "nrr-ui-support",

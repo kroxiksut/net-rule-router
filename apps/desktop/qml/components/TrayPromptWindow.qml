@@ -209,7 +209,7 @@ Window {
     /// A row keeps its tick by `key`. A row that is new starts ticked only if
     /// its key is in `c.preCheckedKeys` — the user may already have chosen,
     /// and a row slipped in just before the click must not ride along unseen.
-    function replaceContent(config) {
+    function replaceContent(config, keepRetireDeadline) {
         if (!visible || _settled) return
         var c = config || {}
         var previous = {}
@@ -224,11 +224,11 @@ Window {
             if (key !== "" && previous[key] !== undefined) return previous[key]
             return key !== "" && preChecked.indexOf(key) >= 0
         })
-        // New content deserves the whole allowance again. Dropping the flag the
-        // countdown's `running` binding reads, then restoring it, restarts it
-        // without an imperative call that would detach that binding.
-        _retireRestart = true
-        _retireRestart = false
+        // New content gets a fresh allowance. Repeats can keep the deadline.
+        if (!keepRetireDeadline) {
+            _retireRestart = true
+            _retireRestart = false
+        }
         placeTimer.restart()
     }
     property bool _retireRestart: false

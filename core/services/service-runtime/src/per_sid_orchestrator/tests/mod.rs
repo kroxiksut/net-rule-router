@@ -66,6 +66,7 @@ impl RoutePolicySource for ScriptedSource {
 #[derive(Default)]
 struct ScriptedRules {
     snapshot: Mutex<Option<ActiveRulesSnapshot>>,
+    source: Mutex<Option<(BookSource, u64)>>,
     /// Set: the stored book exists but does not read.
     unreadable: Mutex<Option<String>>,
 }
@@ -92,6 +93,26 @@ impl RulesProvider for ScriptedRules {
         match self.active_rules_for(principal) {
             Some(snapshot) => RulesRead::Rules(snapshot),
             None => RulesRead::NoPolicy,
+        }
+    }
+
+    fn rules_read_with_source_for(&self, principal: &str) -> RulesRead<SourcedRulesSnapshot> {
+        match self.rules_read_for(principal) {
+            RulesRead::Rules(snapshot) => {
+                let (source, decode_generation) = self
+                    .source
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or((BookSource::Untracked, 0));
+                RulesRead::Rules(SourcedRulesSnapshot {
+                    snapshot,
+                    source,
+                    decode_generation,
+                })
+            }
+            RulesRead::NoPolicy => RulesRead::NoPolicy,
+            RulesRead::Unreadable(reason) => RulesRead::Unreadable(reason),
         }
     }
 }

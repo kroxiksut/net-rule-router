@@ -27,6 +27,7 @@ serde_json = "1.0"
 [dev-dependencies]
 # Runs the QML JavaScript in the tests on every machine, without `node`.
 boa_engine = { version = "0.22", default-features = false }
+nrr-client-logic = { path = "../../../core/client-logic" }
 
 [lints]
 workspace = true

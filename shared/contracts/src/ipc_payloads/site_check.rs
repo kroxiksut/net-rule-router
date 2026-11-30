@@ -73,7 +73,7 @@ pub const SITE_CHECK_STATES: [&str; 3] = [
     SITE_CHECK_STATE_DONE,
 ];
 
-/// `diagnostics.site-check.run` — start checking one site over the caller's
+/// `diagnostics.site-check.run{,-only}` — start checking one site over the caller's
 /// own routes. The check runs on its own thread; the answer is read with
 /// `diagnostics.site-check.result`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -119,6 +119,15 @@ pub struct SiteCheckNameDto {
     pub dns: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SiteCheckRequestSender {
+    /// The service read a verified HTTP response to its request.
+    Service,
+    /// The service ran a connection probe without a verified HTTP response.
+    ServiceConnectionCheck,
+}
+
 /// What one finished check found.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -137,6 +146,15 @@ pub struct SiteCheckReport {
     /// Whether the status code and the `Location` chain were read.
     #[serde(default)]
     pub reads_answer: bool,
+    /// The sender of the probe, when the check invoked a network probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sender: Option<SiteCheckRequestSender>,
+    /// The diagnostic-only operation ran without publishing discovery evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_only: bool,
+    /// The verified HTTP response on Secondary when Primary did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_http_status: Option<u16>,
 }
 
 /// `diagnostics.site-check.result` — the caller's latest check. Nothing to send.
@@ -144,7 +162,7 @@ pub struct SiteCheckReport {
 #[serde(rename_all = "kebab-case")]
 pub struct SiteCheckResultRequest {}
 
-/// The answer of both site-check operations: the caller's latest check.
+/// The answer of the site-check operations: the caller's latest check.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SiteCheckStatus {
@@ -153,6 +171,9 @@ pub struct SiteCheckStatus {
     /// The name the latest check is about, normalised; empty while idle.
     #[serde(default)]
     pub host: String,
+    /// Opaque identity of the accepted check, omitted while idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
     /// Set once the check is done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<SiteCheckReport>,

@@ -138,6 +138,7 @@ Rectangle {
                 anchors.right: parent.right
                 spacing: root.uiTheme.spacingSm
                 ThemedButton {
+                    property string searchTargetId: "action.dns-compatibility-recheck"
                     theme: root.uiTheme
                     text: root.tr("action.retry", "Try again")
                     visible: card.availableActions.indexOf("recheck") >= 0
@@ -146,6 +147,7 @@ Rectangle {
                     onClicked: root.dnsCompatibilityController.recheck()
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.dns-compatibility-help"
                     theme: root.uiTheme
                     visible: card.compact || card.availableActions.indexOf("browser-instructions") >= 0
                     text: card.compact ? root.tr("action.open-settings", "Open settings")
@@ -156,12 +158,14 @@ Rectangle {
                     }
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.dns-compatibility-secondary"
                     theme: root.uiTheme
                     visible: !card.compact && card.availableActions.indexOf("check-secondary") >= 0
                     text: root.tr("settings.routing.dns-compatibility.check-secondary", "Check additional connection")
                     onClicked: root.requestSectionChange("interfaces-routes")
                 }
                 ThemedButton {
+                    property string searchTargetId: "action.dns-compatibility-site"
                     theme: root.uiTheme
                     visible: !card.compact && card.availableActions.indexOf("diagnose-site") >= 0
                     text: root.tr("diag.site-check.run", "Check site")
@@ -193,7 +197,19 @@ Rectangle {
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             text: root.tr("settings.routing.dns-compatibility.browser-instructions",
-                "Chrome/Chromium: Settings → Privacy and security → Security → turn off Use secure DNS. Edge: find Secure DNS in Settings and use system DNS. Firefox: Settings → Privacy & Security → DNS over HTTPS → Off. If your organization controls this setting, contact its administrator; do not override its policy. Reload the affected site, then check again. Keep the additional-route rule and leak protection enabled.")
+                "Chrome: open chrome://settings/security in Chrome. To use system DNS, turn off Use secure DNS. This may change how DNS requests are encrypted; check your system DNS settings. Edge: find Secure DNS in Settings. Firefox: Settings → Privacy & Security → DNS over HTTPS. If your organization controls this setting, contact its administrator; do not override its policy. Reload the affected site, then check again. Keep the additional-route rule and leak protection enabled.")
+        }
+        ThemedButton {
+            theme: root.uiTheme
+            visible: !card.compact && card.helpShown && root.supports("openChromeSettings")
+            text: root.tr("settings.routing.dns-compatibility.open-chrome-settings", "Open Chrome")
+            onClicked: root.openChromeDnsSettings()
+        }
+        ThemedButton {
+            theme: root.uiTheme
+            visible: !card.compact && card.helpShown
+            text: root.tr("settings.routing.dns-compatibility.copy-chrome-address", "Copy Chrome settings address")
+            onClicked: root.copyToClipboard("chrome://settings/security")
         }
         Repeater {
             model: !card.compact && card.helpShown ? (card.state["browser-settings"] || []).slice(0, 3) : []

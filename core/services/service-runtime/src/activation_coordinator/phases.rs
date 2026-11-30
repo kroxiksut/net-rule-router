@@ -149,16 +149,52 @@ impl ActivationCoordinator {
 
     // `pub(super)` because the impl is split across files and the parent is
     // now the caller.
-    pub(super) fn phase2_apply(&self, sids: &[String], rules_json: &str) -> Phase2Outcome {
+    pub(super) fn phase2_apply(
+        &self,
+        attempt_id: &str,
+        revision_owner: &str,
+        revision_id: &RevisionId,
+        sids: &[String],
+        rules_json: &str,
+    ) -> Phase2Outcome {
         let mut succeeded: Vec<String> = Vec::with_capacity(sids.len());
         let mut failed: Vec<(String, String)> = Vec::new();
+        let mut observations = Vec::new();
         for sid in sids {
-            match self.dispatcher.apply_for_sid(sid, rules_json) {
+            let context = ApplyDispatchContext {
+                attempt_id: attempt_id.to_owned(),
+                revision_owner: revision_owner.to_owned(),
+                revision_id: revision_id.clone(),
+                target_sid: sid.clone(),
+            };
+            let ObservedApplyDispatch { result, receipt } =
+                self.dispatcher.apply_for_sid_observed(&context, rules_json);
+            if !matches!(receipt, ApplyDispatchReceipt::Unreported) {
+                observations.push(Phase2DispatchObservation {
+                    context,
+                    receipt,
+                    dispatch_ok: result.is_ok(),
+                });
+            }
+            match result {
                 Ok(()) => succeeded.push(sid.clone()),
                 Err(failure) => failed.push((failure.sid, failure.message)),
             }
         }
-        Phase2Outcome { succeeded, failed }
+        Phase2Outcome {
+            succeeded,
+            failed,
+            observations,
+        }
+    }
+
+    /// Project receipts after commit or revert so they cannot decide either.
+    pub(super) fn record_dispatch_observations(&self, observations: &[Phase2DispatchObservation]) {
+        for observation in observations {
+            let receipt = observation.receipt.for_context(&observation.context);
+            self.audit
+                .dispatch_observed(&observation.context, receipt, observation.dispatch_ok);
+        }
     }
 
     // `pub(super)` because the impl is split across files and the parent is
@@ -232,7 +268,7 @@ impl ActivationCoordinator {
                 &ActiveRevisionPointer {
                     revision_id: revision_id.as_str().to_string(),
                     activated_at: now,
-                    apply_attempt_id: None,
+                    apply_attempt_id: Some(phase1.attempt_id.clone()),
                 },
             )
             .map_err(|e| PolicyError::StorageFailure {

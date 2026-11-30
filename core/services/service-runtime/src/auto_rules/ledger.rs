@@ -366,14 +366,21 @@ impl AutoRulesEngine {
         ids: &[String],
         now_ms: i64,
     ) -> (Vec<PendingCandidate>, u32) {
-        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let snapshot = self.rules.active_rules_for(sid);
+        let groups = self.candidate_groups(sid, snapshot.as_ref());
+        let mut wanted: HashSet<String> = ids.iter().cloned().collect();
+        for (shown, members) in groups {
+            if wanted.contains(&shown.id) {
+                wanted.extend(members);
+            }
+        }
         let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = guard.get_mut(sid) else {
             return (Vec::new(), ids.len() as u32);
         };
         let mut selected = Vec::new();
         entry.retain(|c| {
-            if wanted.contains(c.dto.id.as_str())
+            if wanted.contains(&c.dto.id)
                 && !is_own_application_offer(&c.dto)
                 && !unconfirmed_scope(&c.dto)
             {
@@ -383,7 +390,10 @@ impl AutoRulesEngine {
                 true
             }
         });
-        let unknown = (ids.len().saturating_sub(selected.len())) as u32;
+        let unknown = ids
+            .iter()
+            .filter(|id| !selected.iter().any(|c| &c.dto.id == *id))
+            .count() as u32;
         let snapshot = (!selected.is_empty()).then(|| entry.clone());
         drop(guard);
         if let Some(snapshot) = snapshot {

@@ -84,11 +84,20 @@ QtObject {
     /// keeps that answer per user; it is read afresh because the tray writes it
     /// and nothing tells this window. `stillWanted` re-checks after the read,
     /// for a notice the next push may already have taken back.
-    function _addPushNoticeUnlessMuted(noticeKind, notice, stillWanted) {
+    function _addPushNoticeUnlessMuted(noticeKind, notice, stillWanted, onSettled) {
         var admit = function(mutes) {
-            if (Pure.noticeKindMuted(mutes, noticeKind, Date.now())) return
-            if (stillWanted && !stillWanted()) return
-            notificationsController._addPushNotice(notice)
+            // An explicit mute is a deliberate decision not to show this
+            // kind; callers may acknowledge it just as before.
+            if (Pure.noticeKindMuted(mutes, noticeKind, Date.now())) {
+                if (onSettled) onSettled("muted")
+                return
+            }
+            if (stillWanted && !stillWanted()) {
+                if (onSettled) onSettled(false)
+                return
+            }
+            var admitted = notificationsController._addPushNotice(notice)
+            if (onSettled) onSettled(admitted)
         }
         var corr = (root.bridgeAvailable && root.rpc
                 && typeof root.rpc.rpcBlockNoticeMutesList === "function")
@@ -103,20 +112,20 @@ QtObject {
     }
 
     function _addPushNotice(notice) {
-        if (!notice || String(notice.id || "") === "") return
-        if (!noticeKindEnabled(notice.kind)) return
+        if (!notice || String(notice.id || "") === "") return false
+        if (!noticeKindEnabled(notice.kind)) return false
         // `refractoryMs` is for notices whose id carries a counter the SERVICE
         // restarts (the push id): a permanent record of one silences the id's
         // next incarnation, which is a different event entirely.
         var refractory = Number(notice.refractoryMs || 0)
         if (refractory > 0) {
             var answeredAt = root.noticeLedger.decidedAt(String(notice.id))
-            if (answeredAt > 0 && (Date.now() - answeredAt) < refractory) return
+            if (answeredAt > 0 && (Date.now() - answeredAt) < refractory) return "decided"
         } else if (root.noticeLedger.isDecided(String(notice.id))) {
-            return
+            return "decided"
         }
         for (var i = 0; i < _pushNotices.length; i += 1) {
-            if (_pushNotices[i].id === notice.id) return
+            if (_pushNotices[i].id === notice.id) return true
         }
         var entry = notice
         var ttl = Number(notice.autoDismissMs || 0)
@@ -125,6 +134,7 @@ QtObject {
         // ledger, so a surface that shows the same event can still offer it.
         if (ttl > 0) entry = Object.assign({}, notice, { "expiresAt": Date.now() + ttl })
         _pushNotices = _pushNotices.concat([entry])
+        return true
     }
 
     property var _serviceFailureNoticeIds: ({})

@@ -275,7 +275,11 @@ fn dismiss(app: &mut AppState, id: usize) -> bool {
         return false;
     };
     let chosen_here = chosen_at(app) == at;
+    let through_id = by_id(app, id).and_then(|notice| notice.backlog_through_id);
     app.notices.retain(|n| n.id != id);
+    if let Some(through_id) = through_id {
+        crate::block_backlog::acknowledge(app, through_id);
+    }
     if app.feed.question.as_ref().is_some_and(|q| q.id() == id) {
         app.feed.question = None;
     }
@@ -286,7 +290,15 @@ fn dismiss(app: &mut AppState, id: usize) -> bool {
 }
 
 fn dismiss_all(app: &mut AppState) -> bool {
+    let through_id = app
+        .notices
+        .iter()
+        .filter_map(|n| n.backlog_through_id)
+        .max();
     app.notices.clear();
+    if let Some(through_id) = through_id {
+        crate::block_backlog::acknowledge(app, through_id);
+    }
     app.feed.selected = None;
     app.feed.question = None;
     true
@@ -368,13 +380,11 @@ fn check_site(app: &mut AppState, id: usize) -> bool {
 }
 
 fn toggle_hide(app: &mut AppState) -> bool {
-    let prefs = &mut app.settings.prefs;
-    prefs.hide_block_addresses = !prefs.hide_block_addresses;
+    let hide = !app.settings.prefs.hide_block_addresses;
+    let _ = crate::screens::settings::set_notice_privacy(app, hide);
     app.feed.note = Some(Note::Addresses {
-        hidden: prefs.hide_block_addresses,
+        hidden: app.settings.prefs.hide_block_addresses,
     });
-    // Unsaved, it still holds for this run.
-    let _ = app.settings.save_prefs();
     true
 }
 

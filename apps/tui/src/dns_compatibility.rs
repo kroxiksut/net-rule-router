@@ -19,6 +19,18 @@ pub const HELP: Key = key(
     "settings.routing.dns-compatibility.browser-help",
     "Configure browser DNS",
 );
+pub const OPEN_CHROME_SETTINGS: Key = key(
+    "settings.routing.dns-compatibility.open-chrome-settings",
+    "Open Chrome",
+);
+pub const OPEN_CHROME_SETTINGS_STARTED: Key = key(
+    "settings.routing.dns-compatibility.open-chrome-settings-started",
+    "Chrome launch was requested. In Chrome, open chrome://settings/security.",
+);
+pub const OPEN_CHROME_SETTINGS_FAILED: Key = key(
+    "settings.routing.dns-compatibility.open-chrome-settings-failed",
+    "Could not open Chrome DNS settings. Open {url} in Chrome.",
+);
 pub const CHECK: Key = key("action.retry", "Try again");
 pub const HELP_CHECK: Key = key(
     "settings.routing.dns-compatibility.help-check",
@@ -66,7 +78,7 @@ pub fn verification_instructions(app: &AppState) -> Key {
     }
 }
 pub const INSTRUCTIONS: Key = key("settings.routing.dns-compatibility.browser-instructions",
-    "Chrome/Chromium: Settings → Privacy and security → Security → turn off Use secure DNS. Edge: find Secure DNS in Settings and use system DNS. Firefox: Settings → Privacy & Security → DNS over HTTPS → Off. If your organization controls this setting, contact its administrator; do not override its policy. Reload the affected site, then check again. Keep the additional-route rule and leak protection enabled.");
+    "Chrome: open chrome://settings/security in Chrome. To use system DNS, turn off Use secure DNS. This may change how DNS requests are encrypted; check your system DNS settings. Edge: find Secure DNS in Settings. Firefox: Settings → Privacy & Security → DNS over HTTPS. If your organization controls this setting, contact its administrator; do not override its policy. Reload the affected site, then check again. Keep the additional-route rule and leak protection enabled.");
 
 pub fn status(state: &DnsCompatibilityDto) -> Key {
     match state.status {
@@ -377,6 +389,9 @@ pub fn keys() -> Vec<Key> {
         VERIFY_SITE,
         CHECKING,
         CHECK_FAILED,
+        OPEN_CHROME_SETTINGS,
+        OPEN_CHROME_SETTINGS_STARTED,
+        OPEN_CHROME_SETTINGS_FAILED,
         CHECKED_AT,
         HISTORY_INCOMPLETE,
         VERIFICATION_UNAVAILABLE,

@@ -38,6 +38,7 @@ GroupBox {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingXs
             ThemedButton {
+                property string searchTargetId: "action.preset-import-primary"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 text: root.tr(
@@ -51,6 +52,7 @@ GroupBox {
                 }
             }
             ThemedButton {
+                property string searchTargetId: "action.preset-import-secondary"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 text: root.tr(
@@ -70,6 +72,7 @@ GroupBox {
             Layout.fillWidth: true
             spacing: root.uiTheme.spacingXs
             ThemedButton {
+                property string searchTargetId: "action.preset-export-primary"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 text: root.tr(
@@ -82,6 +85,7 @@ GroupBox {
                 }
             }
             ThemedButton {
+                property string searchTargetId: "action.preset-export-secondary"
                 theme: root.uiTheme
                 Layout.fillWidth: true
                 text: root.tr(
@@ -130,6 +134,7 @@ GroupBox {
             font.bold: true
         }
         CheckBox {
+            property string searchTargetId: "setting.settings.presets.bundled-presets.label"
             Layout.fillWidth: true
             text: root.tr("settings.presets.bundled-presets.label",
                 "Show ready-made rule sets above the rules list")
@@ -171,6 +176,7 @@ GroupBox {
             spacing: root.uiTheme.spacingSm
             ThemedTextField {
                 id: userPresetsDirField
+                property string searchTargetId: "setting.settings.presets.user-folder.title"
                 accessibleLabel: root.tr("settings.presets.user-folder.title", "My rule sets")
                 theme: root.uiTheme
                 Layout.fillWidth: true
@@ -180,6 +186,7 @@ GroupBox {
                     "Using the rule sets that come with the app")
             }
             ThemedButton {
+                property string searchTargetId: "action.preset-folder-browse"
                 theme: root.uiTheme
                 // Shared generic action label — same wording everywhere.
                 text: root.tr("action.browse", "Browse...")
@@ -193,6 +200,7 @@ GroupBox {
                 }
             }
             ThemedButton {
+                property string searchTargetId: "action.preset-folder-reset"
                 theme: root.uiTheme
                 text: root.tr("settings.presets.user-folder.reset", "Use bundled sets")
                 enabled: root.userPresetsDir !== ""
@@ -211,12 +219,14 @@ GroupBox {
             // directory. They are listed read-only; saving below always writes
             // into whatever folder is configured.
             ThemedButton {
+                property string searchTargetId: "action.preset-folder-bundled"
                 theme: root.uiTheme
                 text: root.tr("settings.presets.user-folder.use-bundled-path",
                     "Point at the sets that come with the app")
                 onClicked: group._useBundledPresetsPath()
             }
             ThemedButton {
+                property string searchTargetId: "action.preset-save-as-set"
                 theme: root.uiTheme
                 text: root.tr("settings.presets.save-as-set.button",
                     "Save current rules as a set...")

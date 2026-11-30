@@ -6,7 +6,7 @@
 
 pub(crate) mod import;
 pub mod keys;
-mod licence;
+pub(crate) mod licence;
 mod presets;
 mod stability;
 

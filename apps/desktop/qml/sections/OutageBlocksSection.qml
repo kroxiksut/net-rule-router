@@ -119,6 +119,7 @@ ColumnLayout {
             Accessible.name: text
         }
         ThemedButton {
+            property string searchTargetId: "action.outage-open-routes"
             theme: root.uiTheme
             visible: section._active
             text: root.uiRevision >= 0
@@ -128,6 +129,7 @@ ColumnLayout {
             onClicked: root.requestSectionChange("interfaces-routes")
         }
         ThemedButton {
+            property string searchTargetId: "action.outage-refresh"
             theme: root.uiTheme
             enabled: !section._loading
             text: root.uiRevision >= 0 ? root.tr("action.refresh", "Refresh") : ""

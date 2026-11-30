@@ -34,6 +34,7 @@ pub mod autostart;
 // port; per-OS mechanism in the platform crates.
 pub mod browser_dns_settings;
 pub mod browser_history;
+pub mod browser_settings_launcher;
 pub mod conn_observe;
 // Is an adapter absent, or here and refusing to start? The ordinary
 // enumeration cannot tell the two apart, and they need opposite advice.

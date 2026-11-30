@@ -72,6 +72,8 @@ pub mod phases {
     pub const RUNTIME_LOOP_START: &str = "runtime-loop-start";
     /// The apply-marker assessment the platform entrypoint runs after bootstrap.
     pub const CRASH_RECOVERY: &str = "crash-recovery";
+    /// Protection was interrupted independently of any pending apply marker.
+    pub const PROTECTION_INTERRUPTION: &str = "protection-interruption";
 }
 
 // ── Phase tracking ───────────────────────────────────────────────────────────

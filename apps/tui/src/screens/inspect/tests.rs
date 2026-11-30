@@ -576,6 +576,61 @@ fn reads_of(fake: &FakeService, op: IpcOperationName) -> usize {
     fake.operations().iter().filter(|o| **o == op).count()
 }
 
+#[test]
+fn a_verified_route_outcome_is_visible_while_the_overall_result_is_unknown() {
+    let fake = service();
+    let mut status = diagnostics_status();
+    status["application_recovery"] = json!({
+        "outcome": "unknown",
+        "components": {"filters": "unknown", "routes": "applied", "dns": "unknown"}
+    });
+    fake.answer(
+        IpcOperationName::SnapshotDiagnosticsGet,
+        json!({ "status": status }),
+    );
+    let mut app = connected();
+    open(&mut app, &fake, ScreenId::Diagnostics);
+    let view = view_text(&app, ScreenId::Diagnostics);
+    assert!(view.contains("Application and recovery: Unknown"), "{view}");
+    assert!(view.contains("Routes: Applied"), "{view}");
+}
+
+#[test]
+fn an_unreadable_application_result_invalidates_the_previous_recovery_action() {
+    let fake = service();
+    let mut status = diagnostics_status();
+    status["application_recovery"] = json!({
+        "outcome": "incomplete", "attempt": "restore",
+        "components": {"filters": "applied", "routes": "applied", "dns": "incomplete"},
+        "recovery_action": "restore-network"
+    });
+    let op = IpcOperationName::SnapshotDiagnosticsGet;
+    fake.answer(op, json!({ "status": status }));
+    let mut app = connected();
+    open(&mut app, &fake, ScreenId::Diagnostics);
+    let view = view_text(&app, ScreenId::Diagnostics);
+    assert!(
+        view.contains("Application and recovery: Incomplete"),
+        "{view}"
+    );
+    assert!(view.contains("DNS: Incomplete"), "{view}");
+    assert!(
+        view.contains("reset-network --confirm --stop-service"),
+        "{view}"
+    );
+
+    fake.refuse(op, nrr_shared::ipc_transport::IpcErrorCode::Internal);
+    key(&mut app, KeyCode::Char('r'));
+    settle(&mut app, &fake);
+    let view = view_text(&app, ScreenId::Diagnostics);
+    assert!(
+        view.contains("Application and recovery: Outdated"),
+        "{view}"
+    );
+    assert!(!view.contains("DNS: Incomplete"), "{view}");
+    assert!(!view.contains("reset-network"), "{view}");
+}
+
 fn service_restarts(app: &mut AppState, fake: &FakeService) {
     for link in [Link::Stopped, Link::Connected] {
         app.apply(
@@ -1608,6 +1663,100 @@ fn check_site_from_the_trace_follows_the_check_to_its_verdict() {
         app.outbox.take_delayed().is_empty(),
         "a finished check is not read again"
     );
+}
+
+#[test]
+fn a_replaced_site_check_of_the_same_host_and_mode_is_not_shown() {
+    let fake = service();
+    fake.answer(
+        IpcOperationName::SiteCheckRun,
+        json!({ "state": "running", "host": "site.example", "check-id": "first" }),
+    );
+    fake.answer(
+        IpcOperationName::SiteCheckResultGet,
+        json!({
+            "state": "done",
+            "host": "site.example",
+            "check-id": "second",
+            "report": {
+                "site": "site.example",
+                "verdict": "fine",
+                "site-route": "primary",
+                "names": []
+            }
+        }),
+    );
+    let mut app = connected();
+    open(&mut app, &fake, ScreenId::Diagnostics);
+    super::diagnostics::check_site(&mut app, "site.example");
+    settle(&mut app, &fake);
+    for (_, job) in app.outbox.take_delayed() {
+        (job(&fake).0)(&mut app);
+    }
+    let text = super::site_check::lines(&app, &texts_en(), None)
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("This site check is no longer available."),
+        "{text}"
+    );
+    assert!(app.outbox.take_delayed().is_empty());
+}
+
+#[test]
+fn diagnostic_site_check_shows_the_service_sender_and_redirect_destination() {
+    let fake = service();
+    let mut app = connected();
+    open(&mut app, &fake, ScreenId::Diagnostics);
+    assert!(crate::screens::screen(ScreenId::Diagnostics).on_line(&mut app, "v site.example"));
+    let operation = IpcOperationName::SiteCheckRunOnly;
+    fake.answer(
+        operation,
+        json!({ "state": "running", "host": "site.example" }),
+    );
+    fake.answer(
+        IpcOperationName::SiteCheckResultGet,
+        json!({
+            "state": "done",
+            "host": "site.example",
+            "report": {
+                "site": "site.example",
+                "verdict": "unclear",
+                "site-route": "primary",
+                "diagnostic-only": true,
+                "request-sender": "service",
+                "secondary-http-status": 200,
+                "names": [
+                    { "name": "site.example", "role": "site", "address": "203.0.113.1",
+                      "route": "primary", "answer": "answered",
+                      "status": 302, "redirects": ["other.example"] }
+                ]
+            }
+        }),
+    );
+    settle(&mut app, &fake);
+    assert_eq!(fake.sent(operation), [json!({ "host": "site.example" })]);
+    assert!(fake.sent(IpcOperationName::SiteCheckRun).is_empty());
+    for (_, job) in app.outbox.take_delayed() {
+        (job(&fake).0)(&mut app);
+    }
+    let text = super::site_check::lines(&app, &texts_en(), None)
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Checked host: site.example"), "{text}");
+    assert!(
+        text.contains("NetRuleRouter service made the request"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Redirect destination: other.example"),
+        "{text}"
+    );
+    assert!(text.contains("HTTP response via Additional: 200"), "{text}");
 }
 
 /// Diagnostics after a check of `site.example` that ended in `verdict`.

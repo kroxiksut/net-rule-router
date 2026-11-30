@@ -3,9 +3,44 @@
 //! acknowledgement took, and when the user hears their saved rules do not
 //! read.
 
+use nrr_shared::diagnostics_dto::{
+    ApplicationRecoveryComponentOutcome, ApplicationRecoveryComponents,
+};
 use serde_json::Value;
 
 use crate::js;
+
+/// Whether the application result still describes the current service answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationRecoveryFreshness {
+    Unknown,
+    Stale,
+    Current,
+}
+
+pub fn application_recovery_freshness(
+    has_card: bool,
+    live: bool,
+    connected: bool,
+    read_failed: bool,
+) -> ApplicationRecoveryFreshness {
+    if !has_card {
+        ApplicationRecoveryFreshness::Unknown
+    } else if live && connected && !read_failed {
+        ApplicationRecoveryFreshness::Current
+    } else {
+        ApplicationRecoveryFreshness::Stale
+    }
+}
+
+/// A partial result can describe individual parts before the overall outcome is known.
+pub fn application_recovery_has_component_result(
+    components: &ApplicationRecoveryComponents,
+) -> bool {
+    [components.filters, components.routes, components.dns]
+        .into_iter()
+        .any(|outcome| outcome != ApplicationRecoveryComponentOutcome::Unknown)
+}
 
 /// One security alert as the diagnostics page lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

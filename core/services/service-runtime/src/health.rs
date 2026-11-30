@@ -325,9 +325,13 @@ impl HealthAggregator {
         let mut storage = ServiceHealthSeverity::Ok;
         let mut diagnostics = ServiceHealthSeverity::Ok;
         let mut policy = ServiceHealthSeverity::Ok;
+        let mut crash_recovery = ServiceHealthSeverity::Ok;
+        let mut protection_interruption = ServiceHealthSeverity::Ok;
         let mut storage_msg = String::new();
         let mut diagnostics_msg = String::new();
         let mut policy_msg = String::new();
+        let mut crash_recovery_msg = String::new();
+        let mut protection_interruption_msg = String::new();
         for phase in &report.phases {
             let (bucket, msg_bucket) = match phase.phase {
                 "topology" | "directory-acl" | "storage-open-state" | "storage-open-cache"
@@ -335,7 +339,12 @@ impl HealthAggregator {
                 "diagnostics-init-audit" | "diagnostics-init-logs" => {
                     (&mut diagnostics, &mut diagnostics_msg)
                 }
-                "integrity-verify" | "crash-recovery" => (&mut policy, &mut policy_msg),
+                "integrity-verify" => (&mut policy, &mut policy_msg),
+                "crash-recovery" => (&mut crash_recovery, &mut crash_recovery_msg),
+                crate::bootstrap::phases::PROTECTION_INTERRUPTION => (
+                    &mut protection_interruption,
+                    &mut protection_interruption_msg,
+                ),
                 _ => continue,
             };
             if phase.severity > *bucket {
@@ -357,6 +366,19 @@ impl HealthAggregator {
             HealthComponent::Policy,
             policy,
             default_msg(&policy_msg, "policy phase healthy"),
+        );
+        // Loading the policy must not erase an independent recovery verdict.
+        self.record_as(
+            "bootstrap-crash-recovery",
+            HealthComponent::Policy,
+            crash_recovery,
+            default_msg(&crash_recovery_msg, "policy phase healthy"),
+        );
+        self.record_as(
+            "bootstrap-protection-interruption",
+            HealthComponent::Policy,
+            protection_interruption,
+            default_msg(&protection_interruption_msg, "policy phase healthy"),
         );
     }
 
@@ -650,6 +672,102 @@ mod tests {
         assert_eq!(by[&HealthComponent::Policy], ServiceHealthSeverity::Ok);
         // Storage Warning + Diagnostics Degraded → Degraded overall.
         assert_eq!(snap.state, ServiceRuntimeState::Degraded);
+    }
+
+    #[test]
+    fn loading_policy_does_not_erase_pending_or_blocking_crash_recovery() {
+        let loaded = PolicyLoadResult::ActiveLoaded(crate::state::ActiveRevisionState {
+            revision_id: "committed".into(),
+            provenance: "gui-edit".into(),
+            rule_count: 1,
+            behavior_mode: "prefer-primary".into(),
+            content_hash_hex: "verified-hash".into(),
+            activated_at_iso: "2026-01-01T00:00:00Z".into(),
+        });
+        for severity in [
+            ServiceHealthSeverity::Warning,
+            ServiceHealthSeverity::Blocking,
+        ] {
+            for outcome in [&PolicyLoadResult::NoActiveRevision, &loaded] {
+                let agg = HealthAggregator::new();
+                let report = BootstrapReport {
+                    phases: vec![phase("crash-recovery", severity)],
+                    worst_severity: severity,
+                    blocking: severity == ServiceHealthSeverity::Blocking,
+                };
+                agg.record_bootstrap(&report);
+                agg.record_policy(outcome);
+                let snapshot = agg.snapshot();
+                let policy = snapshot
+                    .components
+                    .iter()
+                    .find(|component| component.component == HealthComponent::Policy)
+                    .expect("policy component");
+                assert_eq!(policy.severity, severity);
+                assert!(policy.message.contains("crash-recovery"));
+
+                agg.record_policy(&PolicyLoadResult::StorageError(
+                    "unreadable policy DB".into(),
+                ));
+                let snapshot = agg.snapshot();
+                let policy = snapshot
+                    .components
+                    .iter()
+                    .find(|component| component.component == HealthComponent::Policy)
+                    .expect("policy component");
+                assert_eq!(policy.severity, ServiceHealthSeverity::Blocking);
+                assert!(policy.message.contains("unreadable policy DB"));
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_apply_marker_warning_keeps_an_independent_protection_interruption() {
+        let agg = HealthAggregator::new();
+        let mut report = BootstrapReport::default();
+        report.warn(
+            crate::bootstrap::phases::CRASH_RECOVERY,
+            "pending apply marker",
+        );
+        report.warn(
+            crate::bootstrap::phases::PROTECTION_INTERRUPTION,
+            "unexpected service stop",
+        );
+        agg.record_bootstrap(&report);
+        agg.record_policy(&PolicyLoadResult::NoActiveRevision);
+        agg.clear_as("bootstrap-crash-recovery", HealthComponent::Policy);
+        let snapshot = agg.snapshot();
+        let policy = snapshot
+            .components
+            .iter()
+            .find(|component| component.component == HealthComponent::Policy)
+            .expect("policy component");
+        assert_eq!(policy.severity, ServiceHealthSeverity::Warning);
+        assert!(policy.message.contains("unexpected service stop"));
+
+        agg.record_as(
+            "independent-integrity",
+            HealthComponent::Policy,
+            ServiceHealthSeverity::Blocking,
+            "integrity failure",
+        );
+        agg.clear_as("bootstrap-protection-interruption", HealthComponent::Policy);
+        let snapshot = agg.snapshot();
+        let policy = snapshot
+            .components
+            .iter()
+            .find(|component| component.component == HealthComponent::Policy)
+            .expect("policy component");
+        assert_eq!(policy.severity, ServiceHealthSeverity::Blocking);
+        assert_eq!(policy.message, "integrity failure");
+        agg.clear_as("independent-integrity", HealthComponent::Policy);
+        let snapshot = agg.snapshot();
+        let policy = snapshot
+            .components
+            .iter()
+            .find(|component| component.component == HealthComponent::Policy)
+            .expect("policy component");
+        assert_eq!(policy.severity, ServiceHealthSeverity::Ok);
     }
 
     #[test]

@@ -127,6 +127,7 @@ impl Machine {
             Arc::new(nrr_platform_linux::LinuxApi),
             cycle,
             Arc::new(nrr_service_runtime::HealthAggregator::new()),
+            Arc::default(),
             Arc::new(EventBus::new()),
             PathBuf::from("gui"),
             auto_rules,

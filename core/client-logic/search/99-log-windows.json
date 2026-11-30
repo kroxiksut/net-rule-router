@@ -1,0 +1,65 @@
+[
+  {
+    "owner": "99-log-windows",
+    "id": "setting.settings.diagnostics.service-stability.verbose.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.verbose.label",
+    "title_fallback": "Verbose service logging",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.diagnostics.service-stability.verbose.help",
+    "description_fallback": "Useful for diagnosing rare problems. The log grows substantially while it is on, which is why it switches itself off.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "log-window:verbose-logging-change",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "99-log-windows",
+    "id": "setting.settings.diagnostics.conn-trace.ndjson.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.diagnostics.conn-trace.ndjson.label",
+    "title_fallback": "Write connection trace to service log",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "settings.diagnostics.conn-trace.ndjson.tooltip",
+    "description_fallback": "Each observed connection is written to the service log: process, remote IP:port and the connection it left through (main or additional). Switches itself off when the chosen time runs out, even across a service restart; the \"until the service restarts\" choice ends at the next restart. Applies immediately.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "tui_category": "logs",
+    "tui_item": "log-window:conn-trace-ndjson-change",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "99-log-windows",
+    "id": "action.rules-pause",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.pause.title",
+    "title_fallback": "Turning rules on and off",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "rules-pause",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  }
+]

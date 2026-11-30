@@ -1,6 +1,6 @@
 //! The user's own settings that every client reads without the service: the
-//! rule-set folder, the bound rules files, the chosen set and the recorded
-//! service intents.
+//! rule-set folder, the bound rules files, the chosen set, the import default
+//! and the recorded service intents.
 //!
 //! One JSON file per OS user, so the terminal client sees what the window
 //! chose, and the user keeps a copy of their choices when the service's
@@ -35,6 +35,11 @@ pub const INTENT_NOTICE_MUTES: &str = "notice-mutes";
 /// rewrite, together with the keys that came with it.
 pub const USER_SETTINGS_FORMAT: u64 = 1;
 
+/// Connection names must fit the desktop's one-line preference format.
+pub fn valid_route_label(value: &str) -> bool {
+    !value.contains(['\r', '\n'])
+}
+
 /// Far above any real file; a bigger one is not ours and is not read whole.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 
@@ -50,6 +55,26 @@ const KEY_SELECTED_SET: &str = "selected-set";
 const KEY_SERVICE_INTENT: &str = "service-intent";
 const KEY_ACCEPTED_EULA: &str = "accepted-eula";
 const KEY_MERGE_POLICY: &str = "merge-policy";
+const KEY_IMPORT_ONLY_ACTIVE: &str = "import-only-active";
+const KEY_AUTO_LOAD_RULES_ON_LAUNCH: &str = "auto-load-rules-on-launch";
+const KEY_ROUTE_PRIMARY_LABEL: &str = "route-primary-label";
+const KEY_ROUTE_SECONDARY_LABEL: &str = "route-secondary-label";
+/// Desktop window/tray notice switches, shared with other clients.
+pub const DESKTOP_NOTICE_KEYS: [&str; 4] = [
+    "desktop-show-notifications",
+    "desktop-notify-suggestions",
+    "desktop-notify-block-notices",
+    "desktop-notify-rule-duplicates",
+];
+/// Shared address privacy and the independently observed pre-migration values.
+pub const NOTICE_PRIVACY_SHARED: &str = "hide-block-addresses-shared";
+pub const NOTICE_PRIVACY_DESKTOP: &str = "hide-block-addresses-desktop-observed";
+pub const NOTICE_PRIVACY_TUI: &str = "hide-block-addresses-tui-observed";
+pub const NOTICE_PRIVACY_KEYS: [&str; 3] = [
+    NOTICE_PRIVACY_SHARED,
+    NOTICE_PRIVACY_DESKTOP,
+    NOTICE_PRIVACY_TUI,
+];
 const KEY_WINDOW_PARKED: &str = "window-parked";
 const KEY_RULE_SET_OFFER_ANSWERED: &str = "rule-set-offer-answered";
 const KEY_PRIMARY: &str = "primary";
@@ -256,6 +281,47 @@ impl UserSettings {
             &mine.merge_policy,
             &mut changed,
         );
+        if mine.import_only_active() != base.import_only_active()
+            && self.import_only_active() != mine.import_only_active()
+        {
+            match mine.import_only_active() {
+                Some(value) => self.set_import_only_active(value),
+                None => {
+                    self.other.remove(KEY_IMPORT_ONLY_ACTIVE);
+                }
+            }
+            changed = true;
+        }
+        if mine.auto_load_rules_on_launch() != base.auto_load_rules_on_launch()
+            && self.auto_load_rules_on_launch() != mine.auto_load_rules_on_launch()
+        {
+            match mine.auto_load_rules_on_launch() {
+                Some(value) => self.set_auto_load_rules_on_launch(value),
+                None => {
+                    self.other.remove(KEY_AUTO_LOAD_RULES_ON_LAUNCH);
+                }
+            }
+            changed = true;
+        }
+        for key in [KEY_ROUTE_PRIMARY_LABEL, KEY_ROUTE_SECONDARY_LABEL]
+            .into_iter()
+            .chain(DESKTOP_NOTICE_KEYS)
+            .chain(NOTICE_PRIVACY_KEYS)
+        {
+            if mine.other.get(key) != base.other.get(key)
+                && self.other.get(key) != mine.other.get(key)
+            {
+                match mine.other.get(key) {
+                    Some(value) => {
+                        self.other.insert(key.to_owned(), value.clone());
+                    }
+                    None => {
+                        self.other.remove(key);
+                    }
+                }
+                changed = true;
+            }
+        }
         adopt(
             &mut self.window_parked,
             &base.window_parked,
@@ -287,6 +353,103 @@ impl UserSettings {
     /// `notice-mutes`).
     pub fn intent(&self, namespace: &str) -> Option<&Value> {
         self.service_intent.get(namespace)
+    }
+
+    /// Desktop notice value, absent until migrated from the window preferences.
+    pub fn desktop_notice(&self, key: &str) -> Option<bool> {
+        DESKTOP_NOTICE_KEYS
+            .contains(&key)
+            .then(|| self.other.get(key).and_then(Value::as_bool))
+            .flatten()
+    }
+
+    /// Update one desktop notice preference while preserving all other fields.
+    pub fn set_desktop_notice(&mut self, key: &str, enabled: bool) -> bool {
+        if !DESKTOP_NOTICE_KEYS.contains(&key) {
+            return false;
+        }
+        self.other.insert(key.to_owned(), Value::Bool(enabled));
+        true
+    }
+
+    /// The shared choice is absent until explicitly chosen by the user.
+    pub fn notice_privacy(&self, key: &str) -> Option<bool> {
+        NOTICE_PRIVACY_KEYS
+            .contains(&key)
+            .then(|| self.other.get(key).and_then(Value::as_bool))
+            .flatten()
+    }
+
+    /// Retain both observed choices independently; only an explicit edit sets the shared key.
+    pub fn set_notice_privacy(&mut self, key: &str, hide: bool) -> bool {
+        if !NOTICE_PRIVACY_KEYS.contains(&key) {
+            return false;
+        }
+        self.other.insert(key.to_owned(), Value::Bool(hide));
+        true
+    }
+
+    /// The user's import default, or none when an older settings file has not
+    /// yet been migrated from the desktop preferences.
+    pub fn import_only_active(&self) -> Option<bool> {
+        self.other
+            .get(KEY_IMPORT_ONLY_ACTIVE)
+            .and_then(Value::as_bool)
+    }
+
+    /// Set only the import default; unrelated and future keys are preserved.
+    pub fn set_import_only_active(&mut self, value: bool) {
+        self.other
+            .insert(KEY_IMPORT_ONLY_ACTIVE.to_owned(), Value::Bool(value));
+    }
+
+    /// Whether the graphical interface loads linked rules at startup, if migrated.
+    pub fn auto_load_rules_on_launch(&self) -> Option<bool> {
+        self.other
+            .get(KEY_AUTO_LOAD_RULES_ON_LAUNCH)
+            .and_then(Value::as_bool)
+    }
+
+    /// Change the graphical interface startup preference without changing other keys.
+    pub fn set_auto_load_rules_on_launch(&mut self, value: bool) {
+        self.other
+            .insert(KEY_AUTO_LOAD_RULES_ON_LAUNCH.to_owned(), Value::Bool(value));
+    }
+
+    /// User-chosen names; absent means a legacy file, empty means use the
+    /// current interface language's default for that connection.
+    pub fn route_primary_label(&self) -> Option<&str> {
+        self.other
+            .get(KEY_ROUTE_PRIMARY_LABEL)
+            .and_then(Value::as_str)
+    }
+
+    pub fn route_secondary_label(&self) -> Option<&str> {
+        self.other
+            .get(KEY_ROUTE_SECONDARY_LABEL)
+            .and_then(Value::as_str)
+    }
+
+    pub fn set_route_primary_label(&mut self, value: &str) -> bool {
+        if !valid_route_label(value) {
+            return false;
+        }
+        self.other.insert(
+            KEY_ROUTE_PRIMARY_LABEL.to_owned(),
+            Value::String(value.to_owned()),
+        );
+        true
+    }
+
+    pub fn set_route_secondary_label(&mut self, value: &str) -> bool {
+        if !valid_route_label(value) {
+            return false;
+        }
+        self.other.insert(
+            KEY_ROUTE_SECONDARY_LABEL.to_owned(),
+            Value::String(value.to_owned()),
+        );
+        true
     }
 
     /// Merges `values` into object namespace `namespace`; a `null` value drops
@@ -369,6 +532,30 @@ pub fn parse_user_settings(text: &str) -> Result<UserSettings, String> {
         Ok(_) => return Err("the top level is not a JSON object".to_string()),
         Err(error) => return Err(error.to_string()),
     };
+    if object
+        .get(KEY_IMPORT_ONLY_ACTIVE)
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(wrong_type(KEY_IMPORT_ONLY_ACTIVE, "a boolean"));
+    }
+    if object
+        .get(KEY_AUTO_LOAD_RULES_ON_LAUNCH)
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(wrong_type(KEY_AUTO_LOAD_RULES_ON_LAUNCH, "a boolean"));
+    }
+    for key in DESKTOP_NOTICE_KEYS.into_iter().chain(NOTICE_PRIVACY_KEYS) {
+        if object.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(wrong_type(key, "a boolean"));
+        }
+    }
+    for key in [KEY_ROUTE_PRIMARY_LABEL, KEY_ROUTE_SECONDARY_LABEL] {
+        if let Some(value) = object.get(key) {
+            if !value.as_str().is_some_and(valid_route_label) {
+                return Err(wrong_type(key, "a single-line string"));
+            }
+        }
+    }
     let format = match object.remove(KEY_FORMAT) {
         None | Some(Value::Null) => USER_SETTINGS_FORMAT,
         Some(value) => value

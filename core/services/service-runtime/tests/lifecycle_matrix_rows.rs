@@ -423,6 +423,14 @@ impl Machine {
                 Arc::clone(&self.policies) as Arc<dyn RoutePolicySource>
             )),
         );
+        self.filter_service_with(plans)
+            .with_routes(Arc::new(applier))
+    }
+
+    fn filter_service_with(
+        &self,
+        plans: Arc<dyn PrincipalPlanSource>,
+    ) -> PrincipalEnforcementCycle {
         let paused = Arc::clone(&self.paused);
         let keep = Arc::clone(&self.keep_paused_routes);
         PrincipalEnforcementCycle::new(
@@ -430,7 +438,6 @@ impl Machine {
             plans,
             Arc::clone(&self.kernel) as Arc<dyn PolicyEnforcer>,
         )
-        .with_routes(Arc::new(applier))
         .with_paused_principals(Arc::new(move || lock(&paused).clone()))
         .with_keep_routes_when_paused(Arc::new(move || keep.load(Ordering::SeqCst)))
     }
@@ -1060,7 +1067,11 @@ fn a_lost_tunnel_is_re_planned_and_blocks_only_under_leak_protection() {
 #[test]
 fn a_filter_table_flushed_from_outside_is_back_after_one_tick() {
     let machine = Machine::new(false, &[(1000, LeakProtection::Sites)]);
-    let service = machine.service().with_pass_inputs(machine.pass_inputs());
+    // The down tunnel arms Fail-Closed. Leave route application out of this
+    // fixture so its unresolved route cannot independently trigger every tick.
+    let service = machine
+        .filter_service_with(machine.plans())
+        .with_pass_inputs(machine.pass_inputs());
     assert!(matches!(
         service.tick_if_changed_logged("timer"),
         CycleOutcome::Applied { .. }
@@ -1070,6 +1081,7 @@ fn a_filter_table_flushed_from_outside_is_back_after_one_tick() {
         CycleOutcome::Unchanged
     ));
     let before = machine.snapshot();
+    assert!(!before.held(1000).blocks.is_empty());
 
     machine.kernel.flush_from_outside();
     assert!(matches!(

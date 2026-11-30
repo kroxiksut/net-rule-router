@@ -23,6 +23,13 @@ pub const SCREEN_DIAGNOSTICS: Key = key("tui.screen.diagnostics-logs", "Diagnost
 pub const SCREEN_SETTINGS: Key = key("section.settings", "Settings");
 
 pub const MENU_TITLE: Key = key("tui.menu.title", "Screens");
+pub const NAVIGATION_SEARCH_TITLE: Key = key("action.search", "Search");
+pub const NAVIGATION_SEARCH_EMPTY: Key = key(
+    "navigation-search.no-results",
+    "No matching settings or sections",
+);
+pub const NAVIGATION_SEARCH_LEAK_PROTECTION: Key =
+    key("settings.routing.kill-switch.title", "Leak protection");
 
 // ── Start-up ─────────────────────────────────────────────────────────────────
 

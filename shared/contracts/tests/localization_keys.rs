@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const LEAK_PROTECTION_SEARCH_ALIAS: &str = "navigation-search.aliases-leak-protection";
+
 const ALLOWED_TOP_LEVEL_DOMAINS: &[&str] = &[
     "menu",
     "section",
@@ -56,6 +58,7 @@ const ALLOWED_TOP_LEVEL_DOMAINS: &[&str] = &[
     // Texts only the terminal interface (`nrr-tui`) shows; shared concepts
     // reuse the families above.
     "tui",
+    "navigation-search",
 ];
 
 /// Desktop Rust files that resolve locale keys at runtime. The QML and TUI
@@ -672,12 +675,7 @@ fn retired_spellings_stay_out_of_the_locales() {
         let offenders = raw_locale_map(locale)
             .into_iter()
             .filter_map(|(key, text)| {
-                let text = without_placeholders(&text)
-                    .to_lowercase()
-                    .replace("rules_secondary.txt", "");
-                retired
-                    .iter()
-                    .find(|spelling| text.contains(**spelling))
+                retired_spelling(&key, &text, retired)
                     .map(|spelling| format!("{key} («{spelling}»)"))
             })
             .collect::<Vec<_>>();
@@ -687,6 +685,42 @@ fn retired_spellings_stay_out_of_the_locales() {
             offenders.join(", ")
         );
     }
+}
+
+fn retired_spelling<'a>(key: &str, text: &str, retired: &[&'a str]) -> Option<&'a str> {
+    let text = without_placeholders(text)
+        .to_lowercase()
+        .replace("rules_secondary.txt", "");
+    retired.iter().copied().find(|spelling| {
+        if key == LEAK_PROTECTION_SEARCH_ALIAS && *spelling == "kill switch" {
+            // Users can still find the setting by its former name.
+            text.split(',')
+                .any(|alias| alias.trim() != *spelling && alias.contains(*spelling))
+        } else {
+            text.contains(*spelling)
+        }
+    })
+}
+
+#[test]
+fn retired_wording_can_be_a_search_synonym_but_cannot_label_a_control() {
+    let retired = &["kill switch", "secondary"];
+    assert_eq!(
+        retired_spelling(LEAK_PROTECTION_SEARCH_ALIAS, "leak, kill switch", retired),
+        None
+    );
+    assert_eq!(
+        retired_spelling(
+            LEAK_PROTECTION_SEARCH_ALIAS,
+            "kill switch, secondary",
+            retired
+        ),
+        Some("secondary")
+    );
+    assert_eq!(
+        retired_spelling("settings.routing.kill-switch.title", "Kill switch", retired),
+        Some("kill switch")
+    );
 }
 
 fn without_placeholders(text: &str) -> String {
@@ -819,12 +853,93 @@ fn is_allowed_runtime_dynamic_key(key: &str) -> bool {
     key.starts_with("action.") && key.ends_with(".description")
 }
 
-fn harvest_keys(content: &str, keys: &mut BTreeSet<String>) {
-    for literal in extract_quoted_strings(content) {
-        if looks_like_locale_key(&literal) {
+fn harvest_keys(path: &Path, content: &str, keys: &mut BTreeSet<String>) {
+    for (before, literal, after) in extract_quoted_strings(content) {
+        assert_ne!(
+            literal,
+            LEAK_PROTECTION_SEARCH_ALIAS,
+            "search synonym must stay in the search catalog: '{}'",
+            path.display()
+        );
+        if looks_like_locale_key(&literal) && !is_search_reference(path, before, &literal, after) {
             keys.insert(literal);
         }
     }
+}
+
+fn is_search_reference(path: &Path, before: &str, literal: &str, after: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or_default().trim();
+    let after = after.trim_start();
+    let is_candidate = if path.extension().and_then(|ext| ext.to_str()) == Some("qml") {
+        line.ends_with("property string searchTargetId:")
+    } else if path.ends_with("apps/desktop/qml/lib/search_navigation.js") {
+        line == "case" && after.starts_with(':')
+    } else if path.ends_with("apps/tui/src/plain.rs") {
+        rust_search_dispatch(line, after)
+            || line.starts_with("Self::")
+                && line.ends_with("=>")
+                && before
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.trim_start().strip_prefix("fn "))
+                    .is_some_and(|name| name.starts_with("descriptor_id("))
+    } else if path.ends_with("apps/tui/src/plain/tests.rs")
+        || path.ends_with("apps/tui/src/screens/settings/tests.rs")
+    {
+        rust_search_dispatch(line, after) || rust_search_fixture(before, line, after)
+    } else {
+        false
+    };
+    is_candidate && search_catalog_ids().contains(literal)
+}
+
+fn rust_search_dispatch(line: &str, after: &str) -> bool {
+    line.ends_with(".id ==")
+        || line.ends_with(".descriptor_id() ==")
+        || line == "|"
+        || (line.starts_with('"') && line.ends_with("\" |"))
+        || line.is_empty() && (after.starts_with("=>") || after.starts_with('|'))
+}
+
+fn rust_search_fixture(before: &str, line: &str, after: &str) -> bool {
+    if !after.starts_with(',') || !matches!(line, "" | "(") {
+        return false;
+    }
+    let mut preceding = before.rsplit('\n').skip(1).map(str::trim).peekable();
+    let tuple = line == "(" || preceding.next_if_eq(&"(").is_some();
+    let header = if tuple {
+        preceding.find(|line| !(line.starts_with("(\"") && line.ends_with("),")))
+    } else {
+        preceding.find(|line| !(line.starts_with('"') && line.ends_with("\",")))
+    };
+    if tuple {
+        matches!(
+            header,
+            Some("for (id, screen) in [" | "for (id, expected) in [")
+        )
+    } else {
+        header == Some("for id in [")
+    }
+}
+
+fn search_catalog_ids() -> &'static BTreeSet<String> {
+    static IDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        runtime_key_tree_files("core/client-logic/search", &["json"])
+            .into_iter()
+            .flat_map(|(path, content)| {
+                let rows: Vec<Value> = serde_json::from_str(&content).unwrap_or_else(|error| {
+                    panic!("failed to parse '{}': {error}", path.display())
+                });
+                rows.into_iter().map(move |row| {
+                    row["id"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("missing search ID in '{}'", path.display()))
+                        .to_owned()
+                })
+            })
+            .collect()
+    })
 }
 
 /// The files of one walked tree, failing loudly on a tree that moved.
@@ -844,11 +959,11 @@ fn collect_runtime_locale_keys() -> Vec<String> {
         let path = workspace_root().join(relative_path);
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read '{}': {error}", path.display()));
-        harvest_keys(&content, &mut keys);
+        harvest_keys(&path, &content, &mut keys);
     }
     for (root, extensions) in RUNTIME_KEY_TREES {
-        for (_, content) in runtime_key_tree_files(root, extensions) {
-            harvest_keys(&content, &mut keys);
+        for (path, content) in runtime_key_tree_files(root, extensions) {
+            harvest_keys(&path, &content, &mut keys);
         }
     }
     keys.into_iter().collect::<Vec<_>>()
@@ -866,7 +981,7 @@ fn the_key_scan_reads_qml_libraries_and_every_tui_module() {
         let mut keys = BTreeSet::new();
         for (path, content) in runtime_key_tree_files(root, extensions) {
             if pick(&path) {
-                harvest_keys(&content, &mut keys);
+                harvest_keys(&path, &content, &mut keys);
             }
         }
         keys
@@ -893,6 +1008,99 @@ fn a_file_name_is_not_taken_for_a_key() {
     assert!(!looks_like_locale_key("tui.json"));
     assert!(!looks_like_locale_key("rules.txt"));
     assert!(looks_like_locale_key("tui.settings.title"));
+}
+
+#[test]
+fn a_match_arm_can_produce_a_locale_key() {
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        Path::new("apps/tui/src/plain.rs"),
+        r#"let key = match screen {
+            ScreenId::Interfaces => "action.refresh-connections",
+            _ => "section.rules",
+        };
+        texts.dynamic(key, "Refresh connections");"#,
+        &mut keys,
+    );
+    assert!(keys.contains("action.refresh-connections"));
+}
+
+#[test]
+fn a_closure_can_produce_a_locale_key() {
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        Path::new("apps/tui/src/plain.rs"),
+        r#"let key = screen.map(|_| "action.refresh-connections");
+        texts.dynamic(key.unwrap_or("section.rules"), "Refresh connections");"#,
+        &mut keys,
+    );
+    assert!(keys.contains("action.refresh-connections"));
+}
+
+#[test]
+fn a_comment_before_a_translation_argument_does_not_hide_its_key() {
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        Path::new("apps/tui/src/plain/tests.rs"),
+        r#"texts.dynamic( // The same identifier is also used for search.
+            "action.refresh-connections", "Refresh connections")"#,
+        &mut keys,
+    );
+    assert!(keys.contains("action.refresh-connections"));
+}
+
+#[test]
+#[should_panic(expected = "search synonym must stay in the search catalog")]
+fn a_search_synonym_cannot_be_reused_as_a_visible_locale_key() {
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        Path::new("apps/desktop/qml/components/NavigationSidebar.qml"),
+        r#"text: root.tr("navigation-search.aliases-leak-protection", "Leak protection")"#,
+        &mut keys,
+    );
+}
+
+#[test]
+fn a_search_target_is_only_a_locale_key_when_used_for_translation() {
+    let qml = Path::new("apps/desktop/qml/components/NavigationSidebar.qml");
+    let plain = Path::new("apps/tui/src/plain.rs");
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        qml,
+        r#"ThemedButton { property string searchTargetId: "action.refresh-connections" }"#,
+        &mut keys,
+    );
+    assert!(keys.is_empty(), "a navigation marker is not a locale key");
+
+    harvest_keys(
+        qml,
+        r#"ThemedButton {
+            property string searchTargetId: "action.refresh-connections"
+            text: root.tr(
+                "action.refresh-connections", "Refresh connections")
+        }"#,
+        &mut keys,
+    );
+    assert!(keys.contains("action.refresh-connections"));
+
+    keys.clear();
+    harvest_keys(
+        plain,
+        r#"match id {
+            "action.refresh-connections" => Some(SearchTarget::Refresh),
+            _ => None,
+        }"#,
+        &mut keys,
+    );
+    assert!(keys.is_empty(), "a search dispatch arm is not a locale key");
+
+    harvest_keys(
+        plain,
+        r#"texts.dynamic(
+            "action.refresh-connections", "Refresh connections")"#,
+        &mut keys,
+    );
+    assert!(keys.contains("action.refresh-connections"));
 }
 
 /// Is this string SHAPED like a locale key?
@@ -971,7 +1179,7 @@ fn is_valid_key_segment(value: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-fn extract_quoted_strings(content: &str) -> Vec<String> {
+fn extract_quoted_strings(content: &str) -> Vec<(&str, String, &str)> {
     let mut values = Vec::new();
     let bytes = content.as_bytes();
     let mut index = 0usize;
@@ -982,6 +1190,7 @@ fn extract_quoted_strings(content: &str) -> Vec<String> {
             continue;
         }
 
+        let start = index;
         index += 1;
         let mut current = String::new();
         while index < bytes.len() {
@@ -1003,7 +1212,7 @@ fn extract_quoted_strings(content: &str) -> Vec<String> {
         }
 
         if !current.is_empty() {
-            values.push(current);
+            values.push((&content[..start], current, &content[index..]));
         }
     }
 

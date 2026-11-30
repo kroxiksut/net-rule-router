@@ -39,6 +39,7 @@ Service: OK
 Service:
   Service unavailable
   Loading...
+  Application and recovery: Unknown
   l: switch between diagnostics, the log and the audit trail
 Audit trail:
   No data from the service yet
@@ -57,7 +58,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history
@@ -82,6 +83,7 @@ Service: OK
 Service:
   Service running
   Active revision: rev-7
+  Application and recovery: Unknown
   The service started 2.4 s before this boot reached the sign-in screen.
   Cache healthy · Entries: 42
   3 log file(s)
@@ -108,7 +110,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history
@@ -126,6 +128,7 @@ Service: OK
 Service:
   Service running
   Active revision: rev-7
+  Application and recovery: Unknown
   The service started 2.4 s before this boot reached the sign-in screen.
   Cache healthy · Entries: 42
   3 log file(s)
@@ -152,7 +155,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history
@@ -167,6 +170,7 @@ Service: OK
 Service:
   Service running
   Active revision: rev-7
+  Application and recovery: Unknown
   The service started 2.4 s before this boot reached the sign-in screen.
   Cache healthy · Entries: 42
   3 log file(s)
@@ -194,7 +198,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history
@@ -216,7 +220,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history
@@ -239,7 +243,7 @@ Commands on this screen:
   l: switch between diagnostics, the log and the audit trail
   a and an alert number: acknowledge it, for example a 1
   e and a host or address: which rule decides it, for example e example.com
-  c and a site name: check it, for example c example.com; m: move the sign-in names the check found to the site's connection
+  c example.com: check a site; v example.com: check without changing suggestions; m: move sign-in names to the site's connection
   x: export a diagnostic archive
   d: change the detail level, o: only this session's logs or all of them, b: change the log size limit
   In the log: v next level, / and text filter by event type (/ on its own clears), s this session or all history

@@ -14,6 +14,281 @@ pub struct DispatchFailure {
     pub message: String,
 }
 
+/// The activation and consumer this dispatcher invocation was asked to serve.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApplyDispatchContext {
+    pub attempt_id: String,
+    pub revision_id: RevisionId,
+    pub revision_owner: String,
+    pub target_sid: String,
+}
+
+/// Mechanism results from this invocation. Windows routes and the DNS
+/// dependency are unobserved by this dispatch. These results describe the call
+/// and its inputs, without attesting to the state of the OS.
+pub enum ApplyDispatchReport {
+    WindowsFilters(Box<crate::per_sid_orchestrator::SidFilterReconcileReport>),
+    LinuxCycle(Box<LinuxDispatchReport>),
+}
+
+/// Bounded facts from one whole-machine cycle, projected for one consumer.
+/// The filter totals describe the whole submission, never one user's filters.
+#[derive(Default)]
+pub struct LinuxDispatchReport {
+    applying_input: Option<crate::principal_enforcement::PolicyBookInput>,
+    pub(crate) filters: Option<LinuxDispatchFilters>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinuxDispatchFilters {
+    pub observation: nrr_platform_api::enforcement::FilterApplyObservation,
+    pub cycle_applied: usize,
+    pub cycle_skipped: usize,
+    pub cycle_failed: usize,
+}
+
+impl LinuxDispatchReport {
+    pub fn from_cycle(
+        context: &ApplyDispatchContext,
+        outcome: &crate::principal_enforcement::CycleOutcome,
+    ) -> Self {
+        use crate::principal_enforcement::CycleOutcome;
+
+        let CycleOutcome::Applied {
+            book_inputs,
+            filter_observation,
+            held_back,
+            report,
+            ..
+        } = outcome
+        else {
+            return Self::default();
+        };
+        let applying_input = if held_back.contains(&context.target_sid) {
+            None
+        } else {
+            book_inputs
+                .iter()
+                .find(|input| applying_input_matches(input, context))
+                .cloned()
+        };
+        Self {
+            applying_input,
+            filters: Some(LinuxDispatchFilters {
+                observation: *filter_observation,
+                cycle_applied: report.applied,
+                cycle_skipped: report.skipped,
+                cycle_failed: report.failed,
+            }),
+        }
+    }
+
+    fn observed_consumer(&self, expected: &ApplyDispatchContext) -> bool {
+        self.applying_input
+            .as_ref()
+            .is_some_and(|input| applying_input_matches(input, expected))
+    }
+}
+
+fn applying_input_matches(
+    input: &crate::principal_enforcement::PolicyBookInput,
+    expected: &ApplyDispatchContext,
+) -> bool {
+    input.consumer == expected.target_sid && applying_source_matches(&input.source, expected)
+}
+
+fn applying_source_matches(
+    source: &crate::per_sid_orchestrator::BookSource,
+    expected: &ApplyDispatchContext,
+) -> bool {
+    use crate::per_sid_orchestrator::BookSource;
+
+    matches!(source, BookSource::Applying { owner, activation: Some(activation), .. }
+        if owner == &expected.revision_owner
+            && activation.revision_id == expected.revision_id
+            && activation.attempt_id == expected.attempt_id)
+}
+
+#[cfg(test)]
+mod dispatch_projection_tests {
+    use super::*;
+    use crate::per_sid_orchestrator::{
+        ActivationBookIdentity, BookSource, FilterReconcileDisposition, SidFilterReconcileReport,
+    };
+    use crate::principal_enforcement::{CycleOutcome, PolicyBookInput};
+    use nrr_platform_api::enforcement::{ApplyReport, FilterApplyObservation};
+
+    #[test]
+    fn linux_dispatch_projects_only_a_fresh_input_for_its_consumer_and_owner() {
+        let context = ApplyDispatchContext {
+            attempt_id: "attempt".to_owned(),
+            revision_id: RevisionId::from_prefixed_string("rev-1".to_owned()).expect("id"),
+            revision_owner: "owner".to_owned(),
+            target_sid: "consumer".to_owned(),
+        };
+        let outcome =
+            |consumer: &str, owner: &str, revision: &str, attempt: &str, held_back: Vec<String>| {
+                CycleOutcome::Applied {
+                    principals: vec![consumer.to_owned()],
+                    filter_observation: FilterApplyObservation::Submitted,
+                    book_inputs: vec![PolicyBookInput {
+                        consumer: consumer.to_owned(),
+                        source: BookSource::Applying {
+                            owner: owner.to_owned(),
+                            generation: 17,
+                            activation: Some(ActivationBookIdentity {
+                                revision_id: RevisionId::from_prefixed_string(revision.to_owned())
+                                    .expect("id"),
+                                attempt_id: attempt.to_owned(),
+                            }),
+                        },
+                        decode_generation: 17,
+                    }],
+                    report: ApplyReport {
+                        applied: 11,
+                        skipped: 2,
+                        failed: 1,
+                        notes: Vec::new(),
+                    },
+                    changed: true,
+                    delta: None,
+                    unprotected: Vec::new(),
+                    guarded: 0,
+                    routes: None,
+                    held_back,
+                }
+            };
+        for cycle in [
+            outcome("someone-else", "owner", "rev-1", "attempt", Vec::new()),
+            outcome("consumer", "other-owner", "rev-1", "attempt", Vec::new()),
+            outcome(
+                "consumer",
+                "owner",
+                "rev-1",
+                "attempt",
+                vec!["consumer".to_owned()],
+            ),
+        ] {
+            let report = LinuxDispatchReport::from_cycle(&context, &cycle);
+            assert!(!report.observed_consumer(&context));
+        }
+        let report = LinuxDispatchReport::from_cycle(
+            &context,
+            &outcome("consumer", "owner", "rev-1", "attempt", Vec::new()),
+        );
+        assert!(report.observed_consumer(&context));
+        assert!(
+            report.filters
+                == Some(LinuxDispatchFilters {
+                    observation: FilterApplyObservation::Submitted,
+                    cycle_applied: 11,
+                    cycle_skipped: 2,
+                    cycle_failed: 1,
+                })
+        );
+        for (revision, attempt) in [("rev-older", "attempt"), ("rev-1", "older-attempt")] {
+            let cycle = outcome("consumer", "owner", revision, attempt, Vec::new());
+            assert!(
+                !LinuxDispatchReport::from_cycle(&context, &cycle).observed_consumer(&context),
+                "a Linux submission for a different revision or attempt cannot describe this activation"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dispatch_does_not_claim_the_requested_revision_when_its_book_is_unknown() {
+        let context = ApplyDispatchContext {
+            attempt_id: "attempt".to_owned(),
+            revision_id: RevisionId::from_prefixed_string("rev-1".to_owned()).expect("id"),
+            revision_owner: "owner".to_owned(),
+            target_sid: "consumer".to_owned(),
+        };
+        let receipt = |book_source| ApplyDispatchReceipt::Reported {
+            context: context.clone(),
+            report: ApplyDispatchReport::WindowsFilters(Box::new(SidFilterReconcileReport {
+                sid: context.target_sid.clone(),
+                book_source: Some(book_source),
+                book_decode_generation: 0,
+                filters_added: 0,
+                live_total: 1,
+                disposition: FilterReconcileDisposition::MatchedTrackedIds,
+                prior_withdrawal: None,
+            })),
+        };
+        assert!(matches!(
+            receipt(BookSource::Applying {
+                owner: context.revision_owner.clone(),
+                generation: 1,
+                activation: Some(ActivationBookIdentity {
+                    revision_id: context.revision_id.clone(),
+                    attempt_id: context.attempt_id.clone(),
+                }),
+            })
+            .for_context(&context),
+            ScopedDispatchReceipt::Reported(_)
+        ));
+        assert!(
+            matches!(
+                receipt(BookSource::Untracked).for_context(&context),
+                ScopedDispatchReceipt::ConsumerUnobserved
+            ),
+            "matching a requested SID alone cannot identify the Windows compilation input"
+        );
+    }
+}
+
+pub enum ApplyDispatchReceipt {
+    Unreported,
+    Reported {
+        context: ApplyDispatchContext,
+        report: ApplyDispatchReport,
+    },
+}
+
+pub enum ScopedDispatchReceipt<'a> {
+    Unreported,
+    ContextMismatch,
+    ConsumerUnobserved,
+    Reported(&'a ApplyDispatchReport),
+}
+
+impl ApplyDispatchReceipt {
+    pub fn for_context(&self, expected: &ApplyDispatchContext) -> ScopedDispatchReceipt<'_> {
+        match self {
+            Self::Unreported => ScopedDispatchReceipt::Unreported,
+            Self::Reported { context, .. } if context != expected => {
+                ScopedDispatchReceipt::ContextMismatch
+            }
+            Self::Reported {
+                report: ApplyDispatchReport::WindowsFilters(report),
+                ..
+            } if report.sid != expected.target_sid => ScopedDispatchReceipt::ContextMismatch,
+            Self::Reported {
+                report: ApplyDispatchReport::WindowsFilters(report),
+                ..
+            } if !report
+                .book_source
+                .as_ref()
+                .is_some_and(|source| applying_source_matches(source, expected)) =>
+            {
+                ScopedDispatchReceipt::ConsumerUnobserved
+            }
+            Self::Reported {
+                report: ApplyDispatchReport::LinuxCycle(report),
+                ..
+            } if !report.observed_consumer(expected) => ScopedDispatchReceipt::ConsumerUnobserved,
+            Self::Reported { report, .. } => ScopedDispatchReceipt::Reported(report),
+        }
+    }
+}
+
+/// The legacy result decides activation and rollback. Its accompanying
+/// observation describes the mechanism call when one was reported.
+pub struct ObservedApplyDispatch {
+    pub result: Result<(), DispatchFailure>,
+    pub receipt: ApplyDispatchReceipt,
+}
+
 /// Bridge from the activation coordinator (rules-content-agnostic) to
 /// the platform-aware apply layer (production wraps
 /// `PerSidApplyOrchestrator` plus the rule-engine integration).
@@ -74,6 +349,17 @@ pub trait RulesApplyDispatcher: Send + Sync {
     /// Apply `rules_json` to `sid` (Phase 2). Real impl: recompile per
     /// `PerSidApplyOrchestrator::recompile_for_sid`.
     fn apply_for_sid(&self, sid: &str, rules_json: &str) -> Result<(), DispatchFailure>;
+
+    fn apply_for_sid_observed(
+        &self,
+        context: &ApplyDispatchContext,
+        rules_json: &str,
+    ) -> ObservedApplyDispatch {
+        ObservedApplyDispatch {
+            result: self.apply_for_sid(&context.target_sid, rules_json),
+            receipt: ApplyDispatchReceipt::Unreported,
+        }
+    }
 
     /// Revert `sid` to `previous_rules_json`. Real impl: recompile to
     /// the previous content. Used by `AllOrNothing` rollback path.
@@ -185,6 +471,16 @@ pub enum ActivationAuditEvent {
 /// Receives audit events emitted during activation/rollback.
 pub trait ActivationAuditEmitter: Send + Sync {
     fn emit(&self, event: ActivationAuditEvent);
+
+    /// Records the consumer's dispatch observation separately from the
+    /// revision's terminal state and existing audit events.
+    fn dispatch_observed(
+        &self,
+        _context: &ApplyDispatchContext,
+        _receipt: ScopedDispatchReceipt<'_>,
+        _dispatch_ok: bool,
+    ) {
+    }
 }
 
 /// Discards every event. Use in tests that do not assert on the audit

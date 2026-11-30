@@ -191,6 +191,8 @@ fn cold_start_context_carries_the_launch_action() {
         false,
         &nrr_launcher::rpc_dispatcher::host_answer_deadlines(),
         &nrr_platform_api::admin_authored::TrustNothing,
+        &serde_json::from_str(nrr_client_logic::search_navigation::catalog_source())
+            .expect("catalog JSON"),
     )
     .expect("write context");
 
@@ -199,6 +201,25 @@ fn cold_start_context_carries_the_launch_action() {
     assert_eq!(json["launchAction"], "rules-drift-compare");
     assert_eq!(json["entrySection"], "rules");
     assert_eq!(json["launchFocus"], "leak-protection");
+    let catalog = json["searchCatalog"]
+        .as_array()
+        .expect("GUI context must contain the shared search catalog");
+    let expected = nrr_client_logic::search_navigation::catalog();
+    assert!(!expected.is_empty(), "the shared catalog must not be empty");
+    assert_eq!(catalog.len(), expected.len());
+    for (entry, descriptor) in catalog.iter().zip(expected) {
+        assert_eq!(entry["id"].as_str(), Some(descriptor.id.as_str()));
+        assert_eq!(entry["kind"].as_str(), Some(descriptor.kind.as_str()));
+        assert_eq!(entry["requires"], serde_json::json!(descriptor.requires));
+        assert_eq!(
+            entry["title_key"].as_str(),
+            Some(descriptor.title_key.as_str())
+        );
+        assert_eq!(
+            entry["aliases_key"].as_str(),
+            Some(descriptor.aliases_key.as_str())
+        );
+    }
     assert_eq!(
         json["launchFocusContext"]["apps"],
         serde_json::json!(["a.exe"])

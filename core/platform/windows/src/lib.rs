@@ -49,6 +49,8 @@ mod alloc_count;
 pub mod app_path_resolver;
 pub mod autostart;
 pub mod browser_dns_settings;
+#[cfg(windows)]
+pub mod browser_settings_launcher;
 // Runs a system tool under a budget, draining its pipes while it runs.
 #[cfg(windows)]
 mod bounded_command;

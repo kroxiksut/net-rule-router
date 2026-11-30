@@ -141,7 +141,7 @@ pub(crate) fn upstream_follower(
         let controller = Arc::clone(&controller);
         pool.note_excluded_change_in_background(move |upstream| {
             controller.note_upstream_present(upstream.is_some());
-            controller.tick();
+            controller.tick_observed().log_arming("upstream-change");
         });
     }))
 }

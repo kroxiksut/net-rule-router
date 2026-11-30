@@ -69,6 +69,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "initiator_evidence"
+path = "fuzz_targets/initiator_evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_correlation"
 path = "fuzz_targets/archive_correlation.rs"
 test = false

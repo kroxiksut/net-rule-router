@@ -19,7 +19,7 @@
 //! through the elevation broker, unless the request is a connect-time replay
 //! no user started: that one stays refused.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nrr_shared::ipc_payloads::{
     ServiceStabilityConfigDto, ServiceStabilityConfigGetRequest, ServiceStabilityConfigSetRequest,
@@ -87,6 +87,7 @@ impl IpcHandler for ServiceStabilityConfigGetHandler {
 
 pub struct ServiceStabilityConfigSetHandler {
     writer: Arc<dyn ServiceStabilityConfigWriter>,
+    write_gate: Mutex<()>,
     /// Reader for the current row: tells a real change of a machine-wide
     /// field from a client echoing the row back. Required, so the gate cannot
     /// be wired inert.
@@ -98,7 +99,11 @@ impl ServiceStabilityConfigSetHandler {
         writer: Arc<dyn ServiceStabilityConfigWriter>,
         provider: Arc<dyn ServiceStabilityConfigProvider>,
     ) -> Self {
-        Self { writer, provider }
+        Self {
+            writer,
+            provider,
+            write_gate: Mutex::new(()),
+        }
     }
 
     /// Wire names of the fields this request would change. Clients
@@ -201,7 +206,22 @@ impl CheckedIpcHandler for ServiceStabilityConfigSetHandler {
         _request: &IpcRequestEnvelope,
         ctx: &IpcRequestContext,
     ) -> HandlerOutcome {
+        self.execute_checked_with(req.into_inner(), ctx, || {})
+    }
+}
+
+impl ServiceStabilityConfigSetHandler {
+    fn execute_checked_with(
+        &self,
+        req: ServiceStabilityConfigSetRequest,
+        ctx: &IpcRequestContext,
+        before_write: impl FnOnce(),
+    ) -> HandlerOutcome {
         const OP: &str = SET_OP;
+        before_write();
+        // Keep final admission, persistence and live publication in one order.
+        // The writer releases its DB lock before notifying runtime controllers.
+        let _write = self.write_gate.lock().unwrap_or_else(|p| p.into_inner());
         self.gate(&req, ctx)?;
         let sid = if ctx.caller_stored().is_empty() {
             None
@@ -441,6 +461,144 @@ mod tests {
             config: Mutex::new(None),
             reject: false,
         })
+    }
+
+    struct PublishedSettings {
+        stored: Mutex<ServiceStabilityConfigDto>,
+        live_mode: Mutex<String>,
+        first_commit: Option<std::sync::mpsc::Sender<()>>,
+        newer_published: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        publish_notice: Option<std::sync::mpsc::Sender<()>>,
+        first: std::sync::atomic::AtomicBool,
+    }
+
+    impl ServiceStabilityConfigProvider for PublishedSettings {
+        fn get(&self) -> ServiceStabilityConfigDto {
+            self.stored.lock().unwrap().clone()
+        }
+    }
+
+    impl ServiceStabilityConfigWriter for PublishedSettings {
+        fn set(
+            &self,
+            dto: &ServiceStabilityConfigDto,
+            _: Option<&str>,
+        ) -> Result<ServiceStabilityConfigDto, SettingsWriteError> {
+            *self.stored.lock().unwrap() = dto.clone();
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(notice) = &self.first_commit {
+                    notice.send(()).unwrap();
+                }
+                if let Some(newer) = self.newer_published.lock().unwrap().take() {
+                    let _ = newer.recv_timeout(std::time::Duration::from_secs(2));
+                }
+            } else if let Some(notice) = &self.publish_notice {
+                *self.live_mode.lock().unwrap() = dto.enforcement_mode.clone();
+                let _ = notice.send(());
+                return Ok(dto.clone());
+            }
+            *self.live_mode.lock().unwrap() = dto.enforcement_mode.clone();
+            Ok(dto.clone())
+        }
+    }
+
+    fn published_settings() -> PublishedSettings {
+        PublishedSettings {
+            stored: Mutex::new(ServiceStabilityConfigDto {
+                enforcement_mode: "reactive".into(),
+                ..Default::default()
+            }),
+            live_mode: Mutex::new("reactive".into()),
+            first_commit: None,
+            newer_published: Mutex::new(None),
+            publish_notice: None,
+            first: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    #[test]
+    fn a_delayed_settings_publication_cannot_reverse_the_committed_mode_order() {
+        let (committed, first_commit) = std::sync::mpsc::channel();
+        let (publish_notice, published) = std::sync::mpsc::channel();
+        let state = Arc::new(PublishedSettings {
+            first_commit: Some(committed),
+            newer_published: Mutex::new(Some(published)),
+            publish_notice: Some(publish_notice),
+            ..published_settings()
+        });
+        let h = Arc::new(ServiceStabilityConfigSetHandler::new(
+            state.clone(),
+            state.clone(),
+        ));
+        let first = std::thread::spawn({
+            let h = h.clone();
+            move || {
+                let config = ServiceStabilityConfigDto {
+                    enforcement_mode: "resolver".into(),
+                    ..Default::default()
+                };
+                h.handle(
+                    &env(
+                        serde_json::json!({"config":config}),
+                        IpcOperationName::ServiceStabilityConfigSet,
+                    ),
+                    &ctx(),
+                )
+            }
+        });
+        first_commit
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first commit");
+        let second = std::thread::spawn({
+            let h = h.clone();
+            move || {
+                h.handle(&env(serde_json::json!({"config":ServiceStabilityConfigDto { enforcement_mode: "reactive".into(), ..Default::default() }}), IpcOperationName::ServiceStabilityConfigSet), &ctx())
+            }
+        });
+        first.join().expect("first worker").expect("first write");
+        second.join().expect("second worker").expect("second write");
+        assert_eq!(state.get().enforcement_mode, "reactive");
+        assert_eq!(
+            *state.live_mode.lock().unwrap(),
+            "reactive",
+            "an older completed write must not publish after the later commit"
+        );
+    }
+
+    #[test]
+    fn a_stale_unelevated_echo_cannot_undo_a_new_administrator_mode() {
+        let state = Arc::new(published_settings());
+        let h = ServiceStabilityConfigSetHandler::new(state.clone(), state.clone());
+        let caller = non_elevated_ctx();
+        let request = env(
+            serde_json::json!({"config":state.get()}),
+            IpcOperationName::ServiceStabilityConfigSet,
+        );
+        let checked = h
+            .precheck(&request, &caller)
+            .expect("unchanged echo admitted");
+        let outcome = h.execute_checked_with(checked, &caller, || {
+            let config = ServiceStabilityConfigDto {
+                enforcement_mode: "resolver".into(),
+                ..Default::default()
+            };
+            h.handle(
+                &env(
+                    serde_json::json!({"config":config}),
+                    IpcOperationName::ServiceStabilityConfigSet,
+                ),
+                &ctx(),
+            )
+            .expect("admin mode change");
+        });
+        assert_eq!(
+            outcome
+                .expect_err("stale full-row echo must be refused")
+                .code,
+            IpcErrorCode::Forbidden
+        );
+        assert_eq!(state.get().enforcement_mode, "resolver");
+        assert_eq!(*state.live_mode.lock().unwrap(), "resolver");
     }
 
     /// The account the lock restricts must not be able to lift it. Without

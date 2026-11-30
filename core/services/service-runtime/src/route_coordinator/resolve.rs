@@ -293,7 +293,18 @@ impl SecondaryRouteCoordinator {
         reading: Option<&MachineReading>,
         adapters: Option<&[AdapterInfo]>,
     ) -> RouteResolution {
-        let Some(policy) = self.route_source.load_for_sid(sid) else {
+        let policy = self.route_source.load_for_sid(sid);
+        self.resolve_with_policy(sid, reading, adapters, policy.as_ref())
+    }
+
+    pub(super) fn resolve_with_policy(
+        &self,
+        sid: &str,
+        reading: Option<&MachineReading>,
+        adapters: Option<&[AdapterInfo]>,
+        policy: Option<&PerSidPolicySnapshot>,
+    ) -> RouteResolution {
+        let Some(policy) = policy else {
             self.clear_no_secondary(sid);
             if self.note_no_policy_once(sid) {
                 tracing::info!(
@@ -316,7 +327,7 @@ impl SecondaryRouteCoordinator {
             };
         };
         self.clear_no_policy(sid);
-        let mode = behavior_mode_for_codegen(&policy);
+        let mode = behavior_mode_for_codegen(policy);
         let live;
         let infos = match (adapters, reading) {
             (Some(known), _) => Ok(known),
@@ -387,7 +398,7 @@ impl SecondaryRouteCoordinator {
         // a primary, mode A's counter-overlay can't be emitted and unmatched
         // traffic silently rides the VPN's redirect. Derive the real primary
         // from the OS default route so "direct" actually routes direct.
-        if primary.is_none() {
+        if policy.primary.is_none() {
             if let Some(sec) = secondary.as_ref() {
                 let routes = self.routes_of(reading).unwrap_or_default();
                 let foreign_tunnels = super::exemptions::foreign_tunnel_indexes(

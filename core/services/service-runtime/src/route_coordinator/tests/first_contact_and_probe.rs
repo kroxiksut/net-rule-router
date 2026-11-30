@@ -605,14 +605,18 @@ fn a_first_contact_over_its_own_addresses_routes_what_the_full_plan_would() {
             .expect("census");
     }
     let asked = [IpAddr::V4(fresh), IpAddr::V4(shared), IpAddr::V4(unnamed)];
-    let rule_book = rules.active_rules_for("S-IVANOV").expect("rules").rule_book;
+    let crate::per_sid_orchestrator::RulesRead::Rules(sourced_rules) =
+        rules.rules_read_with_source_for("S-IVANOV")
+    else {
+        panic!("rules");
+    };
     let full_plan: HashSet<Ipv4Addr> = coord
         .planned_routes(
             "S-IVANOV",
             &res(Some(target())),
             coord.route_source.load_for_sid("S-IVANOV").as_ref(),
             &target(),
-            &rule_book,
+            &sourced_rules,
             lookup.as_ref(),
             &[],
             &crate::route_codegen::network_routes::NetworkRouteFacts::default(),

@@ -151,7 +151,7 @@ impl DnsCompatibilityCenter {
     }
 
     #[cfg(test)]
-    fn confirm_browser_path(
+    pub(crate) fn confirm_browser_path(
         &self,
         principal: &str,
         program: &str,
@@ -272,6 +272,19 @@ impl DnsCompatibilityCenter {
         record: &crate::conn_observation_consumer::ConnectionTraceRecord,
         now_ms: u64,
     ) {
+        if record
+            .user_sid
+            .as_deref()
+            .is_some_and(nrr_platform_api::types::is_service_account_sid)
+            && record.verdict == nrr_platform_api::conn_observe::ConnectionVerdict::Block
+            && record.blocked_by_nrr == Some(false)
+            && record.local.ip().is_loopback()
+            && record.remote.ip().is_loopback()
+            && record.remote.port() == 53
+        {
+            self.invalidate_system_dns_proofs(record.observed_unix_ms.unwrap_or(now_ms), now_ms);
+            return;
+        }
         let Some(principal) = record
             .user_sid
             .as_deref()
@@ -305,6 +318,42 @@ impl DnsCompatibilityCenter {
         );
         if accepted && confirmed_block {
             self.request_recheck(principal);
+        }
+    }
+
+    // A service-account event cannot be attributed to a particular user or even
+    // conclusively to Dnscache. Treat it as a reason to discard older proofs,
+    // not as a confirmed diagnosis or a program-specific incident.
+    fn invalidate_system_dns_proofs(&self, observed_ms: u64, received_ms: u64) {
+        let owners = {
+            let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
+            let mut owners = Vec::new();
+            for (owner, state) in states.iter_mut() {
+                let current_proof = state.verified_at.is_some_and(|at| observed_ms >= at);
+                let current_confirmation =
+                    state.confirmation_started.is_some() && observed_ms >= state.last_seen_ms;
+                let current_recheck = state.recheck_active && observed_ms >= state.last_seen_ms;
+                if current_proof || current_confirmation || current_recheck {
+                    state.network_invalidated = true;
+                    state.resolver = DnsResolverReadinessDto::default();
+                    state.verified_at = None;
+                    state.verified_program = None;
+                    state.verified_route = None;
+                    state.confirmation_started = None;
+                    state.recovery_pending = false;
+                    state.ledger.invalidate_path_proofs();
+                    state.last_seen_ms = state.last_seen_ms.max(received_ms);
+                    state.sequence = self.next_sequence();
+                    owners.push(owner.clone());
+                }
+            }
+            if !owners.is_empty() {
+                self.network_generation.fetch_add(1, Ordering::Relaxed);
+            }
+            owners
+        };
+        for owner in owners {
+            self.publish(&owner, received_ms);
         }
     }
 
@@ -558,8 +607,9 @@ impl DnsCompatibilityCenter {
                         .and_then(Weak::upgrade);
                     let resolver = match controller {
                         Some(controller) => {
-                            let first = controller.inspect_readiness();
-                            if first.listener == "unavailable" {
+                            use crate::dns_resolver_service::DnsReadinessStatus;
+                            let first = controller.inspect_readiness_observed();
+                            if first.listener_status() == DnsReadinessStatus::Unavailable {
                                 let mut last = center
                                     .last_recovery
                                     .lock()
@@ -567,17 +617,20 @@ impl DnsCompatibilityCenter {
                                 if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
                                     *last = Some(Instant::now());
                                     drop(last);
-                                    controller.try_tick();
+                                    controller
+                                        .try_tick_observed()
+                                        .log_arming("diagnostic-recheck");
                                     for delay in [100, 250, 500] {
                                         std::thread::sleep(Duration::from_millis(delay));
-                                        if controller.inspect_readiness().listener != "unavailable"
+                                        if controller.inspect_readiness_observed().listener_status()
+                                            != DnsReadinessStatus::Unavailable
                                         {
                                             break;
                                         }
                                     }
                                 }
                             }
-                            controller.inspect_readiness()
+                            controller.inspect_readiness_observed().into_dto()
                         }
                         None => DnsResolverReadinessDto::default(),
                     };
@@ -1742,6 +1795,138 @@ mod tests {
             observed_unix_ms: Some(now_ms()),
             remote_names: None,
         }
+    }
+
+    #[test]
+    fn foreign_filter_dropping_system_dns_loopback_invalidates_stale_browser_proof() {
+        use nrr_platform_api::conn_observe::{ConnectionVerdict, TransportProtocol};
+
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        let at = now_ms();
+        center.observe(
+            "owner",
+            "/browser/chrome",
+            Observation::Problem(Reason::ResolverContact),
+            at,
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        let proof_at = now_ms().saturating_add(10);
+        center.observe(
+            "owner",
+            "/browser/chrome",
+            Observation::BrowserPathVerified,
+            proof_at,
+        );
+        assert_eq!(
+            center.snapshot(Some("owner"), proof_at).status,
+            DnsCompatibilityStatus::Verified
+        );
+
+        let mut drop = blocked_browser_row();
+        drop.user_sid = Some("S-1-5-20".to_owned());
+        drop.process_path = Some(r"C:\Windows\System32\svchost.exe".to_owned());
+        drop.protocol = TransportProtocol::Udp;
+        drop.local = "127.0.0.1:41000".parse().expect("local");
+        drop.remote = "127.0.0.1:53".parse().expect("resolver");
+        drop.verdict = ConnectionVerdict::Block;
+        drop.blocked_by_nrr = Some(false);
+        drop.nrr_drop_spec_id = None;
+        drop.nrr_block_reason = None;
+        let drop_at = proof_at.saturating_add(10);
+        drop.observed_unix_ms = Some(drop_at);
+        center.observe_connection(&drop, drop_at);
+
+        assert_ne!(
+            center.snapshot(Some("owner"), drop_at).status,
+            DnsCompatibilityStatus::Verified,
+            "a foreign WFP block of system DNS on loopback invalidates an older proof, even when the event belongs to a service account"
+        );
+    }
+
+    #[test]
+    fn an_old_system_dns_drop_does_not_erase_a_new_browser_proof() {
+        use nrr_platform_api::conn_observe::{ConnectionVerdict, TransportProtocol};
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        let at = now_ms();
+        center.observe(
+            "owner",
+            "/browser/chrome",
+            Observation::Problem(Reason::ResolverContact),
+            at,
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        let proof_at = now_ms().saturating_add(20);
+        center.observe(
+            "owner",
+            "/browser/chrome",
+            Observation::BrowserPathVerified,
+            proof_at,
+        );
+        let mut drop = blocked_browser_row();
+        drop.user_sid = Some("S-1-5-20".to_owned());
+        drop.protocol = TransportProtocol::Udp;
+        drop.local = "127.0.0.1:41000".parse().expect("local");
+        drop.remote = "127.0.0.1:53".parse().expect("resolver");
+        drop.verdict = ConnectionVerdict::Block;
+        drop.blocked_by_nrr = Some(false);
+        drop.observed_unix_ms = Some(proof_at - 1);
+        center.observe_connection(&drop, proof_at);
+        assert_eq!(
+            center.snapshot(Some("owner"), proof_at).status,
+            DnsCompatibilityStatus::Verified
+        );
+    }
+
+    #[test]
+    fn system_dns_drop_while_browser_confirmation_is_in_flight_rejects_its_old_result() {
+        use nrr_platform_api::conn_observe::{ConnectionVerdict, TransportProtocol};
+
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        let at = now_ms();
+        center.observe(
+            "owner",
+            "/browser/chrome",
+            Observation::Problem(Reason::ResolverContact),
+            at,
+        );
+        assert!(center.arm_browser_confirmation(
+            "owner",
+            "site.example",
+            nrr_shared::RouteRole::Secondary,
+        ));
+        let generation = center.network_generation.load(Ordering::Relaxed);
+        let mut drop = blocked_browser_row();
+        drop.user_sid = Some("S-1-5-20".to_owned());
+        drop.protocol = TransportProtocol::Udp;
+        drop.local = "127.0.0.1:41000".parse().expect("local");
+        drop.remote = "127.0.0.1:53".parse().expect("resolver");
+        drop.verdict = ConnectionVerdict::Block;
+        drop.blocked_by_nrr = Some(false);
+        drop.observed_unix_ms = Some(at.saturating_add(1));
+        center.observe_connection(&drop, at.saturating_add(1));
+        assert!(!center.confirm_browser_path_in_generation(
+            "owner",
+            "/browser/chrome",
+            "site.example",
+            nrr_shared::RouteRole::Secondary,
+            at.saturating_add(2),
+            generation,
+        ));
     }
 
     #[test]

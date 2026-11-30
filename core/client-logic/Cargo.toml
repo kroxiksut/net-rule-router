@@ -20,10 +20,14 @@ path = "src/lib.rs"
 nrr-shared = { path = "../../shared/contracts" }
 serde_json = "1"
 
+[build-dependencies]
+serde_json = "1"
+
 [dev-dependencies]
 # An in-process JS engine for the parity harness: the GUI's own pure.js and
 # rules.js run against the vectors, with no node or Qt on the test machine.
 boa_engine = { version = "0.22", default-features = false }
+tempfile = "3"
 
 [lints]
 workspace = true

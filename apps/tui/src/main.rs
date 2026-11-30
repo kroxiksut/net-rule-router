@@ -193,6 +193,7 @@ fn run(
             .ok()
             .map(|store| store.path().to_path_buf());
     }
+    screens::settings::initialise_notice_privacy(&mut app);
     // The setup offers the rule set of the country the system is set to, the
     // locale standing in only when the system does not say.
     if let Some(port) = platform::system_locale() {

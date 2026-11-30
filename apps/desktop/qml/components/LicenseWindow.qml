@@ -30,6 +30,7 @@ Window {
     // window's "View EULA" button jumps straight to the EULA tab via
     // `openOnEulaTab()`.
     property string activeTab: "mpl"
+    property var thirdPartyPanelObject: null
 
     // Language of the agreement being READ here, independent of the app's
     // language: the reader may want the other wording without switching the UI.
@@ -37,6 +38,12 @@ Window {
     readonly property string eulaLanguage: eulaLanguageOverride !== ""
         ? eulaLanguageOverride
         : (root ? root.resolveLanguageId(root.prefs.language) : "en")
+
+    function openOnThirdPartyTab() {
+        activeTab = "third-party"
+        root.openChildWindow(licenseWindow)
+        if (thirdPartyPanelObject) thirdPartyPanelObject.reload()
+    }
 
     function openOnEulaTab() {
         eulaLanguageOverride = ""
@@ -113,6 +120,10 @@ Window {
                     id: thirdPartyPanel
                     root: licenseWindow.root
                     width: parent.width
+                    Component.onCompleted: {
+                        licenseWindow.thirdPartyPanelObject = thirdPartyPanel
+                        if (licenseWindow.activeTab === "third-party") thirdPartyPanel.reload()
+                    }
                 }
             }
             ScrollView {

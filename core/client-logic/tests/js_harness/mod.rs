@@ -61,7 +61,7 @@ impl JsLib {
         Self::load("rules.js")
     }
 
-    fn load(file: &'static str) -> Self {
+    pub fn load(file: &'static str) -> Self {
         let path = repo_root().join("apps/desktop/qml/lib").join(file);
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));

@@ -203,6 +203,7 @@ ColumnLayout {
         }
         ThemedComboBox {
             id: programCombo
+            property string searchTargetId: "action.vpn-gateway-helper"
             theme: root.uiTheme
             Layout.fillWidth: true
             Layout.maximumWidth: 460

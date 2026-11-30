@@ -1,0 +1,570 @@
+[
+  {
+    "owner": "50-static",
+    "id": "setting.action.launch-on-startup",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "action.launch-on-startup",
+    "title_fallback": "Launch window on startup",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.action.minimize-to-tray",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "action.minimize-to-tray",
+    "title_fallback": "Minimize to tray instead of close",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.reopen-last-section",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.reopen-last-section",
+    "title_fallback": "Open last section on startup",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.auto-confirm-adapter-id",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.auto-confirm-adapter-id",
+    "title_fallback": "Auto-confirm a reinstalled additional adapter",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "settings.field.auto-confirm-adapter-id-tooltip",
+    "description_fallback": "When an additional adapter is reinstalled and gets a new ID, re-bind it automatically if the saved name uniquely matches a live adapter. Turn off to confirm each change manually via the banner.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.general.autostart.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.general.autostart.label",
+    "title_fallback": "Start tray automatically at sign-in",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "settings.general.autostart.description",
+    "description_fallback": "Adds the tray icon to the programs your system starts when you sign in.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.service.start-mode.heading",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.service.start-mode.heading",
+    "title_fallback": "When the service starts",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "tui_category": "service",
+    "tui_item": "service-start-info",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.general.autoload.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.general.autoload.label",
+    "title_fallback": "Load rules automatically at startup",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "settings.general.autoload.description",
+    "description_fallback": "When off, NetRuleRouter shows whatever the service already has and does not re-read the files on launch. The remembered file paths are kept.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "tui_category": "presets",
+    "tui_item": "gui-autoload",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.general.merge-conflict.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.general.merge-conflict.title",
+    "title_fallback": "Merging file and app rules",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "settings.general.merge-conflict.description",
+    "description_fallback": "When you merge a linked rules file with the rules the app is already enforcing, this decides who wins for a rule that exists on both sides but differs. \"Ask me\" keeps both and lets you pick per rule; \"File wins\" / \"Service wins\" resolve automatically.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "tui_category": "presets",
+    "tui_item": "merge-policy",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.general.import-only-active.label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.general.import-only-active.label",
+    "title_fallback": "Import only active rules",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "settings.general.import-only-active.description",
+    "description_fallback": "When on, rules that are turned off in the file you load are skipped instead of added as turned-off rules. Turn it off to load everything.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "tui_category": "presets",
+    "tui_item": "import-only-active",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.theme",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.theme",
+    "title_fallback": "Theme",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.ui-scale",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.ui-scale",
+    "title_fallback": "UI scale",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.a11y.high-contrast",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "a11y.high-contrast",
+    "title_fallback": "High contrast",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.a11y.enhanced-focus",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "a11y.enhanced-focus",
+    "title_fallback": "Enhanced focus",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "gui_when": [
+      "notImplemented"
+    ],
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.a11y.simplified-labels",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "a11y.simplified-labels",
+    "title_fallback": "Simplified labels",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "gui_when": [
+      "notImplemented"
+    ],
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.tooltips",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.tooltips",
+    "title_fallback": "Enable tooltips",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.system-font",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.system-font",
+    "title_fallback": "System font",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.route-primary-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.route-primary-label",
+    "title_fallback": "Main connection name",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "tui_category": "routing",
+    "tui_item": "route-primary-label",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.route-secondary-label",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.route-secondary-label",
+    "title_fallback": "Additional connection name",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "tui_category": "routing",
+    "tui_item": "route-secondary-label",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.show-notifications",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.show-notifications",
+    "title_fallback": "Show notifications",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "desktop-notice:show",
+    "surfaces": [
+      "gui", "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.notify-suggestion-changes",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.notify-suggestion-changes",
+    "title_fallback": "Tell me when suggestions change",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "desktop-notice:suggestions",
+    "gui_when": [
+      "showNotifications"
+    ],
+    "surfaces": [
+      "gui", "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.notify-block-notices",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.notify-block-notices",
+    "title_fallback": "Tell me when a connection gets blocked",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "desktop-notice:block",
+    "gui_when": [
+      "showNotifications",
+      "blockNoticesSupported"
+    ],
+    "surfaces": [
+      "gui", "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.notify-rule-duplicates",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.notify-rule-duplicates",
+    "title_fallback": "Tell me when a rule is set on both connections",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "tui_category": "notifications",
+    "tui_item": "desktop-notice:duplicates",
+    "gui_when": [
+      "showNotifications"
+    ],
+    "surfaces": [
+      "gui", "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.tray-notice-opacity",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.tray-notice-opacity",
+    "title_fallback": "Tray notification opacity",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "settings.field.tray-notice-opacity-note",
+    "description_fallback": "Applies to notifications shown from the tray. Restart the tray for it to take effect.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "gui_when": [
+      "showNotifications"
+    ],
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.field.hide-block-notice-addresses",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.field.hide-block-notice-addresses",
+    "title_fallback": "Hide addresses in these notifications",
+    "path_key": "settings.category.notifications",
+    "path_fallback": "Notifications",
+    "description_key": "settings.field.hide-block-notice-addresses-tooltip",
+    "description_fallback": "Replaces the destination with a generic label instead of the real hostname — useful when your screen is being shared or recorded.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "notifications",
+    "gui_when": [
+      "blockNoticesSupported",
+      "notifyBlockNotices"
+    ],
+    "tui_category": "notifications",
+    "tui_item": "pref:hide-block-addresses",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.traffic.master-toggle",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.master-toggle",
+    "title_fallback": "Count traffic",
+    "path_key": "settings.traffic.category",
+    "path_fallback": "Traffic statistics",
+    "description_key": "settings.traffic.description",
+    "description_fallback": "How much traffic goes through the additional (VPN) adapter versus directly over the main connection — received and sent per adapter.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic:enabled",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.traffic.count-loopback",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.count-loopback",
+    "title_fallback": "Count local traffic",
+    "path_key": "settings.traffic.category",
+    "path_fallback": "Traffic statistics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic:loopback",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.traffic.count-virtual",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.count-virtual",
+    "title_fallback": "Count virtual adapters",
+    "path_key": "settings.traffic.category",
+    "path_fallback": "Traffic statistics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic:virtual",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "50-static",
+    "id": "setting.settings.traffic.retention-days",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.traffic.retention-days",
+    "title_fallback": "Keep daily history for (days)",
+    "path_key": "settings.traffic.category",
+    "path_fallback": "Traffic statistics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "traffic",
+    "tui_category": "traffic",
+    "tui_item": "traffic-retention",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  }
+]

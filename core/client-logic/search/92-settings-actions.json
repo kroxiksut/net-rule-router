@@ -1,0 +1,500 @@
+[
+  {
+    "owner": "92-settings-actions",
+    "id": "action.vpn-gateway-helper",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.vpn-gateway.title",
+    "title_fallback": "Other VPNs (corporate)",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "settings.routing.vpn-gateway.note",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": ["gui", "tui"]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.archive-export",
+    "kind": "action",
+    "requires": [],
+    "title_key": "diag.logs.export-button",
+    "title_fallback": "Export diagnostic archive",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.stability-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.diagnostics.service-stability.reset",
+    "title_fallback": "Reset",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.show-welcome",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.general.show-welcome.label",
+    "title_fallback": "Show welcome wizard again...",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.forget-binding",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.general.forget-binding.label",
+    "title_fallback": "Forget file binding",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-import-primary",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.import-primary",
+    "title_fallback": "Load main connection rules from a file…",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-import-secondary",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.import-secondary",
+    "title_fallback": "Load additional connection rules from a file…",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-export-primary",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.export-primary",
+    "title_fallback": "Save main connection rules to a file…",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-export-secondary",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.export-secondary",
+    "title_fallback": "Save additional connection rules to a file…",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-folder-browse",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.browse",
+    "title_fallback": "Browse...",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-folder-reset",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.user-folder.reset",
+    "title_fallback": "Use bundled sets",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-folder-bundled",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.user-folder.use-bundled-path",
+    "title_fallback": "Point at the sets that come with the app",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.preset-save-as-set",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.presets.save-as-set.button",
+    "title_fallback": "Save current rules as a set...",
+    "path_key": "settings.category.presets",
+    "path_fallback": "Rules and settings files",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "presets",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.vpn-setup",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.vpn-client.set-up",
+    "title_fallback": "Set up my VPN",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.copy-protected-addresses",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.kill-switch.copy-addresses",
+    "title_fallback": "Copy addresses",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.local-network-add",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.local-networks.add",
+    "title_fallback": "Add a network",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "routing",
+    "tui_item": "local-network-new"
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.local-suffix-add",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.local-suffixes.add-field",
+    "title_fallback": "New suffix",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "routing",
+    "tui_item": "local-suffix-new"
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.resolver-add",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.doh-lockdown.resolvers.add",
+    "title_fallback": "Add",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui",
+      "tui"
+    ],
+    "tui_category": "routing",
+    "tui_item": "doh-new-target"
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.resolver-save",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.routing.doh-lockdown.resolvers.save",
+    "title_fallback": "Save resolver list",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-install",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.install",
+    "title_fallback": "Install service",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-uninstall",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.uninstall",
+    "title_fallback": "Uninstall service",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-update",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.update.action",
+    "title_fallback": "Update service from this folder",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-recovery",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.recovery.action",
+    "title_fallback": "Restore network",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "settings.service.recovery.tooltip",
+    "description_fallback": "Needs administrator rights. Connections open right now may drop.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-open-logs",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.open-logs",
+    "title_fallback": "Open service logs folder",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.service-gc-comments",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.service.action.gc-orphan-comments",
+    "title_fallback": "Clear orphan comments",
+    "path_key": "settings.service.title",
+    "path_fallback": "Service management",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "service",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.storage-refresh",
+    "kind": "action",
+    "requires": [],
+    "title_key": "settings.storage.refresh",
+    "title_fallback": "Refresh",
+    "path_key": "settings.group.logs-diagnostics",
+    "path_fallback": "Logs and diagnostics",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "diagnostics",
+    "surfaces": [
+      "gui"
+    ]
+  },
+  {
+    "owner": "92-settings-actions",
+    "id": "action.reset-application-settings",
+    "kind": "action",
+    "requires": [],
+    "title_key": "action.reset-application-settings",
+    "title_fallback": "Reset application settings",
+    "path_key": "settings.category.application",
+    "path_fallback": "Application",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "application",
+    "surfaces": [
+      "gui"
+    ]
+  }
+]

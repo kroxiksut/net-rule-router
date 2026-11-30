@@ -442,8 +442,59 @@ var USER_SETTINGS_PREF_KEYS = [
     "userPresetsDir", "selectedPresetSet", "mergeConflictPolicy",
     "lastSavedPathPrimary", "lastSavedPathSecondary",
     "lastLoadedPathPrimary", "lastLoadedPathSecondary",
-    "serviceIntentJson", "acceptedEulaVersion", "ruleSetOfferAnswered"
+    "serviceIntentJson", "acceptedEulaVersion", "ruleSetOfferAnswered", "importOnlyActive", "autoLoadRulesOnLaunch",
+    "routePrimaryLabel", "routeSecondaryLabel", "showNotifications", "notifySuggestionChanges",
+    "notifyBlockNotices", "notifyRuleDuplicates", "hideBlockNoticeAddresses"
 ]
+
+var DESKTOP_NOTICE_PREF_KEYS = ["showNotifications", "notifySuggestionChanges", "notifyBlockNotices", "notifyRuleDuplicates", "hideBlockNoticeAddresses"]
+
+// An unchanged stamp after a read error is not a successful read. Keep
+// addresses hidden until a later complete answer proves the file readable.
+function privacyUnreadableAfter(previous, answer) {
+    if (answer && answer.unreadable === true) return true
+    if (answer && answer.changed === true) return false
+    return previous === true
+}
+
+// Once a shared preference has been observed, an older GUI presence snapshot
+// must not revert it while the window is catching up.
+function sharedDesktopNotices(current, incoming, owned) {
+    var values = Object.assign({}, current || {})
+    var seen = Object.assign({}, owned || {})
+    var src = incoming || {}
+    for (var i = 0; i < DESKTOP_NOTICE_PREF_KEYS.length; i++) {
+        var key = DESKTOP_NOTICE_PREF_KEYS[i]
+        if (Object.prototype.hasOwnProperty.call(src, key) && typeof src[key] === "boolean") {
+            values[key] = src[key]
+            seen[key] = true
+        }
+    }
+    return { values: values, owned: seen }
+}
+
+function windowDesktopNotices(current, owned, incoming) {
+    var values = Object.assign({}, current || {})
+    var seen = owned || {}
+    var src = incoming || {}
+    for (var i = 0; i < DESKTOP_NOTICE_PREF_KEYS.length; i++) {
+        var key = DESKTOP_NOTICE_PREF_KEYS[i]
+        if (!seen[key] && typeof src[key] === "boolean") values[key] = src[key]
+    }
+    return values
+}
+
+// A follow answer carries only changed fields. Preserve the other name and
+// keep an empty name empty so the tray resolves its own language's default.
+function sharedRouteLabels(primary, secondary, incoming) {
+    var values = incoming || {}
+    return {
+        primary: Object.prototype.hasOwnProperty.call(values, "routePrimaryLabel")
+            ? String(values.routePrimaryLabel) : String(primary || ""),
+        secondary: Object.prototype.hasOwnProperty.call(values, "routeSecondaryLabel")
+            ? String(values.routeSecondaryLabel) : String(secondary || "")
+    }
+}
 
 // The id of the "settings file damaged" card after one follow answer;
 // `current` is the one on screen ("" for none). A new episode gets a new id,
@@ -2842,6 +2893,17 @@ function diagnosticsSnapshotIsLive(snapshot) {
     return !!snapshot && snapshot.origin === "service" && snapshot.stale !== true
 }
 
+function applicationRecoveryFreshness(hasCard, live, connected, readFailed) {
+    if (!hasCard) return "unknown"
+    return live && connected && !readFailed ? "current" : "stale"
+}
+
+function applicationRecoveryHasComponentResult(components) {
+    return [components.filters, components.routes, components.dns].some(function(outcome) {
+        return outcome && outcome !== "unknown"
+    })
+}
+
 // What to do with a request to re-read the diagnostics snapshot: "read",
 // "queue" it behind the read in flight, or "skip" it. Only a page-open request
 // (`forced` false) is throttled, and only by the last LIVE answer: a failed
@@ -2883,6 +2945,13 @@ function diagnosticsSnapshotMerged(current, status) {
         affectedHosts: Number(tamper.affected_hosts || 0),
         examples: Array.isArray(tamper.examples) ? tamper.examples.map(String) : []
     }
+    var recovery = status.application_recovery
+    next.applicationRecovery = recovery ? {
+        outcome: recovery.outcome,
+        attempt: _nullIfAbsent(recovery.attempt),
+        components: recovery.components || {},
+        recoveryAction: recovery.recovery_action
+    } : null
     next.serviceHealth = {
         state: String(health.state || ""),
         activeRevisionId: _nullIfAbsent(health.active_revision_id),
