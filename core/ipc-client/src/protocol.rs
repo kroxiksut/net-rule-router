@@ -142,7 +142,10 @@ pub(crate) fn build_contract_negotiate(client_version: u32) -> Value {
 
 /// The payload is the service's own request type, so a renamed field or kind
 /// cannot drift between the two ends.
-fn build_contract_negotiate_as(client_version: u32, kind: ContractNegotiateClientKind) -> Value {
+pub(crate) fn build_contract_negotiate_as(
+    client_version: u32,
+    kind: ContractNegotiateClientKind,
+) -> Value {
     let payload = ContractNegotiateRequest {
         client_version,
         client_kind: kind,

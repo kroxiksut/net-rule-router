@@ -443,8 +443,10 @@ pub enum ActivationAuditEvent {
     },
     RolledBack {
         principal: String,
-        from_revision_id: String,
+        from_revision_id: Option<String>,
         to_revision_id: String,
+        correlation_id: String,
+        drift_count: usize,
     },
     /// A principal discarded its per-SID rule divergence
     /// and fell back to the admin baseline. `deleted_revisions` is how

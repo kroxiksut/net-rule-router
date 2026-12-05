@@ -623,10 +623,23 @@ fn handle_rules_overlaps(payload: &Value) -> LocalHandlerResult {
         .get("include-subdomains")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let pairs = nrr_shared::rules_overlap::find_overlaps(&dto);
+    let pairs = nrr_shared::rules_overlap::find_overlaps_with_subdomains(&dto, include_subdomains);
     let route_overlaps = nrr_shared::rules_overlap::find_route_overlaps(&dto, include_subdomains);
+    let review_groups: Vec<Value> = nrr_client_logic::rules_overlaps::review_groups(&pairs)
+        .into_iter()
+        .map(|group| {
+            let members: Vec<Value> = group
+                .members
+                .into_iter()
+                .map(|member| json!({ "route": member.route, "rule-id": member.rule_id }))
+                .collect();
+            json!({ "apex": group.apex, "route": group.route, "count": members.len(), "members": members })
+        })
+        .collect();
     Ok(json!({
         "pairs": pairs,
+        "review-groups": review_groups,
+        "cleanup-available": nrr_shared::rules_overlap::AUTOMATIC_CLEANUP_AVAILABLE,
         "redundant-count": pairs.iter().filter(|p| p.redundant).count(),
         "route-overlaps": route_overlaps,
     }))
@@ -984,24 +997,70 @@ mod tests {
     }
 
     #[test]
+    fn review_groups_link_each_exact_rule_without_changing_the_book() {
+        let rules = json!({
+            "schema-version": 1,
+            "primary": [
+                {"id": "wild", "enabled": true, "comment": "Review parent",
+                    "address-match": {"kind": "suffix-domain", "suffix": "site.example"}},
+                {"id": "api", "enabled": true, "comment": "User keeps this note",
+                    "address-match": {"kind": "exact-fqdn", "value": "api.site.example"}},
+                {"id": "cdn", "enabled": true, "comment": "Automatic discovery",
+                    "origin": {"kind": "auto", "reason": "dns-graph", "anchor": "site.example",
+                        "added": "2026-07-31"},
+                    "address-match": {"kind": "exact-fqdn", "value": "cdn.site.example"}},
+            ],
+            "secondary": [{"id": "api", "enabled": true,
+                "address-match": {"kind": "exact-fqdn", "value": "unrelated.example"}}],
+        });
+        let payload = json!({"rules-json": rules.to_string()});
+        let before = payload.clone();
+
+        let result = handle_rules_overlaps(&payload).expect("review succeeds");
+
+        assert_eq!(payload, before);
+        assert_eq!(result["cleanup-available"], false);
+        assert_eq!(
+            result["review-groups"],
+            json!([{
+                "apex": "site.example", "route": "primary", "count": 2,
+                "members": [
+                    {"route": "primary", "rule-id": "api"},
+                    {"route": "primary", "rule-id": "cdn"}
+                ]
+            }])
+        );
+    }
+
+    #[test]
     fn route_overlaps_follow_the_subdomain_setting() {
         let rules = json!({
             "schema-version": 1,
-            "primary": [{"id": "P1", "enabled": true,
-                "address-match": {"kind": "exact-fqdn", "value": "site.example"}}],
+            "primary": [
+                {"id": "P1", "enabled": true,
+                    "address-match": {"kind": "exact-fqdn", "value": "site.example"}},
+                {"id": "P2", "enabled": true,
+                    "address-match": {"kind": "suffix-domain", "suffix": "other.example"}},
+                {"id": "P3", "enabled": true,
+                    "address-match": {"kind": "exact-fqdn", "value": "api.other.example"}},
+            ],
             "secondary": [{"id": "S1", "enabled": true,
                 "address-match": {"kind": "exact-fqdn", "value": "www.site.example"}}],
         })
         .to_string();
         let count = |include: Option<bool>| {
-            let mut payload = json!({ "rules-json": rules });
+            let mut payload = json!({ "rules-json": rules, "cleanup-available": true });
             if let Some(include) = include {
                 payload["include-subdomains"] = json!(include);
             }
-            handle_rules_overlaps(&payload).expect("ok")["route-overlaps"]
-                .as_array()
-                .expect("array")
-                .len()
+            let result = handle_rules_overlaps(&payload).expect("ok");
+            assert_eq!(result["cleanup-available"], false);
+            assert_eq!(
+                result["review-groups"],
+                json!([{"apex": "other.example", "route": "primary", "count": 1,
+                    "members": [{"route": "primary", "rule-id": "P3"}]}])
+            );
+            result["route-overlaps"].as_array().expect("array").len()
         };
         assert_eq!(count(Some(false)), 0);
         assert_eq!(count(Some(true)), 1);

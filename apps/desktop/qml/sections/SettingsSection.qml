@@ -71,6 +71,7 @@ RowLayout {
                 stop()
                 return
             }
+            attempts += 1
             var target = section.findSearchTarget(section, request.id)
             if (target && target.visible && target.enabled) {
                 var isScrollable = false
@@ -79,16 +80,25 @@ RowLayout {
                 }
                 if (isScrollable) {
                     var position = target.mapToItem(settingsScroll.contentItem, 0, 0)
-                    settingsScroll.contentItem.contentY = Math.max(0, Math.min(position.y - root.uiTheme.spacingLg,
-                        Math.max(0, settingsScroll.contentItem.contentHeight - settingsScroll.availableHeight)))
+                    // The control can exist before its lazy layout updates the scroll extent.
+                    if (position.y + target.height > settingsScroll.contentItem.contentHeight) {
+                        target = null
+                    } else {
+                        settingsScroll.contentItem.contentY = Math.max(0, Math.min(position.y - root.uiTheme.spacingLg,
+                            Math.max(0, settingsScroll.contentItem.contentHeight - settingsScroll.availableHeight)))
+                    }
                 }
+            } else {
+                target = null
+            }
+            if (target) {
                 if (typeof target.focusSearchTarget === "function") target.focusSearchTarget()
                 else target.forceActiveFocus()
                 if (typeof root.highlightSearchTarget === "function") root.highlightSearchTarget(target)
                 stop()
                 return
             }
-            if (++attempts >= 50) {
+            if (attempts >= 50) {
                 root.statusLine = root.tr("navigation-search.setting-unavailable", "This setting is unavailable in the current state.")
                 stop()
             }

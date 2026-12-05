@@ -47,7 +47,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::managers::{BootstrapReport, HealthReporter};
-use crate::policy_loader::PolicyLoadResult;
+use crate::policy_loader::{PolicyLoadResult, NO_ACTIVE_BASELINE_AT_STARTUP};
 use crate::state::{
     ActiveRevisionState, ServiceHealthSeverity, ServicePolicyState, ServiceRuntimeState,
 };
@@ -402,7 +402,7 @@ impl HealthAggregator {
                 ),
                 PolicyLoadResult::NoActiveRevision => (
                     ServiceHealthSeverity::Ok,
-                    "no active revision yet (first run)".to_string(),
+                    NO_ACTIVE_BASELINE_AT_STARTUP.to_string(),
                 ),
                 PolicyLoadResult::RecoveryRequired(msg) => (
                     ServiceHealthSeverity::Blocking,

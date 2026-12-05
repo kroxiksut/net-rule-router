@@ -164,10 +164,10 @@ impl ActiveSidRegistry {
             IpcClientProfile::TrayLightweight => {
                 entry.tray_connections = entry.tray_connections.saturating_add(1);
             }
-            // The console and the terminal are counted as connections but are
-            // neither a GUI session nor a routing signal: an operator running
-            // `status` must not make a user routing-active, nor keep them so.
-            IpcClientProfile::AdminConsole | IpcClientProfile::Tui => {}
+            // Console, terminal and browser are not GUI sessions or routing signals.
+            IpcClientProfile::AdminConsole
+            | IpcClientProfile::Tui
+            | IpcClientProfile::BrowserNative => {}
         }
         entry.last_event_at = now;
         let is_routing_active = entry.tray_connections > 0;
@@ -207,7 +207,9 @@ impl ActiveSidRegistry {
                     entry.tray_connections = entry.tray_connections.saturating_sub(1);
                 }
                 // Mirrors `on_connect`: never counted, never decremented.
-                IpcClientProfile::AdminConsole | IpcClientProfile::Tui => {}
+                IpcClientProfile::AdminConsole
+                | IpcClientProfile::Tui
+                | IpcClientProfile::BrowserNative => {}
             }
             entry.last_event_at = now;
             entry.connection_count == 0
@@ -381,6 +383,23 @@ mod tests {
         reg.on_disconnect(SID_A, IpcClientProfile::Tui);
         assert!(reg.is_active(SID_A), "the tray keeps routing on");
         reg.on_disconnect(SID_A, IpcClientProfile::TrayLightweight);
+        assert!(!reg.is_known(SID_A));
+    }
+
+    #[test]
+    fn a_browser_host_connection_never_activates_or_keeps_routing_active() {
+        use std::str::FromStr;
+        let browser = IpcClientProfile::from_str("browser-native")
+            .expect("browser native profile must exist");
+        let reg = ActiveSidRegistry::new();
+        reg.on_connect(SID_A, browser);
+        assert!(reg.is_known(SID_A));
+        assert!(!reg.is_active(SID_A));
+        reg.on_connect(SID_A, IpcClientProfile::TrayLightweight);
+        reg.on_disconnect(SID_A, IpcClientProfile::TrayLightweight);
+        assert!(!reg.is_active(SID_A));
+        assert!(reg.is_known(SID_A));
+        reg.on_disconnect(SID_A, browser);
         assert!(!reg.is_known(SID_A));
     }
 

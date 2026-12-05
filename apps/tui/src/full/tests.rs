@@ -55,6 +55,57 @@ fn legacy_search_result_stays_open_and_explains_why_it_is_disabled() {
 }
 
 #[test]
+fn first_run_agreement_scrolls_to_hidden_text_in_a_short_terminal() {
+    let mut app = app_at(Link::Offline, None);
+    app.wizard.at_startup(0, "en", None);
+    app.open(ScreenId::Wizard);
+    let now = Instant::now();
+    press(&mut app, KeyCode::Tab);
+
+    let top = render(&app, COLOUR, 80, 24, now);
+    assert!(top.contains("NetRuleRouter End-User License Agreement"));
+    assert!(
+        !top.contains("Part 1 of"),
+        "the last line must need scrolling"
+    );
+
+    press(&mut app, KeyCode::PageDown);
+    let scrolled = render(&app, COLOUR, 80, 24, now);
+    assert!(
+        scrolled.contains("Part 1 of"),
+        "Page Down did not reveal the page end:\n{scrolled}"
+    );
+
+    for _ in 0..5 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    let bottom = render(&app, COLOUR, 80, 24, now);
+    assert!(
+        bottom.contains("Part 1 of"),
+        "repeated Page Down hid the page end:\n{bottom}"
+    );
+
+    let texts = texts_en();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+    let mut bound = None;
+    terminal
+        .draw(|frame| bound = draw_frame(frame, &app, &texts, COLOUR, now))
+        .expect("draw");
+    clamp_licence_scroll(&mut app, bound);
+
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(render(&app, COLOUR, 80, 24, now), top);
+
+    press(&mut app, KeyCode::PageDown);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.scroll, 0, "Read on starts the new part at its top");
+    assert!(
+        app.wizard.licence_pending(),
+        "scrolling and paging leave acceptance pending"
+    );
+}
+
+#[test]
 fn agreement_opened_by_search_scrolls_and_closes_without_acceptance() {
     let texts = texts_en();
     let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
@@ -601,7 +652,7 @@ fn keys_move_between_screens_focus_and_help() {
     assert_eq!(app.screen, ScreenId::Rules);
     press(&mut app, KeyCode::Char('0'));
     assert_eq!(app.screen, ScreenId::Settings);
-    // Settings opens into its sections, as the trace does into its sub-screen.
+    // Opening Settings reveals its sections before the next arrow move.
     for _ in crate::screens::settings::Category::ALL {
         press(&mut app, KeyCode::Down);
         assert_eq!(app.screen, ScreenId::Settings);
@@ -624,6 +675,103 @@ fn keys_move_between_screens_focus_and_help() {
 
     press(&mut app, KeyCode::Char('q'));
     assert!(app.quit);
+}
+
+#[test]
+fn the_interface_filter_is_visible_before_the_first_snapshot() {
+    let mut app = app_at(Link::Offline, None);
+    let now = Instant::now();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('9'));
+
+    let picture = render(&app, COLOUR, 120, 30, now);
+    assert_eq!(app.screen, ScreenId::Interfaces);
+    assert!(
+        picture.contains("Find adapters (empty clears): 9_"),
+        "{picture}"
+    );
+    assert!(
+        picture.contains("No data from the service yet"),
+        "{picture}"
+    );
+
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('9'));
+    assert_eq!(app.screen, ScreenId::Diagnostics);
+}
+
+#[test]
+fn arrow_keys_skip_closed_subscreens_and_leave_an_open_subscreen() {
+    let mut app = app_at(Link::Offline, None);
+
+    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.screen,
+        ScreenId::Cache,
+        "Down visits the visible Cache row"
+    );
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.screen, ScreenId::Trace, "Up returns to visible Trace");
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.screen, ScreenId::OutageBlocks, "o opens the subsection");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(
+        app.screen,
+        ScreenId::Trace,
+        "Up can leave the open subsection"
+    );
+
+    press(&mut app, KeyCode::Char('4'));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.screen,
+        ScreenId::Overlaps,
+        "Down skips closed app groups"
+    );
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.screen, ScreenId::Rules, "Up skips closed app groups");
+}
+
+#[test]
+fn a_subscreen_keeps_the_content_column_and_its_full_title() {
+    for language in ["en", "ru"] {
+        let texts = Texts::load(Some(language), &[]);
+        let title = texts.get(ScreenId::OutageBlocks.title());
+        for (width, height) in [(80, 24), (120, 30)] {
+            let mut app = app_at(Link::Offline, None);
+            app.open(ScreenId::Trace);
+            let picture = |app: &AppState| {
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width, height)).expect("terminal");
+                terminal
+                    .draw(|frame| draw(frame, app, &texts, COLOUR, Instant::now()))
+                    .expect("draw");
+                let buffer = terminal.backend().buffer();
+                let row = (0..height)
+                    .find(|&y| buffer[(0, y)].symbol() == "╭")
+                    .expect("menu heading row");
+                (0..width)
+                    .map(|x| buffer[(x, row)].symbol())
+                    .collect::<String>()
+            };
+            let trace = picture(&app);
+            app.open(ScreenId::OutageBlocks);
+            let outage = picture(&app);
+            let trace_column = trace.chars().skip(1).position(|ch| ch == '╭');
+            let outage_column = outage.chars().skip(1).position(|ch| ch == '╭');
+            assert!(trace_column.is_some() && outage_column.is_some());
+            assert_eq!(
+                outage_column, trace_column,
+                "the content shifted at {width}x{height} in {language}"
+            );
+            assert!(
+                outage.contains(&title),
+                "the content heading lost its title: {outage}"
+            );
+        }
+    }
 }
 
 #[test]

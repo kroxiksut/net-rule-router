@@ -4097,6 +4097,131 @@ mod file_merge {
 /// `C` removes the exact rules a wildcard of the same route already covers,
 /// as the window's cleanup does; a host the other route names stays.
 #[test]
+fn c_explains_why_automatic_cleanup_is_unavailable_without_removing_a_rule() {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "secondary"),
+        rule("2", "exact-fqdn", "api.example.com", "secondary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.admin_locked = true;
+    press_key(&mut app, KeyCode::Char('C'));
+    let view = screen_text(&app, ScreenId::Rules);
+    assert!(view.contains("Review covered rules"), "{view}");
+    assert!(view.contains("api.example.com"), "{view}");
+    assert!(view.contains("under *.example.com"), "{view}");
+    assert!(
+        view.contains("Automatic cleanup is temporarily unavailable"),
+        "{view}"
+    );
+    assert!(!view.contains("Remove covered rules"), "{view}");
+    press_key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.rules.mode, Mode::List));
+    assert_eq!(app.rules.table.rows.len(), 2);
+}
+
+#[test]
+fn c_can_review_more_covered_rules_than_fit_on_one_page() {
+    use crossterm::event::KeyCode;
+    let mut rules = vec![rule("1", "suffix-domain", "example.com", "secondary")];
+    for i in 1..=9 {
+        rules.push(rule(
+            &(i + 1).to_string(),
+            "domain",
+            &format!("child-{i:02}.example.com"),
+            "secondary",
+        ));
+    }
+    let mut app = on_rules(&service(rules));
+    press_key(&mut app, KeyCode::Char('C'));
+    let shown = screen_text(&app, ScreenId::Rules);
+    assert!(shown.contains("child-01.example.com ("));
+    assert!(!shown.contains("child-09.example.com ("));
+    press_key(&mut app, KeyCode::Down);
+    press_key(&mut app, KeyCode::Down);
+    press_key(&mut app, KeyCode::Enter);
+    assert!(screen_text(&app, ScreenId::Rules).contains("child-09.example.com ("));
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.rules.table.rows.len(), 10);
+}
+
+#[test]
+fn c_can_collapse_matching_pairs_without_hiding_an_exception() {
+    use crossterm::event::KeyCode;
+    let mut exception = rule("3", "domain", "off.example.com", "secondary");
+    exception["enabled"] = Value::Bool(false);
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "secondary"),
+        rule("2", "domain", "api.example.com", "secondary"),
+        exception,
+    ]);
+    let mut app = on_rules(&fake);
+    let book = super::apply::book_of(app.rules.table.rules()).expect("rules before review");
+    let dir = crate::testing::Scratch::new("inspect-overlaps-export");
+    let path = dir.path().join("rules_secondary.txt");
+    let export = |app: &AppState| {
+        super::files::write_route(
+            &path,
+            nrr_client_logic::Route::Secondary,
+            &app.rules.table,
+            &app.rules.file_hint,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("export rules");
+        std::fs::read(&path).expect("export bytes")
+    };
+    let exported = export(&app);
+    press_key(&mut app, KeyCode::Char('C'));
+    let expanded = screen_text(&app, ScreenId::Rules);
+    assert!(expanded.contains("Hide details"), "{expanded}");
+    assert!(expanded.contains("api.example.com ("), "{expanded}");
+    press_key(&mut app, KeyCode::Down);
+    press_key(&mut app, KeyCode::Enter);
+    let collapsed = screen_text(&app, ScreenId::Rules);
+    assert!(collapsed.contains("Show details"), "{collapsed}");
+    assert!(collapsed.contains(": 1 covered"), "{collapsed}");
+    assert!(!collapsed.contains("api.example.com ("), "{collapsed}");
+    assert!(collapsed.contains("off.example.com ("), "{collapsed}");
+    assert_eq!(export(&app), exported);
+    press_key(&mut app, KeyCode::Down);
+    press_key(&mut app, KeyCode::Enter);
+    assert!(screen_text(&app, ScreenId::Rules).contains("api.example.com ("));
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.rules.table.rows.len(), 3);
+    assert_eq!(
+        super::apply::book_of(app.rules.table.rules()).expect("rules after review"),
+        book
+    );
+}
+
+#[test]
+fn c_does_not_remove_a_hostname_match_without_enforcement_proof() {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "secondary"),
+        rule("2", "domain", "api.example.com", "secondary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.allow_cleanup_in_test = true;
+    let before = super::apply::book_of(app.rules.table.rules()).expect("rules before review");
+    press_key(&mut app, KeyCode::Char('C'));
+    assert!(
+        !matches!(
+            app.rules.mode,
+            Mode::Choice(super::Choice {
+                purpose: super::ChoicePurpose::RemoveSpare(_),
+                ..
+            })
+        ),
+        "a hostname match alone must not offer rule removal"
+    );
+    assert_eq!(
+        super::apply::book_of(app.rules.table.rules()).expect("rules after review"),
+        before
+    );
+}
+
+#[test]
 fn c_removes_the_rules_a_wildcard_of_the_same_route_covers() {
     use crossterm::event::KeyCode;
     let fake = service(vec![
@@ -4106,6 +4231,8 @@ fn c_removes_the_rules_a_wildcard_of_the_same_route_covers() {
         rule("4", "domain", "mail.example.com", "primary"),
     ]);
     let mut app = on_rules(&fake);
+    app.rules.allow_cleanup_in_test = true;
+    app.rules.cleanup_eligibility_in_test = true;
     let shown = screen_text(&app, ScreenId::Rules);
     assert!(shown.contains("C: Remove covered rules (2)"), "{shown}");
 
@@ -4142,6 +4269,64 @@ fn c_removes_the_rules_a_wildcard_of_the_same_route_covers() {
     assert!(matches!(app.rules.mode, Mode::List));
     let note = app.rules.note.as_ref().map(|n| n.text(&texts_en()));
     assert_eq!(note.as_deref(), Some("Nothing is covered twice right now."));
+}
+
+#[test]
+fn c_keeps_an_exact_rule_when_policy_changes_during_confirmation() {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "primary"),
+        rule("2", "exact-fqdn", "api.corp.example.com", "primary"),
+        rule("3", "exact-fqdn", "corp.example.com", "secondary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.allow_cleanup_in_test = true;
+    app.rules.cleanup_eligibility_in_test = true;
+    let set_subdomains = |app: &mut AppState, include_subdomains| {
+        app.snapshot
+            .as_mut()
+            .and_then(|s| s.route_policy.as_mut())
+            .expect("the fixture has a route policy")
+            .include_subdomains = include_subdomains;
+    };
+    set_subdomains(&mut app, false);
+    assert!(screen_text(&app, ScreenId::Rules).contains("C: Remove covered rules (1)"));
+    press_key(&mut app, KeyCode::Char('C'));
+    set_subdomains(&mut app, true);
+    press_key(&mut app, KeyCode::Up);
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.rules.table.rows.len(), 3);
+}
+
+fn assert_cleanup_leaves_the_exact_when_a_confirmed_row_changes(index: usize) {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "primary"),
+        rule("2", "exact-fqdn", "api.example.com", "primary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.allow_cleanup_in_test = true;
+    app.rules.cleanup_eligibility_in_test = true;
+    press_key(&mut app, KeyCode::Char('C'));
+    assert!(matches!(app.rules.mode, Mode::Choice(_)));
+    app.rules.table.rows[index].rule.comment = "new comment after selection".into();
+    press_key(&mut app, KeyCode::Up);
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.rules.table.rows.len(),
+        2,
+        "the exact rule needs fresh consent when one of the selected pair changes"
+    );
+}
+
+#[test]
+fn c_keeps_an_exact_rule_edited_without_changing_id_or_host() {
+    assert_cleanup_leaves_the_exact_when_a_confirmed_row_changes(1);
+}
+
+#[test]
+fn c_keeps_an_exact_rule_when_its_covering_wildcard_is_edited() {
+    assert_cleanup_leaves_the_exact_when_a_confirmed_row_changes(0);
 }
 
 /// An administrator's lock is known before the user tries a change: the

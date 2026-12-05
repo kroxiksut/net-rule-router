@@ -71,7 +71,7 @@ Commands on this screen:
   v: add a rule for a VPN's gateway
   g: connections for applications and devices
   F: compare your linked rules files with the rules in force and merge them
-  C: remove the rules a wildcard rule of the same connection already covers
+  C: review covered rules
   A: add several rules at once
   T and a number: give that rule the type its value is, for example T 3. M: do it for every such rule
   R: recent changes. U: put a deleted rule back
@@ -104,7 +104,7 @@ Commands on this screen:
   v: add a rule for a VPN's gateway
   g: connections for applications and devices
   F: compare your linked rules files with the rules in force and merge them
-  C: remove the rules a wildcard rule of the same connection already covers
+  C: review covered rules
   A: add several rules at once
   T and a number: give that rule the type its value is, for example T 3. M: do it for every such rule
   R: recent changes. U: put a deleted rule back
@@ -152,7 +152,7 @@ Commands on this screen:
   v: add a rule for a VPN's gateway
   g: connections for applications and devices
   F: compare your linked rules files with the rules in force and merge them
-  C: remove the rules a wildcard rule of the same connection already covers
+  C: review covered rules
   A: add several rules at once
   T and a number: give that rule the type its value is, for example T 3. M: do it for every such rule
   R: recent changes. U: put a deleted rule back

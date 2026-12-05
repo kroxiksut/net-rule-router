@@ -71,14 +71,18 @@ pub enum IpcClientProfile {
     /// The terminal interface: the window's policy surface without the desktop
     /// shell. Asks for elevation on demand, in its own terminal.
     Tui,
+    /// Reserved for a future browser native host. This profile is not itself
+    /// authentication and currently permits only protocol negotiation.
+    BrowserNative,
 }
 
 impl IpcClientProfile {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::GuiInteractive,
         Self::TrayLightweight,
         Self::AdminConsole,
         Self::Tui,
+        Self::BrowserNative,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -87,15 +91,16 @@ impl IpcClientProfile {
             Self::TrayLightweight => "tray-lightweight",
             Self::AdminConsole => "admin-console",
             Self::Tui => "tui",
+            Self::BrowserNative => "browser-native",
         }
     }
 
     /// Whether a caller with this profile may invoke an operation of `class`.
     ///
-    /// Only the console is restricted, and only to the classes that change
-    /// nothing: it exists to inspect and to collect diagnostics. Keeping the
-    /// rule here — rather than as a discipline inside the console's own code —
-    /// is what makes it hold when the console has a bug.
+    /// The console is restricted to read-only and diagnostic classes. The
+    /// reserved browser profile allows only the broad class containing
+    /// negotiation: the operation catalogue restricts it to the handshake.
+    /// Both checks are enforced by the service; neither authenticates a peer.
     pub const fn permits(self, class: crate::ipc_transport::IpcOperationClass) -> bool {
         use crate::ipc_transport::IpcOperationClass as C;
         match self {
@@ -104,6 +109,9 @@ impl IpcClientProfile {
                 class,
                 C::ReadSnapshot | C::DiagnosticQuery | C::DiagnosticAction
             ),
+            // The operation catalogue further restricts this broad class to
+            // ContractNegotiate; it must not grant snapshot reads.
+            Self::BrowserNative => matches!(class, C::ReadSnapshot),
         }
     }
 
@@ -118,9 +126,8 @@ impl IpcClientProfile {
     /// The narrower of two profiles: what the OS proved, and what the caller
     /// declared. Declaration never widens.
     ///
-    /// When neither contains the other (the tray and the terminal each hold
-    /// operations the other lacks), the answer is the console, the only
-    /// profile inside both.
+    /// The browser profile is narrower than all existing profiles. When tray
+    /// and terminal are incomparable, their intersection is the console.
     pub fn narrowed_by(self, declared: Self) -> Self {
         if self.is_within(declared) {
             self
@@ -131,14 +138,17 @@ impl IpcClientProfile {
         }
     }
 
-    /// Whether everything `self` may do, `other` may do too. The console is
-    /// narrowest by class; tray and terminal sit inside the window by
-    /// `allowed_clients`, as a contract test holds — a tray-only or
-    /// terminal-only operation must change this too.
+    /// Whether everything `self` may do, `other` may do too. The browser
+    /// profile is narrower than the console; tray and terminal sit inside the
+    /// window by `allowed_clients`, as a contract test holds.
     const fn is_within(self, other: Self) -> bool {
         matches!(
             (self, other),
-            (Self::AdminConsole, _)
+            (Self::BrowserNative, _)
+                | (
+                    Self::AdminConsole,
+                    Self::AdminConsole | Self::GuiInteractive | Self::TrayLightweight | Self::Tui
+                )
                 | (Self::GuiInteractive, Self::GuiInteractive)
                 | (
                     Self::TrayLightweight,
@@ -168,6 +178,7 @@ impl FromStr for IpcClientProfile {
             // the one profile whose whole purpose is to be RESTRICTED.
             "console" | "admin-console" => Ok(Self::AdminConsole),
             "tui" => Ok(Self::Tui),
+            "browser-native" => Ok(Self::BrowserNative),
             _ => Err("unknown ipc client profile"),
         }
     }

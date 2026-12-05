@@ -418,11 +418,10 @@ Item {
     RulesOverlapCleanupDialog {
         id: rulesOverlapCleanupDialog
         ownerRoot: dialogHost.ownerRoot
-        onRemoveRequested: function(keys) { ownerRoot.removeOverlapPairs(keys) }
-        onKeepRequested: function(keys) {
-            ownerRoot.keepOverlapPairs(keys)
-            rulesOverlapCleanupDialog.selectAllActionable()
+        onRemoveRequested: function(keys) {
+            if (ownerRoot.removeOverlapPairs(keys)) rulesOverlapCleanupDialog.close()
         }
+        onKeepRequested: function(keys) { ownerRoot.keepOverlapPairs(keys) }
     }
 
     SaveBeforeCloseDialog {

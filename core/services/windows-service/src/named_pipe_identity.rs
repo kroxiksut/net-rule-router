@@ -117,6 +117,10 @@ fn classify_exe_basename(basename: &str) -> Option<IpcClientProfile> {
         Some(IpcClientProfile::AdminConsole)
     } else if matches(BinaryRole::Tui) {
         Some(IpcClientProfile::Tui)
+    } else if lower == nrr_shared::product_identity::BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME {
+        // The name is not browser/extension authentication: a same-user
+        // process can copy it. The profile only permits contract negotiation.
+        Some(IpcClientProfile::BrowserNative)
     } else {
         // Includes `BinaryRole::Service` — explicitly rejected.
         None
@@ -498,6 +502,20 @@ mod tests {
         // The name, not a prefix: a lookalike is still an unknown process.
         assert_eq!(classify_exe_basename("nrr-tui-helper.exe"), None);
         assert_eq!(classify_exe_basename("nrr-tui"), None);
+    }
+
+    #[test]
+    fn browser_host_is_limited_to_its_own_non_privileged_profile() {
+        // A basename is not authentication: an identically named process can
+        // be launched by the same user. The profile must therefore stay narrow.
+        assert_eq!(
+            classify_exe_basename("nrr-browser-native-host.exe"),
+            Some(IpcClientProfile::BrowserNative)
+        );
+        assert_eq!(
+            classify_exe_basename("nrr-browser-native-host-copy.exe"),
+            None
+        );
     }
 
     #[test]

@@ -1566,13 +1566,18 @@ ColumnLayout {
         ThemedButton {
             theme: root.uiTheme
             Layout.fillWidth: true
-            visible: root.rulesOverlapActionableCount > 0 && !section.rulesLocked
-            text: root.tr("rules.action.clean-overlaps", "Remove covered rules ({n})")
+            visible: root.automaticRuleCleanupAvailable
+                ? root.rulesOverlapActionableCount > 0 && !section.rulesLocked
+                : root.rulesOverlapPairs.length > 0
+            text: root.automaticRuleCleanupAvailable
+                ? root.tr("rules.action.clean-overlaps", "Remove covered rules ({n})")
                 .replace("{n}", String(root.rulesOverlapActionableCount))
-            icon.source: root.uiIconSource("delete")
+                : root.tr("dialog.rules-overlap.review", "Review covered rules")
+            icon.source: root.automaticRuleCleanupAvailable ? root.uiIconSource("delete") : ""
             ToolTip.visible: hovered && root.prefs.tooltipsEnabled
-            ToolTip.text: root.tr("rules.action.clean-overlaps-tooltip",
+            ToolTip.text: root.automaticRuleCleanupAvailable ? root.tr("rules.action.clean-overlaps-tooltip",
                 "Some rules name a host one of your wildcard rules already covers. Review them and drop the spare ones.")
+                : root.tr("dialog.rules-overlap.unavailable", "Automatic cleanup is temporarily unavailable because removing a covered rule can change traffic routing.")
             Accessible.role: Accessible.Button
             Accessible.name: text
             Accessible.description: ToolTip.text

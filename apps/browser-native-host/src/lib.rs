@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -30,7 +31,19 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid browser message")
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
 fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    serve_with_probe(input, output, || false)
+}
+
+fn serve_with_probe(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut probe: impl FnMut() -> bool,
+) -> io::Result<()> {
+    // Request IDs identify one response within this connection only. They are
+    // untrusted correlation tokens, not proof of the caller's identity.
+    let mut seen_request_ids = HashSet::new();
     for _ in 0..MAX_MESSAGES {
         let mut header = [0_u8; 4];
         match input.read_exact(&mut header[..1]) {
@@ -46,7 +59,7 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         let mut payload = vec![0; length];
         input.read_exact(&mut payload)?;
         let request: Request = serde_json::from_slice(&payload).map_err(|_| invalid())?;
-        if request.kind != "hello"
+        if !matches!(request.kind.as_str(), "hello" | "service-negotiate")
             || request.protocol != 1
             || request.request_id.is_empty()
             || request.request_id.len() > 64
@@ -57,12 +70,24 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         {
             return Err(invalid());
         }
+        if !seen_request_ids.insert(request.request_id.clone()) {
+            return Err(invalid());
+        }
+        let is_probe = request.kind == "service-negotiate";
         let response = Response {
-            kind: "hello",
+            kind: if is_probe {
+                "service-negotiate"
+            } else {
+                "hello"
+            },
             protocol: 1,
             request_id: &request.request_id,
             product: nrr_shared::product_identity::PRODUCT_NAME,
-            service: "unknown",
+            service: if is_probe && probe() {
+                "negotiated"
+            } else {
+                "unknown"
+            },
         };
         let response = serde_json::to_vec(&response).map_err(|_| invalid())?;
         let length = u32::try_from(response.len()).map_err(|_| invalid())?;
@@ -97,7 +122,18 @@ fn with_deadline(
 
 pub fn run_stdio() -> io::Result<()> {
     with_deadline(
-        || serve(&mut io::stdin().lock(), &mut io::stdout().lock()),
+        || {
+            serve_with_probe(&mut io::stdin().lock(), &mut io::stdout().lock(), || {
+                #[cfg(windows)]
+                {
+                    nrr_ipc_client::browser_probe::negotiate_service()
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            })
+        },
         Duration::from_secs(60),
     )
 }

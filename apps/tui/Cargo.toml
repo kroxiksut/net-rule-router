@@ -27,7 +27,10 @@ nrr-platform-api = { path = "../../core/platform/api" }
 # Full-screen rendering. MIT. Its crossterm backend is the one below, so the
 # event loop and the renderer agree on one terminal. Default features off: no
 # calendar widget (and its `time` dependency), no macros, no layout cache.
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui = { version = "0.30", default-features = false, features = [
+    "crossterm",
+    "unstable-rendered-line-info",
+] }
 # Raw mode, alternate screen and key events. MIT.
 crossterm = "0.29"
 serde_json = "1"

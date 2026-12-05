@@ -1179,6 +1179,8 @@ Window {
         allPacks = (found || []).filter(function(p) {
             return p && String(p.country || "") !== "" && String(p.pack || "") !== ""
         })
+        // ComboBox selects the first entry when its model becomes nonempty.
+        otherCountryCombo.currentIndex = -1
     }
 
     /// How a bundled set reads in the list: its name as Settings shows it, else

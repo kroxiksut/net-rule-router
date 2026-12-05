@@ -1,30 +1,30 @@
 Service: OK
-╭Screens───────────────────────────────╮╭Connections for programs and devices — +4 more rows───────╮
-│  1 Status                            ││A whole group of programs, or the machines of a           │
-│  2 First run                         ││hypervisor, can be sent over the main or the additional   │
-│  3 Connections                       ││connection at once. Changes go to your rules list, where  │
-│  4 Rules                             ││you review and apply them.                                │
-│>     Connections for programs and    ││detected on this computer                                 │
-│devices                               ││Virtual machine traffic goes over the connection chosen   │
-│  5 Overlaps                          ││for its program. The default is the main connection. A    │
-│  6 Suggested addresses               ││machine's local networks (host-to-guest access) always    │
-│  7 Connection trace                  ││keep working, whichever connection you pick.              │
-│  8 Cache                             ││These programs are not blocked unless leak protection is  │
-│  9 Diagnostics and logs              ││on. The chosen connection carries their bulk transfers;   │
-│  0 Settings                          ││their peers are not added to zone rules.                  │
-│                                      ││Traffic of WSL, Hyper-V, Docker, libvirt and other virtual│
-│                                      ││machines does not belong to any program on this computer, │
-│                                      ││so it cannot be given a connection of its own. When it    │
-│                                      ││goes out through this computer, it follows your rules, as │
-│                                      ││this computer's own traffic does; a machine bridged       │
-│                                      ││straight onto your network goes past them. Flexible       │
-│                                      ││routing for these environments is planned for the future. │
-│                                      ││Can't find your program? Add it as an ordinary application│
-│                                      ││rule, or tell us through any channel — the dictionary     │
-│                                      ││keeps growing.                                            │
-│                                      ││                                                          │
-│                                      │╰──────────────────────────────────────────────────────────╯
-│                                      │╭> Groups and machines─────────────────────────────────────╮
-│                                      ││> 1. VirtualBox — Main                                    │
-╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
+╭Screens──────────────────╮╭Connections for programs and devices───────────────────────────────────╮
+│  1 Status               ││A whole group of programs, or the machines of a hypervisor, can be sent│
+│  2 First run            ││over the main or the additional connection at once. Changes go to your │
+│  3 Connections          ││rules list, where you review and apply them.                           │
+│  4 Rules                ││detected on this computer                                              │
+│>     Connections for pr…││Virtual machine traffic goes over the connection chosen for its        │
+│  5 Overlaps             ││program. The default is the main connection. A machine's local networks│
+│  6 Suggested addresses  ││(host-to-guest access) always keep working, whichever connection you   │
+│  7 Connection trace     ││pick.                                                                  │
+│  8 Cache                ││These programs are not blocked unless leak protection is on. The chosen│
+│  9 Diagnostics and logs ││connection carries their bulk transfers; their peers are not added to  │
+│  0 Settings             ││zone rules.                                                            │
+│                         ││Traffic of WSL, Hyper-V, Docker, libvirt and other virtual machines    │
+│                         ││does not belong to any program on this computer, so it cannot be given │
+│                         ││a connection of its own. When it goes out through this computer, it    │
+│                         ││follows your rules, as this computer's own traffic does; a machine     │
+│                         ││bridged straight onto your network goes past them. Flexible routing for│
+│                         ││these environments is planned for the future.                          │
+│                         ││Can't find your program? Add it as an ordinary application rule, or    │
+│                         ││tell us through any channel — the dictionary keeps growing.            │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         │╰───────────────────────────────────────────────────────────────────────╯
+│                         │╭> Groups and machines──────────────────────────────────────────────────╮
+│                         ││> 1. VirtualBox — Main                                                 │
+╰─────────────────────────╯╰───────────────────────────────────────────────────────────────────────╯
 F1: help   q: quit

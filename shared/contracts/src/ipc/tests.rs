@@ -35,6 +35,29 @@ fn open_to(item: &IpcOperationSpec, profile: IpcClientProfile) -> bool {
     item.allowed_clients.contains(&profile)
 }
 
+#[test]
+fn browser_native_profile_cannot_read_logs_or_gain_authority_by_declaring_another_profile() {
+    let browser = IpcClientProfile::from_str("browser-native")
+        .expect("a browser host needs its own least-privilege profile");
+    assert!(!browser.may_prompt_for_elevation());
+    for spec in ipc_operation_catalog() {
+        assert_eq!(
+            open_to(spec, browser),
+            spec.name == IpcOperationName::ContractNegotiate,
+            "browser host must not receive {}",
+            spec.name.slug()
+        );
+    }
+    for declared in IpcClientProfile::ALL {
+        let narrowed = browser.narrowed_by(declared);
+        for spec in ipc_operation_catalog() {
+            if open_to(spec, narrowed) {
+                assert!(open_to(spec, browser) && open_to(spec, declared));
+            }
+        }
+    }
+}
+
 /// `is_within` places the tray and the terminal inside the window, and that is
 /// only true while every operation open to either is also open to the window.
 /// The day a tray-only or terminal-only operation lands, the order is fiction
@@ -73,8 +96,8 @@ fn a_declaration_narrows_and_never_widens() {
     // inside both.
     assert_eq!(TrayLightweight.narrowed_by(Tui), AdminConsole);
     assert_eq!(Tui.narrowed_by(TrayLightweight), AdminConsole);
-    // The console is narrowest from either side.
-    for profile in IpcClientProfile::ALL {
+    // The console is narrowest among the existing application surfaces.
+    for profile in [GuiInteractive, TrayLightweight, AdminConsole, Tui] {
         assert_eq!(profile.narrowed_by(AdminConsole), AdminConsole);
         assert_eq!(AdminConsole.narrowed_by(profile), AdminConsole);
     }

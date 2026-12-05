@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::state::{ActiveRevisionState, ServicePolicyState};
 
+pub(crate) const NO_ACTIVE_BASELINE_AT_STARTUP: &str =
+    "no active baseline revision at service startup";
+
 // ── Outcome enum ─────────────────────────────────────────────────────────────
 
 /// What `PolicyLoader::load` produced. Carries enough context for the
@@ -36,7 +39,7 @@ pub enum PolicyLoadResult {
     /// The keyless check found corruption and changed nothing; the keyed
     /// per-principal sweep that runs later in the same boot recovers.
     IntegrityFailureReported(String),
-    /// No active revision is set. Treated as a fresh install.
+    /// The baseline has no active revision. Per-user revisions are independent.
     NoActiveRevision,
     /// The runtime cannot proceed without user action.
     RecoveryRequired(String),

@@ -538,6 +538,14 @@ fn build_test_coordinator_opt(
     state_conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
     key: Option<Vec<u8>>,
 ) -> Arc<ActivationCoordinator> {
+    build_test_coordinator_with_audit(state_conn, key, Arc::new(TestActivationAuditEmitter))
+}
+
+fn build_test_coordinator_with_audit(
+    state_conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    key: Option<Vec<u8>>,
+    audit_emitter: Arc<dyn crate::activation_coordinator::ActivationAuditEmitter>,
+) -> Arc<ActivationCoordinator> {
     use crate::activation_coordinator::{ApplyFailurePolicy, IdGenerator};
     use crate::active_sid_registry::ActiveSidRegistry;
     use crate::production_coordinator::{
@@ -549,8 +557,6 @@ fn build_test_coordinator_opt(
     // file in the system temp dir would let two tests running
     // `activate` in parallel race on it.
     let marker_store = Arc::new(ProductionApplyMarkerStore::new(&unique_test_marker_dir()));
-    let audit_emitter = Arc::new(TestActivationAuditEmitter)
-        as Arc<dyn crate::activation_coordinator::ActivationAuditEmitter>;
     let sid_registry = Arc::new(ActiveSidRegistry::new());
     let dispatcher = Arc::new(NoopRulesApplyDispatcher)
         as Arc<dyn crate::activation_coordinator::RulesApplyDispatcher>;
@@ -700,63 +706,124 @@ fn ack_of_tamper_alert_re_signs_the_shown_row_and_lifts_gate() {
 }
 
 #[test]
-fn reimport_of_superseded_content_reactivates_instead_of_failing() {
-    // Re-applying rules whose content hash matches a `Superseded`
-    // revision dedups to that revision; the executor re-activates it
-    // via `rollback_to(Specific)` rather than failing the
-    // `Candidate`-only `activate` gate with
-    // `RevisionNotInExpectedStatus { actual: Superseded, expected:
-    // "candidate" }`.
+fn reapplying_historical_content_reports_the_actual_revision_transition() {
+    use crate::ipc_handlers::event_bus::EventBus;
+    use crate::production_coordinator::{ProductionActivationAuditEmitter, ProductionIdGenerator};
+    use nrr_diagnostics::audit::writer::{AuditWriter, AuditWriterConfig};
+    use nrr_diagnostics::audit::{AuditQueryFilter, AuditReader};
+    use nrr_domain::rules_revision::RevisionStatus;
+    use nrr_shared::diagnostics_dto::DiagnosticsAudience;
+    use nrr_shared::ipc_payloads::StatusUpdateEvent;
     use nrr_storage::migration::SqliteMigrationRunner;
     use nrr_storage::repository::MigrationRunner;
+    use nrr_storage::revisions::RevisionsRepository;
 
+    const SID: &str = "S-1-5-21-9000-1";
+    let audit_dir = tempfile::tempdir().expect("audit directory");
+    let bus = Arc::new(EventBus::new());
+    let emitter = ProductionActivationAuditEmitter::new(
+        Arc::new(AuditWriter::open(AuditWriterConfig::new(audit_dir.path()))),
+        Arc::new(ProductionIdGenerator::new()),
+    )
+    .with_event_bus(Arc::clone(&bus));
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     let runner = SqliteMigrationRunner::for_state_db(conn);
     runner.run_pending_migrations().unwrap();
     let state_conn = Arc::new(std::sync::Mutex::new(runner.into_connection()));
-    let coord = build_test_coordinator(Arc::clone(&state_conn));
+    let coord = build_test_coordinator_with_audit(Arc::clone(&state_conn), None, Arc::new(emitter));
     let exec = ProductionMutationExecutor::new(Arc::clone(&coord));
 
-    // The client's hash is ignored: the service hashes the bytes itself.
-    let rules_update = |body: &str| StoredMutation {
-        kind: MutationKind::RulesUpdate,
-        payload: serde_json::json!({
-            "rules-json": body,
-            "content-hash": "client-supplied",
-        }),
-        correlation_id: None,
-        issuer_sid: String::new(),
-        caller_is_elevated: false,
+    let apply = |body: &str, correlation: &str| {
+        let request = StoredMutation {
+            kind: MutationKind::RulesUpdate,
+            payload: serde_json::json!({
+                "rules-json": body,
+                "content-hash": "client-supplied",
+                "base-revision": coord.base_revision_for(SID).unwrap(),
+                "correlation-id": correlation,
+            }),
+            correlation_id: Some(correlation.to_owned()),
+            issuer_sid: SID.to_owned(),
+            caller_is_elevated: false,
+        };
+        let outcome = exec.execute(request, SID);
+        assert!(
+            matches!(outcome, MutationOutcome::Completed(_)),
+            "{correlation}: {outcome:?}"
+        );
+        coord
+            .current_active_for(SID)
+            .unwrap()
+            .expect("active revision")
     };
-    let hash_of = |body: &str| Some(format!("{:x}", Sha256::digest(body.as_bytes())));
-    let active_hash = || coord.current_active().unwrap().map(|r| r.content_hash);
     let (a, b) = (r#"{"v":"a"}"#, r#"{"v":"b"}"#);
+    let original = apply(a, "original-a");
+    let previous = apply(b, "replace-with-b");
+    let subscriber = bus.subscribe_as("gui".to_owned(), Some(SID.to_owned()), None);
+    let unchanged = apply(b, "repeat-active-b");
+    assert_eq!(unchanged.revision_id, previous.revision_id);
+    let restored = apply(a, "reapply-a");
+    assert_eq!(restored.content_hash, original.content_hash);
+    assert_ne!(restored.revision_id, original.revision_id);
+    assert_ne!(restored.revision_id, previous.revision_id);
 
-    // 1. Apply A → A active.
-    assert!(matches!(
-        exec.execute(rules_update(a), nrr_storage::BASELINE_PRINCIPAL),
-        MutationOutcome::Completed(_)
-    ));
-    assert_eq!(active_hash(), hash_of(a));
+    let payloads: Vec<serde_json::Value> = AuditReader::new(audit_dir.path())
+        .scan(
+            &AuditQueryFilter::new(),
+            &DiagnosticsAudience::Principal(SID.to_owned()),
+        )
+        .into_iter()
+        .map(|entry| serde_json::from_str(&entry.payload_summary_json.unwrap()).unwrap())
+        .collect();
+    let audit_steps = |step: &str| {
+        payloads
+            .iter()
+            .filter(|payload| payload["event"] == step)
+            .collect::<Vec<_>>()
+    };
+    let requested = audit_steps("rollback_requested");
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["target"], original.revision_id);
+    assert_eq!(requested[0]["correlation_id"], "reapply-a");
 
-    // 2. Apply B → B active, A superseded.
-    assert!(matches!(
-        exec.execute(rules_update(b), nrr_storage::BASELINE_PRINCIPAL),
-        MutationOutcome::Completed(_)
-    ));
-    assert_eq!(active_hash(), hash_of(b));
-
-    // 3. Re-apply A (dedups to the now-Superseded revision). Must
-    //    succeed and make A active again — NOT fail.
-    let outcome = exec.execute(rules_update(a), nrr_storage::BASELINE_PRINCIPAL);
-    assert!(
-        matches!(outcome, MutationOutcome::Completed(_)),
-        "re-import of superseded content must reactivate, got {outcome:?}"
-    );
+    let completed = audit_steps("rolled_back");
+    assert_eq!(completed.len(), 1);
     assert_eq!(
-        active_hash(),
-        hash_of(a),
-        "the previously-superseded revision A must be live again"
+        completed[0]["from"], previous.revision_id,
+        "rollback must name the revision active before the new commit"
+    );
+    assert_eq!(completed[0]["to"], restored.revision_id);
+    assert_eq!(completed[0]["correlation_id"], "reapply-a");
+    assert_eq!(completed[0]["drift"], 0);
+
+    let conn = state_conn.lock().unwrap();
+    let previous_row = RevisionsRepository::new(&conn)
+        .get_by_id_for(SID, &previous.revision_id)
+        .unwrap()
+        .expect("previous revision");
+    assert_eq!(previous_row.status, RevisionStatus::Superseded);
+    assert_eq!(restored.status, RevisionStatus::Active);
+    let mut changes: Vec<_> = bus
+        .peek_pending_for(&subscriber.subscription_id, 16)
+        .into_iter()
+        .filter_map(|pending| match pending.event {
+            StatusUpdateEvent::RevisionStatusChanged {
+                revision_id,
+                status,
+                ..
+            } => Some((revision_id, status)),
+            _ => None,
+        })
+        .collect();
+    changes.sort();
+    let mut expected = vec![
+        (previous.revision_id, "superseded".to_owned()),
+        (restored.revision_id, "active".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(
+        changes, expected,
+        "each push status must match the committed revision exactly once"
     );
 }
 

@@ -89,6 +89,11 @@ macro_rules! client_trace {
 #[cfg(target_os = "windows")]
 mod client;
 
+/// A narrow browser probe; unlike the interactive client it never enables the
+/// developer-only unmanaged-service fallback or exposes arbitrary IPC calls.
+#[cfg(target_os = "windows")]
+pub mod browser_probe;
+
 /// Unix `AF_UNIX` reconnect client — the sibling of the Windows
 /// `NamedPipeIpcClient`. Reuses the neutral [`protocol`] layer and the
 /// [`connection`] state machine; the transport is `transport_unix`. No SCM

@@ -32,12 +32,17 @@ pub struct IpcOperationSpec {
 /// window-only operation.
 const CLIENTS_GUI_AND_TUI: [IpcClientProfile; 2] =
     [IpcClientProfile::GuiInteractive, IpcClientProfile::Tui];
-/// Operations every surface may invoke, the console included. Kept as
-/// `IpcClientProfile::ALL` rather than a hand-written list so a new profile is
-/// admitted to the handshake by construction — a client that cannot negotiate
-/// cannot do anything at all, and finding that out at runtime is the worst
-/// place to find it out.
-const CLIENTS_ALL: [IpcClientProfile; IpcClientProfile::ALL.len()] = IpcClientProfile::ALL;
+/// Negotiation is available even to the reserved browser profile. This is not
+/// an authorization check: peers must still be admitted by the OS transport.
+const CLIENTS_HANDSHAKE: [IpcClientProfile; IpcClientProfile::ALL.len()] = IpcClientProfile::ALL;
+/// Existing application surfaces, including the diagnostic console. A new
+/// profile must never inherit these read operations merely by joining ALL.
+const CLIENTS_ALL: [IpcClientProfile; 4] = [
+    IpcClientProfile::GuiInteractive,
+    IpcClientProfile::TrayLightweight,
+    IpcClientProfile::AdminConsole,
+    IpcClientProfile::Tui,
+];
 /// The desktop shell only. The terminal is left out of what exists for the
 /// desktop session itself: autostart of the tray at logon, and the migration
 /// of the window's own local preferences, which a terminal has none of and
@@ -72,7 +77,7 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 89] = [
         name: IpcOperationName::ContractNegotiate,
         class: IpcInteractionClass::HealthCheck,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &CLIENTS_ALL,
+        allowed_clients: &CLIENTS_HANDSHAKE,
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod egress;
 pub mod live;
+mod tcp_identity;
 
 /// Transport protocol of an observed connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,28 +183,76 @@ impl ConnectionObservationSource for MockConnectionObservationSource {
 /// almost-empty trace; folding ETW back in restores the full connection list
 /// (codex, browsers, …).
 pub struct MergedConnectionObservationSource {
-    sources: Vec<Arc<dyn ConnectionObservationSource>>,
+    mode: MergeMode,
+}
+
+enum MergeMode {
+    FanIn(Vec<Arc<dyn ConnectionObservationSource>>),
+    TcpIdentity {
+        connects: Arc<dyn ConnectionObservationSource>,
+        classifications: Arc<dyn ConnectionObservationSource>,
+        pending: Mutex<tcp_identity::TcpIdentityMerge>,
+    },
 }
 
 impl MergedConnectionObservationSource {
-    /// Wrap the given sources. Order only affects the within-tick ordering of the
-    /// concatenated drain; the consumer stamps arrival order into the ring.
+    /// Wrap the given sources. Order only affects the within-tick ordering of
+    /// the concatenated drain; the consumer stamps arrival order into the ring.
     pub fn new(sources: Vec<Arc<dyn ConnectionObservationSource>>) -> Self {
-        Self { sources }
+        Self {
+            mode: MergeMode::FanIn(sources),
+        }
+    }
+
+    /// Enrich unnamed TCP connect attempts with a separately verified initial
+    /// authorization and give the other provider one more drain to deliver it.
+    /// The authorization source must only attach identity to eligible records.
+    /// Permit observations from it are used as evidence, while drops pass through.
+    pub fn with_tcp_identity_enrichment(
+        connects: Arc<dyn ConnectionObservationSource>,
+        classifications: Arc<dyn ConnectionObservationSource>,
+    ) -> Self {
+        Self {
+            mode: MergeMode::TcpIdentity {
+                connects,
+                classifications,
+                pending: Mutex::default(),
+            },
+        }
     }
 }
 
 impl ConnectionObservationSource for MergedConnectionObservationSource {
     fn drain(&self) -> Vec<ConnectionObservation> {
-        let mut out = Vec::new();
-        for s in &self.sources {
-            out.append(&mut s.drain());
+        match &self.mode {
+            MergeMode::FanIn(sources) => sources.iter().flat_map(|source| source.drain()).collect(),
+            MergeMode::TcpIdentity {
+                connects,
+                classifications,
+                pending,
+            } => {
+                // Serialize source drains with the corresponding correlation state.
+                let mut pending = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.merge(
+                    connects.drain(),
+                    classifications.drain(),
+                    connects.is_feeding() && classifications.is_feeding(),
+                )
+            }
         }
-        out
     }
 
     fn is_feeding(&self) -> bool {
-        self.sources.iter().all(|s| s.is_feeding())
+        match &self.mode {
+            MergeMode::FanIn(sources) => sources.iter().all(|source| source.is_feeding()),
+            MergeMode::TcpIdentity {
+                connects,
+                classifications,
+                ..
+            } => connects.is_feeding() && classifications.is_feeding(),
+        }
     }
 }
 
@@ -262,5 +311,215 @@ mod tests {
         assert_eq!(first[0].remote.port(), 443);
         // Drained — a second drain is empty.
         assert!(src.drain().is_empty());
+    }
+
+    const WFP_PATH: &str = r"\device\harddiskvolume2\apps\owner.exe";
+    const WFP_SID: &str = "S-1-5-21-99";
+
+    fn etw(at: u64, pid: u32) -> ConnectionObservation {
+        ConnectionObservation {
+            pid,
+            process_path: None,
+            user_sid: None,
+            verdict: ConnectionVerdict::Unknown,
+            observed_unix_ms: Some(at),
+            ..sample()
+        }
+    }
+
+    fn wfp(at: u64) -> ConnectionObservation {
+        ConnectionObservation {
+            pid: 0,
+            process_path: Some(WFP_PATH.to_owned()),
+            user_sid: Some(WFP_SID.to_owned()),
+            observed_unix_ms: Some(at),
+            ..sample()
+        }
+    }
+
+    fn identity_sources() -> (
+        MergedConnectionObservationSource,
+        Arc<MockConnectionObservationSource>,
+        Arc<MockConnectionObservationSource>,
+    ) {
+        let etw = Arc::new(MockConnectionObservationSource::default());
+        let wfp = Arc::new(MockConnectionObservationSource::default());
+        let source = MergedConnectionObservationSource::with_tcp_identity_enrichment(
+            etw.clone(),
+            wfp.clone(),
+        );
+        (source, etw, wfp)
+    }
+
+    fn tcp_attempts(rows: Vec<ConnectionObservation>) -> Vec<ConnectionObservation> {
+        rows.into_iter()
+            .filter(|row| row.verdict == ConnectionVerdict::Unknown && row.pid != 0)
+            .collect()
+    }
+
+    #[test]
+    fn tcp_identity_is_carried_by_the_matching_etw_attempt() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_003, 15));
+        permits.push(wfp(1_000));
+        let mut rows = source.drain();
+        rows.extend(source.drain());
+        assert_eq!(
+            rows.len(),
+            1,
+            "an authorization must not become a second connect"
+        );
+        let rows = tcp_attempts(rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 15);
+        assert_eq!(rows[0].process_path.as_deref(), Some(WFP_PATH));
+        assert_eq!(rows[0].user_sid.as_deref(), Some(WFP_SID));
+        assert_eq!(rows[0].observed_unix_ms, Some(1_003));
+    }
+
+    #[test]
+    fn tcp_identity_handles_one_drain_of_delivery_skew_both_ways() {
+        for permit_first in [false, true] {
+            let (source, events, permits) = identity_sources();
+            if permit_first {
+                permits.push(wfp(1_000));
+            } else {
+                events.push(etw(1_003, 15));
+            }
+            let mut rows = source.drain();
+            if permit_first {
+                events.push(etw(1_003, 15));
+            } else {
+                permits.push(wfp(1_000));
+            }
+            rows.extend(source.drain());
+            rows.extend(source.drain());
+            let rows = tcp_attempts(rows);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].process_path.as_deref(), Some(WFP_PATH));
+            assert_eq!(rows[0].user_sid.as_deref(), Some(WFP_SID));
+        }
+    }
+
+    #[test]
+    fn tcp_identity_distinguishes_reused_ports_by_event_time() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_003, 15));
+        events.push(etw(1_203, 16));
+        permits.push(wfp(1_000));
+        let mut other = wfp(1_200);
+        other.process_path = Some(r"\device\harddiskvolume2\apps\different.exe".to_owned());
+        other.user_sid = Some("S-1-5-21-100".to_owned());
+        permits.push(other);
+        let mut rows = source.drain();
+        rows.extend(source.drain());
+        let rows = tcp_attempts(rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].user_sid.as_deref(), Some(WFP_SID));
+        assert_eq!(rows[1].user_sid.as_deref(), Some("S-1-5-21-100"));
+    }
+
+    #[test]
+    fn tcp_identity_rejects_an_ambiguous_permit_or_attempt() {
+        for multiple_permits in [false, true] {
+            let (source, events, permits) = identity_sources();
+            events.push(etw(1_006, 15));
+            permits.push(wfp(1_000));
+            let mut rows = source.drain();
+            if multiple_permits {
+                let mut other = wfp(1_003);
+                other.user_sid = Some("S-1-5-21-100".to_owned());
+                permits.push(other);
+            } else {
+                events.push(etw(1_009, 16));
+            }
+            rows.extend(source.drain());
+            rows.extend(source.drain());
+            let rows = tcp_attempts(rows);
+            assert_eq!(rows.len(), if multiple_permits { 1 } else { 2 });
+            assert!(rows
+                .iter()
+                .all(|row| row.process_path.is_none() && row.user_sid.is_none()));
+        }
+    }
+
+    #[test]
+    fn tcp_identity_rejects_missing_time_and_different_endpoints() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_003, 15));
+        let mut untimed = wfp(1_000);
+        untimed.observed_unix_ms = None;
+        permits.push(untimed);
+        let mut other = wfp(1_000);
+        other.remote.set_port(444);
+        permits.push(other);
+        let mut rows = source.drain();
+        rows.extend(source.drain());
+        let rows = tcp_attempts(rows);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].process_path.is_none() && rows[0].user_sid.is_none());
+    }
+
+    #[test]
+    fn tcp_identity_never_borrows_a_permit_from_future_or_stale_reuse() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_090, 15));
+        permits.push(wfp(1_000));
+        permits.push(wfp(1_091));
+        let mut rows = source.drain();
+        rows.extend(source.drain());
+        let rows = tcp_attempts(rows);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].process_path.is_none() && rows[0].user_sid.is_none());
+    }
+
+    #[test]
+    fn tcp_identity_does_not_replace_partial_or_complete_etw_identity() {
+        let (source, events, permits) = identity_sources();
+        let mut partial = etw(1_003, 15);
+        partial.process_path = Some("already-known.exe".to_owned());
+        events.push(partial.clone());
+        permits.push(wfp(1_000));
+
+        let mut complete = etw(1_203, 16);
+        complete.user_sid = Some("S-1-5-21-150".to_owned());
+        complete.process_path = Some("known-other.exe".to_owned());
+        events.push(complete.clone());
+        permits.push(wfp(1_200));
+
+        let mut rows = source.drain();
+        rows.extend(source.drain());
+        assert_eq!(tcp_attempts(rows), vec![partial, complete]);
+    }
+
+    #[test]
+    fn tcp_identity_consumes_a_permit_only_once_across_drains() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_003, 15));
+        let first = source.drain();
+        assert!(first.is_empty());
+        permits.push(wfp(1_000));
+        let first = tcp_attempts(source.drain());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].user_sid.as_deref(), Some(WFP_SID));
+
+        events.push(etw(1_015, 16));
+        assert!(source.drain().is_empty());
+        let later = tcp_attempts(source.drain());
+        assert_eq!(later.len(), 1);
+        assert!(later[0].process_path.is_none() && later[0].user_sid.is_none());
+    }
+
+    #[test]
+    fn tcp_identity_retains_a_drop_and_does_not_consume_it_as_authorization() {
+        let (source, events, permits) = identity_sources();
+        events.push(etw(1_003, 15));
+        let mut drop = wfp(1_000);
+        drop.verdict = ConnectionVerdict::Block;
+        permits.push(drop.clone());
+        assert_eq!(source.drain(), vec![drop]);
+        let rows = tcp_attempts(source.drain());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].process_path.is_none() && rows[0].user_sid.is_none());
     }
 }

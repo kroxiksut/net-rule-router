@@ -31,9 +31,29 @@ pub(crate) fn impostor_reason(
     }
 }
 
+/// A browser-facing capability must never inherit the developer fallback.
+/// Only a matching running SCM service can receive its first byte.
+pub(crate) fn browser_impostor_reason(
+    server_pid: u32,
+    service: Result<Option<u32>, u32>,
+) -> Option<String> {
+    impostor_reason(server_pid, service, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_probe_must_not_trust_a_pipe_when_scm_is_unavailable_in_debug() {
+        // A browser capability must never inherit the GUI's developer-only
+        // fallback: it would send a handshake to a same-user pipe squatter.
+        let browser_probe = |service| browser_impostor_reason(7, service);
+        assert!(browser_probe(Ok(None)).is_some());
+        assert!(browser_probe(Err(5)).is_some());
+        assert!(browser_probe(Ok(Some(8))).is_some());
+        assert!(browser_probe(Ok(Some(7))).is_none());
+    }
 
     #[test]
     fn the_service_itself_is_accepted() {

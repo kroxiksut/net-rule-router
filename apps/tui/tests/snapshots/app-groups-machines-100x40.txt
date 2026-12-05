@@ -1,40 +1,40 @@
 Service: OK
-╭> Screens─────────────────────────────╮╭Connections for programs and devices──────────────────────╮
-│  1 Status                            ││A whole group of programs, or the machines of a           │
-│  2 First run                         ││hypervisor, can be sent over the main or the additional   │
-│  3 Connections                       ││connection at once. Changes go to your rules list, where  │
-│  4 Rules                             ││you review and apply them.                                │
-│>     Connections for programs and    ││detected on this computer                                 │
-│devices                               ││Virtual machine traffic goes over the connection chosen   │
-│  5 Overlaps                          ││for its program. The default is the main connection. A    │
-│  6 Suggested addresses               ││machine's local networks (host-to-guest access) always    │
-│  7 Connection trace                  ││keep working, whichever connection you pick.              │
-│  8 Cache                             ││Can't find your program? Add it as an ordinary application│
-│  9 Diagnostics and logs              ││rule, or tell us through any channel — the dictionary     │
-│  0 Settings                          ││keeps growing.                                            │
-│                                      ││                                                          │
-│                                      ││                                                          │
-│                                      ││                                                          │
-│                                      │╰──────────────────────────────────────────────────────────╯
-│                                      │╭Machines of VirtualBox────────────────────────────────────╮
-│                                      ││VirtualBox runs every machine as one program              │
-│                                      ││(VBoxHeadless.exe, VBoxSVC.exe), so the connection you    │
-│                                      ││choose applies to all of its machines.                    │
-│                                      ││Every VirtualBox machine goes over Main.                  │
-│                                      ││Machine: Lab                                              │
-│                                      ││  1. Adapter 1: NAT                                       │
-│                                      ││     For your site rules to work inside this machine, set │
-│                                      ││its DNS server to 10.0.2.2.                               │
-│                                      ││     This machine follows your rules: sites from the rules│
-│                                      ││go over their own connections, everything else goes over  │
-│                                      ││Main.                                                     │
-│                                      ││  Adapter 2: Bridged                                      │
-│                                      ││     This adapter is bridged: its traffic goes straight to│
-│                                      ││your network and bypasses your rules. Switch it to NAT for│
-│                                      ││the rules to apply.                                       │
-│                                      ││The change is made in VirtualBox and works only while the │
-│                                      ││machine is powered off. If Additional reconnects with a   │
-│                                      ││new address, tie the machine again.                       │
-│                                      ││                                                          │
-╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
+╭> Screens────────────────╮╭Connections for programs and devices───────────────────────────────────╮
+│  1 Status               ││A whole group of programs, or the machines of a hypervisor, can be sent│
+│  2 First run            ││over the main or the additional connection at once. Changes go to your │
+│  3 Connections          ││rules list, where you review and apply them.                           │
+│  4 Rules                ││detected on this computer                                              │
+│>     Connections for pr…││Virtual machine traffic goes over the connection chosen for its        │
+│  5 Overlaps             ││program. The default is the main connection. A machine's local networks│
+│  6 Suggested addresses  ││(host-to-guest access) always keep working, whichever connection you   │
+│  7 Connection trace     ││pick.                                                                  │
+│  8 Cache                ││Can't find your program? Add it as an ordinary application rule, or    │
+│  9 Diagnostics and logs ││tell us through any channel — the dictionary keeps growing.            │
+│  0 Settings             ││                                                                       │
+│                         ││                                                                       │
+│                         │╰───────────────────────────────────────────────────────────────────────╯
+│                         │╭Machines of VirtualBox─────────────────────────────────────────────────╮
+│                         ││VirtualBox runs every machine as one program (VBoxHeadless.exe,        │
+│                         ││VBoxSVC.exe), so the connection you choose applies to all of its       │
+│                         ││machines.                                                              │
+│                         ││Every VirtualBox machine goes over Main.                               │
+│                         ││Machine: Lab                                                           │
+│                         ││  1. Adapter 1: NAT                                                    │
+│                         ││     For your site rules to work inside this machine, set its DNS      │
+│                         ││server to 10.0.2.2.                                                    │
+│                         ││     This machine follows your rules: sites from the rules go over     │
+│                         ││their own connections, everything else goes over Main.                 │
+│                         ││  Adapter 2: Bridged                                                   │
+│                         ││     This adapter is bridged: its traffic goes straight to your network│
+│                         ││and bypasses your rules. Switch it to NAT for the rules to apply.      │
+│                         ││The change is made in VirtualBox and works only while the machine is   │
+│                         ││powered off. If Additional reconnects with a new address, tie the      │
+│                         ││machine again.                                                         │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+│                         ││                                                                       │
+╰─────────────────────────╯╰───────────────────────────────────────────────────────────────────────╯
 F1: help   q: quit

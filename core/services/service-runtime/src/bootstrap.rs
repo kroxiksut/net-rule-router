@@ -48,7 +48,7 @@ use nrr_storage::{
 use std::sync::Arc;
 
 use crate::managers::{BootstrapPhaseStatus, BootstrapReport};
-use crate::policy_loader::{PolicyLoadResult, PolicyLoader};
+use crate::policy_loader::{PolicyLoadResult, PolicyLoader, NO_ACTIVE_BASELINE_AT_STARTUP};
 use crate::recovery_audit::{cache_rebuild_audit_input, DiagnosticsRecoveryAuditEmitter};
 use crate::state::{ActiveRevisionState, ServiceHealthSeverity};
 use nrr_diagnostics::AuditSink;
@@ -660,7 +660,7 @@ pub fn bootstrap(config: &BootstrapConfig) -> BootstrapArtifacts {
             ),
             PolicyLoadResult::NoActiveRevision => (
                 BootstrapStepStatus::Ok,
-                "no active revision yet (first run)".to_string(),
+                NO_ACTIVE_BASELINE_AT_STARTUP.to_string(),
             ),
             PolicyLoadResult::RecoveryRequired(msg) => (
                 BootstrapStepStatus::BlockingFailed,
@@ -1232,6 +1232,18 @@ mod tests {
         assert!(result.cache_store.is_some());
         assert!(result.audit_writer.is_some());
         assert!(result.log_writer.is_some());
+
+        let integrity = result
+            .report
+            .phases
+            .iter()
+            .find(|phase| phase.phase == phases::INTEGRITY_VERIFY)
+            .expect("integrity phase");
+        assert!(
+            integrity.message.contains("baseline") && integrity.message.contains("startup"),
+            "{}",
+            integrity.message
+        );
 
         // All canonical phases recorded in order.
         let recorded: Vec<&str> = result.report.phases.iter().map(|p| p.phase).collect();

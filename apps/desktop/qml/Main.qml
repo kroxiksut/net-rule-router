@@ -1072,6 +1072,11 @@ ApplicationWindow {
 
     /// Pairs from the last `local.rules-overlaps` pass.
     property var rulesOverlapPairs: []
+    property var rulesOverlapReviewGroups: []
+    property bool automaticRuleCleanupAvailable: false
+    property string _rulesOverlapBookJson: ""
+    property bool _rulesOverlapIncludeSubdomains: true
+    property int rulesOverlapSelectionRevision: 0
     property bool _rulesOverlapInFlight: false
     /// An edit landed while a pass was in flight; that pass read older rules.
     property bool _rulesOverlapStale: false
@@ -1079,24 +1084,42 @@ ApplicationWindow {
     /// Stable key for one pair, as stored in `prefs.rulesOverlapKeepSig`.
     function overlapPairKey(pair) {
         if (!pair) return ""
-        return String(pair["apex-route"]) + ":" + String(pair.apex)
-            + ">" + String(pair["covered-route"]) + ":" + String(pair["covered-host"])
+        return String(pair["apex-route"]) + ":" + String(pair.apex) + _overlapCoveredKey(pair)
+    }
+    function _overlapCoveredKey(pair) {
+        return ">" + String(pair["covered-route"]) + ":" + String(pair["covered-host"])
+    }
+    function overlapPairSelectionKey(pair) {
+        return JSON.stringify([pair["apex-route"], pair["apex-rule-id"],
+            pair["covered-route"], pair["covered-rule-id"]])
     }
     function _overlapKeptKeys() {
         var raw = String((prefs && prefs.rulesOverlapKeepSig) || "")
         return raw === "" ? [] : raw.split("|")
     }
     function overlapPairKept(pair) {
-        return _overlapKeptKeys().indexOf(overlapPairKey(pair)) >= 0
+        return !!pair && _overlapKeptCoveredKeys()[_overlapCoveredKey(pair)] === true
+    }
+    function _overlapKeptCoveredKeys() {
+        // Old preferences include the wildcard. The covered route and host
+        // still identify the rule to keep if another wildcard covers it.
+        var stored = _overlapKeptKeys()
+        var covered = {}
+        for (var i = 0; i < stored.length; i += 1) {
+            var separator = stored[i].indexOf(">")
+            if (separator >= 0) covered[stored[i].slice(separator)] = true
+        }
+        return covered
     }
     /// Pairs the cleanup would act on: spare, and not already kept on purpose.
     function overlapActionablePairs() {
-        var kept = _overlapKeptKeys()
+        if (!automaticRuleCleanupAvailable) return []
+        var kept = _overlapKeptCoveredKeys()
         var out = []
         for (var i = 0; i < rulesOverlapPairs.length; i += 1) {
             var pair = rulesOverlapPairs[i]
-            if (!pair || pair.redundant !== true) continue
-            if (kept.indexOf(overlapPairKey(pair)) >= 0) continue
+            if (!pair || pair.redundant !== true || pair["cleanup-eligible"] !== true) continue
+            if (kept[_overlapCoveredKey(pair)]) continue
             out.push(pair)
         }
         return out
@@ -1129,10 +1152,22 @@ ApplicationWindow {
         if (!rulesJson) return
         _rulesOverlapInFlight = true
         _rulesOverlapStale = false
-        var corr = nrrNativeBridge.rpcRulesOverlaps(rulesJson, prefs.routeIncludeSubdomains !== false)
+        var includeSubdomains = prefs.routeIncludeSubdomains !== false
+        var corr = nrrNativeBridge.rpcRulesOverlaps(rulesJson, includeSubdomains)
         rpc.registerRpcCallback(corr, function(ok, payload) {
             _rulesOverlapInFlight = false
-            rulesOverlapPairs = (ok && payload && payload.pairs) ? payload.pairs : []
+            if (!_rulesOverlapStale) {
+                var acceptedBook = ok ? rulesJson : ""
+                if (_rulesOverlapBookJson !== acceptedBook
+                        || _rulesOverlapIncludeSubdomains !== includeSubdomains)
+                    rulesOverlapSelectionRevision += 1
+                _rulesOverlapBookJson = acceptedBook
+                _rulesOverlapIncludeSubdomains = includeSubdomains
+                automaticRuleCleanupAvailable = !!(ok && payload && payload["cleanup-available"] === true)
+                rulesOverlapPairs = (ok && payload && payload.pairs) ? payload.pairs : []
+                rulesOverlapReviewGroups = (ok && payload && payload["review-groups"])
+                    ? payload["review-groups"] : []
+            }
             ruleOverlapsController.update((ok && payload && payload["route-overlaps"]) || [],
                 ok && !_rulesOverlapStale, !!ok)
             if (_rulesOverlapStale) Qt.callLater(refreshRulesOverlaps)
@@ -1152,12 +1187,19 @@ ApplicationWindow {
     /// edits — the user applies them through the normal review flow, so a
     /// cleanup can never change what is enforced behind their back.
     function removeOverlapPairs(keys) {
+        if (!automaticRuleCleanupAvailable) return false
+        if (!_rulesOverlapBookJson || _rulesOverlapBookJson !== _buildRulesJsonFromModel()
+                || _rulesOverlapIncludeSubdomains !== (prefs.routeIncludeSubdomains !== false)) {
+            if (!_rulesOverlapInFlight) refreshRulesOverlaps()
+            return false
+        }
         var wanted = {}
         for (var i = 0; i < (keys || []).length; i += 1) wanted[keys[i]] = true
         var victims = {}
-        for (var p = 0; p < rulesOverlapPairs.length; p += 1) {
-            var pair = rulesOverlapPairs[p]
-            if (!wanted[overlapPairKey(pair)]) continue
+        var actionable = overlapActionablePairs()
+        for (var p = 0; p < actionable.length; p += 1) {
+            var pair = actionable[p]
+            if (!wanted[overlapPairSelectionKey(pair)]) continue
             victims[String(pair["covered-route"]) + ":" + String(pair["covered-rule-id"])] = true
         }
         var removed = 0
@@ -1177,6 +1219,7 @@ ApplicationWindow {
                 "{count} rules removed as already covered. Apply to put the change into effect.")
         }
         refreshRulesOverlaps()
+        return removed > 0
     }
 
 
@@ -6073,7 +6116,7 @@ ApplicationWindow {
     /// no elevation, works for an ordinary user.
     function refreshRuleEditPermission() {
         var bridge = (typeof nrrNativeBridge !== "undefined") ? nrrNativeBridge : null
-        var corr = (serviceStabilitySupported && bridgeAvailable && bridge !== null
+        var corr = (bridgeAvailable && bridge !== null
                 && typeof bridge.rpcServiceStabilityConfigGet === "function")
             ? bridge.rpcServiceStabilityConfigGet() : ""
         if (!corr) {

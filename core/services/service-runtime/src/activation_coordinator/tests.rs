@@ -1349,6 +1349,129 @@ fn prepare_rollback_candidate_returns_new_revision_id_without_activating() {
         .expect("present");
     assert_eq!(active_after_activate.revision_id, rb_id.as_str());
     assert_eq!(active_after_activate.source, RulesRevisionSource::Rollback);
+    assert!(fx.audit.snapshot().iter().any(|event| matches!(
+        event,
+        ActivationAuditEvent::RolledBack {
+            from_revision_id: Some(from),
+            to_revision_id: to,
+            correlation_id,
+            drift_count: 0,
+            ..
+        } if from == id_b.as_str() && to == rb_id.as_str() && correlation_id == "c-rb"
+    )));
+}
+
+#[test]
+fn rollback_audit_only_completes_for_a_commit_and_records_drift() {
+    let principal = nrr_storage::BASELINE_PRINCIPAL;
+    let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
+    fx.registry
+        .on_connect("S-A", IpcClientProfile::TrayLightweight);
+    fx.registry
+        .on_connect("S-B", IpcClientProfile::TrayLightweight);
+    let activate = |id: &RevisionId| {
+        let token = issue_token(&fx, id);
+        fx.coordinator
+            .activate(id, &token, "activate")
+            .expect("activate")
+    };
+    let target = submit(&fx, "rollback-target");
+    let previous = submit(&fx, "rollback-previous");
+    assert!(matches!(
+        activate(&target),
+        ActivationOutcome::Activated { .. }
+    ));
+    assert!(matches!(
+        activate(&previous),
+        ActivationOutcome::Activated { .. }
+    ));
+    let rollback = |correlation_id| {
+        fx.coordinator
+            .rollback_to(
+                principal,
+                RollbackTarget::Specific(target.clone()),
+                correlation_id,
+            )
+            .expect("an activation outcome")
+    };
+
+    fx.coordinator
+        .set_failure_policy(ApplyFailurePolicy::PreFlightThenAllOrNothing);
+    fx.dispatcher.set_pre_flight(
+        "S-B",
+        vec![PreFlightWarning {
+            sid: "S-B".into(),
+            category: PreFlightCategory::FilterIdCollision,
+            subjects: Vec::new(),
+            message: "two filters share UUID".into(),
+        }],
+    );
+    assert!(matches!(
+        rollback("preflight-fails"),
+        ActivationOutcome::PreFlightFailed { .. }
+    ));
+
+    let fail_apply = || {
+        fx.dispatcher.queue_apply(
+            "S-B",
+            Err(DispatchFailure {
+                sid: "S-B".into(),
+                message: "dispatcher failed".into(),
+            }),
+        )
+    };
+    fx.coordinator
+        .set_failure_policy(ApplyFailurePolicy::AllOrNothing);
+    fail_apply();
+    assert!(matches!(
+        rollback("strict-apply-fails"),
+        ActivationOutcome::RolledBackOnFailure { .. }
+    ));
+    assert_eq!(
+        fx.coordinator
+            .current_active()
+            .unwrap()
+            .unwrap()
+            .revision_id,
+        previous.as_str()
+    );
+
+    fx.coordinator
+        .set_failure_policy(ApplyFailurePolicy::BestEffort);
+    fail_apply();
+    let ActivationOutcome::AppliedWithDrift { revision_id, .. } = rollback("committed-with-drift")
+    else {
+        panic!("best effort should commit with drift");
+    };
+    let completions: Vec<_> = fx
+        .audit
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ActivationAuditEvent::RolledBack {
+                from_revision_id,
+                to_revision_id,
+                correlation_id,
+                drift_count,
+                ..
+            } => Some((
+                from_revision_id,
+                to_revision_id,
+                correlation_id,
+                drift_count,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completions,
+        vec![(
+            Some(previous.as_str().to_string()),
+            revision_id.as_str().to_string(),
+            "committed-with-drift".to_string(),
+            1,
+        )]
+    );
 }
 
 #[test]

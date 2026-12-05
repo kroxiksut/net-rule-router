@@ -10,12 +10,11 @@
 //! event ids and the payload parse live here.
 //!
 //! The event yields PID + 5-tuple (no SID, no allow/block verdict — those are
-//! WFP's). The image path of a connect's process is resolved off the ETW
-//! thread by [`PathResolver`], as soon as the connect is delivered, so a
-//! process that exits before the drain still names its connects; the drain
-//! looks up only what the resolver missed. The local (source) address in the
-//! connect event is the egress interface's address, which is exactly what
-//! [`super::egress`] needs.
+//! WFP's). At delivery, a bounded early lookup can save the process's image
+//! path and account before it exits. Other lookups stay off the ETW thread
+//! in [`PathResolver`]; the drain looks up what the resolver missed. The local
+//! (source) address in the connect event is the egress interface's address,
+//! which is exactly what [`super::egress`] needs.
 //!
 //! ## Verification status
 //!
@@ -31,6 +30,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{JoinHandle, Thread};
+use std::time::Instant;
 
 use windows::core::GUID;
 use windows::Win32::Foundation::{CloseHandle, FALSE, FILETIME};
@@ -147,6 +147,11 @@ const BUFFER_CAP: usize = 8192;
 /// queued.
 const LOOKUP_QUEUE_CAP: usize = 1024;
 
+/// At most one synchronous identity query per interval, across all PIDs. A
+/// burst stays on the deferred path instead of stalling the ETW pump on a
+/// process/token query for every event.
+const EARLY_LOOKUP_INTERVAL_MS: u64 = 64;
+
 /// Resolved processes kept for the drain: a bound on memory under pid churn,
 /// and an age past which no buffered connect can still need one.
 const KNOWN_CAP: usize = 1024;
@@ -165,6 +170,49 @@ struct CallbackContext {
     buffer: Mutex<Vec<ConnectionObservation>>,
     lookups: Arc<ResolverShared>,
     clock: Mutex<EventClock>,
+    early_lookup_clock: Instant,
+    next_early_lookup_ms: AtomicU64,
+}
+
+impl CallbackContext {
+    fn new(lookups: Arc<ResolverShared>) -> Self {
+        Self {
+            buffer: Mutex::new(Vec::new()),
+            lookups,
+            clock: Mutex::new(EventClock::default()),
+            early_lookup_clock: Instant::now(),
+            next_early_lookup_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn claim_early_lookup(&self, elapsed_ms: u64) -> bool {
+        self.next_early_lookup_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                (elapsed_ms >= next).then_some(elapsed_ms.saturating_add(EARLY_LOOKUP_INTERVAL_MS))
+            })
+            .is_ok()
+    }
+
+    fn capture_owner(
+        &self,
+        pid: u32,
+        at: u64,
+        live: &mut impl LiveProcessImages,
+    ) -> Option<ProcessImage> {
+        let already_known = self
+            .lookups
+            .known
+            .try_lock()
+            .ok()?
+            .image_at(pid, at)
+            .is_some_and(|image| image.user_sid.is_some());
+        let elapsed_ms = u64::try_from(self.early_lookup_clock.elapsed().as_millis()).ok()?;
+        if already_known || !self.claim_early_lookup(elapsed_ms) {
+            return None;
+        }
+        let image = live.image_of(pid)?;
+        (image.started_unix_ms < at && image.user_sid.is_some()).then_some(image)
+    }
 }
 
 /// Places a record's header stamp (when the event happened, on the clock the
@@ -259,16 +307,14 @@ impl EtwKernelNetworkObserver {
     /// to no observation.
     pub fn start() -> Result<Self, PlatformError> {
         let resolver = PathResolver::spawn(SystemProcesses)?;
-        let context = Arc::new(CallbackContext {
-            buffer: Mutex::new(Vec::new()),
-            lookups: Arc::clone(&resolver.shared),
-            clock: Mutex::new(EventClock::default()),
-        });
+        let context = Arc::new(CallbackContext::new(Arc::clone(&resolver.shared)));
         let session = RealtimeSession::start(
             &SessionConfig {
                 name: "NrrConnObserve",
                 thread_name: "nrr-conn-etw",
-                clock: SessionClock::PerformanceCounter,
+                // Connect records must use the same wall clock as the
+                // creation time returned by GetProcessTimes.
+                clock: SessionClock::SystemTime,
                 flush_timer_secs: SESSION_FLUSH_SECS,
                 buffers: Some(SESSION_BUFFERS),
             },
@@ -330,16 +376,17 @@ fn classify_event(event_id: u16) -> Option<(bool, ConnectionProgress)> {
 }
 
 /// C-ABI ETW record callback. Parses the subscribed TCP events into a
-/// [`ConnectionObservation`] and buffers it; a connect attempt is also handed
-/// to the [`PathResolver`]. No syscall (bar waking an idle resolver) and no
-/// allocation past the buffer's own growth: under a connect storm a slow
-/// callback makes ETW drop events.
+/// [`ConnectionObservation`] and buffers it. A connect may take a rate-limited
+/// ownership snapshot here. Without a complete snapshot, the path resolver
+/// handles it asynchronously.
 unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     // SAFETY: forwarded as ETW handed it: a live record for this call, or null.
-    crate::callback_guard::contain_panic("etw-tcpip", || unsafe { handle_record(record) });
+    crate::callback_guard::contain_panic("etw-tcpip", || unsafe {
+        handle_record(record, &mut SystemProcesses)
+    });
 }
 
-unsafe fn handle_record(record: *mut EVENT_RECORD) {
+unsafe fn handle_record(record: *mut EVENT_RECORD, live: &mut impl LiveProcessImages) {
     if record.is_null() {
         return;
     }
@@ -362,33 +409,39 @@ unsafe fn handle_record(record: *mut EVENT_RECORD) {
     let Some((pid, local, remote)) = parsed else {
         return;
     };
-    // Stamped here: the buffer is drained on a timer, and an unstamped record
-    // would carry the drain time. A connect keeps the system clock, because
-    // the pid check compares it with process creation times, and a
-    // performance-counter stamp converted from the session start drifts from
-    // the system clock over a long session. A resend or a close takes its
-    // header stamp, re-anchored on the system clock. User-mode reads.
+    // A buffered connect belongs to the process at event time. Delivery time
+    // can validate that stamp but must never stand in for it. Progress
+    // diagnostics still re-anchor their timing when the clock jumps.
+    let event_ms = ticks_to_unix_ms(rec.EventHeader.TimeStamp);
     let observed_unix_ms = match progress {
-        ConnectionProgress::Attempt => unix_now_ms(),
+        ConnectionProgress::Attempt => {
+            unix_now_ms().and_then(|now| event_ms.filter(|at| *at <= now))
+        }
         ConnectionProgress::Retransmit
         | ConnectionProgress::ClosedInOrder
         | ConnectionProgress::ClosedUnknown
         | ConnectionProgress::Reset
-        | ConnectionProgress::HandshakeRetransmit => unix_now_ms().map(|now| {
-            lock(&context.clock).stamp(now, ticks_to_unix_ms(rec.EventHeader.TimeStamp))
-        }),
-    };
-    if progress == ConnectionProgress::Attempt && pid != 0 {
-        if let Some(at) = observed_unix_ms {
-            context.lookups.offer(pid, at);
+        | ConnectionProgress::HandshakeRetransmit => {
+            unix_now_ms().map(|now| lock(&context.clock).stamp(now, event_ms))
         }
-    }
+    };
+    let owner = observed_unix_ms
+        .filter(|_| progress == ConnectionProgress::Attempt && pid != 0)
+        .and_then(|at| {
+            let image = context.capture_owner(pid, at, live);
+            if image.is_none() {
+                context.lookups.offer(pid, at);
+            }
+            image
+        });
+    let (process_path, user_sid) =
+        owner.map_or((None, None), |image| (Some(image.path), image.user_sid));
     if let Ok(mut g) = context.buffer.lock() {
         if g.len() < BUFFER_CAP {
             g.push(ConnectionObservation {
                 pid,
-                process_path: None, // named at drain
-                user_sid: None,
+                process_path,
+                user_sid,
                 protocol: TransportProtocol::Tcp,
                 local,
                 remote,
@@ -451,29 +504,35 @@ struct KnownProcesses {
 }
 
 impl KnownProcesses {
-    /// The process that held `pid` at `at`: started no later, and seen holding
-    /// the pid no earlier. A process object keeps its pid while it exists, so
-    /// between those two moments no other process can have had it.
+    /// The process that held `pid` at `at`: started earlier, and seen holding
+    /// the pid no earlier. A start in the same millisecond does not establish
+    /// which came first.
     fn path_at(&self, pid: u32, at: u64) -> Option<&str> {
         self.image_at(pid, at).map(|image| image.path.as_str())
     }
 
     fn image_at(&self, pid: u32, at: u64) -> Option<&KnownImage> {
-        let (_, image) = self.images.range((pid, 0)..=(pid, at)).next_back()?;
-        (at <= image.confirmed_unix_ms).then_some(image)
+        let (&(_, started), image) = self.images.range((pid, 0)..=(pid, at)).next_back()?;
+        (started < at && at <= image.confirmed_unix_ms).then_some(image)
     }
 
     /// `image` held `pid` at some moment no earlier than `now`.
     fn record(&mut self, pid: u32, image: ProcessImage, now: u64) {
-        let entry = self
-            .images
+        self.images
             .entry((pid, image.started_unix_ms))
+            .and_modify(|entry| {
+                // A later token query can complete a partial observation of
+                // this same process without borrowing a reused PID's SID.
+                if entry.user_sid.is_none() && entry.path == image.path {
+                    entry.user_sid.clone_from(&image.user_sid);
+                }
+                entry.confirmed_unix_ms = entry.confirmed_unix_ms.max(now);
+            })
             .or_insert(KnownImage {
                 path: image.path,
                 user_sid: image.user_sid,
                 confirmed_unix_ms: now,
             });
-        entry.confirmed_unix_ms = entry.confirmed_unix_ms.max(now);
         if self.images.len() > KNOWN_CAP
             || now.saturating_sub(self.pruned_unix_ms) >= KNOWN_PRUNE_EVERY_MS
         {
@@ -636,10 +695,9 @@ fn resolve_batch(
 
 /// Name the process behind every connect attempt in `batch`: from what the
 /// resolver recorded, else by one lookup per distinct pid. A pid is only
-/// trusted when its current process started no later than the event: one that
-/// started after it reused the pid of a process that has since exited, and
-/// naming it would blame the wrong program. Such an attempt, like one whose
-/// process is gone, keeps no path.
+/// trusted when its current process started before the event. A later or
+/// indistinguishable start may belong to a reused PID. Such an attempt, like
+/// one whose process is gone, keeps no identity.
 fn attach_process_paths(
     batch: &mut [ConnectionObservation],
     known: &KnownProcesses,
@@ -653,8 +711,14 @@ fn attach_process_paths(
     {
         let Some(at) = obs.observed_unix_ms else {
             obs.process_path = None;
+            obs.user_sid = None;
             continue;
         };
+        // A complete snapshot from the callback was already checked against
+        // this event. A subsequent lookup may only see a reused PID.
+        if obs.process_path.is_some() && obs.user_sid.is_some() {
+            continue;
+        }
         if let Some(image) = known.image_at(obs.pid, at) {
             obs.process_path = Some(image.path.clone());
             obs.user_sid = image.user_sid.clone();
@@ -664,7 +728,7 @@ fn attach_process_paths(
             .entry(obs.pid)
             .or_insert_with(|| live.image_of(obs.pid));
         (obs.process_path, obs.user_sid) = match image {
-            Some(image) if image.started_unix_ms <= at => {
+            Some(image) if image.started_unix_ms < at => {
                 (Some(image.path.clone()), image.user_sid.clone())
             }
             _ => (None, None),
@@ -851,13 +915,145 @@ mod tests {
 
     const APP: &str = r"C:\Apps\app.exe";
 
+    fn deliver_ipv4_connect_with(
+        timestamp: i64,
+        live: &mut impl LiveProcessImages,
+    ) -> ConnectionObservation {
+        let mut context = CallbackContext::new(Arc::new(ResolverShared::new()));
+        deliver_ipv4_connect_to(&mut context, timestamp, live)
+    }
+
+    fn deliver_ipv4_connect_to(
+        context: &mut CallbackContext,
+        timestamp: i64,
+        live: &mut impl LiveProcessImages,
+    ) -> ConnectionObservation {
+        let mut payload = [0u8; 20];
+        payload[..4].copy_from_slice(&10u32.to_le_bytes());
+        payload[8..12].copy_from_slice(&[203, 0, 113, 1]);
+        payload[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        let mut record = EVENT_RECORD::default();
+        record.EventHeader.EventDescriptor.Id = EVENT_ID_TCP_CONNECT_V4;
+        record.EventHeader.TimeStamp = timestamp;
+        record.UserDataLength = payload.len() as u16;
+        record.UserData = payload.as_mut_ptr().cast();
+        record.UserContext = std::ptr::from_mut(context).cast();
+        // SAFETY: record, payload and context stay alive through this call.
+        unsafe { handle_record(&mut record, live) };
+        lock(&context.buffer)
+            .pop()
+            .expect("observe the ETW connect")
+    }
+
+    fn deliver_ipv4_connect(timestamp: i64) -> ConnectionObservation {
+        deliver_ipv4_connect_with(timestamp, &mut FakeProcesses::default())
+    }
+
+    #[test]
+    fn a_connect_keeps_the_owner_seen_before_the_process_exits() {
+        const OWNER: &str = "S-1-5-21-111-222-333-1001";
+        let mut alive = FakeProcesses::default().with_user(10, 4_000, APP, OWNER);
+        let mut batch = [deliver_ipv4_connect_with(
+            116_444_736_050_000_000,
+            &mut alive,
+        )];
+        // The resolver and the drain no longer have a live process to open.
+        let mut exited = FakeProcesses::default();
+        attach_process_paths(&mut batch, &KnownProcesses::default(), &mut exited);
+
+        assert_eq!(batch[0].process_path.as_deref(), Some(APP));
+        assert_eq!(batch[0].user_sid.as_deref(), Some(OWNER));
+        assert_eq!(alive.lookups, [10]);
+        assert!(exited.lookups.is_empty());
+    }
+
+    #[test]
+    fn an_early_lookup_does_not_accept_a_pid_reused_before_delivery() {
+        const OWNER: &str = "S-1-5-21-111-222-333-1001";
+        let mut reused = FakeProcesses::default().with_user(10, 6_000, OTHER, OWNER);
+        let record = deliver_ipv4_connect_with(116_444_736_050_000_000, &mut reused);
+        assert_eq!(reused.lookups, [10]);
+        assert_eq!(record.process_path, None);
+        assert_eq!(record.user_sid, None);
+    }
+
+    #[test]
+    fn an_early_lookup_over_budget_still_queues_deferred_resolution() {
+        let mut context = CallbackContext::new(Arc::new(ResolverShared::new()));
+        assert!(context.claim_early_lookup(0));
+        assert!(!context.claim_early_lookup(EARLY_LOOKUP_INTERVAL_MS - 1));
+        assert!(context.claim_early_lookup(u64::MAX - EARLY_LOOKUP_INTERVAL_MS));
+
+        let mut alive = FakeProcesses::default().with(10, 4_000, APP);
+        let record = deliver_ipv4_connect_to(&mut context, 116_444_736_050_000_000, &mut alive);
+        assert!(alive.lookups.is_empty());
+        assert_eq!(record.process_path, None);
+        let queue = lock(&context.lookups.queue);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].pid, 10);
+        assert_eq!(queue[0].at_unix_ms, 5_000);
+    }
+
+    #[test]
+    fn delivery_after_pid_reuse_does_not_name_the_new_process() {
+        const OLD: &str = "S-1-5-21-111-222-333-1001";
+        const NEW: &str = "S-1-5-21-111-222-333-1002";
+        // The connect occurred at 5 s; by callback delivery PID 10 has been
+        // reused by a process that started at 6 s.
+        let mut batch = [deliver_ipv4_connect(116_444_736_050_000_000)];
+        let mut live = FakeProcesses::default().with_user(10, 6_000, OTHER, NEW);
+        attach_process_paths(&mut batch, &KnownProcesses::default(), &mut live);
+        assert_eq!(batch[0].process_path, None);
+        assert_eq!(batch[0].user_sid, None);
+        assert_eq!(batch[0].observed_unix_ms, Some(5_000));
+
+        let mut history = KnownProcesses::default();
+        history.record(
+            10,
+            ProcessImage {
+                started_unix_ms: 4_000,
+                path: APP.into(),
+                user_sid: Some(OLD.into()),
+            },
+            5_500,
+        );
+        attach_process_paths(&mut batch, &history, &mut live);
+        assert_eq!(batch[0].process_path.as_deref(), Some(APP));
+        assert_eq!(batch[0].user_sid.as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn an_invalid_or_future_connect_timestamp_does_not_name_a_process() {
+        for timestamp in [0, i64::MAX] {
+            let mut batch = [deliver_ipv4_connect(timestamp)];
+            let mut live = FakeProcesses::default().with(10, 4_000, APP);
+            attach_process_paths(&mut batch, &KnownProcesses::default(), &mut live);
+            assert_eq!(batch[0].observed_unix_ms, None);
+            assert_eq!(batch[0].process_path, None);
+            assert_eq!(batch[0].user_sid, None);
+            assert!(live.lookups.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_start_in_the_same_millisecond_does_not_establish_ownership() {
+        let mut history = KnownProcesses::default();
+        history.record(10, image(5_000, APP), 5_500);
+        for known in [KnownProcesses::default(), history] {
+            let mut batch = [event(10, Some(5_000), ConnectionProgress::Attempt)];
+            let mut live = FakeProcesses::default().with(10, 5_000, APP);
+            attach_process_paths(&mut batch, &known, &mut live);
+            assert_eq!(batch[0].process_path, None);
+        }
+    }
+
     #[test]
     fn a_connect_is_named_after_its_live_process() {
         let mut batch = vec![event(10, Some(5_000), ConnectionProgress::Attempt)];
         attach_process_paths(
             &mut batch,
             &KnownProcesses::default(),
-            &mut FakeProcesses::default().with(10, 5_000, APP),
+            &mut FakeProcesses::default().with(10, 4_999, APP),
         );
         assert_eq!(batch[0].process_path.as_deref(), Some(APP));
     }
@@ -988,6 +1184,11 @@ mod tests {
             .spawn()
             .expect("spawn cmd");
         let pid = child.id();
+        let started = SystemProcesses
+            .image_of(pid)
+            .expect("child process time")
+            .started_unix_ms;
+        assert!(wait_until(|| unix_now_ms().is_some_and(|now| now > started)));
         let at = unix_now_ms().expect("clock");
         resolver.shared.offer(pid, at);
         let resolved = wait_until(|| lock(&resolver.shared.known).path_at(pid, at).is_some());
@@ -1057,6 +1258,38 @@ mod tests {
         let mut batch = vec![event(10, Some(5_000), ConnectionProgress::Attempt)];
         attach_process_paths(&mut batch, &lock(&known), &mut live);
         assert_eq!(batch[0].process_path, None);
+    }
+
+    #[test]
+    fn a_later_lookup_keeps_the_sid_of_a_short_lived_process_after_exit() {
+        const ALICE: &str = "S-1-5-21-111-222-333-1001";
+        const BOB: &str = "S-1-5-21-111-222-333-1002";
+        let known = Mutex::new(KnownProcesses::default());
+        let mut looked_up = HashSet::new();
+        resolve_batch(
+            &[pending(10, 5_000)],
+            &known,
+            &mut FakeProcesses::default().with(10, 4_999, APP),
+            5_001,
+            &mut looked_up,
+        );
+        resolve_batch(
+            &[pending(10, 5_002)],
+            &known,
+            &mut FakeProcesses::default().with_user(10, 4_999, APP, ALICE),
+            5_003,
+            &mut looked_up,
+        );
+        let mut batch = [
+            event(10, Some(5_002), ConnectionProgress::Attempt),
+            event(10, Some(7_002), ConnectionProgress::Attempt),
+        ];
+        let mut reused = FakeProcesses::default().with_user(10, 7_000, OTHER, BOB);
+        attach_process_paths(&mut batch, &lock(&known), &mut reused);
+        assert_eq!(batch[0].process_path.as_deref(), Some(APP));
+        assert_eq!(batch[0].user_sid.as_deref(), Some(ALICE));
+        assert_eq!(batch[1].process_path.as_deref(), Some(OTHER));
+        assert_eq!(batch[1].user_sid.as_deref(), Some(BOB));
     }
 
     #[test]

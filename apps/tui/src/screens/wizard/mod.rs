@@ -298,6 +298,11 @@ impl WizardState {
         self.requested = true;
     }
 
+    /// Bounds measured for one agreement page cannot apply to another.
+    pub fn licence_scroll_page(&self) -> Option<usize> {
+        (self.step == Step::Licence).then_some(self.licence_page)
+    }
+
     /// The agreement is still to be accepted; every other screen waits.
     pub fn licence_pending(&self) -> bool {
         self.licence_needed
@@ -1014,10 +1019,12 @@ fn perform(app: &mut AppState, action: Action) {
         Action::PreviousPage => {
             app.wizard.licence_page = app.wizard.licence_page.saturating_sub(1);
             app.wizard.cursor = 0;
+            app.scroll = 0;
         }
         Action::NextPage => {
             app.wizard.licence_page += 1;
             app.wizard.cursor = 0;
+            app.scroll = 0;
         }
         Action::Accept => accept_licence(app),
         Action::Decline => app.quit = true,
@@ -1693,7 +1700,7 @@ impl Screen for WizardScreen {
         let mut panels = vec![Panel {
             title: heading,
             lines: step_lines(app, texts),
-            feed: false,
+            feed: step == Step::Licence,
         }];
         if let Some(change) = &state.question {
             let lines = match change {

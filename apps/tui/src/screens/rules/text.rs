@@ -453,19 +453,31 @@ pub const SPARE_NONE: Key = key(
     "dialog.rules-overlap.empty",
     "Nothing is covered twice right now.",
 );
+pub const SPARE_UNAVAILABLE: Key = key(
+    "dialog.rules-overlap.unavailable",
+    "Automatic cleanup is temporarily unavailable because removing a covered rule can change traffic routing.",
+);
+pub const SPARE_REVIEW: Key = key("dialog.rules-overlap.review", "Review covered rules");
+pub const SPARE_GROUP: Key = key(
+    "dialog.rules-overlap.review-group",
+    "*.{apex} ({route}): {n} covered",
+);
+pub const SPARE_OVERLAP: Key = key(
+    "dialog.rules-overlap.exception-line",
+    "{host} ({coveredRoute}) under *.{apex} ({apexRoute})",
+);
+pub const SPARE_CLOSE: Key = key("action.close", "Close");
+pub const SPARE_BACK: Key = key("action.back", "Back");
+pub const SPARE_NEXT: Key = key("action.next", "Next");
+pub const SPARE_SHOW_DETAILS: Key = key("action.show-details", "Show details");
+pub const SPARE_HIDE_DETAILS: Key = key("action.hide-details", "Hide details");
 pub const SPARE_REMOVED: Plural = Plural {
     stem: "status.rules-overlap-removed.",
     one: "{count} rule removed as already covered. Apply to put the change into effect.",
     other: "{count} rules removed as already covered. Apply to put the change into effect.",
 };
-pub const HELP_SPARE: Key = key(
-    "tui.rules.help.spare",
-    "Shift+C: remove the rules a wildcard rule of the same connection already covers; where traffic goes does not change",
-);
-pub const PLAIN_SPARE: Key = key(
-    "tui.rules.plain.spare",
-    "C: remove the rules a wildcard rule of the same connection already covers",
-);
+pub const HELP_SPARE: Key = key("tui.rules.help.spare", "Shift+C: review covered rules");
+pub const PLAIN_SPARE: Key = key("tui.rules.plain.spare", "C: review covered rules");
 pub const HELP_APP_GROUPS: Key = key(
     "tui.rules.help.app-groups",
     "g: send a group of programs or a hypervisor's machines over the connection you choose",
@@ -1771,6 +1783,15 @@ pub const ALL: &[Key] = &[
     SPARE_ITEM,
     SPARE_ACTION,
     SPARE_NONE,
+    SPARE_UNAVAILABLE,
+    SPARE_REVIEW,
+    SPARE_GROUP,
+    SPARE_OVERLAP,
+    SPARE_CLOSE,
+    SPARE_BACK,
+    SPARE_NEXT,
+    SPARE_SHOW_DETAILS,
+    SPARE_HIDE_DETAILS,
     HELP_SPARE,
     PLAIN_SPARE,
     HELP_APP_GROUPS,

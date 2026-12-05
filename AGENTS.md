@@ -2,6 +2,10 @@
 
 Working rules for any coding agent in this repository. Agent-specific additions live in that agent's own file, which imports this one; narrower rules live in the `AGENTS.md` of the directory they govern.
 
+## Delegating Work
+
+When assigning work to another agent, provide a clear, self-contained task: the desired outcome and scope, relevant current state and prior findings, exact inputs and locations or how to discover them, applicable user authorizations and constraints, dependencies and concurrent work, and the expected evidence and completion criteria. Do not assume the agent inherited the necessary conversation context. Explain the approved access method and fallback where relevant, including the location of existing SSH configuration and keys without disclosing secret contents. Distinguish user authorization from tool or sandbox permissions; tell the agent to use the proper access request when needed and never bypass an actual access rejection. Give enough information for independent progress and have the agent report concrete results, remaining blockers and any changes made.
+
 ## Project Overview
 
 NetRuleRouter is a **Windows-first** network policy and traffic routing manager. It controls traffic routing across existing network interfaces (e.g., primary + VPN, Wi-Fi + Ethernet). It is **not** a VPN client, anonymity tool, censorship bypass tool, or proxy manager.
@@ -47,6 +51,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\purge-data.ps1
 Keep temporary task artifacts out of the repository root. Place temporary scripts, captures, logs, staging files and other disposable work under the ignored `errors/` directory, in a clearly named task-specific subdirectory. Preserve evidence and other agents' active or retained files; clean up only verified disposable artifacts belonging to your work.
 
 **HARD RULE — repository code runs only on the test laptops.** Builds, tests, linters, formatters, generators, packaging, repository scripts, and product binaries run on the designated Ubuntu and Windows 10 laptops, using the cheapest capable agent for mechanical execution and result relay. Running any of them on the primary Windows workstation requires the owner's explicit approval for that specific run. Read-only inspection and file editing on the workstation are allowed. Agents may use Recall/Hansard and execute Hansard commands themselves to reach the shared remote-device context.
+
+**Permanent authorization for test laptops:** The owner authorizes every agent to build test binaries and run the builds and checks needed for its assigned work on the designated test laptops without asking again for each build or run. This authorization does not override sandbox or automatic-review decisions, the restriction on running repository code on the primary workstation, or the requirements to protect user data, coordinate shared devices and preserve the disk-space reserve.
+
+**Permanent authorization for designated test VMs:** The owner authorizes agents to make any task-relevant changes inside the designated NetRuleRouter test VMs, including creating snapshots or clones, changing guest networking or certificate trust for a lab test, rebooting, and making guest changes that may require restoring or reinstalling the guest OS. Do not ask again for permission to perform an authorized guest-only action. Identify the intended VM and coordinate with concurrent work first. This authorization applies to the test guests and their test data. The host OS, its VPN and network, physical devices, physical test laptops and unrelated VMs are outside its scope. Sandbox and automatic-review decisions, the primary-workstation execution restriction, disk-space reserves, and task-specific evidence or rollback requirements still apply.
+
+**Test-device access:** Before asking the owner to restore access or credentials, search the shared Hansard memories for the existing Ubuntu laptop and Astra VM access records, then verify the current address and SSH host key. The Ubuntu laptop has been accessed from the `Ubuntu-NRR-V` WSL distribution using its existing dedicated SSH configuration; use the recorded trusted key and host-key verification. Addresses can change. Keep passwords, private keys and machine addresses out of repository files; do not disable host-key checking or bypass an access rejection.
+
+For Astra176, use the `krox` account and the dedicated key `/home/krox/.nrr-astra176/id_ed25519` and trusted host-key file `/home/krox/.nrr-astra176/known_hosts` inside `Ubuntu-NRR-V`. Use `IdentitiesOnly=yes`, `BatchMode=yes`, and `StrictHostKeyChecking=yes`; obtain the current address from shared memory or verify it against the VM's network identity before connecting. Never copy or print the private key.
 
 The owner permanently authorizes running the external book-note indexer and its `--check` on the primary workstation whenever needed. This exception does not authorize running repository code or XERJ indexing there.
 

@@ -516,10 +516,9 @@ fn panels(app: &AppState, texts: &Texts) -> Vec<Panel> {
         feed: false,
     };
     if app.snapshot.is_none() {
-        return vec![panel(
-            texts.get(k::ADAPTERS_TITLE),
-            vec![ViewLine::text(texts.get(common::NO_DATA))],
-        )];
+        let mut lines: Vec<ViewLine> = list_state_line(app, texts).into_iter().collect();
+        lines.push(ViewLine::text(texts.get(common::NO_DATA)));
+        return vec![panel(texts.get(k::ADAPTERS_TITLE), lines)];
     }
     let rows = rows(app);
     let mut panels = Vec::new();

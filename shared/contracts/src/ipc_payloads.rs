@@ -51,6 +51,8 @@ pub enum ContractNegotiateClientKind {
     Console,
     /// The terminal interface (`nrr-tui`).
     Tui,
+    /// The narrow browser Native Messaging adapter.
+    BrowserNative,
 }
 
 impl ContractNegotiateClientKind {
@@ -67,6 +69,7 @@ impl ContractNegotiateClientKind {
             Self::Tray => crate::ipc::IpcClientProfile::TrayLightweight,
             Self::Console => crate::ipc::IpcClientProfile::AdminConsole,
             Self::Tui => crate::ipc::IpcClientProfile::Tui,
+            Self::BrowserNative => crate::ipc::IpcClientProfile::BrowserNative,
         }
     }
 }

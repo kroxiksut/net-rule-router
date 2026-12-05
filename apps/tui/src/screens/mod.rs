@@ -134,18 +134,24 @@ impl MenuItem {
     /// The rows the menu shows: the screens with a key, an open sub-screen
     /// under its parent, and the Settings sections while Settings is open.
     pub fn shown(app: &AppState) -> Vec<Self> {
-        Self::walk()
-            .filter(|item| match item {
-                Self::Screen(id) => id.hotkey().is_some() || *id == app.screen,
-                Self::Section(_) => app.screen == ScreenId::Settings,
-            })
+        Self::walk_open(app.screen)
+            .filter(|item| !matches!(item, Self::Section(_)) || app.screen == ScreenId::Settings)
             .collect()
+    }
+
+    /// Settings sections stay in the walk so wrapping backwards from Status
+    /// opens Settings on its last section. Closed sub-screens stay out.
+    fn walk_open(screen: ScreenId) -> impl Iterator<Item = Self> {
+        Self::walk().filter(move |item| match item {
+            Self::Screen(id) => id.hotkey().is_some() || *id == screen,
+            Self::Section(_) => true,
+        })
     }
 }
 
 /// Up or Down in the menu: the next row of the walk, round at the ends.
 pub fn menu_step(app: &mut AppState, forward: bool) {
-    let walk: Vec<MenuItem> = MenuItem::walk().collect();
+    let walk: Vec<MenuItem> = MenuItem::walk_open(app.screen).collect();
     let here = MenuItem::current(app);
     let at = walk.iter().position(|item| *item == here).unwrap_or(0);
     let next = if forward {

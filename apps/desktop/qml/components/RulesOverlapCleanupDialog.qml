@@ -1,11 +1,7 @@
 // Cleanup for exact rules a wildcard rule already covers.
 //
-// `*.example.com` covers `example.com` and everything under it, so an exact
-// rule for a host beneath it is usually a leftover: deleting it changes
-// nothing about where traffic goes. Not always, though — an exact rule in the
-// OTHER route, or with a different action, is the user carving one host out of
-// the wildcard on purpose. `nrr_shared::rules_overlap` decides which is which;
-// this dialog only renders the two groups and reports what the user picked.
+// Wildcards overlap exact hostnames. The launcher reports whether automatic
+// removal is available, while this dialog always supports inspection.
 //
 // Deletions land in the rules table like any manual edit — the user still
 // applies them through the normal review flow.
@@ -16,7 +12,8 @@ import QtQuick.Layouts 1.15
 
 Dialog {
     id: dialog
-    title: tr("dialog.rules-overlap.title", "Remove rules already covered")
+    title: cleanupAvailable ? tr("dialog.rules-overlap.title", "Remove rules already covered")
+        : tr("dialog.rules-overlap.review", "Review covered rules")
 
     modal: true
     popupType: Popup.Item
@@ -31,9 +28,14 @@ Dialog {
 
     /// ApplicationWindow that owns the dialog.
     property var ownerRoot: null
+    readonly property bool cleanupAvailable: !!(ownerRoot && ownerRoot.automaticRuleCleanupAvailable)
+    readonly property var reviewGroups: (ownerRoot && ownerRoot.rulesOverlapReviewGroups) || []
+    readonly property bool reviewCollapsed: !cleanupAvailable && !showDetails && reviewGroups.length > 0
+    property bool showDetails: true
 
     /// Pair keys the user ticked for removal.
     property var checkedKeys: []
+    property int _checkedRevision: -1
 
     signal removeRequested(var keys)
     signal keepRequested(var keys)
@@ -50,32 +52,42 @@ Dialog {
         return (ownerRoot && typeof ownerRoot.overlapActionablePairs === "function")
             ? ownerRoot.overlapActionablePairs() : []
     }
-    /// Pairs the user must judge themselves: the exact rule routes differently
-    /// or blocks, so removing it WOULD change something.
     function _deliberate() {
         var all = (ownerRoot && ownerRoot.rulesOverlapPairs) || []
         var out = []
         for (var i = 0; i < all.length; i += 1) {
-            if (all[i] && all[i].redundant !== true) out.push(all[i])
+            if (all[i] && ((!cleanupAvailable && !reviewCollapsed) || all[i].redundant !== true
+                    || (cleanupAvailable && all[i]["cleanup-eligible"] !== true)))
+                out.push(all[i])
         }
         return out
     }
     function _key(pair) {
-        return (ownerRoot && typeof ownerRoot.overlapPairKey === "function")
-            ? ownerRoot.overlapPairKey(pair) : ""
+        return ownerRoot ? ownerRoot.overlapPairSelectionKey(pair) : ""
     }
     function _routeLabel(role) {
         return (ownerRoot && typeof ownerRoot.routeLabel === "function")
             ? ownerRoot.routeLabel(String(role || "")) : String(role || "")
     }
-    function _isChecked(key) { return dialog.checkedKeys.indexOf(key) >= 0 }
+    function _selectionIsCurrent() {
+        return ownerRoot && _checkedRevision === ownerRoot.rulesOverlapSelectionRevision
+    }
+    function _isChecked(key) {
+        return _selectionIsCurrent() && dialog.checkedKeys.indexOf(key) >= 0
+    }
+    function checkedActionableKeys() {
+        return dialog._pairs().map(dialog._key).filter(dialog._isChecked)
+    }
     function _setChecked(key, on) {
         var next = []
-        for (var i = 0; i < dialog.checkedKeys.length; i += 1) {
-            if (dialog.checkedKeys[i] !== key) next.push(dialog.checkedKeys[i])
+        if (_selectionIsCurrent()) {
+            for (var i = 0; i < dialog.checkedKeys.length; i += 1) {
+                if (dialog.checkedKeys[i] !== key) next.push(dialog.checkedKeys[i])
+            }
         }
         if (on) next.push(key)
         dialog.checkedKeys = next
+        _checkedRevision = ownerRoot ? ownerRoot.rulesOverlapSelectionRevision : -1
     }
     /// Everything spare is ticked on opening: that is the answer the user came
     /// for, and unticking one is cheaper than ticking twenty.
@@ -84,9 +96,13 @@ Dialog {
         var keys = []
         for (var i = 0; i < pairs.length; i += 1) keys.push(dialog._key(pairs[i]))
         dialog.checkedKeys = keys
+        _checkedRevision = ownerRoot ? ownerRoot.rulesOverlapSelectionRevision : -1
     }
 
-    onOpened: dialog.selectAllActionable()
+    onOpened: {
+        showDetails = true
+        dialog.selectAllActionable()
+    }
 
     contentItem: ColumnLayout {
         spacing: 10
@@ -95,8 +111,10 @@ Dialog {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             color: dialog._textColor()
-            text: dialog.tr("dialog.rules-overlap.body",
+            text: dialog.cleanupAvailable ? dialog.tr("dialog.rules-overlap.body",
                 "These rules name a host that one of your wildcard rules already covers. Removing them changes nothing about where your traffic goes — it only shortens the list.")
+                : dialog.tr("dialog.rules-overlap.unavailable",
+                    "Automatic cleanup is temporarily unavailable because removing a covered rule can change traffic routing.")
         }
 
         ScrollView {
@@ -148,7 +166,10 @@ Dialog {
                             ToolTip.visible: hovered
                             ToolTip.text: dialog.tr("dialog.rules-overlap.keep-tooltip",
                                 "Leave this rule alone and stop offering it here.")
-                            onClicked: dialog.keepRequested([dialog._key(modelData)])
+                            onClicked: {
+                                dialog._setChecked(dialog._key(modelData), false)
+                                dialog.keepRequested([dialog.ownerRoot.overlapPairKey(modelData)])
+                            }
                         }
                     }
                 }
@@ -156,7 +177,7 @@ Dialog {
                 Label {
                     Layout.fillWidth: true
                     Layout.topMargin: 6
-                    visible: dialog._deliberate().length > 0
+                    visible: dialog.cleanupAvailable && dialog._deliberate().length > 0
                     wrapMode: Text.Wrap
                     font.bold: true
                     color: dialog._textColor()
@@ -165,7 +186,7 @@ Dialog {
                 }
                 Label {
                     Layout.fillWidth: true
-                    visible: dialog._deliberate().length > 0
+                    visible: dialog.cleanupAvailable && dialog._deliberate().length > 0
                     wrapMode: Text.WordWrap
                     color: dialog._mutedColor()
                     text: dialog.tr("dialog.rules-overlap.deliberate-body",
@@ -190,12 +211,24 @@ Dialog {
                         }
                     }
                 }
+                Repeater {
+                    model: dialog.reviewCollapsed ? dialog.reviewGroups : []
+                    delegate: Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        color: dialog._textColor()
+                        text: dialog.tr("dialog.rules-overlap.review-group", "*.{apex} ({route}): {n} covered")
+                            .replace("{apex}", String(modelData.apex))
+                            .replace("{route}", dialog._routeLabel(modelData.route))
+                            .replace("{n}", String(modelData.members ? modelData.members.length : modelData.count))
+                    }
+                }
             }
         }
 
         Label {
             Layout.fillWidth: true
-            visible: dialog._pairs().length === 0
+            visible: !dialog.reviewCollapsed && dialog._pairs().length === 0 && dialog._deliberate().length === 0
             wrapMode: Text.WordWrap
             color: dialog._mutedColor()
             text: dialog.tr("dialog.rules-overlap.empty", "Nothing is covered twice right now.")
@@ -204,21 +237,27 @@ Dialog {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
+            ThemedButton {
+                objectName: "overlapDetailsToggle"
+                theme: dialog._theme()
+                visible: !dialog.cleanupAvailable && dialog.reviewGroups.length > 0
+                text: dialog.reviewCollapsed ? dialog.tr("action.show-details", "Show details")
+                    : dialog.tr("action.hide-details", "Hide details")
+                onClicked: dialog.showDetails = !dialog.showDetails
+            }
             Item { Layout.fillWidth: true }
             ThemedButton {
                 theme: dialog._theme()
-                text: dialog.tr("action.cancel", "Cancel")
+                text: dialog.cleanupAvailable ? dialog.tr("action.cancel", "Cancel") : dialog.tr("action.close", "Close")
                 onClicked: dialog.close()
             }
             ThemedButton {
                 theme: dialog._theme()
                 highlighted: true
-                enabled: dialog.checkedKeys.length > 0
+                visible: dialog.cleanupAvailable
+                enabled: dialog.checkedActionableKeys().length > 0
                 text: dialog.tr("dialog.rules-overlap.remove", "Remove selected")
-                onClicked: {
-                    dialog.removeRequested(dialog.checkedKeys.slice())
-                    dialog.close()
-                }
+                onClicked: dialog.removeRequested(dialog.checkedActionableKeys())
             }
         }
     }

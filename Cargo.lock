@@ -1323,6 +1323,7 @@ dependencies = [
 name = "nrr-browser-native-host"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "nrr-ipc-client",
  "nrr-platform-windows",
  "nrr-shared",
  "serde",

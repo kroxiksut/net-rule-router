@@ -94,6 +94,10 @@ pub const SYSTEMD_UNIT_NAME: &str = concat!(name_unix!(), ".service");
 /// (`IFNAMSIZ` - 1).
 pub const TUN_ADAPTER_NAME: &str = PRODUCT_NAME;
 
+/// File name of the supporting Native Messaging process on Windows. It is not
+/// an interactive user entry point and is therefore not a `BinaryRole`.
+pub const BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME: &str = "nrr-browser-native-host.exe";
+
 /// Autostart `.desktop` basename of the tray on Unix.
 pub const TRAY_DESKTOP_FILE_NAME: &str = concat!(name_unix!(), "-tray.desktop");
 

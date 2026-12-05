@@ -79,7 +79,7 @@ pub fn connect() -> Result<HANDLE, u32> {
 /// and the reconnect backoff is still there for the case where none does.
 const PIPE_BUSY_WAIT_MS: u32 = 2_000;
 
-fn open_pipe(wide: &[u16]) -> Result<HANDLE, u32> {
+pub(crate) fn open_pipe(wide: &[u16]) -> Result<HANDLE, u32> {
     // SAFETY: wide is null-terminated UTF-16; flags follow the
     // documented Win32 contract for opening a duplex named pipe with
     // overlapped I/O. With `FILE_FLAG_OVERLAPPED` every subsequent
@@ -119,6 +119,15 @@ fn win32_code(err: &windows::core::Error) -> u32 {
 /// Why the process serving `handle` is not the service, or `None` when it is.
 /// Runs before the first byte is sent, so a squatter never sees a request.
 pub fn impostor_reason(handle: HANDLE) -> Option<String> {
+    impostor_reason_with(handle, false)
+}
+
+/// A browser probe cannot use the development-only unmanaged-server fallback.
+pub(crate) fn browser_impostor_reason(handle: HANDLE) -> Option<String> {
+    impostor_reason_with(handle, true)
+}
+
+fn impostor_reason_with(handle: HANDLE, browser_strict: bool) -> Option<String> {
     let mut server_pid = 0u32;
     // SAFETY: `handle` is a connected client end from `connect`; the call
     // only writes the out-parameter.
@@ -128,11 +137,12 @@ pub fn impostor_reason(handle: HANDLE) -> Option<String> {
             win32_code(&e)
         ));
     }
-    crate::server_identity::impostor_reason(
-        server_pid,
-        crate::scm_probe::service_process_id(),
-        cfg!(debug_assertions),
-    )
+    let service = crate::scm_probe::service_process_id();
+    if browser_strict {
+        crate::server_identity::browser_impostor_reason(server_pid, service)
+    } else {
+        crate::server_identity::impostor_reason(server_pid, service, cfg!(debug_assertions))
+    }
 }
 
 /// Close a connected pipe handle. Idempotent for an already-closed handle.

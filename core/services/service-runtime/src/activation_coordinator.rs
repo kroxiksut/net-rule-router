@@ -756,6 +756,21 @@ impl ActivationCoordinator {
             self.phase3a_unrecorded(&principal, revision_id, &phase1, &touched, error, now)
         });
         self.record_dispatch_observations(&observations);
+        if record.source == RulesRevisionSource::Rollback {
+            let drift_count = match &outcome {
+                Ok(ActivationOutcome::Activated { .. }) => 0,
+                Ok(ActivationOutcome::AppliedWithDrift { failed_sids, .. }) => failed_sids.len(),
+                _ => return outcome,
+            };
+            // Both ends come from this commit while the activation gate is held.
+            self.audit.emit(ActivationAuditEvent::RolledBack {
+                principal,
+                from_revision_id: phase1.previous_revision.map(|record| record.revision_id),
+                to_revision_id: revision_id.as_str().to_string(),
+                correlation_id: record.correlation_id,
+                drift_count,
+            });
+        }
         outcome
     }
 
@@ -852,23 +867,7 @@ impl ActivationCoordinator {
         let new_id = self.prepare_rollback_candidate(principal, target, correlation_id)?;
         let token = self.issue_confirmation_token(&new_id, 300)?;
 
-        let outcome = self.activate_over(&new_id, &token, correlation_id, base)?;
-        if let ActivationOutcome::Activated { .. } | ActivationOutcome::AppliedWithDrift { .. } =
-            &outcome
-        {
-            // The "from" id is the LKG / target — fetch it via the new
-            // record's source/correlation. We re-resolve to keep this
-            // method side-effect free if the caller's RollbackTarget
-            // value has been moved elsewhere.
-            if let Some(active_now) = self.current_active_for(principal)? {
-                self.audit.emit(ActivationAuditEvent::RolledBack {
-                    principal: principal.to_string(),
-                    from_revision_id: new_id.as_str().to_string(),
-                    to_revision_id: active_now.revision_id,
-                });
-            }
-        }
-        Ok(outcome)
+        self.activate_over(&new_id, &token, correlation_id, base)
     }
 
     /// The revision [`Self::rollback_to`] would restore, verified the same

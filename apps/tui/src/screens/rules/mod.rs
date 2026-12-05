@@ -162,6 +162,7 @@ pub enum ChoicePurpose {
     ChangedElsewhere,
     /// `C`: remove the rules a wildcard of the same route already covers.
     RemoveSpare(Vec<spare::Spare>),
+    InspectOverlaps(spare::Inspection),
 }
 
 /// The rule sets offered, and where they came from.
@@ -291,6 +292,11 @@ impl Note {
 #[derive(Debug, Default)]
 pub struct RulesState {
     pub table: Table,
+    #[cfg(test)]
+    allow_cleanup_in_test: bool,
+    /// Simulates an eligibility result only for the legacy confirmation tests.
+    #[cfg(test)]
+    cleanup_eligibility_in_test: bool,
     pub mode: Mode,
     pub busy: Option<Busy>,
     pub load_error: Option<Failure>,
@@ -830,13 +836,9 @@ fn settle(app: &mut AppState) {
 
 fn load(app: &mut AppState) {
     app.rules.busy = Some(Busy::Loading);
-    // Ahead of the list, so a form waiting for it opens knowing the lock.
-    if nrr_shared::platform_profile::PlatformProfile::current()
-        .supports
-        .service_stability_config
-    {
-        app.outbox.push(apply::edit_permission_job());
-    }
+    // Read the lock before a pending form opens. The Linux service exposes
+    // it even though the full stability settings page is unavailable there.
+    app.outbox.push(apply::edit_permission_job());
     app.outbox.push(apply::load_job(app.rules.baseline));
 }
 
@@ -863,8 +865,8 @@ fn refuse_when_admin_locked(app: &mut AppState) -> bool {
 /// The list's keys and line commands that change rules.
 fn changes_rules(command: &str) -> bool {
     const CHANGING: &[&str] = &[
-        "a", "e", "d", "s", "i", "p", "m", "v", "F", "C", "T", "M", "A", "U", "P", "L", "W", "Z",
-        "B", "l",
+        "a", "e", "d", "s", "i", "p", "m", "v", "F", "T", "M", "A", "U", "P", "L", "W", "Z", "B",
+        "l",
     ];
     CHANGING.contains(&command)
 }
@@ -2117,6 +2119,7 @@ fn pick(app: &mut AppState, choice: Choice) {
         }
         ChoicePurpose::Reload if at == 0 => load(app),
         ChoicePurpose::RemoveSpare(spare) if at == 0 => spare::remove(app, &spare),
+        ChoicePurpose::InspectOverlaps(inspection) if at > 0 => inspection.choose(app, at),
         ChoicePurpose::Quit => match at {
             0 => {
                 app.rules.quit_after_apply = true;

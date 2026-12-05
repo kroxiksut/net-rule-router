@@ -2,14 +2,12 @@
 //!
 //! A `SuffixDomain` rule covers the apex itself and every subdomain of it
 //! (see `nrr_domain::decision_rules_matching`), so an `ExactFqdn` rule under
-//! the same apex on the same route is usually a leftover the user forgot
-//! about. It is not always redundant, though: one with a different action or
-//! an app filter is a deliberate exception.
+//! the same apex on the same route can agree with the wildcard on hostname
+//! matching. Different actions and app filters can express exceptions.
 //!
 //! [`find_overlaps`] reports both, split by [`OverlapPair::redundant`]: the
-//! cleanup UI offers the redundant ones for removal and leaves the deliberate
-//! ones alone. The decision lives here rather than in QML so the rule that
-//! decides "safe to delete" is one testable function, shared by every surface.
+//! classification is shared by every surface. Automatic cleanup also needs
+//! independent proof that removing a rule preserves the address plan.
 //! Pairs across the two routes are [`find_route_overlaps`]'s: the Overlaps
 //! screen owns them.
 //!
@@ -20,11 +18,17 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::rules_json::{folded_rule_name, AddressMatchDto, CanonicalRulesJsonV1, RuleDto};
+use crate::rules_json::{
+    folded_rule_name, AddressMatchDto, CanonicalRulesJsonV1, RuleAction, RuleDto,
+};
 
 mod across_routes;
 
 pub use across_routes::{find_route_overlaps, OverlapRule, RouteOverlap, RouteOverlapKind};
+
+/// Automatic removal requires proof at the enforcement-plan boundary.
+/// A hostname match alone cannot establish equal DNS seeds or shared-IP decisions.
+pub const AUTOMATIC_CLEANUP_AVAILABLE: bool = false;
 
 /// One exact rule covered by a suffix rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,15 +46,26 @@ pub struct OverlapPair {
     pub covered_route: String,
     /// Id of the covered exact rule — what a cleanup deletes.
     pub covered_rule_id: String,
-    /// The exact rule changes nothing: same route, same action, the suffix
-    /// rule is enabled, and no narrower rule elsewhere would take the host,
-    /// so removing it leaves routing identical.
+    /// The exact rule agrees with the surviving wildcard for hostname matching.
+    /// This does not establish address-plan equivalence.
     pub redundant: bool,
+    /// A separate cleanup decision, never inferred from hostname matching.
+    /// No current rule pair has an enforcement-equivalence proof.
+    #[serde(default)]
+    pub cleanup_eligible: bool,
 }
 
 /// Every exact rule covered by a suffix rule of the same route, in a
 /// deterministic order (by apex, then by covered host).
 pub fn find_overlaps(dto: &CanonicalRulesJsonV1) -> Vec<OverlapPair> {
+    find_overlaps_with_subdomains(dto, true)
+}
+
+/// Find the same-route pairs using the active subdomain coverage setting.
+pub fn find_overlaps_with_subdomains(
+    dto: &CanonicalRulesJsonV1,
+    include_subdomains: bool,
+) -> Vec<OverlapPair> {
     let suffixes = collect(dto, |m| match m {
         AddressMatchDto::SuffixDomain { suffix } => Some(suffix.as_str()),
         _ => None,
@@ -63,7 +78,13 @@ pub fn find_overlaps(dto: &CanonicalRulesJsonV1) -> Vec<OverlapPair> {
         AddressMatchDto::AnyZoneDomain { base } => Some(base.as_str()),
         _ => None,
     });
+    let zones = collect(dto, |m| match m {
+        AddressMatchDto::Zone { name } => Some(name.as_str()),
+        _ => None,
+    });
     let suffixes_by_name = index_by_name(&suffixes, |s| s.name.as_str());
+    let exacts_by_name = index_by_name(&exacts, |s| s.name.as_str());
+    let zones_by_name = index_by_name(&zones, |s| s.name.as_str());
 
     let mut out: Vec<OverlapPair> = Vec::new();
     for covered in &exacts {
@@ -83,11 +104,23 @@ pub fn find_overlaps(dto: &CanonicalRulesJsonV1) -> Vec<OverlapPair> {
                 covered_host: covered.written.to_string(),
                 covered_route: covered.route.to_string(),
                 covered_rule_id: covered.rule.id.clone(),
+                cleanup_eligible: false,
                 redundant: same_app
+                    // A one-label wildcard decodes to a zone, below literal IP rules.
+                    && apex.name.contains('.')
+                    && matches!(covered.rule.action, RuleAction::Route | RuleAction::Block)
                     && apex.rule.action == covered.rule.action
                     && apex.rule.enabled
                     && covered.rule.enabled
-                    && host_falls_to(apex, covered, &exacts, &suffixes_by_name, &any_zones),
+                    && host_falls_to(
+                        apex,
+                        covered,
+                        &exacts_by_name,
+                        &suffixes_by_name,
+                        &zones_by_name,
+                        &any_zones,
+                        include_subdomains,
+                    ),
             });
         }
     }
@@ -108,9 +141,11 @@ pub fn find_overlaps(dto: &CanonicalRulesJsonV1) -> Vec<OverlapPair> {
 fn host_falls_to(
     apex: &Named<'_>,
     covered: &Named<'_>,
-    exacts: &[Named<'_>],
+    exacts_by_name: &HashMap<&str, Vec<&Named<'_>>>,
     suffixes_by_name: &HashMap<&str, Vec<&Named<'_>>>,
+    zones_by_name: &HashMap<&str, Vec<&Named<'_>>>,
     any_zones: &[Named<'_>],
+    include_subdomains: bool,
 ) -> bool {
     let rival = |other: &Named<'_>| {
         !std::ptr::eq(other.rule, covered.rule)
@@ -120,14 +155,46 @@ fn host_falls_to(
             && (other.route != apex.route || other.rule.action != apex.rule.action)
     };
     let host = covered.name.as_str();
-    let exact_rival = exacts.iter().any(|o| o.name == host && rival(o));
-    let suffix_rival = ancestors_in(host, suffixes_by_name)
-        .into_iter()
-        .any(|o| o.name.len() >= apex.name.len() && rival(o));
+    let exact_rival = exacts_by_name
+        .get(host)
+        .is_some_and(|exacts| exacts.iter().any(|o| rival(o)));
+    let suffix_rival = ancestors_in(host, suffixes_by_name).into_iter().any(|o| {
+        // A verification verdict can install an exact rule for this host,
+        // even when the wildcard carrying the verdict is less specific.
+        (o.rule.enabled && o.rule.action == RuleAction::VerifyPrimary)
+            || (o.name.len() >= apex.name.len() && rival(o))
+    });
     let site_rival = any_zones
         .iter()
         .any(|o| names_site(host, &o.name) && rival(o));
-    !(exact_rival || suffix_rival || site_rival)
+    if exact_rival || suffix_rival || site_rival {
+        return false;
+    }
+
+    // A multi-label zone ranks as a suffix and excludes its own apex.
+    // Subdomain coverage gives it a suffix twin that includes the apex.
+    let zone_rival = ancestors_in(host, zones_by_name).into_iter().any(|o| {
+        o.name.contains('.')
+            && o.name.len() >= apex.name.len()
+            && (include_subdomains || o.name != host)
+            && rival(o)
+    });
+    // Subdomain coverage also gives a parent exact a suffix twin unless
+    // an explicit wildcard of that name and app scope already exists.
+    let exact_parent_rival = include_subdomains
+        && ancestors_in(host, exacts_by_name).into_iter().any(|o| {
+            o.name != host
+                && o.name.len() >= apex.name.len()
+                && rival(o)
+                && !suffixes_by_name
+                    .get(o.name.as_str())
+                    .is_some_and(|suffixes| {
+                        suffixes
+                            .iter()
+                            .any(|s| s.rule.app_match == o.rule.app_match)
+                    })
+        });
+    !(zone_rival || exact_parent_rival)
 }
 
 /// `base`'s labels run inside `host`'s, followed by at least one more label.
@@ -206,7 +273,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules_json::{RuleAction, RULES_JSON_SCHEMA_VERSION};
+    use crate::rules_json::RULES_JSON_SCHEMA_VERSION;
 
     fn rule(id: &str, address: AddressMatchDto) -> RuleDto {
         RuleDto {
@@ -275,6 +342,25 @@ mod tests {
     }
 
     #[test]
+    fn hostname_coverage_never_implies_cleanup_eligibility() {
+        for include_subdomains in [false, true] {
+            let dto = book(
+                vec![],
+                vec![
+                    suffix("suffix", "example.com"),
+                    exact("cold", "api.example.com"),
+                    exact("fanout", "zzzz.example.com"),
+                ],
+            );
+            let pairs = find_overlaps_with_subdomains(&dto, include_subdomains);
+            assert_eq!(pairs.len(), 2);
+            assert!(pairs
+                .iter()
+                .all(|pair| pair.redundant && !pair.cleanup_eligible));
+        }
+    }
+
+    #[test]
     fn a_pair_across_the_routes_belongs_to_the_overlaps_screen() {
         let dto = book(
             vec![exact("r-2", "api.example.com")],
@@ -340,6 +426,32 @@ mod tests {
         let found = find_overlaps(&dto);
         assert_eq!(found.len(), 1);
         assert!(!found[0].redundant);
+    }
+
+    #[test]
+    fn a_narrower_zone_on_the_other_route_keeps_exact_subdomain_but_not_zone_apex() {
+        let dto = book(
+            vec![
+                suffix("p-1", "example.com"),
+                exact("p-2", "api.corp.example.com"),
+                exact("p-3", "corp.example.com"),
+            ],
+            vec![rule(
+                "s-1",
+                AddressMatchDto::Zone {
+                    name: "corp.example.com".into(),
+                },
+            )],
+        );
+        let found = find_overlaps_with_subdomains(&dto, false);
+        assert_eq!(found.len(), 2);
+        assert!(
+            !found[0].redundant,
+            "the zone would take the exact subdomain"
+        );
+        assert!(found[1].redundant, "the zone does not cover its own apex");
+        let found = find_overlaps_with_subdomains(&dto, true);
+        assert!(found.iter().all(|pair| !pair.redundant));
     }
 
     #[test]

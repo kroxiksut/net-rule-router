@@ -85,6 +85,59 @@ fn native_context_runner(root: &Path, scratch: &Path, qt_runner: &Path) -> PathB
     .unwrap_or_else(|| panic!("Qt native-context test executable"))
 }
 
+fn run_qml_fixture(runner: &Path, case: &Path, fixture: &str) {
+    let output = case.join(format!("{fixture}.log"));
+    let log = std::fs::File::create(&output)
+        .unwrap_or_else(|error| panic!("create {}: {error}", output.display()));
+    let errors = log
+        .try_clone()
+        .unwrap_or_else(|error| panic!("clone log handle: {error}"));
+    let mut command = Command::new(runner);
+    command
+        .arg("-input")
+        .arg(case.join(fixture))
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("QT_QUICK_BACKEND", "software")
+        .env("QT_QUICK_CONTROLS_STYLE", "Fusion")
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(errors));
+    if cfg!(windows) {
+        if let Some(windows) = std::env::var_os("WINDIR") {
+            command.env("QT_QPA_FONTDIR", PathBuf::from(windows).join("Fonts"));
+        }
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("launch {}: {error}", runner.display()));
+    // The full-window fixture can exceed 30 seconds on a busy test machine.
+    // Keep a finite deadline for each runner, including when invoked without nextest.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .unwrap_or_else(|error| panic!("wait for {fixture}: {error}"))
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{fixture} timed out; evidence {}:\n{}",
+                output.display(),
+                std::fs::read_to_string(&output).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "{fixture} exited with {status}; evidence {}:\n{}",
+        output.display(),
+        std::fs::read_to_string(&output).unwrap_or_default()
+    );
+}
+
 #[test]
 fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
     let Some(runner) = runner() else {
@@ -180,50 +233,17 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
             }
             std::fs::write(case.join("tst_dns_compatibility_card.qml"), dns_fixture)
                 .unwrap_or_else(|error| panic!("write DNS compatibility fixture: {error}"));
-            let output = case.join("runner.log");
-            let log = std::fs::File::create(&output)
-                .unwrap_or_else(|error| panic!("create log: {error}"));
-            let errors = log
-                .try_clone()
-                .unwrap_or_else(|error| panic!("clone log handle: {error}"));
-            let mut command = Command::new(&runner);
-            command
-                .arg("-input")
-                .arg(&case)
-                .env("QT_QPA_PLATFORM", "offscreen")
-                .env("QT_QUICK_BACKEND", "software")
-                .env("QT_QUICK_CONTROLS_STYLE", "Fusion")
-                .stdout(Stdio::from(log))
-                .stderr(Stdio::from(errors));
-            if cfg!(windows) {
-                if let Some(windows) = std::env::var_os("WINDIR") {
-                    command.env("QT_QPA_FONTDIR", PathBuf::from(windows).join("Fonts"));
-                }
+            // QuickTest runs the files sequentially. Give each independent
+            // suite its own deadline so their cumulative time cannot cut a
+            // later suite short while it is still passing tests.
+            for fixture in [
+                "tst_dns_compatibility_card.qml",
+                "tst_navigation.qml",
+                "tst_search_window.qml",
+                "tst_service_start_unknown.qml",
+            ] {
+                run_qml_fixture(&runner, &case, fixture);
             }
-            let mut child = command
-                .spawn()
-                .unwrap_or_else(|error| panic!("launch {}: {error}", runner.display()));
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let status = loop {
-                if let Some(status) = child
-                    .try_wait()
-                    .unwrap_or_else(|error| panic!("wait for Qt: {error}"))
-                {
-                    break status;
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("Qt sidebar test timed out; evidence: {}", case.display());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            assert!(
-                status.success(),
-                "{mode}/{scale}% sidebar regression failed; evidence {}:\n{}",
-                case.display(),
-                std::fs::read_to_string(&output).unwrap_or_default()
-            );
             if mode == "light" && scale == 100 {
                 let mut command = Command::new(&context_runner);
                 command.arg("-input").arg(case.join("tst_navigation.qml"))

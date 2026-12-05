@@ -1,4 +1,4 @@
-use super::{serve, with_deadline, MAX_FRAME};
+use super::{serve, serve_with_probe, with_deadline, MAX_FRAME};
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -26,6 +26,60 @@ fn a_browser_handshake_reports_only_an_unverified_host_and_unknown_service() {
         nrr_shared::product_identity::PRODUCT_NAME
     );
     assert_eq!(response["service"], "unknown");
+}
+
+#[test]
+fn a_replayed_request_id_does_not_get_a_second_response_on_the_same_connection() {
+    let message = frame(br#"{"type":"hello","protocol":1,"requestId":"repeat-1"}"#);
+    let mut input = message.clone();
+    input.extend_from_slice(&message);
+    let mut output = Vec::new();
+    assert!(serve(&mut Cursor::new(input), &mut output).is_err());
+    let response_len =
+        u32::from_ne_bytes(output[..4].try_into().expect("response header")) as usize;
+    assert_eq!(
+        output.len(),
+        4 + response_len,
+        "replayed request got a response"
+    );
+}
+
+#[test]
+fn a_service_negotiation_is_explicit_and_never_uses_an_origin_as_identity() {
+    let input = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"probe-1"}"#);
+    let mut output = Vec::new();
+    assert!(serve(&mut Cursor::new(input), &mut output).is_ok());
+    let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
+    assert_eq!(response["type"], "service-negotiate");
+    assert_eq!(response["service"], "unknown");
+}
+
+#[test]
+fn hello_does_not_contact_the_service_and_probe_does_not_accept_claimed_origin() {
+    let input = frame(br#"{"type":"hello","protocol":1,"requestId":"hello-1"}"#);
+    let mut output = Vec::new();
+    let mut probes = 0;
+    assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || {
+        probes += 1;
+        true
+    })
+    .is_ok());
+    assert_eq!(probes, 0);
+
+    let forged = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"p","origin":"chrome-extension://forged/"}"#);
+    output.clear();
+    assert!(serve_with_probe(&mut Cursor::new(forged), &mut output, || true).is_err());
+    assert!(output.is_empty());
+}
+
+#[test]
+fn explicit_probe_reports_only_negotiation_result() {
+    let input = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"probe-2"}"#);
+    let mut output = Vec::new();
+    assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || true).is_ok());
+    let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
+    assert_eq!(response["service"], "negotiated");
+    assert_eq!(response.as_object().map(|value| value.len()), Some(5));
 }
 
 #[test]

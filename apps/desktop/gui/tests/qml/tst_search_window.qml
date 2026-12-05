@@ -8,6 +8,37 @@ Item {
     width: 1180
     height: 760
     property var testSettings: ({})
+    property QtObject nrrNativeBridge: null
+    QtObject {
+        id: rulePermissionBridge
+        function rpcRetentionSettingsGet() { return ""; }
+        function rpcServiceStabilityConfigGet() { return "rule-permission"; }
+    }
+    QtObject {
+        id: cleanupBridge
+        property int serial: 0
+        property string reviewExport: ""
+        property int reviewExportWrites: 0
+        function rpcRetentionSettingsGet() { return ""; }
+        function rpcRulesOverlaps() { return "cleanup-" + (++serial); }
+        function rpcUserSettingsRulesFileWrite(payload) {
+            if (payload.path !== "/nrr-test-overlap.rules") return "";
+            reviewExport = payload.text;
+            return "review-export-" + (++reviewExportWrites);
+        }
+        function readFileBytes(path) {
+            return path === "/nrr-test-overlap.rules" && reviewExport !== "" ? "captured" : "";
+        }
+        function decodeBase64Utf8(bytes) { return bytes === "captured" ? reviewExport : ""; }
+    }
+    QtObject {
+        id: bundledRulesBridge
+        function detectOsLocale() { return "en_US"; }
+        function listCountryPresets(country) { return "[]"; }
+        function listAllPresets(query) { return '[{"country":"ru","pack":"osnovnoy-i-zarubezh"}]'; }
+        function resolvePresetPath(path) { return "/nrr-test-presets/" + path; }
+        function readFileBytes(path) { return path.indexOf("/nrr-test-presets/") === 0 ? "dGVzdA==" : ""; }
+    }
     property var nrrLaunchContext: ({
         windowTitle: "NetRuleRouter",
         preferences: { firstRunCompleted: true, acceptedEulaVersion: 1,
@@ -42,7 +73,10 @@ Item {
             app.requestActivate();
         }
 
-        function cleanup() { if (app) app.destroy(); }
+        function cleanup() {
+            if (app) app.destroy();
+            fixture.nrrNativeBridge = null;
+        }
 
         function openResult(id) {
             var sidebar = findItem(app.contentItem, function(item) {
@@ -57,6 +91,242 @@ Item {
                 }
             }
             fail("missing catalog entry " + id);
+        }
+
+        function test_cleanup_lists_overlaps_without_permission_to_delete() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "wildcard", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "exact", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.example.com" });
+            var pair = { apex: "example.com", "apex-route": "primary", "apex-rule-id": "wildcard",
+                "covered-host": "api.example.com", "covered-route": "primary",
+                "covered-rule-id": "exact", redundant: true };
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": false }, "", "");
+            var dialog = app.rulesOverlapCleanupDialog;
+            dialog.selectAllActionable();
+            verify(!app.removeOverlapPairs([app.overlapPairSelectionKey(pair)],
+                app.rulesOverlapSelectionRevision), "inspection must not delete");
+            compare(app.rulesModel.count, 2);
+            compare(dialog.checkedActionableKeys().length, 0);
+            compare(dialog._deliberate().length, 1);
+        }
+
+        function test_cleanup_cannot_remove_a_match_without_enforcement_proof() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "wildcard", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "exact", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.example.com",
+                comment: "must survive" });
+            var pair = { apex: "example.com", "apex-route": "primary", "apex-rule-id": "wildcard",
+                "covered-host": "api.example.com", "covered-route": "primary",
+                "covered-rule-id": "exact", redundant: true };
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": true }, "", "");
+            compare(app.overlapActionablePairs().length, 0,
+                "a hostname match is not proof of an equivalent address plan");
+            verify(!app.removeOverlapPairs([app.overlapPairSelectionKey(pair)],
+                app.rulesOverlapSelectionRevision), "an unproven pair must not be deleted");
+            compare(app.rulesModel.count, 2);
+            compare(app.rulesModel.get(1).comment, "must survive");
+        }
+
+        function test_cleanup_waits_for_current_rules_before_deleting() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "wildcard", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "exact", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.corp.example.com" });
+            var pair = {
+                apex: "example.com",
+                "apex-route": "primary",
+                "apex-rule-id": "wildcard",
+                "covered-host": "api.corp.example.com",
+                "covered-route": "primary",
+                "covered-rule-id": "exact",
+                redundant: true, "cleanup-eligible": true
+            };
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": true }, "", "");
+            var keys = [app.overlapPairSelectionKey(pair)];
+            compare(app.overlapActionablePairs().length, 1);
+            var dialog = app.rulesOverlapCleanupDialog;
+            dialog.selectAllActionable();
+            compare(dialog.checkedActionableKeys().length, 1);
+
+            app.rulesModel.append({ id: "rival", targetRoute: "secondary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "corp.example.com" });
+            app.removeOverlapPairs(keys);
+            compare(app.rulesModel.count, 3);
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [Object.assign({}, pair, { redundant: false })], "cleanup-available": true }, "", "");
+            compare(dialog.checkedKeys[0], keys[0]);
+            compare(dialog.checkedActionableKeys().length, 0);
+            app.removeOverlapPairs(keys);
+            compare(app.rulesModel.count, 3);
+        }
+
+        function test_cleanup_requires_new_selection_when_refresh_reuses_rule_ids() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "wildcard", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "exact", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "old.example.com" });
+            var pair = {
+                apex: "example.com", "apex-route": "primary", "apex-rule-id": "wildcard",
+                "covered-host": "old.example.com", "covered-route": "primary",
+                "covered-rule-id": "exact", redundant: true, "cleanup-eligible": true
+            };
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": true }, "", "");
+            var dialog = app.rulesOverlapCleanupDialog;
+            dialog.selectAllActionable();
+            compare(dialog.checkedActionableKeys().length, 1);
+
+            app.rulesModel.setProperty(1, "matchValue", "replacement.example.com");
+            app.refreshRulesOverlaps();
+            var fresh = Object.assign({}, pair, { "covered-host": "replacement.example.com" });
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [fresh], "cleanup-available": true }, "", "");
+            dialog.removeRequested(dialog.checkedActionableKeys());
+            compare(app.rulesModel.count, 2, "a replacement sharing the old ID needs fresh consent");
+            compare(app.rulesModel.get(1).matchValue, "replacement.example.com");
+            dialog.selectAllActionable();
+            dialog.removeRequested(dialog.checkedActionableKeys());
+            compare(app.rulesModel.count, 1, "fresh consent can remove the replacement");
+        }
+
+        function test_cleanup_keep_protects_the_exact_rule_under_two_wildcards() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "wide", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "narrow", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "corp.example.com" });
+            app.rulesModel.append({ id: "exact", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.corp.example.com" });
+            var wide = {
+                apex: "example.com", "apex-route": "primary", "apex-rule-id": "wide",
+                "covered-host": "api.corp.example.com", "covered-route": "primary",
+                "covered-rule-id": "exact", redundant: true, "cleanup-eligible": true
+            };
+            var narrow = Object.assign({}, wide, { apex: "corp.example.com", "apex-rule-id": "narrow" });
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [wide, narrow], "cleanup-available": true }, "", "");
+            var dialog = app.rulesOverlapCleanupDialog;
+            dialog.selectAllActionable();
+            compare(dialog.checkedActionableKeys().length, 2);
+            dialog.keepRequested([app.overlapPairKey(wide)]);
+            var checked = dialog.checkedActionableKeys();
+            if (checked.length > 0) dialog.removeRequested(checked);
+            compare(app.rulesModel.count, 3, "keeping the exact rule protects it under either wildcard");
+            compare(app.overlapActionablePairs().length, 0);
+            compare(app.prefs.rulesOverlapKeepSig, app.overlapPairKey(wide),
+                "existing pair-shaped preference remains readable");
+            app.rulesModel.remove(0);
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [narrow], "cleanup-available": true }, "", "");
+            compare(app.overlapActionablePairs().length, 0,
+                "the saved keep still applies after replacing the covering pair");
+        }
+
+        function test_cleanup_review_can_hide_details_without_hiding_exceptions() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "parent", targetRoute: "primary",
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+            app.rulesModel.append({ id: "child", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.example.com" });
+            app.rulesModel.append({ id: "exception", targetRoute: "primary",
+                enabled: false, ruleType: "exact-fqdn", matchValue: "off.example.com" });
+            var canonical = app._buildRulesJsonFromModel();
+            cleanupBridge.reviewExport = "";
+            cleanupBridge.reviewExportWrites = 0;
+            function exportRules(done) {
+                app.boundFilesController.writer.writeRoute("primary", "/nrr-test-overlap.rules",
+                    app.rulesModel, true, app.platformProfile.os, done);
+            }
+            var firstWrite = false;
+            exportRules(function(ok, changed) { firstWrite = ok && changed; });
+            app.rpc.handleRpcResponse("review-export-1", true, {}, "", "");
+            verify(firstWrite);
+            verify(cleanupBridge.reviewExport.indexOf("api.example.com") >= 0);
+            var pair = { apex: "example.com", "apex-route": "primary", "apex-rule-id": "parent",
+                "covered-host": "api.example.com", "covered-route": "primary",
+                "covered-rule-id": "child", redundant: true };
+            var exception = Object.assign({}, pair, { "covered-host": "off.example.com",
+                "covered-rule-id": "exception", redundant: false });
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair, exception], "cleanup-available": false,
+                  "review-groups": [{ apex: "example.com", route: "primary", count: 99,
+                      members: [{ route: "primary", "rule-id": "child" }] }] }, "", "");
+            var dialog = app.rulesOverlapCleanupDialog;
+            dialog.open();
+            var toggle = findChild(dialog.contentItem, "overlapDetailsToggle");
+            verify(toggle && toggle.visible, "details toggle for same-route matches");
+            function shows(prefix) {
+                return !!findItem(dialog.contentItem, function(item) {
+                    return item.visible && String(item.text || "").indexOf(prefix) === 0;
+                });
+            }
+            verify(shows("api.example.com ("));
+            mouseClick(toggle);
+            verify(!shows("api.example.com ("));
+            verify(shows("off.example.com ("));
+            verify(shows("*.example.com ("));
+            verify(!!findItem(dialog.contentItem, function(item) {
+                return item.visible && String(item.text || "").indexOf(": 1 covered") >= 0;
+            }), "the group count comes from its original rule identities");
+            var sameExport = false;
+            exportRules(function(ok, changed) { sameExport = ok && !changed; });
+            verify(sameExport);
+            compare(cleanupBridge.reviewExportWrites, 1);
+            mouseClick(toggle);
+            verify(shows("api.example.com ("));
+            dialog.close();
+            compare(app.rulesModel.count, 3);
+            compare(app._buildRulesJsonFromModel(), canonical);
+        }
+
+        function test_cleanup_preserves_a_disabled_rule_with_the_same_host() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "spare", targetRoute: "primary" });
+            app.rulesModel.append({ id: "disabled", targetRoute: "primary" });
+            var pair = {
+                apex: "example.com",
+                "apex-route": "primary",
+                "apex-rule-id": "wildcard",
+                "covered-host": "api.example.com",
+                "covered-route": "primary",
+                "covered-rule-id": "spare",
+                redundant: true, "cleanup-eligible": true
+            };
+            var pairs = [pair, Object.assign({}, pair, {
+                "covered-rule-id": "disabled", redundant: false
+            })];
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: pairs, "cleanup-available": true }, "", "");
+            var actionable = app.overlapActionablePairs();
+            compare(actionable.length, 1);
+            compare(app.overlapPairKey(actionable[0]), app.overlapPairKey(pairs[1]));
+            app.removeOverlapPairs([app.overlapPairSelectionKey(actionable[0])]);
+            compare(app.rulesModel.count, 1);
+            compare(app.rulesModel.get(0).id, "disabled");
         }
 
         function test_existing_block_cards_follow_address_privacy_without_losing_actions() {
@@ -183,6 +453,37 @@ Item {
             wait(1500);
             verify(previous.activeFocus, "the user's later focus wins over a pending search request");
             previous.destroy();
+        }
+
+        function test_search_reports_unavailable_when_scroll_layout_never_settles() {
+            var id = "setting.settings.field.show-notifications";
+            openResult(id);
+            var target = null;
+            tryVerify(function() {
+                target = findItem(app.contentItem, function(item) { return item.searchTargetId === id; });
+                return target && target.activeFocus;
+            }, 10000, "the target is focusable when the normal layout is ready");
+            var viewport = target.parent;
+            while (viewport && (viewport.flickableDirection === undefined || viewport.contentItem === undefined))
+                viewport = viewport.parent;
+            verify(viewport !== null, "the target belongs to the scrolling viewport");
+
+            var previous = createTemporaryQmlObject('import QtQuick; FocusScope { width: 120; height: 30 }', app.contentItem);
+            previous.forceActiveFocus();
+            compare(app.activeFocusItem, previous);
+            viewport.contentHeight = 1;
+            verify(target.mapToItem(viewport.contentItem, 0, 0).y + target.height > viewport.contentHeight);
+            app.statusLine = "";
+            app.settingsFocusRequest = {
+                id: id,
+                context: { search: true, category: "notifications", focusOrigin: previous },
+                serial: app.settingsFocusRequest.serial + 1
+            };
+            tryVerify(function() { return app.statusLine !== "" || target.activeFocus; }, 10000,
+                      "the pending request reaches its retry limit");
+            compare(app.statusLine, app.tr("navigation-search.setting-unavailable", "This setting is unavailable in the current state."));
+            compare(app.activeFocusItem, previous, "an offscreen target cannot take focus at the retry limit");
+            compare(viewport.contentHeight, 1, "the simulated layout is still unresolved");
         }
 
         function test_late_cache_load_does_not_steal_an_intervening_focus() {
@@ -530,6 +831,51 @@ Item {
             wait(100);
             verify(!app.ruleDialog.visible, "a newly locked rules list must not open an editor");
             compare(app.statusLine, app.tr("errors.rules-locked", "Your administrator manages the routing rules on this computer, so they cannot be changed here."));
+        }
+
+        function test_rules_permission_is_read_without_the_full_stability_settings() {
+            app.platformProfile = { os: "linux", supports: { serviceStabilityConfig: false } };
+            fixture.nrrNativeBridge = rulePermissionBridge;
+            verify(!app.serviceStabilitySupported);
+            app.refreshRuleEditPermission();
+            app.rpc.handleRpcResponse("rule-permission", true, { "allow-user-rule-edits": false }, "", "");
+            verify(app.ruleEditsLocked, "the service's lock must apply on Linux");
+
+            app.refreshRuleEditPermission();
+            app.rpc.handleRpcResponse("rule-permission", false, {}, "unimplemented", "");
+            verify(app.ruleEditsLocked, "an unavailable read must preserve the last known lock");
+        }
+
+        function test_first_run_does_not_preselect_another_countrys_rule_set() {
+            fixture.nrrNativeBridge = bundledRulesBridge;
+            var wizard = app.firstRunWindow;
+            wizard.show();
+            wizard.step = 2;
+            var alternate = findItem(wizard.contentItem, function(item) {
+                return item.visible && item.accessibleLabel === app.tr(
+                    "dialog.first-run-wizard.other-countries", "Rule set of another country");
+            });
+            verify(alternate !== null, "the alternative selector is visible");
+            compare(alternate.count, 1, "the alternative rule set is available");
+            compare(alternate.currentIndex, -1, "the catalog must start without a selection");
+            var choose = findItem(alternate.parent, function(item) {
+                return item.visible && item.text === app.tr("action.choose", "Choose");
+            });
+            verify(choose !== null, "the alternative selector has an explicit confirmation button");
+            verify(!choose.enabled, "an empty selection cannot be applied");
+            alternate.currentIndex = 0;
+            compare(wizard.chosenStart, null, "selecting a row does not choose starting rules");
+            verify(choose.enabled, "a selected row can be confirmed");
+            choose.clicked();
+            verify(wizard.chosenStart !== null, "the confirmation chooses the selected set");
+            compare(wizard.chosenStart.key, "pack:ru/osnovnoy-i-zarubezh");
+
+            wizard.hide();
+            wizard.show();
+            wizard.step = 2;
+            compare(alternate.currentIndex, -1, "a reopened wizard requires a new selection");
+            verify(!choose.enabled, "reopening disables confirmation again");
+            compare(wizard.chosenStart, null, "reopening discards the previous run's choice");
         }
 
         function test_language_settings_controls_are_searchable_and_focusable() {

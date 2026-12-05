@@ -652,10 +652,9 @@ pub(super) fn build_conn_trace_pair(
         };
         Ok((obs as DynSource, stop))
     };
-    // Ask BFE for allow events only when nothing else reports connections: the
+    // The opt-in identity backend and WFP-only mode ask BFE for allows. The
     // allow half costs one machine-wide event per PERMITTED classify of every
-    // process on the host, and where ETW is also running it already reports
-    // every connect, with its pid. Drops arrive either way.
+    // process on the host. The default combination uses ETW connects and WFP drops.
     use nrr_platform_windows::conn_observe::wfp_events::NetEventScope;
     let start_wfp =
         |scope: NetEventScope| -> Result<(DynSource, StopFn), nrr_platform_windows::PlatformError> {
@@ -690,7 +689,7 @@ pub(super) fn build_conn_trace_pair(
             // single backend starts; error only if BOTH fail. Merging is pure
             // fan-in over `drain()` — it adds NO observe-filter to the live WFP
             // filter set, so there is no lockout risk.
-            ConnTraceBackend::Both => {
+            ConnTraceBackend::Both | ConnTraceBackend::BothWithIdentity => {
                 let mut live: Vec<DynSource> = Vec::new();
                 let mut stops: Vec<StopFn> = Vec::new();
                 match start_etw() {
@@ -707,7 +706,8 @@ pub(super) fn build_conn_trace_pair(
                 }
                 // ETW down in merged mode leaves WFP as the only source of
                 // "a connection happened", so it has to carry the allow half.
-                let scope = if live.is_empty() {
+                let identity_mode = matches!(backend, ConnTraceBackend::BothWithIdentity);
+                let scope = if live.is_empty() || identity_mode {
                     NetEventScope::DropsAndAllows
                 } else {
                     NetEventScope::DropsOnly
@@ -724,15 +724,18 @@ pub(super) fn build_conn_trace_pair(
                         "WFP connection observer unavailable (merged mode) — continuing with ETW only",
                     ),
                 }
-                if live.len() >= 2 {
-                    Ok((
-                        Arc::new(
-                            nrr_platform_windows::conn_observe::MergedConnectionObservationSource::new(
-                                live,
-                            ),
-                        ) as DynSource,
-                        stops,
-                    ))
+                if let [connects, classifications] = live.as_slice() {
+                    let source = if identity_mode {
+                        nrr_platform_windows::conn_observe::MergedConnectionObservationSource::with_tcp_identity_enrichment(
+                            Arc::clone(connects),
+                            Arc::clone(classifications),
+                        )
+                    } else {
+                        nrr_platform_windows::conn_observe::MergedConnectionObservationSource::new(
+                            live,
+                        )
+                    };
+                    Ok((Arc::new(source) as DynSource, stops))
                 } else {
                     match live.into_iter().next() {
                         Some(one) => Ok((one, stops)),
@@ -802,6 +805,7 @@ enum ConnTraceBackend {
     Wfp,
     Etw,
     Both,
+    BothWithIdentity,
 }
 
 impl ConnTraceBackend {
@@ -810,11 +814,13 @@ impl ConnTraceBackend {
             ConnTraceBackend::Wfp => "wfp",
             ConnTraceBackend::Etw => "etw",
             ConnTraceBackend::Both => "both",
+            ConnTraceBackend::BothWithIdentity => "both-with-identity",
         }
     }
 }
 
-/// Select the backend. `NRR_CONN_TRACE=wfp|etw|both` forces a choice; the
+/// Select the backend. `NRR_CONN_TRACE=both-with-identity` opts into WFP
+/// allow collection alongside ETW; `wfp|etw|both` chooses the existing modes. The
 /// `conn-trace-etw.enabled` sentinel forces ETW-only (back-compat). Otherwise
 /// the default is BOTH (merged): WFP alone produces a near-empty trace
 /// because it rarely emits CLASSIFY_ALLOW without a permit observe-filter,
@@ -826,6 +832,9 @@ fn conn_trace_backend() -> ConnTraceBackend {
         }
         if v.eq_ignore_ascii_case("wfp") {
             return ConnTraceBackend::Wfp;
+        }
+        if v.eq_ignore_ascii_case("both-with-identity") {
+            return ConnTraceBackend::BothWithIdentity;
         }
         if v.eq_ignore_ascii_case("both") {
             return ConnTraceBackend::Both;

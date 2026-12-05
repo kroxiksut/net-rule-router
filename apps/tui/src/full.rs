@@ -74,6 +74,7 @@ fn event_loop(
     let mut dirty = true;
     let mut drawn_at = Instant::now();
     let mut followed_at = Instant::now();
+    let mut licence_scroll_bound = None;
     while !app.quit {
         if let Some(language) = app.language_change.take() {
             current = Texts::load(Some(&language), &[]);
@@ -108,7 +109,10 @@ fn event_loop(
             crate::screens::wizard::poll_adapters(app, now);
         }
         if dirty || now.duration_since(drawn_at) >= IDLE_REDRAW {
-            terminal.draw(|frame| draw(frame, app, texts, options, now))?;
+            terminal.draw(|frame| {
+                licence_scroll_bound = draw_frame(frame, app, texts, options, now);
+            })?;
+            clamp_licence_scroll(app, licence_scroll_bound);
             dirty = false;
             drawn_at = now;
         }
@@ -123,9 +127,32 @@ fn event_loop(
                 cfg!(windows) && screen(app.screen).text_target(app) != paste::TextTarget::None;
             for input in paste::group(read, detect) {
                 match input {
-                    Input::Key(key) => handle_key(app, key, texts),
+                    Input::Key(key) => {
+                        // The same input batch can resize the terminal or turn
+                        // a page before scrolling it. Measure the new viewport
+                        // before applying a scroll key in that batch.
+                        if let Some(page) = app.wizard.licence_scroll_page().filter(|_| {
+                            app.screen == ScreenId::Wizard
+                                && app.focus == Focus::Feed
+                                && !app.help_open
+                                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                        }) {
+                            let size = terminal.size()?;
+                            if !licence_scroll_bound
+                                .is_some_and(|bound| bound.page == page && bound.size == size)
+                            {
+                                terminal.draw(|frame| {
+                                    licence_scroll_bound =
+                                        draw_frame(frame, app, texts, options, now);
+                                })?;
+                                clamp_licence_scroll(app, licence_scroll_bound);
+                            }
+                        }
+                        handle_key(app, key, texts);
+                    }
                     Input::Paste(text) => handle_paste(app, &text, texts),
                 }
+                clamp_licence_scroll(app, licence_scroll_bound);
                 backend.send_outbox(&mut app.outbox);
             }
         }
@@ -384,6 +411,27 @@ pub fn menu_lines(app: &AppState, texts: &Texts) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn fit_menu_line(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line;
+    }
+    if width == 0 {
+        return Line::default();
+    }
+    let mut remaining = width - 1;
+    let mut text = String::new();
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let cells = Span::raw(grapheme.symbol).width();
+        if cells > remaining {
+            break;
+        }
+        text.push_str(grapheme.symbol);
+        remaining -= cells;
+    }
+    text.push('…');
+    Line::styled(text, line.style)
+}
+
 /// The panels the content area shows: the screen's, or the help in their place.
 pub fn content_panels(app: &AppState, texts: &Texts) -> Vec<Panel> {
     if app.help_open {
@@ -461,6 +509,22 @@ fn unwrapped_rows(lines: &[Line<'_>], width: u16) -> u16 {
     u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
+#[derive(Clone, Copy)]
+struct LicenceScrollBound {
+    page: usize,
+    max_scroll: u16,
+    size: ratatui::layout::Size,
+}
+
+fn clamp_licence_scroll(app: &mut AppState, bound: Option<LicenceScrollBound>) {
+    if let Some(bound) = bound.filter(|bound| {
+        app.screen == ScreenId::Wizard && app.wizard.licence_scroll_page() == Some(bound.page)
+    }) {
+        app.scroll = app.scroll.min(bound.max_scroll);
+    }
+}
+
+#[cfg(test)]
 pub fn draw(
     frame: &mut Frame,
     app: &AppState,
@@ -468,6 +532,16 @@ pub fn draw(
     options: RenderOptions,
     now: Instant,
 ) {
+    let _ = draw_frame(frame, app, texts, options, now);
+}
+
+fn draw_frame(
+    frame: &mut Frame,
+    app: &AppState,
+    texts: &Texts,
+    options: RenderOptions,
+    now: Instant,
+) -> Option<LicenceScrollBound> {
     let area = frame.area();
     let palette = Palette::new(options);
     if let Some((query, selected)) = &app.navigation_search {
@@ -499,7 +573,7 @@ pub fn draw(
             0,
             options,
         );
-        return;
+        return None;
     }
     let header = header_lines(app, texts, options);
     let mut notice = footer_lines(app, texts, options, now);
@@ -528,10 +602,11 @@ pub fn draw(
         hint_area,
     );
 
-    let menu = menu_lines(app, texts);
-    let menu_width = menu
-        .iter()
-        .map(Line::width)
+    // Measure the permanent rows only, including their four-column key prefix.
+    let menu_width = ScreenId::ALL
+        .into_iter()
+        .filter(|id| id.hotkey().is_some())
+        .map(|id| Span::raw(without_unsafe(&texts.get(id.title()))).width() + 4)
         .max()
         .unwrap_or(0)
         .saturating_add(if options.ascii { 2 } else { 3 });
@@ -541,6 +616,12 @@ pub fn draw(
         .max(12);
     let [menu_area, content_area] =
         Layout::horizontal([Constraint::Length(menu_width), Constraint::Min(10)]).areas(body_area);
+    // Reserve the frame columns, or leave a gap before content in ASCII mode.
+    let menu_text_width = usize::from(menu_area.width.saturating_sub(2));
+    let menu = menu_lines(app, texts)
+        .into_iter()
+        .map(|line| fit_menu_line(line, menu_text_width))
+        .collect();
     draw_panel(
         frame,
         menu_area,
@@ -583,10 +664,32 @@ pub fn draw(
         })
         .collect();
     let areas = Layout::vertical(constraints).split(content_area);
+    let mut licence_scroll_bound = None;
     for ((panel, lines), &panel_area) in panels.into_iter().zip(rendered).zip(areas.iter()) {
         let focused = panel.feed && app.focus == Focus::Feed;
         let mut title = panel.title;
         let mut scroll = if panel.feed { app.scroll } else { 0 };
+        if let Some(page) = app
+            .wizard
+            .licence_scroll_page()
+            .filter(|_| panel.feed && app.screen == ScreenId::Wizard)
+        {
+            let viewport_width = panel_area
+                .width
+                .saturating_sub(if options.ascii { 0 } else { 2 });
+            let viewport_height = usize::from(panel_area.height.saturating_sub(frame_rows));
+            let rows = Paragraph::new(lines.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(viewport_width);
+            let max_scroll =
+                u16::try_from(rows.saturating_sub(viewport_height)).unwrap_or(u16::MAX);
+            licence_scroll_bound = Some(LicenceScrollBound {
+                page,
+                max_scroll,
+                size: area.as_size(),
+            });
+            scroll = scroll.min(max_scroll);
+        }
         if !panel.feed {
             // A panel that cannot show everything says so and keeps the
             // cursor row in view.
@@ -614,6 +717,7 @@ pub fn draw(
         }
         draw_panel(frame, panel_area, title, lines, focused, scroll, options);
     }
+    licence_scroll_bound
 }
 
 /// Heights for panels that do not scroll: as asked while they fit in `room`,

@@ -553,27 +553,30 @@ impl ActivationAuditEmitter for ProductionActivationAuditEmitter {
                 principal,
                 from_revision_id,
                 to_revision_id,
+                correlation_id,
+                drift_count,
             } => {
-                let payload = payload_about(
+                let payload = payload_from(
                     &principal,
+                    &correlation_id,
                     json!({
                         "event": "rolled_back",
                         "from": from_revision_id,
                         "to": to_revision_id,
+                        "drift": drift_count,
                     }),
                 );
                 self.append(
                     AuditEventKind::RollbackCompleted,
                     AuditEventResult::Success,
                     apply_reason::ROLLBACK_COMPLETED,
-                    Some(to_revision_id.clone()),
+                    Some(to_revision_id),
                     Some(payload),
                 );
-                // Both ends of a rollback transitioned: previous active
-                // → rolled-back, target → active. Two events so the GUI
-                // can update both rows in its history view.
-                self.publish_status_change(&principal, &from_revision_id, "rolled-back");
-                self.publish_status_change(&principal, &to_revision_id, "active");
+                // RevisionActivated already announced the new active row.
+                if let Some(previous_id) = from_revision_id {
+                    self.publish_status_change(&principal, &previous_id, "superseded");
+                }
             }
             ActivationAuditEvent::ResetToBaseline {
                 principal,
@@ -1700,11 +1703,13 @@ mod tests {
         });
         emitter.emit(ActivationAuditEvent::RolledBack {
             principal: "S-1-A".into(),
-            from_revision_id: "rev-a3".into(),
+            from_revision_id: Some("rev-a3".into()),
             to_revision_id: "rev-a".into(),
+            correlation_id: "corr".into(),
+            drift_count: 0,
         });
 
-        assert_eq!(bus.peek_pending_for(&alice.subscription_id, 16).len(), 4);
+        assert_eq!(bus.peek_pending_for(&alice.subscription_id, 16).len(), 3);
         assert!(
             bus.peek_pending_for(&bob.subscription_id, 16).is_empty(),
             "another user must not see this user's revisions"
@@ -1860,8 +1865,10 @@ mod tests {
         });
         emitter.emit(ActivationAuditEvent::RolledBack {
             principal: n.clone(),
-            from_revision_id: n.clone(),
+            from_revision_id: Some(n.clone()),
             to_revision_id: n.clone(),
+            correlation_id: "corr".into(),
+            drift_count: 0,
         });
         emitter.emit(ActivationAuditEvent::ActiveIntegrityRejected {
             principal: n.clone(),
@@ -2014,8 +2021,10 @@ mod tests {
                 },
                 ActivationAuditEvent::RolledBack {
                     principal: p(),
-                    from_revision_id: rev(),
+                    from_revision_id: Some(rev()),
                     to_revision_id: "rev-0".into(),
+                    correlation_id: "corr".into(),
+                    drift_count: 0,
                 },
                 ActivationAuditEvent::ResetToBaseline {
                     principal: p(),

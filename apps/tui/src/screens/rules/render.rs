@@ -954,6 +954,7 @@ pub fn choice_len(purpose: &ChoicePurpose) -> usize {
         | ChoicePurpose::Shipped(_)
         | ChoicePurpose::ClearAll
         | ChoicePurpose::RemoveSpare(_) => 2,
+        ChoicePurpose::InspectOverlaps(inspection) => inspection.choices().len(),
         ChoicePurpose::ExportRoute => 3,
         ChoicePurpose::Marked => super::MARKED_ACTIONS,
         ChoicePurpose::DeleteMarked => 2,
@@ -1009,6 +1010,11 @@ fn choice_lines(app: &AppState, choice: &Choice, texts: &Texts) -> Vec<ViewLine>
                 texts.fill(text::SPARE_ACTION, &[("n", spare_rules.len().to_string())]),
                 get(text::CANCEL),
             ],
+        ),
+        ChoicePurpose::InspectOverlaps(inspection) => (
+            get(text::SPARE_REVIEW),
+            inspection.details(app, texts),
+            inspection.choices().into_iter().map(get).collect(),
         ),
         ChoicePurpose::Reload => (
             get(text::RELOAD_QUESTION),

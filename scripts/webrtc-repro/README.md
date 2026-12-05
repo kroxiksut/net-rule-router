@@ -106,7 +106,7 @@ so its IPv6 case needs separate evidence even when the Windows case blocks safel
 | W2 | Page plus explicit STUN/peer destination rules | Protection for these destinations; first packet stays on the permitted route or is blocked |
 | W3 | Actual browser executable on Secondary; protection active; no narrower exception | Fresh UDP to an unseen address, literal IP and hostname; either Secondary or block, in both families |
 | W4 | W3 with an explicit narrower Primary destination rule | Record an intentional exception, not an unexplained bypass |
-| W5 | W3 after a distinct process uses the same controlled address | Observe address withdrawal and any app-specific Primary permit; do not assume strict app coverage |
+| W5 | W3 in strict shared-IP mode after a distinct process uses the same controlled address | Verify withdrawal, then verify that fresh browser STUN stays on Secondary or is blocked. Run a separate positive Primary probe to the same endpoint and preserve the explicit Primary exception (W4). |
 | W6 | Secondary unavailable before Start | Protected traffic must not appear directly on Primary; failed gathering alone is insufficient |
 | W7 | Drop Secondary during established data transfer; restore with changed adapter identity | Capture the existing UDP tuple, retries, candidate-pair change, first resumed packet and new flow |
 | W8 | Establish before the app rule, then apply the rule without restarting the page | Check old UDP flows separately from new flows; TCP reset behavior proves nothing about UDP |
@@ -116,6 +116,10 @@ For every row record the expected route from the effective rules, not just from
 the page rule or process name. Use fresh peers for clean cases; use the same
 peer deliberately for W7/W8. Export before replacement: starting again resets
 the in-memory report. Select a long enough run limit to finish manual signalling.
+
+For W5, preserve the pre-withdrawal Secondary exchange and a post-withdrawal browser report. Tie a policy block to the browser's socket and the installed filter. A separate probe after the browser attempt closes can establish reachability from Primary without interfering with the browser observation. Check the probe's outgoing interface and match the STUN response to its transaction ID. Report which process or explicit rule the control covered. For the W4 explicit rule control, record whether application rules take all addresses and use the case with that setting off.
+
+For W7, keep browser observations on the browser host across the interruption and export them after recovery. Keep a Primary control running independently of Secondary. At both ends, record link-change markers and the first newly sent message acknowledged after link restoration. Record both wall time and elapsed time. Qualify packet visibility on each exit with a positive control before interpreting a zero count. If a browser sample is missing during the outage, report the gap. If the same peer resumes, report the first confirmed receipt separately from whether the peer stayed open through the outage.
 
 ## Packet evidence
 

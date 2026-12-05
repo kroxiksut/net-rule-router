@@ -233,6 +233,8 @@ mod tests {
     /// wrong answer reached the tray icon and its menu header.
     #[test]
     fn active_revision_is_scoped_to_the_calling_principal() {
+        use crate::health::HealthAggregator;
+        use crate::policy_loader::PolicyLoadResult;
         use nrr_domain::user_principal::UserPrincipal;
 
         struct PerSidPolicy;
@@ -256,19 +258,27 @@ mod tests {
             }
         }
 
-        let handler = ServiceHealthHandler::new(
-            Arc::new(FakeHealth {
-                state: ServiceRuntimeState::Running,
-                severity: ServiceHealthSeverity::Ok,
-            }),
-            Arc::new(PerSidPolicy),
-        );
+        let health = Arc::new(HealthAggregator::new());
+        health.record_policy(&PolicyLoadResult::NoActiveRevision);
+        let handler = ServiceHealthHandler::new(health, Arc::new(PerSidPolicy));
 
         let mut named = ctx();
         named.caller_principal = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").ok();
         let resp = handler.handle(&req(serde_json::json!({})), &named).unwrap();
         let parsed: ServiceHealthResponse = serde_json::from_value(resp).unwrap();
         assert_eq!(parsed.active_revision_id.as_deref(), Some("rev-own"));
+        let policy = parsed
+            .components
+            .iter()
+            .find(|c| c.component == "policy")
+            .unwrap();
+        assert_eq!(policy.severity, "ok");
+        let message = policy.message.as_deref().unwrap();
+        assert!(
+            message.contains("baseline") && message.contains("startup"),
+            "{message}"
+        );
+        assert!(!message.contains("first run"), "{message}");
 
         // A caller the transport cannot name still gets the baseline answer.
         let resp = handler.handle(&req(serde_json::json!({})), &ctx()).unwrap();
