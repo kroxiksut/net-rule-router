@@ -541,11 +541,29 @@ Test-QmlLint
 # Invoked as `cargo-fmt`, not `cargo fmt`: a user-level cargo alias named `fmt`
 # shadows the subcommand and makes cargo emit a warning on stderr, which this
 # script would report as a failure.
+# Enumerate only actual workspace members. `cargo fmt --all` also walks the
+# vendored path dependency and fails on its intentionally omitted upstream
+# examples, tests, and benches.
 $cargoFmt = Get-Command 'cargo-fmt' -ErrorAction SilentlyContinue
 if ($null -eq $cargoFmt) {
     throw 'cargo-fmt is not installed. Install it with `rustup component add rustfmt`.'
 }
-Invoke-ToolStep 'format' $cargoFmt.Source @('--all', '--', '--check')
+$workspaceMetadata = & cargo metadata --format-version 1 --no-deps
+if ($LASTEXITCODE -ne 0) {
+    throw 'Could not enumerate workspace packages for formatting.'
+}
+$workspace = ($workspaceMetadata -join [Environment]::NewLine) | ConvertFrom-Json
+$workspaceIds = @{}
+foreach ($memberId in $workspace.workspace_members) {
+    $workspaceIds[$memberId] = $true
+}
+$formatPackages = @($workspace.packages | Where-Object { $workspaceIds.ContainsKey($_.id) } | Sort-Object name)
+if ($formatPackages.Count -eq 0) {
+    throw 'Cargo metadata returned no workspace packages to format.'
+}
+foreach ($package in $formatPackages) {
+    Invoke-ToolStep ('format ' + $package.name) $cargoFmt.Source @('--package', $package.name, '--', '--check')
+}
 Invoke-CargoStep 'clippy' @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings')
 
 # Tests get a temp directory of their own, removed after the run: a file an
