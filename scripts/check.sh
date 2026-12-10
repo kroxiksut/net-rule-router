@@ -398,6 +398,10 @@ if ! command -v cargo-fmt >/dev/null 2>&1; then
   echo "cargo-fmt is not installed. Install it with \`rustup component add rustfmt\`." >&2
   exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to enumerate Cargo workspace members for formatting." >&2
+  exit 1
+fi
 # The Qt host is built by `nrr-qt-host`'s build script through CMake. On a
 # machine without Qt — a CI runner, or the WSL environment the Linux port is
 # developed in — that script aborts and takes the whole gate with it, including
@@ -410,8 +414,16 @@ if [ -z "${NRR_SKIP_QT_HOST:-}" ] && ! command -v cmake >/dev/null 2>&1; then
   export NRR_SKIP_QT_HOST=1
 fi
 
-cyan "[check] format: cargo-fmt --all -- --check"
-cargo-fmt --all -- --check
+workspace_metadata="$(cargo metadata --format-version 1 --no-deps)"
+mapfile -t format_packages < <(python3 -c 'import json,sys; data=json.load(sys.stdin); members=set(data["workspace_members"]); print("\n".join(sorted(package["name"] for package in data["packages"] if package["id"] in members)))' <<<"$workspace_metadata")
+if [ "${#format_packages[@]}" -eq 0 ]; then
+  echo "Cargo metadata returned no workspace packages to format." >&2
+  exit 1
+fi
+for package in "${format_packages[@]}"; do
+  cyan "[check] format ${package}: cargo-fmt --package ${package} -- --check"
+  cargo-fmt --package "$package" -- --check
+done
 
 cyan "[check] clippy: cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings

@@ -309,7 +309,8 @@ pub fn run_stdio() -> io::Result<()> {
     with_deadline(
         || {
             serve_with_policy(
-                &mut io::stdin().lock(), &mut io::stdout().lock(),
+                &mut io::stdin().lock(),
+                &mut io::stdout().lock(),
                 || PlatformBrowserProbe.negotiate(), read_secondary_policy,
             )
         },
