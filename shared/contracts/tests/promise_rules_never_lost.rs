@@ -129,13 +129,13 @@ const GUARDS: &[(&str, &str, &str)] = &[
     ),
     (
         "a merge takes a file changed after it was read",
-        "core/client-logic/tests/merge_taken.rs",
-        "only_a_file_unchanged_since_the_merge_is_taken",
+        "apps/tui/src/screens/rules/tests.rs",
+        "a_file_edited_after_the_merge_is_not_followed_over",
     ),
     (
         "a refused review still counts as a merge",
-        "core/client-logic/tests/merge_taken.rs",
-        "a_review_that_was_no_merge_takes_nothing",
+        "apps/tui/src/screens/rules/tests.rs",
+        "a_failed_merge_apply_takes_nothing",
     ),
     (
         "a merge with the service brings back a deleted rule or drops a kept one",

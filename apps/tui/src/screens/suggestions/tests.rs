@@ -412,12 +412,14 @@ fn keys_answer_the_chosen_group() {
     press(&mut app, KeyCode::Char('a'));
     drain(&mut app, &fake);
     let ops = fake.operations();
-    assert!(
-        ops.contains(&IpcOperationName::AutoRuleCandidatesAccept),
-        "{ops:?}"
-    );
-    // The answer is followed by a fresh read, never a local patch.
-    assert_eq!(ops.last(), Some(&IpcOperationName::AutoRuleDismissedList));
+    let accepted = ops
+        .iter()
+        .position(|op| *op == IpcOperationName::AutoRuleCandidatesAccept)
+        .expect("the chosen group was sent to the service");
+    // Both views are refreshed from the service after the answer.
+    let after_accept = &ops[accepted + 1..];
+    assert!(after_accept.contains(&IpcOperationName::AutoRuleDismissedList));
+    assert!(after_accept.contains(&IpcOperationName::RulesList));
     let wide = render(&app, 160, 60);
     assert!(wide.contains("Added to your rules: 1."), "{wide}");
     assert!(wide.contains("Reload the page you were on"), "{wide}");

@@ -602,9 +602,18 @@ fn browser_extension(app: &AppState) -> Vec<Item> {
                 Kind::Text(value.clone()),
             ));
         }
-        rows.push(choice(ItemId::BrowserCountryMode, t::BROWSER_COUNTRY, options(country), mode(country)));
+        rows.push(choice(
+            ItemId::BrowserCountryMode,
+            t::BROWSER_COUNTRY,
+            options(country),
+            mode(country),
+        ));
         if let Some(Regional::Configured { value }) = country {
-            rows.push(Item::new(ItemId::BrowserCountryValue, Words::Key(t::BROWSER_COUNTRY), Kind::Text(value.clone())));
+            rows.push(Item::new(
+                ItemId::BrowserCountryValue,
+                Words::Key(t::BROWSER_COUNTRY),
+                Kind::Text(value.clone()),
+            ));
         }
         rows.push(action(ItemId::BrowserSave, t::BROWSER_SAVE, false));
         rows.push(action(

@@ -2,16 +2,17 @@ Service: OK
 ╭> Screens────────────────╮╭Settings sections──────────────────────────────────╮
 │  1 Status               ││> c1. Notifications                                │
 │  2 First run            ││  c2. Routing behavior                             │
-│  3 Connections          ││  c3. Apply failure policy                         │
-│  4 Rules                ││  c4. Service management                           │
-│  5 Overlaps             ││  c5. Rules and settings files                     │
-│  6 Suggested addresses  ││  c6. Logs and diagnostics                         │
-│  7 Connection trace     ││  c7. Traffic statistics                           │
-│  8 Cache                ││  c8. About and updates                            │
-│  9 Diagnostics and logs ││  c9. Terminal                                     │
-│> 0 Settings             ││                                                   │
+│  3 Connections          ││  c3. Browser extension                            │
+│  4 Rules                ││  c4. Apply failure policy                         │
+│  5 Overlaps             ││  c5. Service management                           │
+│  6 Suggested addresses  ││  c6. Rules and settings files                     │
+│  7 Connection trace     ││  c7. Logs and diagnostics                         │
+│  8 Cache                ││  c8. Traffic statistics                           │
+│  9 Diagnostics and logs ││  c9. About and updates                            │
+│> 0 Settings             ││  c10. Terminal                                    │
 │      Notifications      ││                                                   │
 │      Routing behavior   ││                                                   │
+│      Browser extension  ││                                                   │
 │      Apply failure poli…││                                                   │
 │      Service management ││                                                   │
 │      Rules and settings…││                                                   │
@@ -19,6 +20,5 @@ Service: OK
 │      Traffic statistics ││                                                   │
 │      About and updates  ││                                                   │
 │      Terminal           ││                                                   │
-│                         ││                                                   │
 ╰─────────────────────────╯╰───────────────────────────────────────────────────╯
 F1: help   q: quit

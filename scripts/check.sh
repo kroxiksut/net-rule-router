@@ -420,10 +420,17 @@ if [ "${#format_packages[@]}" -eq 0 ]; then
   echo "Cargo metadata returned no workspace packages to format." >&2
   exit 1
 fi
+format_failures=()
 for package in "${format_packages[@]}"; do
   cyan "[check] format ${package}: cargo-fmt --package ${package} -- --check"
-  cargo-fmt --package "$package" -- --check
+  if ! cargo-fmt --package "$package" -- --check; then
+    format_failures+=("$package")
+  fi
 done
+if [ "${#format_failures[@]}" -ne 0 ]; then
+  printf 'Formatting failed for: %s\n' "${format_failures[*]}" >&2
+  exit 1
+fi
 
 cyan "[check] clippy: cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings

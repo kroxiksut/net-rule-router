@@ -45,6 +45,8 @@ pub enum BrowserPolicyField<T> {
     },
 }
 
+// An unknown field has no value and can default regardless of T.
+#[allow(clippy::derivable_impls)]
 impl<T> Default for BrowserPolicyField<T> {
     fn default() -> Self {
         Self::Unknown

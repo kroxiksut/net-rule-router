@@ -15,7 +15,10 @@ const UNOBSERVED: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 43);
 const FIRST: u64 = 10;
 const SECOND: u64 = 20;
 
-fn route(address: Option<CanonicalAddressMatch>, app: Option<CanonicalAppPattern>) -> CanonicalRule {
+fn route(
+    address: Option<CanonicalAddressMatch>,
+    app: Option<CanonicalAppPattern>,
+) -> CanonicalRule {
     CanonicalRule {
         id: RuleId(if app.is_some() { "r-app" } else { "r-address" }.into()),
         enabled: true,
@@ -49,7 +52,15 @@ impl AppPolicy {
         let api = Arc::new(MockWindowsApi::new());
         let session = Arc::new(WfpSession::open(api.clone()).unwrap());
         let source = Arc::new(ScriptedSource::default());
-        source.set(SID, snap_with("main", "additional", PerSidBehaviorMode::PreferPrimary, protection));
+        source.set(
+            SID,
+            snap_with(
+                "main",
+                "additional",
+                PerSidBehaviorMode::PreferPrimary,
+                protection,
+            ),
+        );
         let rules = Arc::new(ScriptedRules::default());
         rules.set(ActiveRulesSnapshot {
             rule_book: CanonicalRuleBook {
@@ -61,17 +72,28 @@ impl AppPolicy {
         cache.set_ips("shared.example", vec![OBSERVED]);
         let secondary = Arc::new(Mutex::new(Some(FIRST)));
         let current = Arc::clone(&secondary);
-        let orch = PerSidApplyOrchestrator::new(session, source.clone(), rules, cache, Arc::new(CollectAudit::default()))
-            .with_app_observations(Arc::new(observations))
-            .with_app_resolver(Arc::new(resolver))
-            .with_kill_switch_resolver(Arc::new(move |_, _| {
-                (*current.lock().unwrap()).map(|secondary_luid| KillSwitchResolution {
-                    secondary_luid,
-                    ..Default::default()
-                })
-            }));
+        let orch = PerSidApplyOrchestrator::new(
+            session,
+            source.clone(),
+            rules,
+            cache,
+            Arc::new(CollectAudit::default()),
+        )
+        .with_app_observations(Arc::new(observations))
+        .with_app_resolver(Arc::new(resolver))
+        .with_kill_switch_resolver(Arc::new(move |_, _| {
+            (*current.lock().unwrap()).map(|secondary_luid| KillSwitchResolution {
+                secondary_luid,
+                ..Default::default()
+            })
+        }));
         orch.install_for_sid(SID).unwrap();
-        Self { orch, api, source, secondary }
+        Self {
+            orch,
+            api,
+            source,
+            secondary,
+        }
     }
 
     fn set_secondary(&self, luid: Option<u64>) {
@@ -99,7 +121,10 @@ fn worker_policy(primary: Vec<CanonicalRule>) -> AppPolicy {
 #[test]
 fn a_second_process_at_the_same_address_receives_no_application_permit() {
     let policy = worker_policy(vec![]);
-    assert_eq!(policy.decision(WORKER, OBSERVED, FIRST), Some(WfpAction::Permit));
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, FIRST),
+        Some(WfpAction::Permit)
+    );
     assert_eq!(policy.decision(OTHER, UNOBSERVED, FIRST), None);
     assert_eq!(policy.decision(OTHER, OBSERVED, FIRST), None);
 }
@@ -107,14 +132,26 @@ fn a_second_process_at_the_same_address_receives_no_application_permit() {
 #[test]
 fn swapping_live_channel_bindings_retires_the_old_application_permission() {
     let policy = worker_policy(vec![]);
-    assert_eq!(policy.decision(WORKER, OBSERVED, FIRST), Some(WfpAction::Permit));
-    assert_eq!(policy.decision(WORKER, OBSERVED, SECOND), Some(WfpAction::Block));
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, FIRST),
+        Some(WfpAction::Permit)
+    );
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, SECOND),
+        Some(WfpAction::Block)
+    );
 
     policy.source.set(SID, snap_block("additional", "main"));
     *policy.secondary.lock().unwrap() = Some(SECOND);
     policy.orch.recompile_for_sid(SID).unwrap();
-    assert_eq!(policy.decision(WORKER, OBSERVED, FIRST), Some(WfpAction::Block));
-    assert_eq!(policy.decision(WORKER, OBSERVED, SECOND), Some(WfpAction::Permit));
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, FIRST),
+        Some(WfpAction::Block)
+    );
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, SECOND),
+        Some(WfpAction::Permit)
+    );
     assert_eq!(policy.decision(OTHER, OBSERVED, FIRST), None);
     assert_eq!(policy.decision(OTHER, OBSERVED, SECOND), None);
 }
@@ -122,16 +159,34 @@ fn swapping_live_channel_bindings_retires_the_old_application_permission() {
 #[test]
 fn a_returning_secondary_restores_only_the_named_application_on_its_new_adapter() {
     let policy = worker_policy(vec![]);
-    assert_eq!(policy.decision(WORKER, OBSERVED, FIRST), Some(WfpAction::Permit));
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, FIRST),
+        Some(WfpAction::Permit)
+    );
     policy.set_secondary(None);
     for luid in [FIRST, SECOND] {
-        assert_eq!(policy.decision(WORKER, OBSERVED, luid), Some(WfpAction::Block));
-        assert_eq!(policy.decision(WORKER, UNOBSERVED, luid), Some(WfpAction::Block));
+        assert_eq!(
+            policy.decision(WORKER, OBSERVED, luid),
+            Some(WfpAction::Block)
+        );
+        assert_eq!(
+            policy.decision(WORKER, UNOBSERVED, luid),
+            Some(WfpAction::Block)
+        );
     }
     policy.set_secondary(Some(SECOND));
-    assert_eq!(policy.decision(WORKER, OBSERVED, FIRST), Some(WfpAction::Block));
-    assert_eq!(policy.decision(WORKER, OBSERVED, SECOND), Some(WfpAction::Permit));
-    assert_eq!(policy.decision(WORKER, UNOBSERVED, SECOND), Some(WfpAction::Permit));
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, FIRST),
+        Some(WfpAction::Block)
+    );
+    assert_eq!(
+        policy.decision(WORKER, OBSERVED, SECOND),
+        Some(WfpAction::Permit)
+    );
+    assert_eq!(
+        policy.decision(WORKER, UNOBSERVED, SECOND),
+        Some(WfpAction::Permit)
+    );
     for luid in [FIRST, SECOND] {
         assert_eq!(policy.decision(OTHER, OBSERVED, luid), None);
     }
@@ -145,9 +200,15 @@ fn an_explicit_main_address_or_hostname_remains_open_to_both_processes_on_main()
     ] {
         let policy = worker_policy(vec![route(Some(address), None)]);
         for app in [WORKER, OTHER] {
-            assert_eq!(policy.decision(app, OBSERVED, SECOND), Some(WfpAction::Permit));
+            assert_eq!(
+                policy.decision(app, OBSERVED, SECOND),
+                Some(WfpAction::Permit)
+            );
         }
-        assert_eq!(policy.decision(WORKER, UNOBSERVED, SECOND), Some(WfpAction::Block));
+        assert_eq!(
+            policy.decision(WORKER, UNOBSERVED, SECOND),
+            Some(WfpAction::Block)
+        );
     }
 }
 
@@ -163,14 +224,22 @@ fn unresolved_and_script_observations_keep_the_destination_guard_without_grantin
                 } else {
                     ("/opt/worker/*", "/opt/worker/worker")
                 };
-                let path = AppPath::parse(folder, nrr_domain::rules_file::HostPlatform::compiled().path_style()).unwrap();
+                let path = AppPath::parse(
+                    folder,
+                    nrr_domain::rules_file::HostPlatform::compiled().path_style(),
+                )
+                .unwrap();
                 assert!(observations.record_for_rule_paths(&[path.as_str().to_string()], OBSERVED));
-                resolver = resolver.with_path_programs(path.as_str(), "*", PathPrograms {
-                    outcome: PathOutcome::Found,
-                    place: Some(path.clone()),
-                    programs: vec![PathBuf::from(program)],
-                    over_cap: false,
-                });
+                resolver = resolver.with_path_programs(
+                    path.as_str(),
+                    "*",
+                    PathPrograms {
+                        outcome: PathOutcome::Found,
+                        place: Some(path.clone()),
+                        programs: vec![PathBuf::from(program)],
+                        over_cap: false,
+                    },
+                );
                 CanonicalAppPattern::Path(Box::new(path))
             } else {
                 assert!(observations.record("unresolved.exe", OBSERVED));
@@ -179,7 +248,11 @@ fn unresolved_and_script_observations_keep_the_destination_guard_without_grantin
             let policy = AppPolicy::install(vec![], pattern, resolver, observations, protection);
             policy.set_secondary(None);
             let expected = protection.is_on().then_some(WfpAction::Block);
-            assert_eq!(policy.decision(OTHER, OBSERVED, SECOND), expected, "script={script}, protection={protection:?}");
+            assert_eq!(
+                policy.decision(OTHER, OBSERVED, SECOND),
+                expected,
+                "script={script}, protection={protection:?}"
+            );
             assert_eq!(policy.decision(OTHER, UNOBSERVED, SECOND), None);
         }
     }

@@ -15,13 +15,14 @@ Service: OK
 Settings sections:
   > c1. Notifications
     c2. Routing behavior
-    c3. Apply failure policy
-    c4. Service management
-    c5. Rules and settings files
-    c6. Logs and diagnostics
-    c7. Traffic statistics
-    c8. About and updates
-    c9. Terminal
+    c3. Browser extension
+    c4. Apply failure policy
+    c5. Service management
+    c6. Rules and settings files
+    c7. Logs and diagnostics
+    c8. Traffic statistics
+    c9. About and updates
+    c10. Terminal
 Commands on this screen:
   c and a number, for example c2: open that section
   i and a number, for example i3: change that setting or run that action. With a value after it, for example i3 2 or i3 30, it is set at once.
@@ -33,13 +34,14 @@ Service: OK
 Settings sections:
   > c1. Notifications
     c2. Routing behavior
-    c3. Apply failure policy
-    c4. Service management
-    c5. Rules and settings files
-    c6. Logs and diagnostics
-    c7. Traffic statistics
-    c8. About and updates
-    c9. Terminal
+    c3. Browser extension
+    c4. Apply failure policy
+    c5. Service management
+    c6. Rules and settings files
+    c7. Logs and diagnostics
+    c8. Traffic statistics
+    c9. About and updates
+    c10. Terminal
 Commands on this screen:
   c and a number, for example c2: open that section
   i and a number, for example i3: change that setting or run that action. With a value after it, for example i3 2 or i3 30, it is set at once.
@@ -81,13 +83,14 @@ Result:
 Settings sections:
     c1. Notifications
     c2. Routing behavior
-    c3. Apply failure policy
-    c4. Service management
-    c5. Rules and settings files
-    c6. Logs and diagnostics
-    c7. Traffic statistics
-    c8. About and updates
-  > c9. Terminal
+    c3. Browser extension
+    c4. Apply failure policy
+    c5. Service management
+    c6. Rules and settings files
+    c7. Logs and diagnostics
+    c8. Traffic statistics
+    c9. About and updates
+  > c10. Terminal
 Commands on this screen:
   c and a number, for example c2: open that section
   i and a number, for example i3: change that setting or run that action. With a value after it, for example i3 2 or i3 30, it is set at once.

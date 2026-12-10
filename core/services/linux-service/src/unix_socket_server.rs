@@ -541,7 +541,8 @@ fn handle_connection(
                 profile = narrow_profile_from_handshake(profile, &request);
                 // A declared browser kind can narrow any client to handshake-only
                 // use, but it cannot grant access to personal policy.
-                let request_profile = if request.operation == nrr_shared::ipc::IpcOperationName::BrowserPolicyGet
+                let request_profile = if request.operation
+                    == nrr_shared::ipc::IpcOperationName::BrowserPolicyGet
                     && profile == IpcClientProfile::BrowserNative
                     && original_profile != IpcClientProfile::BrowserNative
                 {

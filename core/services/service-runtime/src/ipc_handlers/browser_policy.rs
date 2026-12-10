@@ -75,7 +75,10 @@ impl CheckedIpcHandler for BrowserPolicySecondarySet {
         }
         let edits_country = request.payload["expected"].get("country").is_some();
         if edits_country != request.payload["desired"].get("country").is_some() {
-            return Err(error(IpcErrorCode::MalformedRequest, "incomplete country update"));
+            return Err(error(
+                IpcErrorCode::MalformedRequest,
+                "incomplete country update",
+            ));
         }
         for key in ["expected", "desired"] {
             let Some(profile) = request
@@ -133,8 +136,10 @@ impl CheckedIpcHandler for BrowserPolicySecondarySet {
             .load(&principal, &scope)
             .map_err(|_| unavailable())?
             .unwrap_or_default();
-        if current.language != expected.language || current.timezone != expected.timezone
-            || (edits_country && current.country != expected.country) {
+        if current.language != expected.language
+            || current.timezone != expected.timezone
+            || (edits_country && current.country != expected.country)
+        {
             return Err(error(
                 IpcErrorCode::BusyConflict,
                 "browser policy changed; reload settings",
@@ -174,7 +179,11 @@ impl CheckedIpcHandler for BrowserPolicySecondarySet {
             ));
         }
         let desired = BrowserProfile {
-            country: if checked.edits_country { checked.desired.country } else { stored.country },
+            country: if checked.edits_country {
+                checked.desired.country
+            } else {
+                stored.country
+            },
             language: checked.desired.language,
             timezone: checked.desired.timezone,
             webrtc: stored.webrtc,
@@ -194,11 +203,12 @@ impl CheckedIpcHandler for BrowserPolicySecondarySet {
 
 impl IpcHandler for BrowserPolicyGet {
     fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
-        if !matches!(
+        let allowed = matches!(
             ctx.client_profile,
             IpcClientProfile::GuiInteractive | IpcClientProfile::Tui
-        ) && !(cfg!(target_os = "linux") && ctx.client_profile == IpcClientProfile::BrowserNative)
-        {
+        ) || (cfg!(target_os = "linux")
+            && ctx.client_profile == IpcClientProfile::BrowserNative);
+        if !allowed {
             return Err(error(
                 IpcErrorCode::Forbidden,
                 "browser policy read refused",
@@ -234,7 +244,10 @@ impl IpcHandler for BrowserPolicyGet {
         if ctx.client_profile == IpcClientProfile::BrowserNative
             && query.scope != BrowserPolicyQueryScope::Secondary
         {
-            return Err(error(IpcErrorCode::Forbidden, "browser policy scope refused"));
+            return Err(error(
+                IpcErrorCode::Forbidden,
+                "browser policy scope refused",
+            ));
         }
         let unavailable = || error(IpcErrorCode::RecoveryRequired, "browser policy unavailable");
         let state = self.0.as_ref().ok_or_else(unavailable)?;
@@ -252,11 +265,13 @@ impl IpcHandler for BrowserPolicyGet {
             timezone: field(profile.timezone, source, |value| value),
             webrtc: if ctx.client_profile == IpcClientProfile::BrowserNative {
                 BrowserPolicyField::Unknown
-            } else { field(profile.webrtc, source, |value| match value {
-                BrowserWebRtcPreference::DisableNonProxiedUdp => {
-                    BrowserWebRtcPreferenceDto::DisableNonProxiedUdp
-                }
-            }) },
+            } else {
+                field(profile.webrtc, source, |value| match value {
+                    BrowserWebRtcPreference::DisableNonProxiedUdp => {
+                        BrowserWebRtcPreferenceDto::DisableNonProxiedUdp
+                    }
+                })
+            },
         })
         .map_err(|_| error(IpcErrorCode::Internal, "encode browser policy"))
     }
@@ -545,7 +560,8 @@ mod tests {
         let browser = ctx(Some(alice), IpcClientProfile::BrowserNative);
         #[cfg(target_os = "linux")]
         {
-            let reply = handler.handle(&request(json!({"scope":"secondary"})), &browser)
+            let reply = handler
+                .handle(&request(json!({"scope":"secondary"})), &browser)
                 .expect("personal secondary policy");
             assert_eq!(reply["webrtc"]["state"], "unknown");
         }

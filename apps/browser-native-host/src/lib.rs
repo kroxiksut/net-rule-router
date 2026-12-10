@@ -311,7 +311,8 @@ pub fn run_stdio() -> io::Result<()> {
             serve_with_policy(
                 &mut io::stdin().lock(),
                 &mut io::stdout().lock(),
-                || PlatformBrowserProbe.negotiate(), read_secondary_policy,
+                || PlatformBrowserProbe.negotiate(),
+                read_secondary_policy,
             )
         },
         Duration::from_secs(60),

@@ -12,9 +12,9 @@ fn timezone(value: &str) -> Option<String> {
             !segment.is_empty()
                 && segment != "."
                 && segment != ".."
-                && segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-')
-                })
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-'))
         })
     {
         return None;
@@ -23,7 +23,10 @@ fn timezone(value: &str) -> Option<String> {
     // Existence alone would also accept metadata such as zone.tab.
     use std::io::Read;
     let mut magic = [0; 4];
-    std::fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut magic)
+        .ok()?;
     (magic == *b"TZif").then(|| value.to_owned())
 }
 
@@ -74,7 +77,9 @@ fn profile(snap: bool) -> io::Result<tempfile::TempDir> {
 pub fn run() -> io::Result<()> {
     // Native Messaging uses pipes. A browser message cannot select this mode.
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("Start this action from an interactive terminal"));
+        return Err(io::Error::other(
+            "Start this action from an interactive terminal",
+        ));
     }
     if std::env::args_os().len() != 2 {
         return Err(io::Error::other("This action takes no arguments"));
@@ -89,17 +94,25 @@ pub fn run() -> io::Result<()> {
         value,
     } = policy.timezone
     else {
-        return Err(io::Error::other("NRR has no explicit timezone for the additional connection"));
+        return Err(io::Error::other(
+            "NRR has no explicit timezone for the additional connection",
+        ));
     };
     let zone = timezone(&value).ok_or_else(|| io::Error::other("Unknown NRR timezone"))?;
     let snap_binary = Path::new("/snap/bin/firefox");
     let snap = snap_binary.is_file();
-    let executable = if snap { snap_binary } else { Path::new("/usr/bin/firefox") };
+    let executable = if snap {
+        snap_binary
+    } else {
+        Path::new("/usr/bin/firefox")
+    };
     if !executable.is_file() {
         return Err(io::Error::other("Firefox was not found"));
     }
     println!("Firefox will use a fresh temporary profile. The timezone applies to every tab in this session.");
-    if !ask(&format!("Open the temporary Firefox session with timezone {zone}?"))? {
+    if !ask(&format!(
+        "Open the temporary Firefox session with timezone {zone}?"
+    ))? {
         return Ok(());
     }
     let profile = profile(snap)?;
@@ -116,9 +129,19 @@ mod tests {
 
     #[test]
     fn a_service_value_cannot_select_a_path_or_a_non_zone_file() {
-        for value in ["", "/etc/localtime", "../UTC", "America/../UTC", "zone.tab", "America//Toronto"] {
+        for value in [
+            "",
+            "/etc/localtime",
+            "../UTC",
+            "America/../UTC",
+            "zone.tab",
+            "America//Toronto",
+        ] {
             assert_eq!(timezone(value), None, "{value}");
         }
-        assert_eq!(timezone("America/Toronto").as_deref(), Some("America/Toronto"));
+        assert_eq!(
+            timezone("America/Toronto").as_deref(),
+            Some("America/Toronto")
+        );
     }
 }

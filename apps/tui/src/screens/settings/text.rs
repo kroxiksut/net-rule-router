@@ -21,7 +21,10 @@ pub const BROWSER_SCOPE: Key = key(
 pub const BROWSER_LIST: Key = key("settings.browser-extension.browsers", "Browsers");
 pub const BROWSER_LANGUAGE: Key = key("settings.browser-extension.language", "Language");
 pub const BROWSER_TIMEZONE: Key = key("settings.browser-extension.timezone", "Time zone");
-pub const BROWSER_COUNTRY: Key = key("settings.browser-extension.country", "Country (two-letter code)");
+pub const BROWSER_COUNTRY: Key = key(
+    "settings.browser-extension.country",
+    "Country (two-letter code)",
+);
 pub const BROWSER_UNKNOWN: Key = key(
     "settings.browser-extension.inherit",
     "Use inherited settings",

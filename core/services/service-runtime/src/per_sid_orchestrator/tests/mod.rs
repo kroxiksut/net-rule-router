@@ -540,12 +540,12 @@ fn the_mode_a_reader_gets_is_the_users_own() {
     );
 }
 
+mod app_observation_scope;
 mod apply;
 mod audit;
 mod blocking_scope;
 mod cleanup;
 mod deny_without_policy;
-mod app_observation_scope;
 mod foreign_tunnel;
 mod kill_switch;
 mod machine_reading;

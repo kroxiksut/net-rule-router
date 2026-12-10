@@ -680,7 +680,8 @@ fn zero_lists_the_sections() {
     press(&mut app, KeyCode::Char('0'));
     let picture = render(&app, 80, 24);
     assert!(picture.contains("Settings sections"), "{picture}");
-    assert!(picture.contains("c9. Terminal"), "{picture}");
+    assert!(picture.contains("c3. Browser extension"), "{picture}");
+    assert!(picture.contains("c10. Terminal"), "{picture}");
     assert_snapshot("settings-80x24", &picture);
 }
 
@@ -1294,7 +1295,7 @@ fn a_change_without_the_service_is_refused_in_words() {
 #[test]
 fn an_export_needs_a_file_name_first() {
     let mut app = on_settings();
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     let row = row_of(&app, Category::Presets, ItemId::ExportRun);
     answer(&mut app, &format!("i{row}"));
     assert_eq!(said(&app), texts_en().get(text::EXPORT_NEED_PATH));
@@ -1320,7 +1321,7 @@ fn the_full_export_names_the_bound_rules_files() {
     let mut app = on_settings();
     app.rules.settings_file = Some(file.clone());
     app.settings.export_path = dir.path().join("out.yaml").display().to_string();
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     let row = row_of(&app, Category::Presets, ItemId::ExportRun);
     answer(&mut app, &format!("i{row}"));
     drain(&mut app, &fake);
@@ -1364,7 +1365,7 @@ fn the_full_export_carries_another_systems_sections_from_the_bound_file() {
     let mut app = on_settings();
     app.rules.settings_file = Some(file);
     app.settings.export_path = dir.path().join("out.yaml").display().to_string();
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     let row = row_of(&app, Category::Presets, ItemId::ExportRun);
     answer(&mut app, &format!("i{row}"));
     drain(&mut app, &fake);
@@ -1394,7 +1395,7 @@ fn a_full_export_too_large_to_answer_says_what_to_do() {
     let mut app = on_settings();
     let out = dir.path().join("out.yaml");
     app.settings.export_path = out.display().to_string();
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     let row = row_of(&app, Category::Presets, ItemId::ExportRun);
     answer(&mut app, &format!("i{row}"));
     drain(&mut app, &fake);
@@ -1413,7 +1414,7 @@ fn the_merge_policy_is_read_from_and_saved_to_the_shared_settings() {
         .expect("seed");
     let mut app = on_settings();
     app.rules.settings_file = Some(file.clone());
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     assert_eq!(app.settings.merge_policy, MergePolicyDto::FileWins);
 
     let row = row_of(&app, Category::Presets, ItemId::MergePolicy);
@@ -1434,7 +1435,7 @@ fn a_merge_policy_the_window_picked_reaches_the_open_section() {
     let file = dir.path().join(USER_SETTINGS_FILE_NAME);
     let mut app = on_settings();
     app.rules.settings_file = Some(file.clone());
-    answer(&mut app, "c5");
+    answer(&mut app, "c6");
     assert_eq!(app.settings.merge_policy, MergePolicyDto::default());
 
     UserSettingsStore::at(file)
@@ -1450,7 +1451,7 @@ fn the_terminals_own_options_are_saved_to_its_file() {
     let path = dir.path().join("tui.json");
     let mut app = on_settings();
     app.settings.prefs_path = Some(path.clone());
-    answer(&mut app, "c9");
+    answer(&mut app, "c10");
     let row = row_of(&app, Category::Terminal, ItemId::Pref(PrefField::Ascii));
     answer(&mut app, &format!("i{row}"));
     assert!(app.settings.prefs.ascii);
@@ -1468,7 +1469,7 @@ fn an_option_changed_over_a_damaged_file_keeps_the_file_until_it_is_fixed() {
     std::fs::write(&path, "{\"ascii\": fal").expect("seed");
     let mut app = on_settings();
     app.settings.prefs_path = Some(path.clone());
-    answer(&mut app, "c9");
+    answer(&mut app, "c10");
     let row = row_of(&app, Category::Terminal, ItemId::Pref(PrefField::Ascii));
 
     answer(&mut app, &format!("i{row}"));
@@ -1502,7 +1503,7 @@ fn an_option_changed_over_a_held_file_says_it_could_not_be_read() {
     std::fs::write(&path, "{\"ascii\": false, \"kept\": 1}").expect("seed");
     let mut app = on_settings();
     app.settings.prefs_path = Some(path.clone());
-    answer(&mut app, "c9");
+    answer(&mut app, "c10");
     let row = row_of(&app, Category::Terminal, ItemId::Pref(PrefField::Ascii));
     let Some(held) = crate::testing::hold_unreadable(&path) else {
         return;
@@ -1564,12 +1565,12 @@ fn line_mode_walks_the_sections_by_code() {
     let mut session = PlainSession::new(Vec::new());
     session.start(&app, &texts).expect("start");
     session.input("0", &mut app, &texts).expect("open");
-    session.input("c9", &mut app, &texts).expect("terminal");
+    session.input("c10", &mut app, &texts).expect("terminal");
     session.input("i7", &mut app, &texts).expect("no such row");
     session.input("b", &mut app, &texts).expect("back");
     let text = String::from_utf8(session.into_inner()).expect("UTF-8");
     assert!(text.contains("Settings sections"), "{text}");
-    assert!(text.contains("c9. Terminal"), "{text}");
+    assert!(text.contains("c10. Terminal"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text}");
     assert_snapshot("settings-plain", &text);
 }
@@ -2086,7 +2087,7 @@ fn the_control_channel_and_the_cache_refresh_are_set_from_logs() {
     fake.answer(IpcOperationName::ServiceStabilityConfigSet, row);
     let mut app = on_settings();
     app.settings.supports = PlatformProfile::windows().supports;
-    answer(&mut app, "c6");
+    answer(&mut app, "c7");
     drain(&mut app, &fake);
     let texts = texts_en();
     let shown: Vec<String> = items::items(&app, Category::Logs)
@@ -2219,7 +2220,7 @@ fn traffic_hides_virtual_rows_while_the_count_is_off() {
         let fake = service();
         fake.answer(IpcOperationName::TrafficStatsGet, stats(count_virtual));
         let mut app = on_settings();
-        answer(&mut app, "c7");
+        answer(&mut app, "c8");
         drain(&mut app, &fake);
         items::items(&app, Category::Traffic)
             .iter()
@@ -2262,7 +2263,7 @@ fn traffic_names_each_route_answers_the_history_question_and_exports_csv() {
         json!({ "old-key": "old", "new-key": "new", "merged": true }),
     );
     let mut app = on_settings();
-    answer(&mut app, "c7");
+    answer(&mut app, "c8");
     drain(&mut app, &fake);
     let shown: Vec<String> = items::items(&app, Category::Traffic)
         .iter()
@@ -2975,7 +2976,7 @@ fn history_service() -> FakeService {
 fn the_connection_history_is_switched_kept_and_cleared_from_logs() {
     let fake = history_service();
     let mut app = on_settings();
-    answer(&mut app, "c6");
+    answer(&mut app, "c7");
     drain(&mut app, &fake);
     assert_eq!(fake.sent(IpcOperationName::ConnHistoryList).len(), 1);
 
@@ -3027,7 +3028,7 @@ fn revision_retention_resets_to_the_service_defaults_and_says_when_it_last_ran()
     fake.answer(IpcOperationName::RetentionSettingsGet, tight.clone());
     fake.answer(IpcOperationName::RetentionSettingsSet, tight);
     let mut app = on_settings();
-    answer(&mut app, "c6");
+    answer(&mut app, "c7");
     drain(&mut app, &fake);
 
     let stamp = items::Words::Fill(
@@ -3076,7 +3077,7 @@ fn whole_set_writes_keep_what_another_client_changed() {
     fake.answer(IpcOperationName::LogRetentionConfigGet, logs(90));
     fake.answer(IpcOperationName::LogRetentionConfigSet, logs(90));
     let mut app = on_settings();
-    answer(&mut app, "c6");
+    answer(&mut app, "c7");
     drain(&mut app, &fake);
 
     fake.answer(IpcOperationName::RetentionSettingsGet, revisions(3));
@@ -3114,7 +3115,7 @@ fn whole_set_writes_keep_what_another_client_changed() {
     };
     fake.answer(IpcOperationName::TrafficStatsGet, stats(false));
     fake.answer(IpcOperationName::TrafficStatsSet, json!({}));
-    answer(&mut app, "c7");
+    answer(&mut app, "c8");
     drain(&mut app, &fake);
     fake.answer(IpcOperationName::TrafficStatsGet, stats(true));
     let days = row_of(&app, Category::Traffic, ItemId::TrafficRetention);

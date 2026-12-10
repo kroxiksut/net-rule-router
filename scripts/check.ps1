@@ -561,8 +561,16 @@ $formatPackages = @($workspace.packages | Where-Object { $workspaceIds.ContainsK
 if ($formatPackages.Count -eq 0) {
     throw 'Cargo metadata returned no workspace packages to format.'
 }
-foreach ($package in $formatPackages) {
-    Invoke-ToolStep ('format ' + $package.name) $cargoFmt.Source @('--package', $package.name, '--', '--check')
+$formatFailures = @(foreach ($package in $formatPackages) {
+    try {
+        Invoke-ToolStep ('format ' + $package.name) $cargoFmt.Source @('--package', $package.name, '--', '--check') | Out-Host
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        $package.name
+    }
+})
+if ($formatFailures.Count -gt 0) {
+    throw "Formatting failed for: $($formatFailures -join ', ')"
 }
 Invoke-CargoStep 'clippy' @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings')
 

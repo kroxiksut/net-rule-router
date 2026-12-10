@@ -196,11 +196,14 @@ impl DebouncedPreferenceWriter {
         }
     }
 
-    fn revoke_overlap_confirmation(&mut self, payload: &Value) -> Result<Value, (&'static str, String)> {
-        let key = payload
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or(("malformed-input", "A confirmation key is required.".to_string()))?;
+    fn revoke_overlap_confirmation(
+        &mut self,
+        payload: &Value,
+    ) -> Result<Value, (&'static str, String)> {
+        let key = payload.get("key").and_then(Value::as_str).ok_or((
+            "malformed-input",
+            "A confirmation key is required.".to_string(),
+        ))?;
         if key.is_empty()
             || key.len() > nrr_ui_support::ui_preferences::MAX_STORED_STRING_BYTES
             || key.contains(['|', '\r', '\n'])
@@ -216,7 +219,10 @@ impl DebouncedPreferenceWriter {
         ))?;
         let mut updated = match self.pending.as_deref() {
             Some(pending) => preferences_to_persist(self.base.clone(), Some(pending.to_owned()))
-                .ok_or(("preferences-invalid", "The pending preferences are invalid.".to_string()))?,
+                .ok_or((
+                    "preferences-invalid",
+                    "The pending preferences are invalid.".to_string(),
+                ))?,
             None => self.base.clone(),
         };
         let signature = updated
@@ -241,7 +247,10 @@ impl DebouncedPreferenceWriter {
         self.writes = self.writes.saturating_add(1);
         diag_log(
             self.surface_tag,
-            &format!("NRR_LAUNCHER[prefs] overlap confirmation revoked writes={}", self.writes),
+            &format!(
+                "NRR_LAUNCHER[prefs] overlap confirmation revoked writes={}",
+                self.writes
+            ),
         );
         Ok(json!({ "route-overlaps-confirmed-sig": signature }))
     }
@@ -376,10 +385,14 @@ impl DebouncedPreferenceWriter {
                 let answer = self.follow_user_settings(&request.payload);
                 Some(LauncherRpcResponse::ok(request.correlation_id, answer))
             }
-            REVOKE_OVERLAP_OPERATION => Some(match self.revoke_overlap_confirmation(&request.payload) {
-                Ok(answer) => LauncherRpcResponse::ok(request.correlation_id, answer),
-                Err((code, message)) => LauncherRpcResponse::err(request.correlation_id, code, message),
-            }),
+            REVOKE_OVERLAP_OPERATION => {
+                Some(match self.revoke_overlap_confirmation(&request.payload) {
+                    Ok(answer) => LauncherRpcResponse::ok(request.correlation_id, answer),
+                    Err((code, message)) => {
+                        LauncherRpcResponse::err(request.correlation_id, code, message)
+                    }
+                })
+            }
             _ => None,
         }
     }
@@ -550,13 +563,26 @@ mod tests {
         writer.observe(&payload, now);
         writer.flush_if_due(now + DEBOUNCE);
 
-        assert!(writer.pending.is_some(), "the newest full snapshot remains retryable");
-        assert_eq!(writer.due_at(), None, "failure does not trigger a retry loop");
-        assert_eq!(writer.base.theme_mode, ThemeMode::Light, "failed save does not advance baseline");
+        assert!(
+            writer.pending.is_some(),
+            "the newest full snapshot remains retryable"
+        );
+        assert_eq!(
+            writer.due_at(),
+            None,
+            "failure does not trigger a retry loop"
+        );
+        assert_eq!(
+            writer.base.theme_mode,
+            ThemeMode::Light,
+            "failed save does not advance baseline"
+        );
 
         std::fs::remove_dir(&path).expect("release primary path");
         writer.flush();
-        let cold = UiPreferencesStore::for_path(path).load().expect("cold read after retry");
+        let cold = UiPreferencesStore::for_path(path)
+            .load()
+            .expect("cold read after retry");
         assert_eq!(cold.theme_mode, ThemeMode::Dark);
         assert!(writer.pending.is_none());
     }
@@ -612,7 +638,11 @@ mod tests {
             failed.error.as_ref().map(|error| error.code.as_str()),
             Some("preferences-write-failed")
         );
-        assert_eq!(writer.due_at(), original_due, "failure keeps the debounce deadline");
+        assert_eq!(
+            writer.due_at(),
+            original_due,
+            "failure keeps the debounce deadline"
+        );
         assert_eq!(writer.pending.as_deref(), Some(latest.as_str()));
         assert_eq!(
             UiPreferencesStore::for_path(path.clone())
@@ -635,7 +665,11 @@ mod tests {
             .load()
             .expect("cold read after acknowledged save");
         assert_eq!(cold.route_overlaps_confirmed_signature, B);
-        assert_eq!(cold.theme_mode, ThemeMode::Dark, "the newest unrelated field survives");
+        assert_eq!(
+            cold.theme_mode,
+            ThemeMode::Dark,
+            "the newest unrelated field survives"
+        );
 
         // A later generic snapshot that omits the protected field must inherit
         // the acknowledged baseline instead of restoring the old full snapshot.
@@ -689,12 +723,14 @@ mod tests {
             A
         );
 
-        let mut read_only =
-            DebouncedPreferenceWriter::with_debounce(TAG, None, base, DEBOUNCE);
+        let mut read_only = DebouncedPreferenceWriter::with_debounce(TAG, None, base, DEBOUNCE);
         let response = read_only
             .answer_in_loop(&request(A))
             .expect("read-only revoke is answered");
-        assert!(!response.ok, "a missing store cannot acknowledge persistence");
+        assert!(
+            !response.ok,
+            "a missing store cannot acknowledge persistence"
+        );
         assert_eq!(
             response.error.as_ref().map(|error| error.code.as_str()),
             Some("preferences-read-only")
@@ -723,8 +759,13 @@ mod tests {
         })
         .expect("encode request");
 
-        let response = writer.answer_in_loop(&line).expect("answer idempotent retry");
-        assert!(response.ok, "an already absent exact key is a successful save");
+        let response = writer
+            .answer_in_loop(&line)
+            .expect("answer idempotent retry");
+        assert!(
+            response.ok,
+            "an already absent exact key is a successful save"
+        );
         assert_eq!(
             response.payload.expect("result")["route-overlaps-confirmed-sig"],
             B

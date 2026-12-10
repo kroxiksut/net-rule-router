@@ -8,8 +8,8 @@ use nrr_shared::ipc_payloads::{BrowserPolicyGetResponse, ContractNegotiateClient
 use serde_json::Value;
 
 use crate::protocol::{
-    build_contract_negotiate_as, build_request_envelope, interpret_negotiate_response, NegotiateParse,
-    CLIENT_PROTOCOL_VERSION,
+    build_contract_negotiate_as, build_request_envelope, interpret_negotiate_response,
+    NegotiateParse, CLIENT_PROTOCOL_VERSION,
 };
 use crate::wire::{read_frame, write_frame};
 
@@ -97,13 +97,19 @@ pub fn read_secondary_policy_verified(
     deadline: Instant,
     peer_alive: impl FnMut() -> bool,
 ) -> Option<BrowserPolicyGetResponse> {
-    let mut io = DeadlineStream { stream, deadline, peer_alive };
+    let mut io = DeadlineStream {
+        stream,
+        deadline,
+        peer_alive,
+    };
     if !negotiate(&mut io) {
         return None;
     }
     let request_id = "browser-policy-1";
     let request = build_request_envelope(
-        IpcOperationName::BrowserPolicyGet, request_id, serde_json::json!({"scope":"secondary"}),
+        IpcOperationName::BrowserPolicyGet,
+        request_id,
+        serde_json::json!({"scope":"secondary"}),
     );
     write_frame(&mut io, &request).ok()?;
     let response: Value = read_frame(&mut io).ok()?;

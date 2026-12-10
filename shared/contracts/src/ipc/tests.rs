@@ -43,7 +43,10 @@ fn browser_native_profile_cannot_read_logs_or_gain_authority_by_declaring_anothe
     for spec in ipc_operation_catalog() {
         assert_eq!(
             open_to(spec, browser),
-            matches!(spec.name, IpcOperationName::ContractNegotiate | IpcOperationName::BrowserPolicyGet),
+            matches!(
+                spec.name,
+                IpcOperationName::ContractNegotiate | IpcOperationName::BrowserPolicyGet
+            ),
             "browser host must not receive {}",
             spec.name.slug()
         );

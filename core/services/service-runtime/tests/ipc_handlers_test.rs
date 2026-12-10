@@ -934,6 +934,13 @@ fn production_handlers_register_every_operation_in_catalog() {
                 serde_json::json!({"gateways": []}),
                 Some((IpcOperationClass::UserScopedConfiguration, None)),
             ),
+            IpcOperationName::BrowserPolicySecondarySet => (
+                serde_json::json!({
+                    "expected": {"language": null, "timezone": null},
+                    "desired": {"language": null, "timezone": null},
+                }),
+                None,
+            ),
             // ExplainGet requires exactly one of
             // decision-id / input-sample. Synthetic with empty fields
             // is a valid request — the facade returns Unavailable.
@@ -946,6 +953,13 @@ fn production_handlers_register_every_operation_in_catalog() {
             env.confirmation_token = token.map(|t: &str| t.to_string());
         }
         let resp = router.dispatch(env, elevated_gui_ctx());
+
+        if op == IpcOperationName::BrowserPolicySecondarySet {
+            let err = resp.error.expect("browser policy storage is not wired");
+            assert_eq!(err.code, IpcErrorCode::RecoveryRequired);
+            assert_eq!(err.message, "browser policy unavailable");
+            continue;
+        }
 
         if REAL.contains(&op) {
             // OperationStatusGet returns a domain-level error for an
