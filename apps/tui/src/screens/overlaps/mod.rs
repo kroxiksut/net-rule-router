@@ -16,11 +16,15 @@ use std::collections::BTreeSet;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use nrr_client_logic::rules_overlaps::confirmed_by_own_edit;
-use nrr_client_logic::rules_table::TargetRoute;
+use nrr_client_logic::rules_table::{RuleRow, TargetRoute};
 use nrr_client_logic::Route;
 use nrr_shared::display_text::display_text;
 use nrr_shared::ipc_payloads::{RuleConflictDto, RuleConflictKind};
-use nrr_shared::rules_overlap::{OverlapRule, RouteOverlap, RouteOverlapKind};
+use nrr_shared::rules_json::CanonicalRulesJsonV1;
+use nrr_shared::rules_overlap::{
+    find_route_overlaps, NameOverlapCoverage, OverlapRule, RouteOverlap, RouteOverlapKind,
+};
+use nrr_shared::user_settings::MAX_STORED_UI_STRING_BYTES;
 
 use super::{rules, Screen, ScreenId};
 use crate::i18n::{Key, Texts};
@@ -31,6 +35,7 @@ use crate::view::{Panel, ScreenView, Segment, ViewLine};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Note {
     NoItem(usize),
+    ConfirmationLimit,
     CannotSend(usize),
     Gone(usize),
     /// Line mode: the pair printed under that number has left the list.
@@ -44,6 +49,8 @@ pub struct Overlaps {
     /// Pairs over the Rules screen's working copy as of its last change seen
     /// here.
     pairs: Vec<RouteOverlap>,
+    /// Book and subdomain setting that the most recent pass read.
+    input: Option<(CanonicalRulesJsonV1, bool)>,
     /// The last pass could not compare the rules.
     pass_failed: bool,
     /// Pair keys the user confirmed this session; a key names both rules and
@@ -81,11 +88,27 @@ impl Overlaps {
     /// Only keys of pairs that exist now are kept, as the GUI stores them, so
     /// the set cannot outgrow the rules it describes. A pair that is gone for
     /// a moment keeps its key until the next confirmation.
-    fn confirm(&mut self, keys: impl IntoIterator<Item = String>) {
-        self.confirmed.extend(keys);
+    fn confirm(&mut self, keys: impl IntoIterator<Item = String>) -> bool {
         let live: BTreeSet<&str> = self.pairs.iter().map(|p| p.key.as_str()).collect();
-        self.confirmed.retain(|k| live.contains(k.as_str()));
+        let candidate: BTreeSet<String> = self
+            .confirmed
+            .iter()
+            .cloned()
+            .chain(keys)
+            .filter(|key| live.contains(key.as_str()))
+            .collect();
+        let bytes =
+            candidate.iter().map(String::len).sum::<usize>() + candidate.len().saturating_sub(1);
+        if bytes > MAX_STORED_UI_STRING_BYTES
+            || candidate.iter().any(|key| key.contains(['\r', '\n']))
+        {
+            self.note = Some(Note::ConfirmationLimit);
+            return false;
+        }
+        self.confirmed = candidate;
+        self.note = None;
         self.clamp();
+        true
     }
 
     fn clamp(&mut self) {
@@ -96,9 +119,13 @@ impl Overlaps {
 
 /// Find the pairs again; the working copy may have changed.
 pub fn refresh(app: &mut AppState) {
-    let found = rules::route_overlaps(app);
-    app.overlaps.pass_failed = found.is_none();
-    app.overlaps.pairs = found.unwrap_or_default();
+    let input = rules::route_overlap_input(app);
+    app.overlaps.pass_failed = input.is_none();
+    app.overlaps.pairs = input
+        .as_ref()
+        .map(|(book, include_subdomains)| find_route_overlaps(book, *include_subdomains))
+        .unwrap_or_default();
+    app.overlaps.input = input;
     app.overlaps.clamp();
 }
 
@@ -115,12 +142,25 @@ pub fn confirm_own_edit(app: &mut AppState, rule_id: &str) {
 /// The route the working copy gives one side of a pair: a block rule rides in
 /// the secondary bucket but is not a route.
 fn route_of<'a>(app: &'a AppState, side: &'a OverlapRule) -> &'a str {
-    let table = &app.rules.table;
-    Route::from_slug(&side.route)
-        .and_then(|bucket| table.find(bucket, &side.rule_id))
-        .map_or(side.route.as_str(), |at| {
-            table.rows[at].rule.target_route.as_str()
-        })
+    overlap_route(app.rules.table.rules(), side)
+}
+
+pub(super) fn overlap_route<'a>(
+    rules: impl Iterator<Item = &'a RuleRow>,
+    side: &OverlapRule,
+) -> &'a str {
+    let Some(bucket) = Route::from_slug(&side.route) else {
+        return "";
+    };
+    if side.rule_id.is_empty() {
+        return "";
+    }
+    let mut matching =
+        rules.filter(|rule| rule.id == side.rule_id && rule.target_route.bucket() == Some(bucket));
+    match (matching.next(), matching.next()) {
+        (Some(rule), None) => rule.target_route.as_str(),
+        _ => "",
+    }
 }
 
 /// Only two routing rules can trade places (a `?` rule is one); a block is
@@ -276,7 +316,9 @@ fn command(app: &mut AppState, letter: char, index: usize) -> bool {
             };
             app.overlaps.note = None;
             match letter {
-                'c' => app.overlaps.confirm([pair.key]),
+                'c' => {
+                    app.overlaps.confirm([pair.key]);
+                }
                 'u' => {
                     app.overlaps.confirmed.remove(&pair.key);
                     app.overlaps.clamp();
@@ -292,10 +334,10 @@ fn command(app: &mut AppState, letter: char, index: usize) -> bool {
 fn confirm_all(app: &mut AppState) {
     let state = &mut app.overlaps;
     let keys: Vec<String> = state.pairs.iter().map(|p| p.key.clone()).collect();
-    state.confirm(keys);
-    state.selected = 0;
-    state.note = None;
-    app.scroll = 0;
+    if state.confirm(keys) {
+        state.selected = 0;
+        app.scroll = 0;
+    }
 }
 
 /// The shared sites take the loser's route: a nested winner moves there; of a
@@ -307,6 +349,10 @@ fn send_over(app: &mut AppState, pair: &RouteOverlap, index: usize) {
     }
     if rules::edits_locked(app) {
         app.overlaps.note = Some(Note::Locked);
+        return;
+    }
+    if app.overlaps.input.is_none() || rules::route_overlap_input(app) != app.overlaps.input {
+        app.overlaps.note = Some(Note::Gone(index + 1));
         return;
     }
     let winner = &pair.winner;
@@ -382,6 +428,7 @@ fn head_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
         let item = |key: Key, n: usize| texts.fill(key, &[("n", n.to_string())]);
         let text = match note {
             Note::NoItem(n) => item(keys::NO_ITEM, *n),
+            Note::ConfirmationLimit => texts.get(keys::CONFIRMATION_LIMIT),
             Note::CannotSend(n) => item(keys::CANNOT_SEND, *n),
             Note::Gone(n) => item(keys::GONE, *n),
             Note::NumberGone(n) => item(crate::keys::PLAIN_NUMBER_GONE, *n),
@@ -419,10 +466,30 @@ fn pair_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
         .collect()
 }
 
-/// Rows one pair takes; [`pair_item_lines`] must agree (a test holds them).
+enum PairNote {
+    Block,
+    SendWhole,
+}
+
+fn pair_note(kind: RouteOverlapKind, winner_route: &str, loser_route: &str) -> Option<PairNote> {
+    if winner_route == "block" || loser_route == "block" {
+        Some(PairNote::Block)
+    } else if kind == RouteOverlapKind::Intersecting
+        && is_plain_route(winner_route)
+        && is_plain_route(loser_route)
+    {
+        Some(PairNote::SendWhole)
+    } else {
+        None
+    }
+}
+
+/// Rows one pair takes; [`pair_item_lines`] uses the same optional lines.
 fn pair_line_count(app: &AppState, pair: &RouteOverlap) -> usize {
-    let note = !can_reroute(app, pair) || pair.kind == RouteOverlapKind::Intersecting;
-    3 + usize::from(pair.block_wins_tie) + usize::from(note)
+    let winner_route = route_of(app, &pair.winner);
+    let loser_route = route_of(app, &pair.loser);
+    3 + usize::from(block_wins_tie(pair, winner_route, loser_route))
+        + usize::from(pair_note(pair.kind, winner_route, loser_route).is_some())
 }
 
 fn pair_item_lines(
@@ -433,12 +500,9 @@ fn pair_item_lines(
     texts: &Texts,
 ) -> Vec<ViewLine> {
     let marker = if selected { "> " } else { "" };
-    let sentence = explain(
-        pair,
-        route_of(app, &pair.winner),
-        route_of(app, &pair.loser),
-        texts,
-    );
+    let winner_route = route_of(app, &pair.winner);
+    let loser_route = route_of(app, &pair.loser);
+    let sentence = explain(pair, winner_route, loser_route, texts);
     let number = format!("{marker}{}. ", index + 1);
     let mut lines = vec![ViewLine::new(if selected {
         vec![Segment::selected(format!("{number}{sentence}"))]
@@ -448,7 +512,7 @@ fn pair_item_lines(
     lines.push(ViewLine::text(format!(
         "   {}: {}",
         texts.get(keys::REASON_LABEL),
-        texts.get(reason(pair))
+        texts.get(reason(pair, winner_route, loser_route))
     )));
     let decision = if app.overlaps.is_confirmed(pair) {
         keys::CONFIRMED
@@ -459,39 +523,50 @@ fn pair_item_lines(
         Segment::plain(format!("   {}: ", texts.get(keys::DECISION_LABEL))),
         Segment::strong(texts.get(decision)),
     ]));
-    if pair.block_wins_tie {
+    if block_wins_tie(pair, winner_route, loser_route) {
         lines.push(ViewLine::text(format!(
             "   {}",
             texts.get(keys::BLOCK_TIE_WARNING)
         )));
     }
-    if !can_reroute(app, pair) {
-        lines.push(ViewLine::text(format!(
+    match pair_note(pair.kind, winner_route, loser_route) {
+        Some(PairNote::Block) => lines.push(ViewLine::text(format!(
             "   {}",
             texts.get(keys::BLOCK_NOTE)
-        )));
-    } else if pair.kind == RouteOverlapKind::Intersecting {
-        let send = texts.fill(
-            keys::SEND_OVER,
-            &[("route", route_label(&pair.loser.route, texts))],
-        );
-        lines.push(ViewLine::text(format!(
-            "   {send}: {}",
-            texts.get(keys::SEND_OVER_WHOLE)
-        )));
+        ))),
+        Some(PairNote::SendWhole) => {
+            let send = texts.fill(
+                keys::SEND_OVER,
+                &[("route", route_label(loser_route, texts))],
+            );
+            lines.push(ViewLine::text(format!(
+                "   {send}: {}",
+                texts.get(keys::SEND_OVER_WHOLE)
+            )));
+        }
+        None => {}
     }
     lines
 }
 
-fn reason(pair: &RouteOverlap) -> Key {
-    if pair.block_wins_tie {
+fn reason(pair: &RouteOverlap, winner_route: &str, loser_route: &str) -> Key {
+    if block_wins_tie(pair, winner_route, loser_route) {
         return keys::REASON_BLOCK_TIE;
     }
     match pair.kind {
-        RouteOverlapKind::Duplicate => keys::REASON_DUPLICATE,
+        RouteOverlapKind::Duplicate
+            if is_plain_route(winner_route) && is_plain_route(loser_route) =>
+        {
+            keys::REASON_DUPLICATE
+        }
+        RouteOverlapKind::Duplicate => keys::REASON_DUPLICATE_UNKNOWN,
         RouteOverlapKind::Intersecting => keys::REASON_INTERSECTING,
         RouteOverlapKind::Nested => keys::REASON_NESTED,
     }
+}
+
+fn block_wins_tie(pair: &RouteOverlap, winner_route: &str, loser_route: &str) -> bool {
+    pair.block_wins_tie && winner_route == "block" && is_plain_route(loser_route)
 }
 
 /// One pair as a sentence: the list reads it to a screen reader, the rule form
@@ -503,28 +578,72 @@ pub fn explain(
     loser_route: &str,
     texts: &Texts,
 ) -> String {
-    let template = if pair.block_wins_tie {
-        keys::BLOCK_TIE
-    } else {
-        match pair.kind {
-            RouteOverlapKind::Duplicate => keys::DUPLICATE,
-            RouteOverlapKind::Intersecting => keys::INTERSECTING,
-            RouteOverlapKind::Nested => keys::NESTED,
-        }
+    let both_route = is_plain_route(winner_route) && is_plain_route(loser_route);
+    let (template, winner, loser) = match pair.kind {
+        RouteOverlapKind::Duplicate if block_wins_tie(pair, winner_route, loser_route) => (
+            keys::BLOCK_TIE,
+            describe(&pair.winner, texts),
+            describe(&pair.loser, texts),
+        ),
+        RouteOverlapKind::Duplicate if both_route => (
+            keys::DUPLICATE,
+            describe(&pair.winner, texts),
+            describe(&pair.loser, texts),
+        ),
+        RouteOverlapKind::Nested if both_route => (
+            keys::NESTED,
+            describe(&pair.winner, texts),
+            describe(&pair.loser, texts),
+        ),
+        RouteOverlapKind::Nested if winner_route == "block" => (
+            keys::NESTED_BLOCK,
+            describe(&pair.winner, texts),
+            describe_action(&pair.loser, loser_route, texts),
+        ),
+        kind => (
+            match kind {
+                RouteOverlapKind::Duplicate => keys::DUPLICATE_UNKNOWN,
+                RouteOverlapKind::Intersecting => keys::INTERSECTING,
+                RouteOverlapKind::Nested => keys::NESTED_PRIORITY,
+            },
+            describe_action(&pair.winner, winner_route, texts),
+            describe_action(&pair.loser, loser_route, texts),
+        ),
     };
-    let sentence = texts.fill(
+    let mut sentence = texts.fill(
         template,
         &[
-            ("winner", describe(&pair.winner, texts)),
-            ("loser", describe(&pair.loser, texts)),
+            ("winner", winner),
+            ("loser", loser),
             ("winner-route", route_label(winner_route, texts)),
             ("loser-route", route_label(loser_route, texts)),
         ],
     );
-    if pair.main_stays_when_additional_down {
+    if let Some(scope) = &pair.name_scope {
+        let key = match scope.coverage {
+            NameOverlapCoverage::ApexOnly => keys::SCOPE_APEX_ONLY,
+            NameOverlapCoverage::DescendantsOnly => keys::SCOPE_DESCENDANTS_ONLY,
+            NameOverlapCoverage::ApexAndDescendants => keys::SCOPE_APEX_AND_DESCENDANTS,
+        };
+        let scope_text = texts.fill(key, &[("name", display_text(&scope.name))]);
+        sentence = format!("{scope_text} {sentence}");
+    }
+    if both_route && pair.main_stays_when_additional_down {
         format!("{sentence} {}", texts.get(keys::MAIN_STAYS))
     } else {
         sentence
+    }
+}
+
+fn describe_action(side: &OverlapRule, route: &str, texts: &Texts) -> String {
+    let rule = describe(side, texts);
+    match route {
+        "block" => texts.fill(keys::DENY_RULE, &[("rule", rule)]),
+        "primary" | "secondary" => texts.fill(
+            keys::RULE_ON_ROUTE,
+            &[("rule", rule), ("route", route_label(route, texts))],
+        ),
+        _ => rule,
     }
 }
 

@@ -72,7 +72,7 @@ pub enum IpcClientProfile {
     /// shell. Asks for elevation on demand, in its own terminal.
     Tui,
     /// Reserved for a future browser native host. This profile is not itself
-    /// authentication and currently permits only protocol negotiation.
+    /// authentication and permits only explicitly listed read operations.
     BrowserNative,
 }
 
@@ -99,7 +99,7 @@ impl IpcClientProfile {
     ///
     /// The console is restricted to read-only and diagnostic classes. The
     /// reserved browser profile allows only the broad class containing
-    /// negotiation: the operation catalogue restricts it to the handshake.
+    /// negotiation and policy reads: the operation catalogue lists exact operations.
     /// Both checks are enforced by the service; neither authenticates a peer.
     pub const fn permits(self, class: crate::ipc_transport::IpcOperationClass) -> bool {
         use crate::ipc_transport::IpcOperationClass as C;
@@ -109,8 +109,8 @@ impl IpcClientProfile {
                 class,
                 C::ReadSnapshot | C::DiagnosticQuery | C::DiagnosticAction
             ),
-            // The operation catalogue further restricts this broad class to
-            // ContractNegotiate; it must not grant snapshot reads.
+            // The operation catalogue restricts this broad class to negotiation
+            // and the personal browser policy read.
             Self::BrowserNative => matches!(class, C::ReadSnapshot),
         }
     }

@@ -173,19 +173,6 @@ function sidecarRuleSignatureString(row) {
     return p.type + "|" + p.value.toLowerCase() + "|" + p.route
 }
 
-// The rows whose comment differs from the one `stored` (the sidecar's
-// signature -> comment map) holds for their rule; null stored: every row.
-function commentRowsThatDiffer(rows, stored) {
-    if (stored === null || stored === undefined) return rows.slice()
-    var out = []
-    for (var i = 0; i < rows.length; i += 1) {
-        var sig = sidecarRuleSignatureString(rows[i])
-        var had = Object.prototype.hasOwnProperty.call(stored, sig) ? String(stored[sig] || "") : ""
-        if (had !== String(rows[i].comment || "")) out.push(rows[i])
-    }
-    return out
-}
-
 // The `mergeKey`s of a model's rows, as a set.
 function mergeKeysOf(model) {
     var keys = {}

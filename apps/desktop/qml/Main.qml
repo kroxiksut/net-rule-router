@@ -913,7 +913,10 @@ ApplicationWindow {
     ListModel { id: interfacesModel }
     ListModel { id: behaviorModeModel }
     ListModel { id: ruleTypesModel }
-    ListModel { id: rulesModel }
+    ListModel {
+        id: rulesModel
+        onCountChanged: window._rulesCommentModelGeneration += 1
+    }
     ListModel { id: logsModel }
     // Generic mutation-in-flight tracker. Listens
     // to `mutation-progress` push events from `handlePushEvent`.
@@ -1076,6 +1079,30 @@ ApplicationWindow {
     property bool automaticRuleCleanupAvailable: false
     property string _rulesOverlapBookJson: ""
     property bool _rulesOverlapIncludeSubdomains: true
+    property var _rulesOverlapBaseRevision: null
+    property int _rulesNavigationReadGeneration: 0
+    property int _rulesNavigationConfirmedGeneration: 0
+    property var _rulesNavigationConfirmedRevision: null
+    property string _rulesNavigationConfirmedIdentity: ""
+    readonly property bool rulesNavigationConnected: _routingBackendConnected()
+    onRulesNavigationConnectedChanged: _rulesNavigationReadGeneration += 1
+    readonly property var rulesOverlapSourceRows: {
+        var index = Object.create(null)
+        if (!_rulesOverlapBookJson) return index
+        var book = JSON.parse(_rulesOverlapBookJson)
+        var routes = ["primary", "secondary"]
+        for (var at = 0; at < routes.length; at += 1) {
+            var route = routes[at]
+            var rows = book[route]
+            for (var i = 0; i < rows.length; i += 1) {
+                var row = rows[i]
+                if (!row.id) continue
+                var key = JSON.stringify([route, row.id])
+                index[key] = index[key] === undefined ? row : null
+            }
+        }
+        return index
+    }
     property int rulesOverlapSelectionRevision: 0
     property bool _rulesOverlapInFlight: false
     /// An edit landed while a pass was in flight; that pass read older rules.
@@ -1139,7 +1166,29 @@ ApplicationWindow {
     }
 
     /// Recompute the overlap set from the rules currently on screen.
+    function focusCoveredRule(pair, reviewRevision, rulesSection) {
+        if (!rulesBaseRevision || rulesNotAppliedToService || _offlineRulesPendingPush)
+            return tr("dialog.rules-overlap.source-draft", "Rule navigation is available for the applied rules.")
+        if (!rulesNavigationConnected || _rulesNavigationReadGeneration !== _rulesNavigationConfirmedGeneration
+                || rulesBaseRevision !== _rulesNavigationConfirmedRevision
+                || rulesBulkLoading || reviewRevision !== rulesOverlapSelectionRevision
+                || _rulesOverlapBaseRevision !== rulesBaseRevision || _rulesOverlapStale
+                || _rulesOverlapIncludeSubdomains !== (prefs.routeIncludeSubdomains !== false)
+                || _rulesNavigationIdentity(_rulesOverlapBookJson) !== _rulesNavigationConfirmedIdentity
+                || !_rulesOverlapBookJson || _rulesOverlapBookJson !== _buildRulesJsonFromModel()
+                || !rulesOverlapPairs.some(function(candidate) {
+                    return overlapPairSelectionKey(candidate) === overlapPairSelectionKey(pair)
+                }))
+            return tr("dialog.rules-overlap.source-stale", "The reviewed rules changed. Reopen the review to find the rule.")
+        if (section !== "rules" || !rulesSection || !rulesSection.visible
+                || rulesSection.root !== window || !rulesSection.focusCoveredRule(pair))
+            return tr("dialog.rules-overlap.source-hidden", "The source rule or its covering rule is hidden or unavailable in the rules list.")
+        return ""
+    }
+
+    /// Recompute the overlap set from the rules currently on screen.
     function refreshRulesOverlaps() {
+        ruleOverlapsController.invalidateSendOver()
         if (_rulesOverlapInFlight) {
             _rulesOverlapStale = true
             return
@@ -1153,23 +1202,28 @@ ApplicationWindow {
         _rulesOverlapInFlight = true
         _rulesOverlapStale = false
         var includeSubdomains = prefs.routeIncludeSubdomains !== false
+        var baseRevision = rulesBaseRevision
         var corr = nrrNativeBridge.rpcRulesOverlaps(rulesJson, includeSubdomains)
         rpc.registerRpcCallback(corr, function(ok, payload) {
             _rulesOverlapInFlight = false
             if (!_rulesOverlapStale) {
                 var acceptedBook = ok ? rulesJson : ""
-                if (_rulesOverlapBookJson !== acceptedBook
+                if (_rulesOverlapBookJson !== acceptedBook || _rulesOverlapBaseRevision !== baseRevision
                         || _rulesOverlapIncludeSubdomains !== includeSubdomains)
                     rulesOverlapSelectionRevision += 1
                 _rulesOverlapBookJson = acceptedBook
                 _rulesOverlapIncludeSubdomains = includeSubdomains
+                _rulesOverlapBaseRevision = ok ? baseRevision : null
                 automaticRuleCleanupAvailable = !!(ok && payload && payload["cleanup-available"] === true)
                 rulesOverlapPairs = (ok && payload && payload.pairs) ? payload.pairs : []
                 rulesOverlapReviewGroups = (ok && payload && payload["review-groups"])
                     ? payload["review-groups"] : []
             }
             ruleOverlapsController.update((ok && payload && payload["route-overlaps"]) || [],
-                ok && !_rulesOverlapStale, !!ok)
+                ok && !_rulesOverlapStale, !!ok, function() {
+                    return includeSubdomains === (prefs.routeIncludeSubdomains !== false)
+                        && rulesJson === _buildRulesJsonFromModel()
+                })
             if (_rulesOverlapStale) Qt.callLater(refreshRulesOverlaps)
         })
     }
@@ -3317,6 +3371,7 @@ ApplicationWindow {
     PresetImportController {
         id: presetImportController
         root: window
+        commentEditor: ruleEditSupport
     }
     // Rules review/activation flow: unsaved-changes apply guard, dry-run ->
     // ReviewDiffDialog -> activate for rules-update / reset-to-baseline, retry,
@@ -4360,6 +4415,14 @@ ApplicationWindow {
                 }
                 break
             case "revision-status-changed":
+                var exactRead = _rulesExpectedRead
+                var expectedActivation = exactRead && exactRead.request === _rulesListRequest
+                    && exactRead.generation === _rulesNavigationReadGeneration
+                    && exactRead.revision === event["revision-id"] && event.status === "active"
+                _rulesNavigationReadGeneration += 1
+                // The activation we are reading is already part of this proof.
+                // Any intervening gap or different revision breaks the chain.
+                if (expectedActivation) exactRead.generation = _rulesNavigationReadGeneration
                 console.log("revision-status-changed:",
                     event["revision-id"], "->", event.status)
                 // Whoever wrote — the tray, the terminal UI, the service's own
@@ -4642,6 +4705,7 @@ ApplicationWindow {
                     Qt.callLater(routePolicyController.resyncRouteBindingOnAdapterChange)
                 break
             case "push-gap":
+                _rulesNavigationReadGeneration += 1
                 // Events were dropped (this window did not drain fast enough,
                 // fell behind the service's ring, or re-subscribed), so all it
                 // derived from pushes may be behind. One re-read per burst.
@@ -5673,7 +5737,7 @@ ApplicationWindow {
             row.originAdded = String(row.originAdded || "")
             seedBatch.push(row)
         }
-        // One append for the whole book — see `_appendRowsChunked`.
+        // One append for the whole book — see `_prepareServiceRows`.
         if (seedBatch.length > 0) rulesModel.append(seedBatch)
         // The snapshot numbers the two routes
         // independently, so primary+secondary can both carry R-0000; make
@@ -5720,9 +5784,23 @@ ApplicationWindow {
     function emitPrefs() {
         var payload = normalizePrefs(Object.assign({}, prefs))
         payload.lastOpenedSection = section
+        // A revoke request may have reached the launcher even when its reply
+        // was lost. Keep the last accepted signature out of generic full
+        // snapshots until a correlated reply or an explicit failure resolves it.
+        if (typeof ruleOverlapsController !== "undefined"
+                && ruleOverlapsController.suppressSignatureSnapshots)
+            delete payload.routeOverlapsConfirmedSig
         if (typeof nrrNativeBridge !== "undefined" && nrrNativeBridge && nrrNativeBridge.savePreferences) {
             nrrNativeBridge.savePreferences(JSON.stringify(payload))
         }
+    }
+
+    function installDurableOverlapSignature(signature) {
+        prefs = normalizePrefs(Object.assign({}, prefs, {
+            routeOverlapsConfirmedSig: String(signature || "")
+        }))
+        currentLanguage = prefs.language
+        uiRevision += 1
     }
 
     // Open the VPN-client picker over a fresh read of the stored set, so it
@@ -7597,6 +7675,34 @@ ApplicationWindow {
         return ruleEditSupport.serviceRowToModelRow(w)
     }
 
+    // The local sidecar can overlay a comment after the applied rules arrive.
+    // The complete reviewed book still has to match the current table.
+    function _rulesNavigationIdentity(bookJson) {
+        if (!bookJson) return ""
+        var book = JSON.parse(bookJson)
+        var routes = [book.primary, book.secondary]
+        for (var at = 0; at < routes.length; at += 1) {
+            var rows = routes[at]
+            for (var i = 0; i < rows.length; i += 1) delete rows[i].comment
+        }
+        return JSON.stringify(book)
+    }
+
+    function _confirmRulesNavigationRevision(generation, revision, serviceRows) {
+        if (!revision || generation !== _rulesNavigationReadGeneration) return
+        if (serviceRows) {
+            try {
+                _rulesNavigationConfirmedIdentity = _rulesNavigationIdentity(
+                    Rules.buildRulesJson(serviceRows, _aceEncodeHost))
+            } catch (error) {
+                _rulesNavigationConfirmedIdentity = ""
+                return
+            }
+        } else if (revision !== _rulesNavigationConfirmedRevision) return
+        _rulesNavigationConfirmedRevision = revision
+        _rulesNavigationConfirmedGeneration = generation
+    }
+
     // Re-pull the active revision's rules
     // from the service and rebind `rulesModel`. This is the "fan back"
     // the preset-import flow assumed (it submits `skipApply: true`
@@ -7605,7 +7711,9 @@ ApplicationWindow {
     // (or the broker) just activated. `rules.list` is a read op, so it
     // works for non-elevated clients.
     //
-    // opts: { silent: bool, ifStale: bool, onComplete: function(ok, reloaded) }
+    // opts: { silent: bool, ifStale: bool, expectedBaseRevision: string,
+    //         applied: bool, waitForComments: bool,
+    //         onComplete: function(ok, reloaded, stillCurrent) }
     // `ifStale`: a re-read nobody asked for. It leaves the table alone when it
     // already shows the rules in force, or when edits began while it was out.
     function _refreshRulesFromService(opts) {
@@ -7616,23 +7724,65 @@ ApplicationWindow {
             if (typeof opts.onComplete === "function") opts.onComplete(false)
             return
         }
+        var localEditGeneration = _rulesLocalEditGeneration
+        var offlinePending = _offlineRulesPendingPush
+        var request = ++_rulesListRequest
+        var read = { request: request, generation: _rulesNavigationReadGeneration,
+            revision: opts.expectedBaseRevision }
+        var published = false
+        function isCurrent() {
+            return request === _rulesListRequest
+                && read.generation === _rulesNavigationReadGeneration
+                && localEditGeneration === _rulesLocalEditGeneration
+                && offlinePending === _offlineRulesPendingPush
+                && (!published || !read.revision || rulesBaseRevision === read.revision)
+        }
+        read.isCurrent = isCurrent
+        _rulesExpectedRead = read.revision ? read : null
+        function releaseExpectedRead() {
+            if (_rulesExpectedRead !== read) return
+            _rulesExpectedRead = null
+            boundFilesController.handleRulesChangedInService()
+        }
+        function cancel() {
+            releaseExpectedRead()
+            if (request === _rulesLoadingRequest) {
+                _rulesLoadingRequest = 0
+                rulesBulkLoading = false
+            }
+            if (typeof opts.onComplete === "function") opts.onComplete(false)
+        }
         var corr = nrrNativeBridge.rpcRulesList()
+        if (!corr) {
+            cancel()
+            return
+        }
         rpcTransport.registerRpcCallback(corr, function(ok, p, errorCode, errorMessage) {
+            if (!isCurrent()) {
+                cancel()
+                return
+            }
             if (!ok || !p) {
                 if (!opts.silent) {
                     statusLine = tr("status.rules-refresh-failed",
                         "Could not load the active rules from the service.")
                 }
-                if (typeof opts.onComplete === "function") opts.onComplete(false)
+                cancel()
                 return
             }
             var rows = p.rows || []
+            var loadedBase = (p["base-revision"] !== undefined && p["base-revision"] !== null)
+                ? String(p["base-revision"]) : null
+            if (opts.expectedBaseRevision && loadedBase !== opts.expectedBaseRevision) {
+                cancel()
+                return
+            }
             if (opts.ifStale) {
-                var inForce = (p["base-revision"] !== undefined && p["base-revision"] !== null)
-                    ? String(p["base-revision"]) : null
                 var shown = (rulesBaseRevision !== null && rulesBaseRevision !== undefined)
                     ? String(rulesBaseRevision) : null
-                if ((inForce !== null && inForce === shown)
+                if (loadedBase !== null && loadedBase === shown)
+                    _confirmRulesNavigationRevision(read.generation, loadedBase)
+                if ((loadedBase !== null && loadedBase === shown)
                         || unsavedChangesRegistry["rules"] || _offlineRulesPendingPush) {
                     if (typeof opts.onComplete === "function") opts.onComplete(true, false)
                     return
@@ -7651,29 +7801,22 @@ ApplicationWindow {
                 emptyServiceRulesConfirmDialog.open()
                 return
             }
-            console.time("[perf] _refreshRulesFromService populate")
-            var loadedBase = (p["base-revision"] !== undefined && p["base-revision"] !== null)
-                ? String(p["base-revision"]) : null
-            // Suppress RulesSection's per-chunk rebuilds for the whole
-            // clear+repopulate; see `rulesBulkLoading` doc comment above
-            // `_appendRowsChunked`.
+            _rulesLoadingRequest = request
             rulesBulkLoading = true
-            Pure.clearModel(rulesModel)
-            // Record the authoritative count the service
-            // returned (before the async chunked append) so the empty-rules
-            // notice reflects the real rule set and never flashes mid-load.
-            _serviceRuleCount = rows.length
-            // Append in chunks across event-loop
-            // ticks so a ~300-rule import doesn't freeze the UI in one burst.
-            // The drift baseline / dirty-flag / status all run AFTER the last
-            // chunk so they reflect the fully-populated model.
-            _appendRowsChunked(rows, _serviceRuleRowToModelRow, function() {
-                console.timeEnd("[perf] _refreshRulesFromService populate")
-                // Dedupe per-route id collisions
-                // (primary/secondary both numbered from R-0000 by the service).
-                _renumberRuleIdsSequential()
-                _overlaySidecarCommentsOntoRulesModel()
-                _gcSidecarCommentOrphans()
+            _prepareServiceRows(rows, isCurrent, function(preparedRows) {
+                if (preparedRows === null) {
+                    cancel()
+                    return
+                }
+                // Prepare the whole response before replacing the editable table.
+                for (var i = 0; i < preparedRows.length; i += 1) {
+                    var row = preparedRows[i]
+                    var pendingComment = _pendingRuleCommentWrites[Rules.sidecarRuleSignatureString(row)]
+                    if (pendingComment) row.comment = pendingComment.comment
+                }
+                _serviceRuleCount = preparedRows.length
+                Pure.clearModel(rulesModel)
+                if (preparedRows.length > 0) rulesModel.append(preparedRows)
                 // The model now mirrors the service exactly — recapture the
                 // drift baseline and drop the dirty flag so the banner and
                 // unsaved-changes guard reset to a clean state.
@@ -7684,21 +7827,17 @@ ApplicationWindow {
                 _captureRulesDirtyBaseline()
                 // The next write is built on exactly these rules.
                 rulesBaseRevision = loadedBase
+                _confirmRulesNavigationRevision(read.generation, loadedBase, preparedRows)
                 // The model now mirrors the service exactly, so any offline
                 // preset import has been superseded — lift the anti-clobber
                 // guard (covers both an explicit user refetch and the
                 // post-push auto-refetch).
                 _offlineRulesPendingPush = false
-                // The post-append overlay steps
-                // (_renumberRuleIdsSequential / _overlaySidecarCommentsOntoRulesModel)
-                // mutate rows via set(), which does NOT change rulesModel.count,
-                // so the section's onCountChanged rebuild reflects the
-                // pre-overlay state. Emit rulesModelEdited() so the display
-                // snapshot rebuilds against the final, overlaid model. Both this
-                // signal and the append-driven onCountChanged were no-ops while
-                // `rulesBulkLoading` was true; dropping the flag now is what
-                // actually triggers RulesSection's single post-settle rebuild.
+                offlinePending = false
+                published = true
+                _gcSidecarCommentOrphans(opts.applied === true && !!read.revision)
                 rulesModelEdited()
+                _rulesLoadingRequest = 0
                 rulesBulkLoading = false
                 // Refresh the unresolved-app set alongside the rule list so the
                 // "app not enforced" banner tracks the live rules (e.g. after
@@ -7714,12 +7853,6 @@ ApplicationWindow {
                 // The Overlaps count shows on every screen, not only once the
                 // rules screen has been opened.
                 refreshRulesOverlaps()
-                // An explicit pull replaced the table with what the service
-                // enforces, so the linked file is now behind it — mirror it.
-                // Silent cold-start/post-connect refreshes deliberately do NOT:
-                // rules edited while the service was down still live in that
-                // file, and the offline-backlog offer needs them intact.
-                if (!opts.silent) boundFilesController._persistBoundFilesAfterApply()
                 uiRevision += 1
                 if (!opts.silent) {
                     statusLine = Plurals.counted(tr, "status.rules-refreshed-from-service.",
@@ -7727,65 +7860,49 @@ ApplicationWindow {
                         "Loaded {count} active rule from the service.",
                         "Loaded {count} active rules from the service.")
                 }
-                if (typeof opts.onComplete === "function") opts.onComplete(true, true)
+                if (opts.waitForComments || opts.expectedBaseRevision || !opts.silent) {
+                    // Export only once the current table has its local comments.
+                    _overlaySidecarCommentsOntoRulesModel(function(commentsCurrent) {
+                        var current = commentsCurrent && isCurrent()
+                        if (current) _confirmRulesNavigationRevision(read.generation, loadedBase)
+                        else releaseExpectedRead()
+                        if (!opts.silent && current) boundFilesController._persistBoundFilesAfterApply(isCurrent)
+                        if ((!opts.silent || opts.waitForComments) && !commentsCurrent && isCurrent())
+                            boundFilesController.noticeRulesFileNotWritten()
+                        if (typeof opts.onComplete === "function") opts.onComplete(current, current, isCurrent)
+                    })
+                } else {
+                    // A silent refresh keeps offline edits in the linked files.
+                    _overlaySidecarCommentsOntoRulesModel()
+                    if (typeof opts.onComplete === "function") opts.onComplete(true, true)
+                }
             })
         })
     }
 
-    // Append `rows` into rulesModel in small
-    // batches across event-loop ticks so a large load (~300 rules) stays
-    // responsive instead of freezing in one synchronous burst. `mapFn(row)`
-    // produces each model entry; `onDone()` runs after the final batch.
-    // Guarded by `_rulesPopulateGen`: starting a new populate bumps the
-    // generation and any in-flight chunk loop aborts on its next tick, so two
-    // overlapping refetches can't interleave rows into the model.
-    property int _rulesPopulateGen: 0
-    // Bulk-load suppression: `_appendRowsChunked` yields to the event loop
-    // between chunks, so each chunk's `countChanged` gives RulesSection's 0 ms
-    // coalescing timer a chance to fire — ceil(N/75) full `rebuildDisplay()`
-    // passes instead of one. `scheduleRebuild()` treats this flag as "hold
-    // off"; the transition back to false triggers the single rebuild once the
-    // model has settled.
+    property int _rulesListRequest: 0
+    property var _rulesExpectedRead: null
+    property int _rulesLoadingRequest: 0
+    property int _rulesLocalEditGeneration: 0
     property bool rulesBulkLoading: false
-    function _appendRowsChunked(rows, mapFn, onDone) {
-        var total = rows ? rows.length : 0
-        var gen = (_rulesPopulateGen += 1)
-        if (total === 0) {
-            if (typeof onDone === "function") onDone()
-            return
-        }
-        var CHUNK = 75
-        var i = 0
-        var mapMs = 0
-        var appendMs = 0
-        var chunks = 0
-        var waitStart = 0
-        var waitMs = 0
+
+    // Yield during conversion without exposing a partial table to an editor.
+    function _prepareServiceRows(rows, isCurrent, onDone) {
+        var prepared = []
         function step() {
-            if (gen !== _rulesPopulateGen) return // superseded by a newer load
-            if (waitStart > 0) waitMs += Date.now() - waitStart
-            chunks += 1
-            var end = Math.min(i + CHUNK, total)
-            var t0 = Date.now()
-            var batch = []
-            for (; i < end; i += 1) batch.push(mapFn(rows[i]))
-            var t1 = Date.now()
-            // One append per chunk, not per row: every append emits
-            // countChanged, and each notification re-evaluates every binding
-            // that reads `count`. Measured on 319 rows with one such binding
-            // live — 1922 ms row-by-row against 28 ms in chunks.
-            rulesModel.append(batch)
-            mapMs += t1 - t0
-            appendMs += Date.now() - t1
-            if (i < total) {
-                waitStart = Date.now()
-                Qt.callLater(step)
-            } else {
-                console.log("[perf] populate rows=" + total + " chunks=" + chunks
-                    + " map=" + mapMs + "ms append=" + appendMs
-                    + "ms between-chunks=" + waitMs + "ms")
-                if (typeof onDone === "function") onDone()
+            if (!isCurrent()) {
+                onDone(null)
+                return
             }
+            var end = Math.min(prepared.length + 75, rows.length)
+            for (var i = prepared.length; i < end; i += 1) {
+                var row = _serviceRuleRowToModelRow(rows[i])
+                // The service numbers the two routes independently.
+                row.id = Rules.sequentialRuleId(i)
+                prepared.push(row)
+            }
+            if (end < rows.length) Qt.callLater(step)
+            else onDone(isCurrent() ? prepared : null)
         }
         step()
     }
@@ -8991,27 +9108,62 @@ ApplicationWindow {
     /// `row.comment` via setProperty. Rows that are NOT in the map
     /// keep whatever comment they arrived with — preserves any
     /// legacy comment that came down on the wire.
-    function _overlaySidecarCommentsOntoRulesModel() {
+    property int _rulesCommentModelGeneration: 0
+    property var _rulesCommentRead: null
+    property var _pendingRuleCommentWrites: ({})
+
+    function _overlaySidecarCommentsOntoRulesModel(onComplete, authoritativeKeys) {
+        function complete(ok) {
+            if (typeof onComplete === "function") onComplete(ok)
+        }
         if (!bridgeAvailable
                 || typeof nrrNativeBridge === "undefined"
                 || nrrNativeBridge === null
                 || typeof nrrNativeBridge.rpcSidecarCommentReadAll !== "function") {
+            complete(true)
             return
         }
+        var read = {
+            modelGeneration: _rulesCommentModelGeneration,
+            edited: Object.assign({}, _pendingRuleCommentWrites)
+        }
+        _rulesCommentRead = read
         var corr = nrrNativeBridge.rpcSidecarCommentReadAll()
+        if (!corr) {
+            _rulesCommentRead = null
+            complete(false)
+            return
+        }
         rpcTransport.registerRpcCallback(corr, function(ok, payload, code, msg) {
+            if (read !== _rulesCommentRead) {
+                complete(false)
+                return
+            }
+            _rulesCommentRead = null
+            if (read.modelGeneration !== _rulesCommentModelGeneration) {
+                complete(false)
+                return
+            }
             if (!ok) {
                 console.log("sidecar.comment.read-all failed:", code, msg)
+                complete(false)
                 return
             }
             var map = (payload && payload.comments) || {}
+            var changed = false
             for (var i = 0; i < rulesModel.count; i += 1) {
                 var row = rulesModel.get(i)
                 var sig = Rules.sidecarRuleSignatureString(row)
-                if (Object.prototype.hasOwnProperty.call(map, sig)) {
-                    rulesModel.setProperty(i, "comment", String(map[sig] || ""))
+                if (!read.edited[sig] && (Object.prototype.hasOwnProperty.call(map, sig)
+                        || (authoritativeKeys && authoritativeKeys[sig]))) {
+                    var comment = String(map[sig] || "")
+                    if (comment === String(row.comment || "")) continue
+                    rulesModel.setProperty(i, "comment", comment)
+                    changed = true
                 }
             }
+            if (changed) rulesModelEdited()
+            complete(true)
         })
     }
 
@@ -9059,39 +9211,83 @@ ApplicationWindow {
         if (!bridgeAvailable
                 || typeof nrrNativeBridge === "undefined"
                 || nrrNativeBridge === null
+                || typeof nrrNativeBridge.rpcRulesList !== "function"
                 || typeof nrrNativeBridge.rpcSidecarCommentGc !== "function") {
             statusLine = tr("status.sidecar-comments-gc-unavailable",
                 "Comment storage is not available in this build.")
             return
         }
-        var active = []
-        for (var i = 0; i < rulesModel.count; i += 1) {
-            var p = Rules.sidecarRuleSignatureParts(rulesModel.get(i))
-            if (p.type === "" || p.value === "" || p.route === "") continue
-            active.push({ type: p.type, value: p.value, route: p.route })
+        var navigation = _rulesNavigationReadGeneration
+        var localEdits = _rulesLocalEditGeneration
+        var list = nrrNativeBridge.rpcRulesList()
+        var failed = function() {
+            statusLine = tr("status.rules-refresh-failed", "Could not load the active rules from the service.")
         }
-        var corr = nrrNativeBridge.rpcSidecarCommentGc(active)
-        rpcTransport.registerRpcCallback(corr, function(ok, payload, code, msg) {
-            if (!ok) {
-                statusLine = tr("status.sidecar-comments-gc-failed",
-                    "Failed to clear orphan comments; see logs.")
-                console.log("sidecar.comment.gc failed:", code, msg)
+        if (!list) {
+            failed()
+            return
+        }
+        // The editor can start empty even when the service has active rules.
+        // Use the returned rules list, including a confirmed empty list.
+        rpcTransport.registerRpcCallback(list, function(ok, payload) {
+            if (!ok || !payload || !Array.isArray(payload.rows)
+                    || navigation !== _rulesNavigationReadGeneration || localEdits !== _rulesLocalEditGeneration) {
+                failed()
                 return
             }
-            var removed = (payload && payload.removed) || 0
-            statusLine = Plurals.counted(tr, "status.sidecar-comments-gc-done.", removed,
-                "Cleared {count} orphan comment.", "Cleared {count} orphan comments.")
+            var active = []
+            var keep = function(row) {
+                var p = Rules.sidecarRuleSignatureParts(row)
+                if (p.type === "" || p.value === "" || p.route === "") return false
+                active.push(p)
+                return true
+            }
+            for (var i = 0; i < payload.rows.length; i += 1) {
+                if (keep(ruleEditSupport.serviceRowToModelRow(payload.rows[i]))) continue
+                failed()
+                return
+            }
+            if (unsavedChangesRegistry["rules"] || _offlineRulesPendingPush) {
+                for (var j = 0; j < rulesModel.count; j += 1) keep(rulesModel.get(j))
+            }
+            var completeGc = function(swept, result, code, msg) {
+                if (!swept) {
+                    statusLine = tr("status.sidecar-comments-gc-failed",
+                        "Failed to clear orphan comments; see logs.")
+                    console.log("sidecar.comment.gc failed:", code, msg)
+                    return
+                }
+                var removed = (result && result.removed) || 0
+                statusLine = Plurals.counted(tr, "status.sidecar-comments-gc-done.", removed,
+                    "Cleared {count} orphan comment.", "Cleared {count} orphan comments.")
+            }
+            var corr = nrrNativeBridge.rpcSidecarCommentGc(active)
+            if (corr) rpcTransport.registerRpcCallback(corr, completeGc)
+            else completeGc(false, null, "", "")
         })
     }
 
-    /// Best-effort sidecar write of one row's comment; empty deletes it.
-    /// `answered`, when given, runs once the write has answered or was skipped.
+    /// Sidecar write of one row's comment; empty deletes it.
     function _sidecarWriteCommentForRow(row, answered) {
         if (!bridgeAvailable) {
+            showNotice(tr("status.sidecar-comments-title", "Rule comments"),
+                ruleEditSupport.commentEditMessage(null))
             if (typeof answered === "function") answered()
             return
         }
-        ruleEditSupport.writeComment(row, answered)
+        var sig = Rules.sidecarRuleSignatureString(row)
+        if (_rulesCommentRead) _rulesCommentRead.edited[sig] = true
+        var pending = _pendingRuleCommentWrites[sig]
+        if (!pending) pending = _pendingRuleCommentWrites[sig] = { count: 0, comment: "" }
+        pending.count += 1
+        pending.comment = String((row && row.comment) || "")
+        ruleEditSupport.writeComment(row, function(result) {
+            pending.count -= 1
+            if (pending.count === 0) delete _pendingRuleCommentWrites[sig]
+            if (!result) showNotice(tr("status.sidecar-comments-title", "Rule comments"),
+                ruleEditSupport.commentEditMessage(result))
+            if (typeof answered === "function") answered()
+        })
     }
 
     /// Single-route canonical V1 envelope from `rows` filtered by `route` --
@@ -9151,6 +9347,7 @@ ApplicationWindow {
         setUnsavedChanges("rules", false)
     }
     function _recomputeRulesDirty() {
+        _rulesLocalEditGeneration += 1
         // A fresh edit re-arms the guard the user waved through earlier.
         _rulesGuardAcknowledged = false
         var rows = _rulesModelToRowArray()
@@ -9175,6 +9372,7 @@ ApplicationWindow {
         // that outlives this window.
         if (!_routingBackendConnected()) _offlineRulesMarkerTimer.restart()
         // The Overlaps count is shown on every screen, so it follows each edit.
+        ruleOverlapsController.invalidateSendOver()
         Qt.callLater(refreshRulesOverlaps)
     }
 
@@ -9926,11 +10124,6 @@ ApplicationWindow {
     /// When `true`, the next successful rules-update activation was a merge
     /// apply — re-export the merged revision to the bound files so file==service.
     property bool _mergeApplyPendingWrite: false
-    /// The bound files' texts the merge under review was built from
-    /// (`{ primary, secondary }`), taken as the program's once it is in force;
-    /// null for any other review.
-    property var _mergeTakenTexts: null
-
     /// Mutex against overlapping poll runs. The 30 s timer + manual
     /// "Recheck" button + edit hooks all funnel through
     /// `_driftRecheck()` and must not interleave their async chains.

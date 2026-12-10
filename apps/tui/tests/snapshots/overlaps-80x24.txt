@@ -14,11 +14,11 @@ Service: OK
 │                         ││                                                   │
 │                         │╰───────────────────────────────────────────────────╯
 │                         │╭Rules that cover the same sites────────────────────╮
-│                         ││1. ads.example.net (Domain) names the same sites as│
-│                         ││ads.example.net (Domain) on Main. They are denied: │
-│                         ││on a tie a deny wins over a choice of connection.  │
-│                         ││   Why it wins: A deny wins a tie                  │
-│                         ││   Decision: Not confirmed                         │
-│                         ││   The other rule names the same sites and never   │
+│                         ││1. The overlap covers ads.example.net and its      │
+│                         ││subdomains. ads.example.net (Domain) names the same│
+│                         ││sites as ads.example.net (Domain) on Main. They are│
+│                         ││denied: on a tie a deny wins over a choice of      │
+│                         ││connection.                                        │
+│                         ││   Reason: A deny wins a tie                       │
 ╰─────────────────────────╯╰───────────────────────────────────────────────────╯
 F1: help   q: quit

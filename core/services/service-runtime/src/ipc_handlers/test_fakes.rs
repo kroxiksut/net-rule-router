@@ -438,6 +438,7 @@ pub fn healthy_deps() -> Arc<crate::ipc_handlers::IpcHandlerDeps> {
     use crate::ipc_handlers::operation_status_store::OperationStatusStore;
     Arc::new(crate::ipc_handlers::IpcHandlerDeps {
         auto_rules: None,
+        browser_policy: None,
         // Block-notice mutes/author absent in test deps; the four
         // `block-notices.mutes.*` ops and `block-notices.route-to-secondary`
         // are registered as the unimplemented-operation stub.

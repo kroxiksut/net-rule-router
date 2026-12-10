@@ -1715,10 +1715,10 @@ fn primary_target() -> SecondaryRouteTarget {
     }
 }
 
-fn takeover_filters(
+fn takeover_codegen(
     rule_book: &CanonicalRuleBook,
     observations: &MockAppObservationLookup,
-) -> Vec<Spec> {
+) -> nrr_service_runtime::wfp_codegen::CodegenOutput {
     generate_filters(CodegenInput {
         sid: "S-1-5-21-TEST",
         rule_book,
@@ -1731,7 +1731,6 @@ fn takeover_filters(
         families: nrr_service_runtime::enforcement_planner::FamilyScope::V4Only,
         packet_blocks: true,
     })
-    .filters
 }
 
 fn takeover_flows(
@@ -1828,16 +1827,23 @@ fn a_program_takes_an_address_the_main_link_names_in_every_mechanism() {
             secondary: CanonicalRuleSet::from_rules(vec![app_rule("r-app", APP)]),
         };
 
-        // Filters: the program's permit on the additional link, and the main
-        // link's permit kept beside it.
-        let filters = takeover_filters(&rule_book, &observations);
+        let out = takeover_codegen(&rule_book, &observations);
+        let filters = out.filters;
         assert!(
-            covering(&filters, WfpAction::Permit, CONTESTED).any(|f| in_band(
+            out.secondary_dest_ips.contains(&IpAddr::V4(CONTESTED)),
+            "{how}: the leak guard lost the program's destination",
+        );
+        assert!(filters.iter().any(|f| {
+            f.action == WfpAction::Permit
+                && f.app_pattern.as_deref() == Some(r"C:\Apps\helper.exe")
+                && in_band(f, BASE_SECONDARY, BASE_PRIMARY)
+        }));
+        assert!(
+            covering(&filters, WfpAction::Permit, CONTESTED).all(|f| !in_band(
                 f,
                 BASE_SECONDARY,
                 BASE_PRIMARY
-            )),
-            "{how}: the filter side did not let the program take the address",
+            ) || f.app_pattern.is_some())
         );
         assert!(
             covering(&filters, WfpAction::Permit, CONTESTED).any(|f| in_band(
@@ -1895,6 +1901,8 @@ fn a_program_takes_an_address_the_main_link_names_in_every_mechanism() {
 
 #[test]
 fn a_literal_block_still_wins_over_a_program_that_takes_all_addresses() {
+    use nrr_platform_api::types::WfpLayerKey;
+
     let observations = observations();
     let rule_book = CanonicalRuleBook {
         primary: CanonicalRuleSet::from_rules(Vec::new()),
@@ -1907,13 +1915,22 @@ fn a_literal_block_still_wins_over_a_program_that_takes_all_addresses() {
         ]),
     };
 
-    let filters = takeover_filters(&rule_book, &observations);
+    let filters = takeover_codegen(&rule_book, &observations).filters;
     let blocked = covering(&filters, WfpAction::Block, CONTESTED)
+        .filter(|f| f.layer == WfpLayerKey::AleAuthConnectV4)
         .map(|f| f.weight)
-        .max();
-    let permitted = covering(&filters, WfpAction::Permit, CONTESTED)
+        .max()
+        .expect("the literal Block applies at ALE connect");
+    let permitted = filters
+        .iter()
+        .filter(|f| {
+            f.layer == WfpLayerKey::AleAuthConnectV4
+                && f.action == WfpAction::Permit
+                && f.app_pattern.as_deref() == Some(r"C:\Apps\helper.exe")
+        })
         .map(|f| f.weight)
-        .max();
+        .max()
+        .expect("the program has its application-id permit");
     assert!(
         blocked > permitted,
         "a permit outranks the literal Block: block={blocked:?} permit={permitted:?}",
@@ -1946,10 +1963,9 @@ fn the_census_is_not_asked_when_programs_take_all_addresses() {
         secondary: CanonicalRuleSet::from_rules(vec![app_rule("r-app", APP)]),
     };
 
-    let filters = takeover_filters(&rule_book, &observations);
-    assert!(covering(&filters, WfpAction::Permit, APP_ONLY)
-        .next()
-        .is_some());
+    let out = takeover_codegen(&rule_book, &observations);
+    assert!(out.secondary_dest_ips.contains(&IpAddr::V4(APP_ONLY)));
+    assert!(covering(&out.filters, WfpAction::Permit, APP_ONLY).all(|f| f.app_pattern.is_some()));
     let codegen = routed(
         RouteBehaviorMode::PreferPrimary,
         &rule_book,

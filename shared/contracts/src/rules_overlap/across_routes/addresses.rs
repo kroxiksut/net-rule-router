@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use super::{RouteOverlap, RouteOverlapKind, PRIMARY, SECONDARY};
+use super::{confirmation_key_part, RouteOverlap, RouteOverlapKind, PRIMARY, SECONDARY};
 use crate::ip_block::{IpBlock, IpRange};
 use crate::rules_json::{AddressMatchDto, RuleAction, RuleDto};
 
@@ -48,9 +48,11 @@ impl AddressRule<'_> {
     }
 
     fn key_part(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.route, self.written_type, self.written_value
+        confirmation_key_part(
+            self.route,
+            &self.rule.action,
+            self.written_type,
+            &self.written_value,
         )
     }
 
@@ -117,6 +119,7 @@ fn overlap(p: &AddressRule<'_>, s: &AddressRule<'_>, pieces: &[(bool, u128)]) ->
         kind,
         winner: winner.side(),
         loser: loser.side(),
+        name_scope: None,
         block_wins_tie: one_blocks && kind == RouteOverlapKind::Duplicate,
         // The main route's address inside the additional route's network: it
         // keeps its own link whatever happens to the additional one.

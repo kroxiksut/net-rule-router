@@ -174,6 +174,12 @@ QString NrrNativeBridge::rpcUserSettingsFollow(const QVariantMap &payload) {
                           QJsonObject::fromVariantMap(payload));
 }
 
+QString NrrNativeBridge::rpcOverlapRevokeConfirmation(const QString &key) {
+    QJsonObject payload;
+    payload.insert(QStringLiteral("key"), key);
+    return emitRpcRequest(QStringLiteral("local.overlaps.revoke-confirmation"), payload);
+}
+
 QString NrrNativeBridge::rpcUpdateCheckRun() {
     return emitRpcRequest(QStringLiteral("local.update-check.run"),
                           QJsonObject());

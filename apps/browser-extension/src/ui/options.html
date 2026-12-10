@@ -20,7 +20,29 @@
     <section class="panel">
       <h2 data-i18n="connection_title"></h2>
       <p id="connection-detail" role="status" aria-live="polite"></p>
+      <p role="status" aria-live="polite"><span id="nrr-service-status"></span> <span id="nrr-service-checked-at"></span></p>
+      <div id="nrr-capabilities" hidden>
+        <p data-i18n="nrr_capabilities_title"></p>
+        <dl>
+          <dt data-i18n="language_mode"></dt><dd id="nrr-capability-language"></dd>
+          <dt data-i18n="timezone"></dt><dd id="nrr-capability-timezone"></dd>
+          <dt data-i18n="webrtc"></dt><dd id="nrr-capability-webrtc"></dd>
+        </dl>
+      </div>
       <p class="help" data-i18n="connection_permission_help"></p>
+      <div id="nrr-secondary-policy" hidden>
+        <p data-i18n="nrr_secondary_policy"></p>
+        <p id="nrr-policy-language"></p>
+        <p id="nrr-policy-timezone"></p>
+        <p id="nrr-policy-country"></p>
+        <p id="nrr-site-exit-status" class="muted" role="status" data-i18n="nrr_site_exit_unknown"></p>
+        <div id="nrr-region-comparison" hidden>
+          <label for="nrr-manual-timezone" data-i18n="nrr_compare_manual_timezone"></label>
+          <input id="nrr-manual-timezone" maxlength="128" placeholder="America/Toronto">
+        </div>
+        <button id="nrr-remember-mismatch" type="button" data-i18n="nrr_remember_mismatch" hidden></button>
+        <button id="nrr-use-language" type="button" data-i18n="nrr_use_language" hidden></button>
+      </div>
       <div class="actions"><button id="connect-nrr" type="button" data-i18n="connection_connect"></button><button id="disconnect-nrr" type="button" data-i18n="connection_disconnect"></button></div>
     </section>
     <div class="settings-grid">

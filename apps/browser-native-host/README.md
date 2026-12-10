@@ -1,5 +1,28 @@
 # Browser native host
 
-This experimental component answers a browser extension's diagnostic handshake. A reply expires when the host exits, at most 60 seconds after launch. It does not authenticate the host, confirm that the NRR service is running, report a route, or change browser or NRR settings.
+This experimental component answers a browser extension's diagnostic requests. The host process has a 60-second lifetime limit. The `hello` response describes the host protocol. An explicit `service-negotiate` request reports `negotiated` after the service's OS identity and protocol exchange are verified, `unavailable` when the service endpoint is absent or refuses the connection, or `unknown` when verification could not be completed. This is a point-in-time negotiation. Browser and host identity as seen by the extension, routing, and protection are outside the scope of the result.
 
-The host is not registered or included in a production package yet. The browser integration stays optional, and the extension remains usable without it. Registration, authenticated service access and synchronization require further work and verification on supported systems.
+Windows and Linux packaging includes the native host executable. Browser registration is a separate step, and the extension remains usable without the host.
+
+## Separate Firefox session with the NRR time zone (Linux)
+
+Save a specific time zone for the additional connection in the NRR browser settings. From a terminal in your desktop session, run `/usr/libexec/netrulerouter/nrr-browser-native-host --firefox-timezone-session` and confirm. Firefox opens a fresh temporary profile, and the selected time zone applies to every tab in that session. Firefox Snap must have run normally at least once so its data directory exists.
+
+To restore inheritance, close every window in the temporary session and confirm reopening in the original terminal. Firefox opens the same temporary profile with the inherited environment. The profile is removed when the workflow finishes, so keep permanent data in your regular Firefox profile. This terminal action does not require Native Messaging registration.
+
+On Linux, `policyReadVersion: 1` advertises `secondary-policy-get`. The host queries the service through its verified connection, using the caller's personal policy for the additional connection. The reply contains language and time zone preferences only. It carries no browser state and cannot change policy.
+
+## Prepare a development manifest
+
+Build the host with `cargo build -p nrr-browser-native-host` on a designated test device. Run one of these commands with Node.js 22+ from the workspace root, substituting the absolute path to the host executable on that device.
+
+```text
+node apps/browser-native-host/scripts/manifest.mjs firefox <absolute-host-path>
+node apps/browser-native-host/scripts/manifest.mjs chromium <absolute-host-path> <chromium-extension-id>
+```
+
+Firefox uses the add-on ID declared in the extension source. For Chromium, use the exact ID of the intended installed extension in the test profile. The commands print JSON for inspection. Installation and removal of browser registrations are separate from this development step.
+
+## Capability check
+
+The host advertises the optional read-only capability check with `capabilitiesVersion: 1` in its `hello` response. The protocol-1 `capabilities-get` response marks host identity as `unverified` and reports `unknown` with reason `service-settings-unavailable` for language, timezone and WebRTC. The response includes the version-1 `browserSettings` report with `unknown` for state, source and inheritance. The request makes no call to the service and grants no permission to change settings.

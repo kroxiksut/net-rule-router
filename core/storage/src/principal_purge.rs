@@ -13,6 +13,7 @@ use crate::schema::BASELINE_PRINCIPAL;
 /// output; no FK constraints bind them to each other.
 const PURGED_TABLES: &[&str] = &[
     "route_bindings",
+    "browser_policy_profiles",
     "behavior_mode",
     "secondary_block_policy",
     "route_link_provider_apps",
@@ -214,6 +215,12 @@ mod tests {
     }
 
     fn seed_sid(conn: &Connection, sid: &str) {
+        conn.execute(
+            "INSERT INTO browser_policy_profiles (sid, scope_kind, scope_key, language)
+             VALUES (?1, 'global', '', 'fr-CA')",
+            params![sid],
+        )
+        .expect("browser_policy_profiles");
         conn.execute(
             "INSERT INTO route_bindings (sid, role, stable_id, display_name, user_confirmed, updated_at, binding_source)
              VALUES (?1, 'primary', 'iface-1', 'Ethernet', 1, 1, 'user-assigned')",

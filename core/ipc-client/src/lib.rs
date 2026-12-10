@@ -94,6 +94,10 @@ mod client;
 #[cfg(target_os = "windows")]
 pub mod browser_probe;
 
+/// Negotiation over a Unix stream already authenticated by the platform port.
+#[cfg(target_os = "linux")]
+pub mod browser_probe_unix;
+
 /// Unix `AF_UNIX` reconnect client — the sibling of the Windows
 /// `NamedPipeIpcClient`. Reuses the neutral [`protocol`] layer and the
 /// [`connection`] state machine; the transport is `transport_unix`. No SCM

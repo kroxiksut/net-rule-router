@@ -43,7 +43,7 @@ fn browser_native_profile_cannot_read_logs_or_gain_authority_by_declaring_anothe
     for spec in ipc_operation_catalog() {
         assert_eq!(
             open_to(spec, browser),
-            spec.name == IpcOperationName::ContractNegotiate,
+            matches!(spec.name, IpcOperationName::ContractNegotiate | IpcOperationName::BrowserPolicyGet),
             "browser host must not receive {}",
             spec.name.slug()
         );
@@ -51,7 +51,7 @@ fn browser_native_profile_cannot_read_logs_or_gain_authority_by_declaring_anothe
     for declared in IpcClientProfile::ALL {
         let narrowed = browser.narrowed_by(declared);
         for spec in ipc_operation_catalog() {
-            if open_to(spec, narrowed) {
+            if open_to(spec, narrowed) && spec.name != IpcOperationName::BrowserPolicyGet {
                 assert!(open_to(spec, browser) && open_to(spec, declared));
             }
         }
@@ -114,7 +114,12 @@ fn narrowing_keeps_only_what_both_profiles_may_invoke() {
         for declared in IpcClientProfile::ALL {
             let narrowed = proven.narrowed_by(declared);
             for item in ipc_operation_catalog() {
-                if item.allowed_clients.contains(&narrowed) {
+                // Linux additionally checks the transport's original profile for
+                // this personal query; Windows refuses the browser query.
+                if item.allowed_clients.contains(&narrowed)
+                    && !(narrowed == IpcClientProfile::BrowserNative
+                        && item.name == IpcOperationName::BrowserPolicyGet)
+                {
                     assert!(
                         item.allowed_clients.contains(&proven)
                             && item.allowed_clients.contains(&declared),

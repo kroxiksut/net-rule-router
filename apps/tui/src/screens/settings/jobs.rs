@@ -107,6 +107,90 @@ pub fn load_policy() -> Job {
     })
 }
 
+pub fn load_browser_policy(serial: u64, connection_generation: u64) -> Job {
+    job(move |client| {
+        fn secondary<T>(field: &nrr_shared::ipc_payloads::BrowserPolicyField<T>) -> bool {
+            use nrr_shared::ipc_payloads::{BrowserPolicyField, BrowserPolicySourceDto};
+            match field {
+                BrowserPolicyField::Unknown => true,
+                BrowserPolicyField::BrowserDefault { source }
+                | BrowserPolicyField::FollowRoute { source }
+                | BrowserPolicyField::Configured { source, .. } => {
+                    *source == BrowserPolicySourceDto::Secondary
+                }
+            }
+        }
+        let result = read::<nrr_shared::ipc_payloads::BrowserPolicyGetResponse>(
+            client,
+            Op::BrowserPolicyGet,
+            json!({"scope": "secondary"}),
+        )
+        .and_then(|response| {
+            if response.version == nrr_shared::ipc_payloads::BROWSER_POLICY_GET_VERSION
+                && secondary(&response.language)
+                && secondary(&response.timezone)
+            {
+                Ok(response)
+            } else {
+                Err(Failure::detail("Unsupported browser policy response"))
+            }
+        });
+        Reply::new(move |app| {
+            if app.link.is_connected()
+                && app.dns_connection_generation == connection_generation
+                && app.settings.browser_policy_read_serial == serial
+            {
+                if let Ok(ref response) = result {
+                    if let Some(profile) = super::browser_profile_from_response(response) {
+                        app.settings.browser_language_draft = profile.language;
+                        app.settings.browser_timezone_draft = profile.timezone;
+                        app.settings.browser_country_draft = profile.country;
+                    }
+                }
+                app.settings.data.browser_policy = loaded(result);
+            }
+        })
+    })
+}
+
+pub fn write_browser_policy(
+    request: nrr_shared::ipc_payloads::BrowserPolicySecondarySetRequest,
+) -> Job {
+    job(move |client| {
+        let payload =
+            serde_json::to_value(request).map_err(|error| Failure::detail(error.to_string()));
+        let result = payload
+            .and_then(|payload| call(client, Op::BrowserPolicySecondarySet, payload))
+            .and_then(|value| {
+                if value.get("saved").and_then(Value::as_bool) == Some(true) {
+                    Ok(())
+                } else {
+                    Err(Failure::detail("Invalid browser policy response"))
+                }
+            });
+        Reply::new(move |app| {
+            app.settings.browser_policy_saving = false;
+            match result {
+                Ok(()) => {
+                    app.settings.browser_policy_dirty = false;
+                    app.settings.done(Words::Key(text::BROWSER_SAVED));
+                    app.settings.browser_policy_read_serial =
+                        app.settings.browser_policy_read_serial.saturating_add(1);
+                    app.settings.data.browser_policy = Loadable::Loading;
+                    app.outbox.push(load_browser_policy(
+                        app.settings.browser_policy_read_serial,
+                        app.dns_connection_generation,
+                    ));
+                }
+                Err(failure) if failure.slug == "busy-conflict" => {
+                    app.settings.refuse(Words::Key(text::BROWSER_CONFLICT));
+                }
+                Err(failure) => app.settings.failed(text::NOT_SAVED, failure),
+            }
+        })
+    })
+}
+
 /// Reads the live policy, then runs `then` over it: a pick that asks about
 /// protection must not decide on a level the tray changed since the section
 /// loaded. An unreadable policy keeps the one already shown.

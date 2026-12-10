@@ -9,7 +9,7 @@ use nrr_client_logic::rules_table::{
 };
 use nrr_shared::platform_profile::PlatformProfile;
 use nrr_shared::rules_json::FREE_MAX_RULES;
-use nrr_shared::rules_overlap::{find_route_overlaps, OverlapRule, RouteOverlap};
+use nrr_shared::rules_overlap::{find_route_overlaps, RouteOverlap};
 
 use super::ace;
 use super::apply::book_of;
@@ -662,19 +662,13 @@ fn overlaps_with(
         return Vec::new();
     };
     let pairs = find_route_overlaps(&book, include_subdomains);
-    // Ids are unique across both routes; a block rule rides in the secondary
-    // bucket but is not a route.
-    let route_of = |side: &OverlapRule| -> String {
-        match rules.iter().find(|r| r.id == side.rule_id) {
-            Some(rule) => rule.target_route.as_str().to_owned(),
-            None => side.route.clone(),
-        }
-    };
     overlaps_of_rule(&pairs, &id)
         .map(|pair| Overlap {
             pair: pair.clone(),
-            winner_route: route_of(&pair.winner),
-            loser_route: route_of(&pair.loser),
+            winner_route: crate::screens::overlaps::overlap_route(rules.iter(), &pair.winner)
+                .to_owned(),
+            loser_route: crate::screens::overlaps::overlap_route(rules.iter(), &pair.loser)
+                .to_owned(),
         })
         .collect()
 }

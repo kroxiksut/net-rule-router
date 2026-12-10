@@ -36,7 +36,8 @@ members = [
 # `third_party/tappers` is a vendored copy built only as a dependency: as a
 # member, `cargo test --workspace` would run its tests, which create real
 # interfaces and need root, and our lints would judge code we keep verbatim.
-exclude = ["fuzz", "third_party/tappers"]
+# `third_party/nrr-zbus` is likewise a vendored dependency, not a workspace member.
+exclude = ["fuzz", "third_party/tappers", "third_party/nrr-zbus"]
 resolver = "2"
 
 [workspace.package]

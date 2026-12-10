@@ -72,7 +72,7 @@ QtObject {
     /// The launcher makes the same refusal on its own (`done(false, false,
     /// "rules-file-hand-edited")`), whoever calls; `overwrite` is the user's
     /// answer that the file may go.
-    function writeRoute(route, path, rows, includeComments, os, done, keep, overwrite) {
+    function writeRoute(route, path, rows, includeComments, os, done, keep, overwrite, stillCurrent) {
         var finish = function(ok, changed, code) {
             if (typeof done === "function") done(!!ok, !!changed, String(code || ""))
         }
@@ -85,9 +85,15 @@ QtObject {
             return
         }
         readPassthroughSections(route, function(sections) {
+            if (stillCurrent && !stillCurrent()) {
+                finish(false, false, "rules-file-write-superseded")
+                return
+            }
             var text = Rules.buildCanonicalRulesText(
                 rows, route, sections, !!includeComments, os, writer.hintLines())
-            if (writer.fileHoldsText(path, text)) {
+            // A guarded export leaves comparison and attribution in the
+            // launcher's write request, which reads the file again.
+            if (!stillCurrent && writer.fileHoldsText(path, text)) {
                 writer.noteWritten(path)
                 finish(true, false)
                 return
@@ -110,7 +116,7 @@ QtObject {
                     finish(false, false, code)
                     return
                 }
-                finish(true, true)
+                finish(true, !payload || payload.written !== false)
             })
         })
     }

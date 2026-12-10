@@ -31,10 +31,12 @@ use nrr_platform_api::path_registration::PathRegistrationPort;
 use nrr_platform_api::service_control::ServiceStatusReport;
 use nrr_platform_api::service_placement::RegistrationCheck;
 use nrr_shared::ipc_payloads::{
-    BlockNoticeMuteDto, BlockNoticeMuteScopeDto, ConnHistoryListResponse, DohResolverEntryDto,
-    DohResolversGetResponse, LocalDnsSuffixesGetResponse, LocalNetworksGetResponse,
-    LogRetentionConfigDto, LogRetentionConfigSetRequest, RetentionSettingsDto,
-    RetentionSettingsSetRequest, RollbackTargetDto, SettingsExportFullRequest, StorageUsageDto,
+    BlockNoticeMuteDto, BlockNoticeMuteScopeDto, BrowserPolicyGetResponse,
+    BrowserPolicySecondarySetRequest, BrowserRegionalChoiceDto, BrowserRegionalProfileDto,
+    ConnHistoryListResponse, DohResolverEntryDto, DohResolversGetResponse,
+    LocalDnsSuffixesGetResponse, LocalNetworksGetResponse, LogRetentionConfigDto,
+    LogRetentionConfigSetRequest, RetentionSettingsDto, RetentionSettingsSetRequest,
+    RollbackTargetDto, SettingsExportFullRequest, StorageUsageDto,
     ThirdPartyComponentsListResponse, TrafficStatsGetResponse, TrafficStatsSettingsDto,
 };
 use nrr_shared::ipc_transport::IpcErrorCode;
@@ -137,6 +139,7 @@ use crate::view::{Panel, ScreenView, Segment, StateTone, ViewLine};
 pub enum Category {
     Notifications,
     Routing,
+    BrowserExtension,
     FailurePolicy,
     Service,
     Presets,
@@ -147,9 +150,10 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Notifications,
         Self::Routing,
+        Self::BrowserExtension,
         Self::FailurePolicy,
         Self::Service,
         Self::Presets,
@@ -163,6 +167,7 @@ impl Category {
         match self {
             Self::Notifications => text::NOTIFICATIONS,
             Self::Routing => text::ROUTING,
+            Self::BrowserExtension => text::BROWSER_EXTENSION,
             Self::FailurePolicy => text::FAILURE_POLICY,
             Self::Service => text::SERVICE,
             Self::Presets => text::PRESETS,
@@ -177,6 +182,7 @@ impl Category {
         match id {
             "notifications" => Some(Self::Notifications),
             "routing" => Some(Self::Routing),
+            "browser-extension" => Some(Self::BrowserExtension),
             "failure-policy" => Some(Self::FailurePolicy),
             "service" => Some(Self::Service),
             "presets" => Some(Self::Presets),
@@ -309,6 +315,7 @@ pub type ConsolePort = fn() -> Result<(Box<dyn PathRegistrationPort>, PathBuf), 
 /// What the service answered, per section.
 #[derive(Clone, Debug, Default)]
 pub struct Data {
+    pub browser_policy: Loadable<BrowserPolicyGetResponse>,
     /// The raw `route-policy` of the last snapshot, the base of every write.
     pub policy: Loadable<Map<String, Value>>,
     pub stability: Loadable<Map<String, Value>>,
@@ -443,6 +450,13 @@ pub enum RollbackOffer {
 
 #[derive(Debug)]
 pub struct SettingsState {
+    pub browser_policy_dirty: bool,
+    pub browser_policy_saving: bool,
+    pub browser_language_draft: Option<BrowserRegionalChoiceDto>,
+    pub browser_timezone_draft: Option<BrowserRegionalChoiceDto>,
+    pub browser_country_draft: Option<BrowserRegionalChoiceDto>,
+    /// Discards an older browser-policy read when a newer one starts.
+    pub browser_policy_read_serial: u64,
     /// The open section; `None` lists the sections.
     pub open: Option<Category>,
     /// Read-only agreement viewer; separate from the first-run acceptance gate.
@@ -518,6 +532,12 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
+            browser_policy_dirty: false,
+            browser_policy_saving: false,
+            browser_language_draft: None,
+            browser_timezone_draft: None,
+            browser_country_draft: None,
+            browser_policy_read_serial: 0,
             open: None,
             license_info: false,
             recovery_script_info: false,
@@ -1103,6 +1123,7 @@ fn search_data_loading(app: &AppState, category: Category) -> bool {
         }
         Category::Traffic => loading(&data.traffic),
         Category::Updates => loading(&data.third_party),
+        Category::BrowserExtension => loading(&data.browser_policy),
         Category::Presets | Category::Terminal => false,
     }
 }
@@ -1564,6 +1585,7 @@ fn load(app: &mut AppState) {
     if !app.link.is_connected() {
         return;
     }
+    let connection_generation = app.dns_connection_generation;
     let s = &mut app.settings;
     let stability_wanted = nrr_client_logic::stability::any_key_applies(Some(&s.supports_map()));
     let day = s.clock.local_day();
@@ -1620,6 +1642,16 @@ fn load(app: &mut AppState) {
             s.data.third_party.start();
             queue.push(jobs::load_third_party());
         }
+        Category::BrowserExtension => {
+            if !s.browser_policy_dirty {
+                s.browser_policy_read_serial = s.browser_policy_read_serial.saturating_add(1);
+                s.data.browser_policy = Loadable::Loading;
+                queue.push(jobs::load_browser_policy(
+                    s.browser_policy_read_serial,
+                    connection_generation,
+                ));
+            }
+        }
         Category::Service | Category::Terminal => {}
     }
     for job in queue {
@@ -1672,6 +1704,12 @@ fn needs_service(id: ItemId) -> bool {
             | ItemId::SafeDisableTerm
             | ItemId::RulesPauseTerm
             | ItemId::Pref(_)
+            | ItemId::BrowserLanguageMode
+            | ItemId::BrowserTimezoneMode
+            | ItemId::BrowserLanguageValue
+            | ItemId::BrowserTimezoneValue
+            | ItemId::BrowserCountryMode
+            | ItemId::BrowserCountryValue
             | ItemId::ServiceStart
             | ItemId::ServiceStartInfo
             | ItemId::ServiceStop
@@ -1694,7 +1732,72 @@ fn open_chrome_settings(settings: &mut SettingsState, launcher: &dyn BrowserSett
     }
 }
 
+fn browser_profile_from_response(
+    policy: &BrowserPolicyGetResponse,
+) -> Option<BrowserRegionalProfileDto> {
+    use nrr_shared::ipc_payloads::{BrowserPolicyField, BrowserPolicySourceDto};
+    fn convert(field: &BrowserPolicyField<String>) -> Option<Option<BrowserRegionalChoiceDto>> {
+        match field {
+            BrowserPolicyField::Unknown => Some(None),
+            BrowserPolicyField::BrowserDefault {
+                source: BrowserPolicySourceDto::Secondary,
+            } => Some(Some(BrowserRegionalChoiceDto::BrowserDefault)),
+            BrowserPolicyField::FollowRoute {
+                source: BrowserPolicySourceDto::Secondary,
+            } => Some(Some(BrowserRegionalChoiceDto::FollowRoute)),
+            BrowserPolicyField::Configured {
+                source: BrowserPolicySourceDto::Secondary,
+                value,
+            } => Some(Some(BrowserRegionalChoiceDto::Configured {
+                value: value.clone(),
+            })),
+            _ => None,
+        }
+    }
+    Some(BrowserRegionalProfileDto {
+        country: convert(&policy.country)?,
+        language: convert(&policy.language)?,
+        timezone: convert(&policy.timezone)?,
+    })
+}
+
+fn browser_draft_for_mode(
+    mode: &str,
+    previous: Option<BrowserRegionalChoiceDto>,
+) -> Option<BrowserRegionalChoiceDto> {
+    match mode {
+        "browser-default" => Some(BrowserRegionalChoiceDto::BrowserDefault),
+        "configured" => Some(match previous {
+            Some(BrowserRegionalChoiceDto::Configured { value }) => {
+                BrowserRegionalChoiceDto::Configured { value }
+            }
+            _ => BrowserRegionalChoiceDto::Configured {
+                value: String::new(),
+            },
+        }),
+        "follow-route" if matches!(previous, Some(BrowserRegionalChoiceDto::FollowRoute)) => {
+            previous
+        }
+        _ => None,
+    }
+}
+
 fn activate(app: &mut AppState, item: &Item, input: Input) {
+    if app.settings.browser_policy_saving
+        && matches!(
+            item.id,
+            ItemId::BrowserLanguageMode
+                | ItemId::BrowserTimezoneMode
+                | ItemId::BrowserLanguageValue
+                | ItemId::BrowserTimezoneValue
+                | ItemId::BrowserCountryMode
+                | ItemId::BrowserCountryValue
+                | ItemId::BrowserSave
+                | ItemId::BrowserReload
+        )
+    {
+        return;
+    }
     if needs_service(item.id) && !app.link.is_connected() {
         app.settings.refuse(Words::Key(text::OFFLINE));
         return;
@@ -1704,6 +1807,70 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         _ => false,
     };
     let job = match (item.id, input) {
+        (ItemId::BrowserLanguageMode, Input::Pick(mode)) => {
+            app.settings.browser_language_draft =
+                browser_draft_for_mode(mode, app.settings.browser_language_draft.clone());
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserCountryMode, Input::Pick(mode)) => {
+            app.settings.browser_country_draft =
+                browser_draft_for_mode(mode, app.settings.browser_country_draft.clone());
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserCountryValue, Input::Text(value)) => {
+            app.settings.browser_country_draft = Some(BrowserRegionalChoiceDto::Configured {
+                value: value.trim().to_ascii_uppercase(),
+            });
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserTimezoneMode, Input::Pick(mode)) => {
+            app.settings.browser_timezone_draft =
+                browser_draft_for_mode(mode, app.settings.browser_timezone_draft.clone());
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserLanguageValue, Input::Text(value)) => {
+            app.settings.browser_language_draft =
+                Some(BrowserRegionalChoiceDto::Configured { value });
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserTimezoneValue, Input::Text(value)) => {
+            app.settings.browser_timezone_draft =
+                Some(BrowserRegionalChoiceDto::Configured { value });
+            app.settings.browser_policy_dirty = true;
+            None
+        }
+        (ItemId::BrowserReload, Input::Run) => {
+            app.settings.browser_policy_dirty = false;
+            app.settings.browser_policy_read_serial =
+                app.settings.browser_policy_read_serial.saturating_add(1);
+            app.settings.data.browser_policy = Loadable::Loading;
+            Some(jobs::load_browser_policy(
+                app.settings.browser_policy_read_serial,
+                app.dns_connection_generation,
+            ))
+        }
+        (ItemId::BrowserSave, Input::Run) => {
+            let Some(policy) = app.settings.data.browser_policy.ready() else {
+                return;
+            };
+            let Some(expected) = browser_profile_from_response(policy) else {
+                return;
+            };
+            let desired = BrowserRegionalProfileDto {
+                country: app.settings.browser_country_draft.clone(),
+                language: app.settings.browser_language_draft.clone(),
+                timezone: app.settings.browser_timezone_draft.clone(),
+            };
+            app.settings.browser_policy_saving = true;
+            Some(jobs::write_browser_policy(
+                BrowserPolicySecondarySetRequest { expected, desired },
+            ))
+        }
         (ItemId::DnsCompatibilityRecheck, Input::Run) => {
             crate::dns_compatibility::recheck(app);
             None

@@ -72,6 +72,10 @@ pub mod file_handoff;
 #[cfg(target_os = "linux")]
 pub mod peer_cred;
 
+/// Connected service verification for the browser native host.
+#[cfg(all(target_os = "linux", feature = "browser-peer"))]
+pub mod browser_peer;
+
 /// Wire codec for the DNS messages the resolver exchanges — pure over bytes, so
 /// its tests run on any host.
 pub mod dns_message;

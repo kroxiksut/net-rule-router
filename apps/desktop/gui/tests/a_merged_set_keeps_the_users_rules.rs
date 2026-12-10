@@ -49,6 +49,7 @@ function table() {
 var rulesModel = model([]);
 var parsed = {}, setSections = {}, ownSections = {};
 var dryRunAnswer = null;
+var commentEditor = null;
 var nrrNativeBridge = {
     rpcMutationSubmit: function(kind, payload, dryRun) { say("service " + kind + (dryRun ? " dry run" : "")); return "corr" },
     rpcSidecarPassthroughRead: function(route) { return "read:" + route },
@@ -63,7 +64,7 @@ function _parseCanonicalRulesAsync(text, route, startId, callback) {
     callback({ rows: (parsed[route] || []).map(function(r) { return Object.assign({}, r) }),
                passthrough: setSections[route] || [], duplicateSections: [] })
 }
-function _writeImportedComments() {}
+function _writeImportedComments(rows, checkpoint, settled) { settled() }
 function _bindImportedSourcePaths() { say("set files bound") }
 function _holdForAlert() { return false }
 function _announcePreviewRefusal() { return false }

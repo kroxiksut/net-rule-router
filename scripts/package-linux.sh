@@ -52,7 +52,7 @@ Usage: package-linux.sh [options]
   --out DIR            output directory (default: <cargo target dir>/packages)
   --maintainer TEXT    Maintainer of the .deb and Packager of the .rpm (default:
                        $NRR_PACKAGE_MAINTAINER, else "NetRuleRouter <fmalkov91@gmail.com>")
-  --max-glibc X.Y      fail when the service, nrr-cli or nrr-tui need a glibc newer
+  --max-glibc X.Y      fail when base package binaries need a glibc newer
                        than X.Y (the release passes 2.28 for the headless build)
 EOF
 }
@@ -330,7 +330,7 @@ $(printf '%s\n' "$expected" | sed 's|^|root|')"
 bash "$script_dir/clean-sync-duplicates.sh"
 
 if [ "$do_build" -eq 1 ]; then
-  cargo_args=(build --release --locked -p nrr-linux-service -p nrr-cli -p nrr-tui)
+  cargo_args=(build --release --locked -p nrr-linux-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host)
   if [ "$headless" -eq 0 ]; then
     cargo_args+=(-p nrr-launcher -p nrr-qt-host)
   fi
@@ -357,10 +357,12 @@ require_binary() {
 }
 service_bin="$bin_dir/$NRR_SERVICE_EXE_NAME"
 require_binary "$service_bin" "-p nrr-linux-service"
+browser_host_bin="$bin_dir/nrr-browser-native-host"
+require_binary "$browser_host_bin" "-p nrr-browser-native-host"
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
   require_binary "$bin_dir/$name" "-p nrr-cli -p nrr-tui"
 done
-base_elves=("$service_bin")
+base_elves=("$service_bin" "$browser_host_bin")
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
   base_elves+=("$bin_dir/$name")
 done
@@ -408,9 +410,9 @@ fi
 # installs on the old systems and then fails to start.
 if [ -n "$max_glibc" ]; then
   [ -n "$glibc_base" ] ||
-    die "could not measure the glibc the service, nrr-cli and nrr-tui need (readelf found no GLIBC_ versions), so --max-glibc $max_glibc cannot be checked"
+    die "could not measure the glibc the base package binaries need (readelf found no GLIBC_ versions), so --max-glibc $max_glibc cannot be checked"
   if [ "$(printf '%s\n%s\n' "$max_glibc" "$glibc_base" | sort -V | tail -n 1)" != "$max_glibc" ]; then
-    die "the service, nrr-cli and nrr-tui need glibc $glibc_base, newer than the allowed $max_glibc: build them on a system whose glibc is $max_glibc or older"
+    die "the base package binaries need glibc $glibc_base, newer than the allowed $max_glibc: build them on a system whose glibc is $max_glibc or older"
   fi
 fi
 
@@ -501,12 +503,13 @@ write_build_info() {
 EOF
 }
 
-# The service, the console, the terminal interface, and what they read beside
-# themselves. Shared by the netrulerouter package and both archives.
+# The service, the console, the terminal interface, the browser host and the
+# adjacent payload. Shared by the netrulerouter package and both archives.
 stage_base() {
   local root="$1" name text
   install -d -m 0755 "$root$libexec" "$root$NRR_COMMAND_LINK_DIR"
   install -m 0755 "$service_bin" "$root$libexec/$NRR_SERVICE_EXE_NAME"
+  install -m 0755 "$browser_host_bin" "$root$libexec/nrr-browser-native-host"
   for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
     install -m 0755 "$bin_dir/$name" "$root$libexec/$name"
     # A link, so /proc/<pid>/exe names the real file and the program finds its
@@ -519,12 +522,13 @@ stage_base() {
   install -D -m 0755 -T "$script_dir/reset-network.sh" "$root$libexec/scripts/reset-network.sh"
   install -D -m 0644 -T "$script_dir/lib/service-paths.sh" "$root$libexec/scripts/lib/service-paths.sh"
   # The notices the crate licences ask to travel with the binaries, and the
-  # texts of the vendored crate the service compiles in.
+  # texts of the vendored crates compiled into the base binaries.
   install -D -m 0644 -T "$repo_root/THIRD_PARTY_LICENSES.md" "$root$libexec/licenses/THIRD_PARTY_LICENSES.md"
   for text in "$repo_root"/third_party/tappers/LICENSE*; do
     [ -f "$text" ] || die "missing the licence texts of third_party/tappers"
     install -m 0644 -T "$text" "$root$libexec/licenses/tappers-${text##*/}"
   done
+  install -m 0644 -T "$repo_root/third_party/nrr-zbus/LICENSE" "$root$libexec/licenses/nrr-zbus-LICENSE"
   write_build_info "$root$libexec/build-info.json"
   # Beside the binaries, where the window and nrr-tui look for it.
   cp -R -- "$docs_out" "$root$libexec/docs"

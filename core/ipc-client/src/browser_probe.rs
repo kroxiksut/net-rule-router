@@ -17,15 +17,12 @@ use crate::protocol::{
 use crate::transport::{self, PipeIo};
 use crate::wire::{read_frame, write_frame};
 
-/// Try only protocol negotiation with the verified SCM service. Returns false
-/// on every transport, identity, version or refusal error. This does not prove
-/// that a particular browser or extension launched the host.
-pub fn negotiate_service() -> bool {
-    let handle = match transport::connect() {
-        Ok(handle) => handle,
-        Err(_) => return false,
-    };
-    negotiate_connected(handle)
+/// Try only protocol negotiation with the verified SCM service.
+/// The endpoint-open error is preserved separately from a failed verification
+/// or exchange. This does not authenticate the browser or extension.
+pub fn negotiate_service() -> io::Result<bool> {
+    let handle = transport::connect().map_err(|code| io::Error::from_raw_os_error(code as i32))?;
+    Ok(negotiate_connected(handle))
 }
 
 // Owns and closes `handle`. Check server identity before constructing any

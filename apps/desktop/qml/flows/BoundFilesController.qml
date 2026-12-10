@@ -46,7 +46,7 @@ QtObject {
     /// misleading "saved" report for a route nobody touched); `held` when the
     /// launcher refused because the file was edited by hand and `overwrite`
     /// did not say the user agrees to lose that.
-    function writeRouteToPath(route, path, includeComments, onDone, overwrite) {
+    function writeRouteToPath(route, path, includeComments, onDone, overwrite, stillCurrent) {
         var done = function(ok, changed, held) {
             if (typeof onDone === "function") onDone(!!ok, !!changed, !!held)
         }
@@ -62,12 +62,12 @@ QtObject {
             root.platformProfile.os,
             function(ok, changed, code) {
                 var held = !ok && code === "rules-file-hand-edited"
-                if (!ok && !held) {
+                if (!ok && !held && code !== "rules-file-write-superseded") {
                     root.statusLine = root.tr("status.export-write-failed",
                         "Cannot save the rules file to the chosen place.") + " " + path
                 }
                 done(ok, changed, held)
-            }, undefined, overwrite === true)
+            }, undefined, overwrite === true, stillCurrent)
     }
 
     // ── the "this is one of the app's own rule sets" gate ────────────────
@@ -195,15 +195,16 @@ QtObject {
     /// actually changed. A file edited by hand is refused by the launcher and
     /// asked about here (`rulesFileEditedDialog`), whichever gesture wrote;
     /// `overwrite` is that dialog's "replace the file".
-    function _writeTargets(targets, allowFactory, onDone, overwrite) {
+    function _writeTargets(targets, allowFactory, onDone, overwrite, stillCurrent) {
         // `heldPaths`: files kept as edited by hand; the user is asked about them.
         var done = function(ok, paths, heldPaths) {
             if (typeof onDone === "function") onDone(!!ok, paths || [], heldPaths || [])
         }
+        if (stillCurrent && !stillCurrent()) { done(false, []); return }
         if (!targets || targets.length === 0) { done(true, []); return }
         if (!allowFactory && _guardFactoryTargets(targets,
                 function(resolved, sameLocation) {
-                    _writeTargets(resolved, sameLocation, onDone, overwrite)
+                    _writeTargets(resolved, sameLocation, onDone, overwrite, stillCurrent)
                 },
                 function() { done(false, []) })) return
         var pending = targets.length
@@ -231,6 +232,7 @@ QtObject {
         }
         var writeOne = function(t) {
             writeRouteToPath(t.route, t.path, t.includeComments, function(ok, changed, kept) {
+                if (stillCurrent && !stillCurrent()) { okAll = false; settle(); return }
                 if (kept) {
                     // The table still differs from the file; the chip and the
                     // close prompt keep saying so until the user answers.
@@ -255,7 +257,7 @@ QtObject {
                 }
                 root.suggestRulesFolder(t.path)
                 settle()
-            }, overwrite === true)
+            }, overwrite === true, stillCurrent)
         }
         for (var i = 0; i < targets.length; i += 1) writeOne(targets[i])
     }
@@ -516,9 +518,10 @@ QtObject {
         // The window owns the linked files while it runs, hidden or not.
         root._refreshRulesFromService({
             silent: true,
-            onComplete: function(ok) {
+            waitForComments: true,
+            onComplete: function(ok, reloaded, stillCurrent) {
                 if (!ok) return
-                _followServiceIntoBoundFiles()
+                _followServiceIntoBoundFiles(stillCurrent)
             }
         })
     }
@@ -526,11 +529,12 @@ QtObject {
     /// The terminal may have bound another set and applied it a moment ago:
     /// the files are named only once the window knows, or that set's rules
     /// land in the files of the one the user left.
-    function _followServiceIntoBoundFiles() {
+    function _followServiceIntoBoundFiles(stillCurrent) {
         var follower = root.userSettingsFollower
         var write = function() {
+            if (stillCurrent && !stillCurrent()) return
             _reconcileBoundFileDirty()
-            _followServiceIntoFiles(false)
+            _followServiceIntoFiles(false, stillCurrent)
         }
         if (follower) follower.follow(write)
         else write()
@@ -552,6 +556,9 @@ QtObject {
 
     function _rereadAfterServiceWrite() {
         if (!root || !root.bridgeAvailable) return
+        // The exact activation read already owns the table and linked write.
+        // A failed exact read releases this ownership and restarts the timer.
+        if (root._rulesExpectedRead && root._rulesExpectedRead.isCurrent()) return
         if (root.unsavedChangesRegistry && root.unsavedChangesRegistry["rules"]) return
         // An apply of this window's own is still landing, or a form is open
         // over a row the re-read would move.
@@ -563,9 +570,10 @@ QtObject {
         root._refreshRulesFromService({
             silent: true,
             ifStale: true,
-            onComplete: function(ok, reloaded) {
+            waitForComments: true,
+            onComplete: function(ok, reloaded, stillCurrent) {
                 if (!ok || !reloaded) return
-                _followServiceIntoBoundFiles()
+                _followServiceIntoBoundFiles(stillCurrent)
             }
         })
     }
@@ -609,18 +617,19 @@ QtObject {
     /// The rules in force changed elsewhere and the table follows them: so do
     /// the linked files, except one edited by hand since the program wrote
     /// it. That one is kept and the user is asked (`rulesFileEditedDialog`).
-    function _followServiceIntoFiles(toast) {
+    function _followServiceIntoFiles(toast, stillCurrent) {
         if (String(root.prefs.lastSavedPathPrimary || "") === "")
             root._filesSyncDirtyPrimary = false
         if (String(root.prefs.lastSavedPathSecondary || "") === "")
             root._filesSyncDirtySecondary = false
         _splitHandEdited(function(free, held) {
+            if (stillCurrent && !stillCurrent()) return
             _writeTargets(free, false, function(ok, written) {
                 if (toast && ok && written.length > 0) {
                     root.statusLine = root.tr("status.bound-file-saved", "Bound rules file saved.")
                         + " → " + written.join("\n")
                 }
-            })
+            }, undefined, stillCurrent)
             for (var i = 0; i < held.length; i += 1) {
                 if (held[i].route === "primary") root._filesSyncDirtyPrimary = true
                 else root._filesSyncDirtySecondary = true
@@ -817,14 +826,17 @@ QtObject {
     /// against the file first, so a clean route costs nothing — and the dirty
     /// flags cannot be trusted here anyway, because the reconcile that sets
     /// them is async and often has not answered yet when an apply completes.
-    function _persistBoundFilesAfterApply() {
+    function _persistBoundFilesAfterApply(stillCurrent, onDone) {
         // The table now matches the service; a route with no file has nothing
         // left to save, and only an apply or a pull can tell it so.
         if (String(root.prefs.lastSavedPathPrimary || "") === "")
             root._filesSyncDirtyPrimary = false
         if (String(root.prefs.lastSavedPathSecondary || "") === "")
             root._filesSyncDirtySecondary = false
-        _writeBoundFiles(false, _noticeUnlessWritten, true /* includeClean */)
+        _writeBoundFiles(false, function(ok, written, held) {
+            if (!stillCurrent || stillCurrent()) _noticeUnlessWritten(ok, written, held)
+            if (typeof onDone === "function") onDone()
+        }, true /* includeClean */, stillCurrent)
     }
 
     /// After an apply's write: a failure the user is not already asked about
@@ -848,32 +860,6 @@ QtObject {
             "body": root.tr("notifications.rules-file-not-written.body",
                 "The rules are in force, but writing them to your rules file failed, so the file still holds the previous rules. Use \"Save to file\" on the Rules screen to try again.")
         })
-    }
-
-    /// A merge built from `taken` (`{ primary, secondary }` file texts, or
-    /// null) is in force: a bound file still holding the text it was merged
-    /// from is the program's version, so following the merged rules writes it
-    /// unasked. One edited since stays the user's and is asked about.
-    function noteMergedFrom(taken, done) {
-        var paths = {
-            primary: String(root.prefs.lastSavedPathPrimary || ""),
-            secondary: String(root.prefs.lastSavedPathSecondary || "")
-        }
-        var current = { primary: _fileText(paths.primary), secondary: _fileText(paths.secondary) }
-        var pending = Pure.mergeTakenPaths(paths, taken, current)
-        var next = function() {
-            if (pending.length === 0) { done(); return }
-            writer.noteWritten(pending.shift(), next)
-        }
-        next()
-    }
-
-    /// `path`'s text as the merge read it, null when there is none to read.
-    function _fileText(path) {
-        if (path === "" || typeof nrrNativeBridge.readFileBytes !== "function"
-                || typeof nrrNativeBridge.decodeBase64Utf8 !== "function") return null
-        var b64 = String(nrrNativeBridge.readFileBytes(path) || "")
-        return b64 ? String(nrrNativeBridge.decodeBase64Utf8(b64) || "") : null
     }
 
     /// The footer "Save to file" chip.
@@ -937,7 +923,7 @@ QtObject {
     /// checked, not only the ones the edit tracker flagged (the write skips
     /// files that already hold the rules, so the extra check is free).
     /// `onDone(ok, written)`.
-    function _writeBoundFiles(toast, onDone, includeClean) {
+    function _writeBoundFiles(toast, onDone, includeClean, stillCurrent) {
         var targets = []
         var pathPrimary = String(root.prefs.lastSavedPathPrimary || "")
         var pathSecondary = String(root.prefs.lastSavedPathSecondary || "")
@@ -954,7 +940,7 @@ QtObject {
                     + " → " + written.join("\n")
             }
             if (typeof onDone === "function") onDone(ok, written, held)
-        })
+        }, undefined, stillCurrent)
     }
 
     /// The table came from the bound files this session (an offline load or

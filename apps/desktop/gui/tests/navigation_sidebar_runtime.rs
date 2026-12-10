@@ -207,6 +207,13 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                 .replace(
                     "\"../../../qml\"",
                     &format!("\"{}\"", file_url(&root.join("apps/desktop/qml"))),
+                )
+                .replace(
+                    "\"../../../qml/lib/rules.js\"",
+                    &format!(
+                        "\"{}\"",
+                        file_url(&root.join("apps/desktop/qml/lib/rules.js"))
+                    ),
                 );
             std::fs::write(case.join("tst_search_window.qml"), window_fixture)
                 .unwrap_or_else(|error| panic!("write window fixture: {error}"));
@@ -245,6 +252,37 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                 run_qml_fixture(&runner, &case, fixture);
             }
             if mode == "light" && scale == 100 {
+                let browser_fixture = include_str!("qml/tst_browser_extension_settings.qml")
+                    .replace(
+                        "\"../../../qml/sections/settings\"",
+                        &format!(
+                            "\"{}\"",
+                            file_url(&root.join("apps/desktop/qml/sections/settings"))
+                        ),
+                    )
+                    .replace(
+                        "\"../../../qml/theme\"",
+                        &format!("\"{}\"", file_url(&root.join("apps/desktop/qml/theme"))),
+                    );
+                let browser_name = "tst_browser_extension_settings.qml";
+                std::fs::write(case.join(browser_name), browser_fixture)
+                    .unwrap_or_else(|error| panic!("write browser fixture: {error}"));
+                run_qml_fixture(&runner, &case, browser_name);
+                let merge_fixture = include_str!("qml/tst_merge_linked_exports.qml");
+                let mut merge_fixture = merge_fixture.to_owned();
+                for source in ["", "/flows", "/lib/rules.js"] {
+                    merge_fixture = merge_fixture.replace(
+                        &format!("\"../../../qml{source}\""),
+                        &format!(
+                            "\"{}\"",
+                            file_url(&root.join(format!("apps/desktop/qml{source}")))
+                        ),
+                    );
+                }
+                let merge_name = "tst_merge_linked_exports.qml";
+                std::fs::write(case.join(merge_name), merge_fixture)
+                    .unwrap_or_else(|error| panic!("write merge fixture: {error}"));
+                run_qml_fixture(&runner, &case, merge_name);
                 let mut command = Command::new(&context_runner);
                 command.arg("-input").arg(case.join("tst_navigation.qml"))
                     .arg("EntireNavigationRail::test_search_opens_result_with_native_sequence_requirements_by_mouse")

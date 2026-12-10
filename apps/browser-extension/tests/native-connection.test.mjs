@@ -16,6 +16,29 @@ function harness() {
   return { connection: createNativeConnection(api), listeners, get calls() { return calls; }, get sent() { return sent; } };
 }
 
+function completeHello(h) {
+  h.listeners.message({
+    type: 'hello', protocol: 1, requestId: h.sent.requestId, product: 'NetRuleRouter',
+    service: 'unknown', capabilitiesVersion: 1,
+  });
+}
+
+function capabilityReply(h, state = 'unknown') {
+  return {
+    type: 'capabilities', protocol: 1, requestId: h.sent.requestId,
+    hostIdentity: 'unverified', service: 'unknown',
+    capabilities: {
+      language: { state, reason: 'not-reported' },
+      timezone: { state, reason: 'not-reported' },
+      webrtc: { state, reason: 'not-reported' },
+    },
+  };
+}
+
+function completeServiceCheck(h, service = 'unknown') {
+  h.listeners.message({ ...h.sent, product: 'NetRuleRouter', service });
+}
+
 test('opening the extension never launches the native host without a request', () => {
   const h = harness();
   assert.equal(h.connection.status(), 'disconnected');
@@ -33,8 +56,78 @@ test('an unexpected native reply never appears as an established connection', as
 test('a host response reports only an unverified host and losing it clears the status', async () => {
   const h = harness();
   const result = h.connection.connect();
-  h.listeners.message({ type: 'hello', protocol: 1, requestId: h.sent.requestId, product: 'NetRuleRouter', service: 'unknown' });
+  completeHello(h);
+  h.listeners.message(capabilityReply(h));
+  completeServiceCheck(h);
   assert.equal(await result, 'host-responded-unverified');
+  assert.deepEqual(h.connection.capabilityStates(), { language: 'unknown', timezone: 'unknown', webrtc: 'unknown' });
   h.listeners.disconnect();
   assert.equal(h.connection.status(), 'unavailable');
+});
+
+test('a consented connection requests read-only capability assertions and clears them after disconnect', async () => {
+  const h = harness();
+  const result = h.connection.connect();
+  const hello = h.sent;
+  completeHello(h);
+  assert.equal(h.sent.type, 'capabilities-get');
+  assert.notEqual(h.sent.requestId, hello.requestId);
+  const capabilities = {
+    language: { state: 'supported', reason: 'available' },
+    timezone: { state: 'unsupported', reason: 'unavailable' },
+    webrtc: { state: 'applied', reason: 'reported' },
+  };
+  h.listeners.message({
+    type: 'capabilities', protocol: 1, requestId: h.sent.requestId,
+    hostIdentity: 'unverified', service: 'unknown', capabilities,
+  });
+  completeServiceCheck(h, 'unavailable');
+  assert.equal(await result, 'host-responded-unverified');
+  assert.deepEqual(h.connection.capabilityStates(), {
+    language: 'supported', timezone: 'unsupported', webrtc: 'applied',
+  });
+  assert.equal(h.connection.serviceCheck().status, 'unavailable');
+  h.listeners.disconnect();
+  assert.equal(h.connection.capabilityStates(), null);
+});
+
+test('malformed, unsupported-version and miscorrelated native replies cannot publish a capability report', async () => {
+  const mutations = [
+    () => null,
+    reply => ({ ...reply, requestId: 'stale-request' }),
+    reply => ({ ...reply, protocol: 2 }),
+    reply => ({ ...reply, hostIdentity: 'verified' }),
+    reply => ({ ...reply, service: 'negotiated' }),
+    reply => ({ ...reply, capabilities: { language: { state: 'applied', reason: 'reported' } } }),
+    reply => ({ ...reply, capabilities: { ...reply.capabilities, webrtc: { state: 'future', reason: 'reported' } } }),
+    reply => ({ ...reply, capabilities: { ...reply.capabilities, webrtc: { state: 'applied', reason: 'x'.repeat(65) } } }),
+  ];
+  for (const mutate of mutations) {
+    const h = harness();
+    const result = h.connection.connect();
+    completeHello(h);
+    h.listeners.message(mutate(capabilityReply(h)));
+    assert.equal(await result, 'incompatible');
+    assert.equal(h.connection.capabilityStates(), null);
+  }
+});
+
+test('a late capability reply after explicit disconnect stays cleared', async () => {
+  const h = harness();
+  const result = h.connection.connect();
+  completeHello(h);
+  const reply = capabilityReply(h, 'applied');
+  h.connection.disconnect();
+  h.listeners.message(reply);
+  assert.equal(await result, 'disconnected');
+  assert.equal(h.connection.capabilityStates(), null);
+});
+test('secondary policy ignores other scopes and preserves unsupported choices as states', async () => {
+  const { readSecondaryPolicy } = await import('../src/native-connection.js');
+  const language = { state: 'configured', source: 'secondary', value: 'fr-CA' };
+  const timezone = { state: 'follow-route', source: 'secondary' };
+  assert.deepEqual(readSecondaryPolicy({ version: 1, language, timezone }), {
+    language: { state: 'configured', value: 'fr-CA' }, timezone: { state: 'follow-route' },
+  });
+  assert.equal(readSecondaryPolicy({ version: 1, language: { ...language, source: 'global' }, timezone }), null);
 });

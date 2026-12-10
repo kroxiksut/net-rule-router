@@ -18,6 +18,7 @@ import "../lib/plurals.js" as Plurals
 QtObject {
     id: presetImportController
     property var root
+    property var commentEditor: null
 
     // Bundled/shipped presets (repo `presets/` tree,
     // `configs/presets/builtin-demo/`) are READ-ONLY sources. A save-path
@@ -507,6 +508,16 @@ QtObject {
     function _refreshRulesAfterPresetImport(state, options) {
         if (!state) return
         var opts = options || {}
+        if (typeof opts.commentContext === "undefined" && commentEditor) {
+            var before = Rules.mergeKeysOf(root.rulesModel)
+            commentEditor.beginCommentEdit(false, function(snapshot) {
+                var captured = Object.assign({}, opts, {
+                    commentContext: { checkpoint: snapshot && snapshot.checkpoint, keysBefore: before }
+                })
+                _refreshRulesAfterPresetImport(state, captured)
+            })
+            return
+        }
         // Online-success callers pass `skipApply: true` because the
         // service-side activation will fan back to us via the snapshot
         // push; touching rulesModel locally would race with the push.
@@ -532,7 +543,8 @@ QtObject {
         var duplicatesByRoute = {}
         // Taken now: the activated revision may replace the table before the
         // parse answers, and a merge writes comments only for rules it adds.
-        var keysBefore = Rules.mergeKeysOf(root.rulesModel)
+        var context = opts.commentContext
+        var keysBefore = context ? context.keysBefore : Rules.mergeKeysOf(root.rulesModel)
         var pending = (target === "both") ? 2 : 1
         // Inner "do the work" closure — invoked either immediately
         // from finalise() (no review needed) or after the user
@@ -546,7 +558,6 @@ QtObject {
                     _applyImportReplace(target, parsedRowsByRoute)
                 }
             }
-            _writeImportedComments(Rules.importedCommentRows(parsedRowsByRoute, mode, keysBefore))
             // Sections for other systems, fire and forget: a replace takes the
             // set's, a merge keeps the user's beside them.
             var passthroughRoutes = (target === "both")
@@ -562,7 +573,9 @@ QtObject {
             // preserved Linux (12 lines), MacOS (8 lines)"). The
             // callback receives an aggregate across all touched
             // routes; the caller decides how to format/localise it.
-            if (typeof onComplete === "function") {
+            var importedComments = Rules.importedCommentRows(parsedRowsByRoute, mode, keysBefore)
+            _writeImportedComments(importedComments, context && context.checkpoint, function() {
+                if (!onComplete) return
                 var rulesCount = 0
                 for (var rk in parsedRowsByRoute) {
                     if (parsedRowsByRoute.hasOwnProperty(rk)) {
@@ -577,7 +590,7 @@ QtObject {
                     target: target,
                     mode: mode
                 })
-            }
+            })
         }
 
         // Gate before applyAndPersist on
@@ -679,34 +692,28 @@ QtObject {
         }
     }
 
-    // The comments a file brings replace the stored ones; only the ones that
-    // differ are written. The table re-reads the store once every write has
-    // answered: the activated revision may have been shown with the old ones.
-    function _writeImportedComments(rows) {
-        if (rows.length === 0) return
-        var write = function(stored) {
-            var changed = Rules.commentRowsThatDiffer(rows, stored)
-            var left = changed.length
-            if (left === 0) return
-            var answered = function() {
-                left -= 1
-                if (left === 0) root._overlaySidecarCommentsOntoRulesModel()
-            }
-            for (var i = 0; i < changed.length; i += 1)
-                root._sidecarWriteCommentForRow(changed[i], answered)
-        }
-        if (typeof nrrNativeBridge === "undefined" || !nrrNativeBridge
-                || typeof nrrNativeBridge.rpcSidecarCommentReadAll !== "function") {
-            write(null)
+    // SQLite compares and writes the file's comments while holding the same
+    // transaction. On a conflict, display the value that won in the store.
+    function _writeImportedComments(rows, checkpoint, settled) {
+        if (rows.length === 0 || !commentEditor) {
+            settled()
             return
         }
-        var corr = nrrNativeBridge.rpcSidecarCommentReadAll()
-        root.rpc.registerRpcCallback(corr, function(ok, payload) {
-            write(ok && payload ? (payload.comments || {}) : null)
+        var keys = {}
+        for (var i = 0; i < rows.length; i += 1)
+            keys[Rules.sidecarRuleSignatureString(rows[i])] = true
+        commentEditor.commitCommentEdit(checkpoint, rows, function(result) {
+            if (result) root._overlaySidecarCommentsOntoRulesModel(undefined, keys)
+            // A merge enters a second apply flow that can export associated
+            // files. Let its comment write settle before that flow can begin.
+            settled()
+            var message = commentEditor.commentEditMessage(result)
+            if (message !== "") root.showNotice(root.tr("status.sidecar-comments-title", "Rule comments"), message)
         })
     }
 
     function _applyImportReplace(target, parsedRowsByRoute) {
+        root._rulesNavigationReadGeneration += 1
         console.time("[perf] _applyImportReplace")
         if (target === "both") {
             Pure.clearModel(root.rulesModel)
@@ -744,6 +751,8 @@ QtObject {
         for (var k = 0; k < root.rulesModel.count; k += 1) own.push(root.rulesModel.get(k))
         var imported = (parsedRowsByRoute.primary || []).concat(parsedRowsByRoute.secondary || [])
         var plan = Rules.importMergePlan(own, imported)
+        if (plan.plain.length > 0 || plan.add.length > 0)
+            root._rulesNavigationReadGeneration += 1
         for (var p = 0; p < plan.plain.length; p += 1)
             root.rulesModel.setProperty(plan.plain[p], "verify", false)
         for (var q = 0; q < plan.plainAdded.length; q += 1)
@@ -1224,6 +1233,17 @@ QtObject {
         if (!root.bridgeAvailable) return
         if (!root.reviewFlowController._guardMutationElevation()) return
         var st = root.pendingPresetImportState
+        var before = commentEditor ? Rules.mergeKeysOf(root.rulesModel) : null
+        var activate = function(snapshot) {
+            _submitPresetImportActivation(token, st, {
+                checkpoint: snapshot && snapshot.checkpoint, keysBefore: before
+            })
+        }
+        if (commentEditor) commentEditor.beginCommentEdit(false, activate)
+        else activate(null)
+    }
+
+    function _submitPresetImportActivation(token, st, commentContext) {
         var payload = {
             "include-child-processes": false,
             // Must match the dry-run flag so the assembled content hash dedups
@@ -1272,7 +1292,7 @@ QtObject {
             root.rpc.readMutationOutcome(p, root.rpc.settleByPreview("preset-import", payload),
                 function(failure, failureArgs) {
                     if (failure === "") {
-                        _completePresetImportActivation(st)
+                        _completePresetImportActivation(st, commentContext)
                         return
                     }
                     console.log("preset-import: import refused:", failure)
@@ -1296,13 +1316,14 @@ QtObject {
         root.showNotice(root.tr("dialog.rule-set-not-applied.title", "Rule set not applied"), text)
     }
 
-    function _completePresetImportActivation(st) {
+    function _completePresetImportActivation(st, commentContext) {
         // The re-parse of the same bytes captures passthrough sections for the
         // sidecar and the rules count. `skipApply`: the service fans the
         // activated revision back itself, and touching rulesModel here would
         // race with it.
         _refreshRulesAfterPresetImport(st, {
             skipApply: true,
+            commentContext: commentContext,
             onComplete: function(summary) {
                 var base = root.tr("status.preset-import-completed",
                     "Rules loaded from the file and applied ({count} rules).")

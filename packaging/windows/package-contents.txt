@@ -18,6 +18,7 @@
 all        nrr-service.exe
 all        nrr-cli.exe
 all        nrr-tui.exe
+all        nrr-browser-native-host.exe
 all        wintun.dll
 all        licenses\NetRuleRouter-LICENSE.txt
 all        licenses\THIRD_PARTY_LICENSES.md
@@ -64,5 +65,6 @@ installer  scripts\setup-actions.ps1
 symbols       nrr_service.pdb
 symbols       nrr_cli.pdb
 symbols       nrr_tui.pdb
+symbols       nrr_browser_native_host.pdb
 symbols-full  NetRuleRouter.pdb
 symbols-full  NetRuleRouterTray.pdb

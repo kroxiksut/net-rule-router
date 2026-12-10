@@ -280,8 +280,6 @@ QtObject {
             root._filesSyncDirtySecondary = true
         }
         root._mergeApplyPendingWrite = true
-        root._mergeTakenTexts = mergeFromEdits ? null
-            : { primary: root._mergePrimaryText, secondary: root._mergeSecondaryText }
         root.reviewFlowController.startRulesReviewFlow(
             mergedRulesJson, contentHash, false,
             mergeFromEdits ? "edits-merge" : "drift-merge", base)
@@ -591,12 +589,13 @@ QtObject {
     /// Recompute the GUI-side hash for one route from the current
     /// `rulesModel`. Updates `_driftGuiHash{Primary,Secondary}`.
     function _driftUpdateGuiHash(route, done) {
+        var publication = _driftBaselinePublication
+        var editGeneration = root._rulesLocalEditGeneration
         var rules = root._buildRulesJsonForRoute(root._rulesModelToRowArray(), route)
         _driftHashRulesJson(rules, function(hash) {
-            if (route === "secondary") {
-                root._driftGuiHashSecondary = hash
-            } else {
-                root._driftGuiHashPrimary = hash
+            if (publication === _driftBaselinePublication && editGeneration === root._rulesLocalEditGeneration) {
+                if (route === "secondary") root._driftGuiHashSecondary = hash
+                else root._driftGuiHashPrimary = hash
             }
             if (typeof done === "function") done()
         })
@@ -702,25 +701,39 @@ QtObject {
     /// successful `_executeRulesActivation` — the activated rules
     /// ARE what the service now holds, so the hash of the post-
     /// activation `rulesModel` is the new baseline.
-    function _driftCaptureServiceBaseline() {
-        var rows = root._rulesModelToRowArray()
-        var pendingP = true, pendingS = true
-        var maybeCompare = function() {
-            if (!pendingP && !pendingS) _driftCompare()
+    property int _driftBaselinePublication: 0
+    property int _driftServiceMeasurement: 0
+
+    function _driftHashBothRoutes(rows, done) {
+        var primary, secondary
+        function settle() {
+            if (primary !== undefined && secondary !== undefined) done(primary, secondary)
         }
         _driftHashRulesJson(root._buildRulesJsonForRoute(rows, "primary"), function(h) {
-            root._driftServiceHashPrimary = h
-            // Cold-start: GUI and service are identical, so the GUI
-            // leg starts at the same hash. Saves a second RPC.
-            root._driftGuiHashPrimary = h
-            pendingP = false
-            maybeCompare()
+            primary = h
+            settle()
         })
         _driftHashRulesJson(root._buildRulesJsonForRoute(rows, "secondary"), function(h) {
-            root._driftServiceHashSecondary = h
-            root._driftGuiHashSecondary = h
-            pendingS = false
-            maybeCompare()
+            secondary = h
+            settle()
+        })
+    }
+
+    function _driftCaptureServiceBaseline() {
+        _driftBaselinePublication += 1
+        var measurement = ++_driftServiceMeasurement
+        var navigationGeneration = root._rulesNavigationReadGeneration
+        var editGeneration = root._rulesLocalEditGeneration
+        _driftHashBothRoutes(root._rulesModelToRowArray(), function(primary, secondary) {
+            if (measurement !== _driftServiceMeasurement
+                    || navigationGeneration !== root._rulesNavigationReadGeneration) return
+            root._driftServiceHashPrimary = primary
+            root._driftServiceHashSecondary = secondary
+            if (editGeneration === root._rulesLocalEditGeneration) {
+                root._driftGuiHashPrimary = primary
+                root._driftGuiHashSecondary = secondary
+            }
+            _driftCompare()
         })
     }
 
@@ -751,30 +764,29 @@ QtObject {
             finish()
             return
         }
+        var measurement = ++_driftServiceMeasurement
+        var navigationGeneration = root._rulesNavigationReadGeneration
+        function current() {
+            return measurement === _driftServiceMeasurement
+                && navigationGeneration === root._rulesNavigationReadGeneration
+        }
         var corr = nrrNativeBridge.rpcRulesList()
         root.rpc.registerRpcCallback(corr, function(ok, p) {
-            if (!ok || !p) { finish(); return }
+            if (!ok || !p || !current()) { finish(); return }
             var rows = (p.rows || []).map(root._serviceRuleRowToModelRow)
             // Remember when the service side is EMPTY (no
             // active revision / zero rules, e.g. right after a service-DB
             // wipe). The amber banner then explains "the service has no
             // rules yet" instead of the generic "do not all agree", which
             // sent the user hunting for a nonexistent difference.
-            root._serviceRulesEmpty = rows.length === 0
-            root.serviceUnrecognizedRules = Number(p.unrecognized || 0)
-            var pendingP = true, pendingS = true
-            var maybeDone = function() {
-                if (!pendingP && !pendingS) finish()
-            }
-            _driftHashRulesJson(root._buildRulesJsonForRoute(rows, "primary"), function(h) {
-                root._driftServiceHashPrimary = h
-                pendingP = false
-                maybeDone()
-            })
-            _driftHashRulesJson(root._buildRulesJsonForRoute(rows, "secondary"), function(h) {
-                root._driftServiceHashSecondary = h
-                pendingS = false
-                maybeDone()
+            _driftHashBothRoutes(rows, function(primary, secondary) {
+                if (current()) {
+                    root._serviceRulesEmpty = rows.length === 0
+                    root.serviceUnrecognizedRules = Number(p.unrecognized || 0)
+                    root._driftServiceHashPrimary = primary
+                    root._driftServiceHashSecondary = secondary
+                }
+                finish()
             })
         })
     }

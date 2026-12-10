@@ -1,0 +1,19 @@
+[
+  {
+    "owner": "browser-extension",
+    "id": "section.browser-extension",
+    "kind": "section",
+    "requires": [],
+    "title_key": "settings.browser-extension.title",
+    "title_fallback": "Browser extension",
+    "path_key": "section.settings",
+    "path_fallback": "Settings",
+    "description_key": "settings.browser-extension.scope",
+    "description_fallback": "For sites using the additional connection.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "surfaces": ["gui", "tui"]
+  }
+]

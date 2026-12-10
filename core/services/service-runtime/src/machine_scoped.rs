@@ -34,6 +34,8 @@ impl MachineScopedSetting {
             Op::ServiceStabilityConfigSet => Some(Self::ServiceStability),
             Op::TrafficStatsSet => Some(Self::TrafficStats),
             Op::ContractNegotiate
+            | Op::BrowserPolicyGet
+            | Op::BrowserPolicySecondarySet
             | Op::DnsCompatibilityRecheck
             | Op::ServiceHealthGet
             | Op::SnapshotInitialGet

@@ -4,19 +4,7 @@ NetRuleRouter is distributed under the Mozilla Public License 2.0. It also
 includes components owned by third parties, listed here with their publishers
 and licences. This notice must be kept with any distribution of the product.
 
-Rust library dependencies are pulled from crates.io at build time, except
-`tappers`, which is kept as source in this repository (see its section below)
-and passes the same licence check. The
-licences `deny.toml` lets through are: MIT, Apache-2.0 (including the
-LLVM-exception form), BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, CC0-1.0,
-Unicode-3.0, CDLA-Permissive-2.0 and MPL-2.0. All except MPL-2.0 are
-permissive. MPL-2.0 is a weak copyleft licence: changes to an MPL-covered
-file must stay under MPL-2.0, while the rest of the product is unaffected.
-Dependencies are checked by `cargo deny check licenses` against the Windows,
-Linux and macOS targets listed in `deny.toml`; a licence outside the list
-fails the check. This is a build-time policy check, not a legal opinion. The
-section below covers components that are **shipped as binaries** alongside the
-product, which carry obligations beyond the crate licences.
+Rust library dependencies come from crates.io or vendored source in this repository. The licences `deny.toml` lets through are MIT, Apache-2.0 (including the LLVM-exception form), BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, CC0-1.0, Unicode-3.0, CDLA-Permissive-2.0 and MPL-2.0. All except MPL-2.0 are permissive. MPL-2.0 is a weak copyleft licence: changes to an MPL-covered file must stay under MPL-2.0, while the rest of the product is unaffected. Dependencies are checked by `cargo deny check licenses` against the Windows, Linux and macOS targets listed in `deny.toml`; a licence outside the list fails the check. The sections below cover bundled components and vendored libraries whose notices travel with the binaries.
 
 The components below are also listed inside the application, in
 **Help → Licenses → Third-party components**, together with a live check of the
@@ -90,7 +78,11 @@ The manual equivalents are documented in
 - **Provenance:**
   [`third_party/tappers/PROVENANCE.md`](third_party/tappers/PROVENANCE.md)
 
-Copyright (c) 2024 Nathaniel Bennett. A Rust library for TUN network
-interfaces, compiled into the Linux build for the fake-IP feature. It is kept
-unmodified as source in this repository until the fixes it carries are
-released on crates.io, and is not part of the Windows or macOS builds.
+Copyright (c) 2024 Nathaniel Bennett. A Rust library for TUN network interfaces, compiled into the Linux build for the fake-IP feature. It is kept unmodified as source in this repository until the fixes it carries are released on crates.io, and is not part of the Windows or macOS builds.
+
+## zbus (Linux browser native host)
+
+- **Authors:** Zeeshan Ali Khan and zbus contributors
+- **Licence:** MIT, with the full copyright and license text in [`third_party/nrr-zbus/LICENSE`](third_party/nrr-zbus/LICENSE)
+
+The Linux browser native host compiles in a vendored copy of zbus for service identity verification. Linux base packages include its license text.

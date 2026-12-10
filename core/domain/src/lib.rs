@@ -26,6 +26,7 @@ pub mod auto_rule_budget;
 // owns the mute rules, so every surface answers "show this?" the same way.
 pub mod block_notice;
 pub mod boot_timing;
+pub mod browser_policy;
 pub mod canonical;
 // Co-activity companion affinity: learns which hostnames accompany a rule host
 // so the application can propose routing them the same way. Pure and lazy —

@@ -181,6 +181,34 @@
     }
   },
   "settings": {
+    "browser-extension": {
+      "title": "Browser extension",
+      "regional-title": "Default regional settings",
+      "scope": "For sites using the additional connection.",
+      "language": "Language",
+      "timezone": "Time zone",
+      "country": "Country (two-letter code)",
+      "unknown": "Unknown",
+      "inherit": "Use inherited settings",
+      "browser-default": "Do not change — use browser settings",
+      "follow": "Choose from the additional connection",
+      "follow-unavailable": "Automatic selection is not available yet.",
+      "loading": "Loading settings…",
+      "read-failed": "Could not read settings from the service.",
+      "stored": "Last service response; browser application is not confirmed.",
+      "choose": "Choose a mode",
+      "manual": "Specify a value",
+      "save": "Save",
+      "saving": "Saving…",
+      "saved": "Saved in NRR; browser application requires separate consent.",
+      "save-failed": "Could not save settings. Reload and try again.",
+      "conflict": "Settings may have changed, or the service is busy. Reload before saving.",
+      "reload": "Reload",
+      "offline-draft": "Connection lost; your draft remains here. Reconnect before saving.",
+      "unavailable": "Editing these settings is not available yet.",
+      "browsers": "Browsers",
+      "browsers-unknown": "Browser and extension status is not available yet."
+    },
     "category": {
       "application": "Application",
       "presets": "Rules and settings files",
@@ -1937,6 +1965,10 @@
       "title": "Remove rules already covered",
       "review": "Review covered rules",
       "review-group": "*.{apex} ({route}): {n} covered",
+      "go-to-rule": "Go to rule",
+      "source-draft": "Rule navigation is available for the applied rules.",
+      "source-stale": "The reviewed rules changed. Reopen the review to find the rule.",
+      "source-hidden": "The source rule or its covering rule is hidden or unavailable in the rules list.",
       "unavailable": "Automatic cleanup is temporarily unavailable because removing a covered rule can change traffic routing.",
       "body": "These rules name a host that one of your wildcard rules already covers. Removing them changes nothing about where your traffic goes — it only shortens the list.",
       "group-spare": "Safe to remove",
@@ -2118,6 +2150,10 @@
     "drift-recheck-offline": "The service is not running, so the rules it applies cannot be compared right now.",
     "sidecar-comments-gc-unavailable": "Comment storage is not available in this build.",
     "sidecar-comments-gc-failed": "Failed to clear orphan comments; see logs.",
+    "sidecar-comments-title": "Rule comments",
+    "sidecar-comments-save-failed": "Could not save rule comments.",
+    "sidecar-comments-conflict": "Some rule comments were skipped because the comment store changed.",
+    "sidecar-comments-copy-draft": "Use Copy to keep the original input.",
     "sidecar-comments-gc-done": {
       "one": "Cleared {count} orphan comment.",
       "other": "Cleared {count} orphan comments."
@@ -3098,6 +3134,15 @@
       "intro": "When rules of the two connections cover the same sites or addresses, the narrower rule wins: an exact name beats a wildcard, a wildcard beats a zone, a longer name beats a shorter one; an exact address beats a subnet or range, a smaller network beats a larger one. Check that each item below goes where you want it to: confirm it, or send it over the other connection. Changes go to your rules list, where you review and apply them.",
       "rule": "{value} ({type})",
       "nested": "{winner} goes over {winner-route}: it is narrower than {loser} on {loser-route}.",
+      "nested-block": "{winner} blocks the shared matches because it is narrower than {loser}.",
+      "nested-priority": "{winner} takes priority because it is narrower than {loser}.",
+      "rule-on-route": "{rule} on {route}",
+      "deny-rule": "{rule} (deny rule)",
+      "scope": {
+        "apex-only": "The overlap covers only {name}.",
+        "descendants-only": "The overlap covers only subdomains of {name}.",
+        "apex-and-descendants": "The overlap covers {name} and its subdomains."
+      },
       "duplicate": "{winner} is set on both connections. It goes over {winner-route}: on a tie the main connection wins.",
       "block-tie": "{winner} names the same sites as {loser} on {loser-route}. They are denied: on a tie a deny wins over a choice of connection.",
       "block-tie-warning": "The other rule names the same sites and never applies.",
@@ -3105,20 +3150,26 @@
       "block-note": "A deny rule is part of this pair; change it in the rules list.",
       "confirm": "Correct",
       "confirm-all": "Confirm all",
+      "confirmation-limit": "Could not confirm these overlaps. The confirmation limit was reached.",
       "confirmed": "Confirmed",
       "unconfirm": "Ask again",
+      "revoke-saving": "Saving…",
+      "revoke-retry": "Try again",
+      "revoke-failed": "Could not save this choice. It is still confirmed; try again.",
+      "revoke-unknown": "The save result is unknown. Try again to check it.",
       "empty": "No rules of the two connections cover the same sites or addresses.",
       "column": {
-        "winner": "Rule that wins",
-        "loser": "Overlaps with",
-        "reason": "Why it wins",
+        "winner": "Rule",
+        "loser": "Other rule",
+        "reason": "Reason",
         "decision": "Decision"
       },
       "reason": {
         "block-tie": "A deny wins a tie",
         "nested": "Narrower rule",
         "duplicate": "Same rule on both connections",
-        "intersecting": "Narrower where they meet"
+        "duplicate-unknown": "Same coverage",
+        "intersecting": "Priority by address"
       },
       "via": "via {route}",
       "show-resolved": "Show resolved",
@@ -3137,8 +3188,10 @@
         "folder-over-cap": "{rule} covers the first {count} programs of its folder. The folder holds more, and those are not covered: name the folder of the program you mean instead.",
         "other-users-folder": "The rule {rule} is not applied: its folder is in another user's profile, and a rule decides only for its owner's programs. To cover each user's own folder, start the path from %LOCALAPPDATA%, %APPDATA% or %USERPROFILE% on Windows, or from ~ on Linux and macOS."
       },
-      "intersecting": "{winner} and {loser} on {loser-route} share some addresses. Each shared address takes the narrower rule; most of them go over {winner-route}.",
-      "send-over-whole": "This moves the whole rule, including addresses the other rule does not cover."
+      "intersecting": "{winner} and {loser} share some addresses. Rule priority is evaluated separately for each shared address.",
+      "duplicate-unknown": "{winner} and {loser} cover the same matches.",
+      "send-over-whole": "This moves the whole rule, including addresses the other rule does not cover.",
+      "send-over-refreshing": "Sending over another connection is available once the overlap check is up to date."
     },
     "paste": {
       "too-long": "The line is longer than {max} characters.",
@@ -4339,7 +4392,7 @@
       "win-conn-observe-prior-options-write-failed": "Could not record the previous WFP net-event settings ({error}); a hard process kill would leave them changed.",
       "win-conn-observe-reopen-failed": "Could not reopen WFP to restore the machine-wide net-event settings (code {code}).",
       "win-conn-observe-options-restore-plan": "Machine-wide net-event settings recorded (source: {source}); collection will be restored to {collect_restores_to} and keywords to {keywords_restore_to} on stop.",
-      "win-conn-observe-started": "Connection observer (WFP net events) started.",
+      "win-conn-observe-started": "Connection observer (WFP net events) started ({operation}).",
       "win-conn-observe-stopped": "Connection observer (WFP net events) stopped.",
       "win-conn-observe-restore-failed": "Could not restore a machine-wide WFP net-event setting to its previous value (code {code}).",
       "win-dns-redirect-foreign-catch-all": "Another program has its own rule sending every DNS name elsewhere; it competes with ours, so some names may bypass the local resolver.",

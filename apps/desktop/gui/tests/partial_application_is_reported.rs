@@ -70,7 +70,7 @@ fn partial_apply_refreshes_rules_without_announcing_full_activation() {
         function _announceRulesActivationFailed() {{}}
         function _completeRulesActivation() {{ completed++ }}
         var root = {{
-            bridgeAvailable: true, pendingReviewState: {{}}, statusLine: "",
+            bridgeAvailable: true, pendingReviewState: {{}}, prefs: {{}}, statusLine: "",
             _refreshRulesFromService: function() {{ refreshed++ }},
             refreshBackendStatus: function() {{}},
             tr: function(k, fallback) {{ return fallback }}
@@ -86,7 +86,11 @@ fn partial_apply_refreshes_rules_without_announcing_full_activation() {
         "#,
         qml_functions::functions(
             "flows/ReviewFlowController.qml",
-            &["_executeRulesActivation"]
+            &[
+                "_executeRulesActivation",
+                "_activationContext",
+                "_boundFilePaths"
+            ]
         ),
     ));
     assert!(output.ends_with("1 0 partial-warning\n"), "{output}");

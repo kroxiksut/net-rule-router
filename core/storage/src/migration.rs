@@ -38,6 +38,7 @@ use crate::schema::STATE_DB_V82_DDL;
 use crate::schema::STATE_DB_V83_DDL;
 use crate::schema::STATE_DB_V84_DDL;
 use crate::schema::STATE_DB_V85_DDL;
+use crate::schema::STATE_DB_V86_DDL;
 use crate::schema::{
     CACHE_DB_V1_DDL, CACHE_DB_V2_DDL, CACHE_DB_V3_DDL, CACHE_DB_V4_DDL, STATE_DB_V10_DDL,
     STATE_DB_V11_DDL, STATE_DB_V12_DDL, STATE_DB_V13_DDL, STATE_DB_V14_DDL, STATE_DB_V15_DDL,
@@ -709,6 +710,16 @@ pub(crate) const STATE_MIGRATIONS: &[MigrationDef] = &[
         name: "external_address_auto_check_by_default",
         stmts: STATE_DB_V85_DDL,
     },
+    MigrationDef {
+        version: 86,
+        name: "add_browser_policy_profiles",
+        stmts: STATE_DB_V86_DDL,
+    },
+    MigrationDef {
+        version: 87,
+        name: "add_browser_policy_country",
+        stmts: &["ALTER TABLE browser_policy_profiles ADD COLUMN country TEXT"],
+    },
 ];
 
 // nrr_conn_history.db. Rebuildable and versioned on its own, like the traffic
@@ -770,6 +781,7 @@ const CONN_HISTORY_REQUIRED_INDEXES: &[&str] = &["idx_conn_history_hour"];
 
 const STATE_REQUIRED_TABLES: &[&str] = &[
     "schema_migrations",
+    "browser_policy_profiles",
     "route_bindings",
     "behavior_mode",
     "secondary_block_policy",

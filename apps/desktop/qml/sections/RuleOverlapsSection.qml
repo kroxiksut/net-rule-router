@@ -22,6 +22,9 @@ ColumnLayout {
     readonly property var shownRows: root.uiRevision >= 0
         ? (section.showResolved ? section.controller.ordered() : section.controller.pending())
         : []
+    readonly property bool revokeRowVisible: section.shownRows.some(function(overlap) {
+        return String(overlap.key) === section.controller.revokeKey
+    })
 
     // Shared by the header and every row so the columns line up. The
     // decision sits right after the two rules so it stays in view in a
@@ -43,12 +46,15 @@ ColumnLayout {
     }
 
     function _describe(side) { return section.controller.describe(side) }
-    function _routeText(side) { return section.controller.routeText(side) }
+    function _actionText(side) { return section.controller.actionText(section.controller.routeOf(side)) }
     function _blockWinsTie(overlap) {
         return !!overlap && overlap["block-wins-tie"] === true
+            && section.controller.routeOf(overlap.winner) === "block"
+            && section.controller._isPlainRoute(section.controller.routeOf(overlap.loser))
     }
     function _mainStays(overlap) {
         return !!overlap && overlap["main-stays-when-additional-down"] === true
+            && section.controller.canReroute(overlap)
     }
     function _mainStaysText() { return section.controller.mainStaysText() }
     function _reason(overlap) {
@@ -56,9 +62,11 @@ ColumnLayout {
             return root.tr("rules.overlaps.reason.block-tie", "A deny wins a tie")
         var kind = String(overlap.kind)
         return kind === "duplicate"
-            ? root.tr("rules.overlaps.reason.duplicate", "Same rule on both connections")
+            ? section.controller.canReroute(overlap)
+                ? root.tr("rules.overlaps.reason.duplicate", "Same rule on both connections")
+                : root.tr("rules.overlaps.reason.duplicate-unknown", "Same coverage")
             : kind === "intersecting"
-            ? root.tr("rules.overlaps.reason.intersecting", "Narrower where they meet")
+            ? root.tr("rules.overlaps.reason.intersecting", "Priority by address")
             : root.tr("rules.overlaps.reason.nested", "Narrower rule")
     }
     function _intersecting(overlap) {
@@ -158,10 +166,44 @@ ColumnLayout {
         ThemedButton {
             theme: root.uiTheme
             visible: section.controller.pendingCount > 0
+            enabled: !section.controller.revokeBusy && section.controller.revokeState !== "unknown"
             text: root.tr("rules.overlaps.confirm-all", "Confirm all")
             Accessible.role: Accessible.Button
             Accessible.name: text
             onClicked: section.controller.confirmAll()
+        }
+    }
+
+    Label {
+        Layout.fillWidth: true
+        visible: section.controller.confirmationRejected
+        wrapMode: Text.Wrap
+        color: root.uiTheme.colorWarning
+        text: root.tr("rules.overlaps.confirmation-limit", "Could not confirm these overlaps. The confirmation limit was reached.")
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    RowLayout {
+        Layout.fillWidth: true
+        visible: section.controller.revokeMessage !== ""
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: root.uiTheme.colorWarning
+            text: section.controller.revokeMessage
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+        ThemedButton {
+            theme: root.uiTheme
+            visible: (section.controller.revokeState === "failed"
+                    || section.controller.revokeState === "unknown")
+                && !section.revokeRowVisible
+            text: root.tr("rules.overlaps.revoke-retry", "Try again")
+            Accessible.role: Accessible.Button
+            Accessible.name: text
+            onClicked: section.controller.retryRevocation()
         }
     }
 
@@ -224,6 +266,16 @@ ColumnLayout {
         Accessible.name: text
     }
 
+    Label {
+        Layout.fillWidth: true
+        visible: section.shownRows.length > 0 && !section.controller.canSendOverCurrentPairs
+        wrapMode: Text.Wrap
+        color: root.mutedTextColor
+        text: root.tr("rules.overlaps.send-over-refreshing", "Sending over another connection is available once the overlap check is up to date.")
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
     // Takes the height the hidden table would, so the text stays at the top.
     Item {
         Layout.fillHeight: true
@@ -258,11 +310,11 @@ ColumnLayout {
                 spacing: root.uiTheme.spacingMd
                 HeaderCell {
                     Layout.preferredWidth: section.colRuleWidth
-                    text: root.tr("rules.overlaps.column.winner", "Rule that wins")
+                    text: root.tr("rules.overlaps.column.winner", "Rule")
                 }
                 HeaderCell {
                     Layout.preferredWidth: section.colRuleWidth
-                    text: root.tr("rules.overlaps.column.loser", "Overlaps with")
+                    text: root.tr("rules.overlaps.column.loser", "Other rule")
                 }
                 HeaderCell {
                     Layout.preferredWidth: section.colDecisionWidth
@@ -270,7 +322,7 @@ ColumnLayout {
                 }
                 HeaderCell {
                     Layout.preferredWidth: section.colReasonWidth
-                    text: root.tr("rules.overlaps.column.reason", "Why it wins")
+                    text: root.tr("rules.overlaps.column.reason", "Reason")
                 }
             }
         }
@@ -315,8 +367,8 @@ ColumnLayout {
                         Cell {
                             Layout.fillWidth: true
                             color: root.mutedTextColor
-                            text: root.tr("rules.overlaps.via", "via {route}")
-                                .replace("{route}", section._routeText(row.overlap.winner))
+                            visible: text !== ""
+                            text: section._actionText(row.overlap.winner)
                         }
                         Cell {
                             Layout.fillWidth: true
@@ -344,8 +396,8 @@ ColumnLayout {
                         Cell {
                             Layout.fillWidth: true
                             color: root.mutedTextColor
-                            text: root.tr("rules.overlaps.via", "via {route}")
-                                .replace("{route}", section._routeText(row.overlap.loser))
+                            visible: text !== ""
+                            text: section._actionText(row.overlap.loser)
                         }
                     }
                     // Recipe 32: the layout sees the Item, not the positioner.
@@ -371,7 +423,17 @@ ColumnLayout {
                                 id: askAgain
                                 theme: root.uiTheme
                                 visible: row.confirmed
-                                text: root.tr("rules.overlaps.unconfirm", "Ask again")
+                                enabled: !section.controller.revokeBusy
+                                    && (section.controller.revokeState !== "unknown"
+                                        || section.controller.revokeKey === String(row.overlap.key))
+                                text: section.controller.revokeBusy
+                                        && section.controller.revokeKey === String(row.overlap.key)
+                                    ? root.tr("rules.overlaps.revoke-saving", "Saving…")
+                                    : (section.controller.revokeState === "failed"
+                                            || section.controller.revokeState === "unknown")
+                                        && section.controller.revokeKey === String(row.overlap.key)
+                                    ? root.tr("rules.overlaps.revoke-retry", "Try again")
+                                    : root.tr("rules.overlaps.unconfirm", "Ask again")
                                 Accessible.role: Accessible.Button
                                 Accessible.name: text
                                 onClicked: section.controller.unconfirm(row.overlap)
@@ -380,6 +442,8 @@ ColumnLayout {
                                 theme: root.uiTheme
                                 visible: !row.confirmed
                                 highlighted: true
+                                enabled: !section.controller.revokeBusy
+                                    && section.controller.revokeState !== "unknown"
                                 text: root.tr("rules.overlaps.confirm", "Correct")
                                 Accessible.role: Accessible.Button
                                 Accessible.name: text
@@ -389,7 +453,7 @@ ColumnLayout {
                             ThemedButton {
                                 theme: root.uiTheme
                                 visible: section.controller.canReroute(row.overlap)
-                                enabled: root.ruleEditsLocked !== true
+                                enabled: root.ruleEditsLocked !== true && section.controller.canSendOverCurrentPairs
                                 text: root.tr("rules.action.send-over", "Send over {route}")
                                     .replace("{route}", root.routeChoiceLabel(String(row.overlap.loser.route)))
                                 Accessible.role: Accessible.Button
@@ -410,7 +474,8 @@ ColumnLayout {
                                 Accessible.name: text
                             }
                             Label {
-                                visible: !section.controller.canReroute(row.overlap)
+                                visible: section.controller.routeOf(row.overlap.winner) === "block"
+                                    || section.controller.routeOf(row.overlap.loser) === "block"
                                 width: actions.width
                                 wrapMode: Text.Wrap
                                 color: root.mutedTextColor
@@ -421,10 +486,21 @@ ColumnLayout {
                             }
                         }
                     }
-                    Cell {
+                    ColumnLayout {
                         Layout.preferredWidth: section.colReasonWidth
-                        color: root.mutedTextColor
-                        text: section._reason(row.overlap)
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 2
+                        Cell {
+                            Layout.fillWidth: true
+                            color: root.mutedTextColor
+                            text: section._reason(row.overlap)
+                        }
+                        Cell {
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            color: root.mutedTextColor
+                            text: section.controller.nameScopeText(row.overlap)
+                        }
                     }
                 }
             }

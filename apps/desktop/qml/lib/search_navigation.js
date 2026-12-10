@@ -86,7 +86,7 @@ function guiDestination(id, descriptor) {
         // setting itself supplies the stable target ID when its loader opens.
         if (descriptor && (descriptor.kind === "setting" || descriptor.kind === "section" || descriptor.kind === "action")
                 && ["application", "notifications", "diagnostics", "traffic", "routing",
-                    "service", "presets", "experimental", "updates"].indexOf(descriptor.gui_category) >= 0)
+                    "service", "presets", "experimental", "updates", "browser-extension"].indexOf(descriptor.gui_category) >= 0)
             return { section: "settings", action: descriptor.kind === "section" ? "category" : "setting", category: descriptor.gui_category }
         return null
     }

@@ -472,6 +472,11 @@ QtObject {
             ? bridge.rpcUserSettingsIntentRecord(payload)
             : ""
     }
+    function rpcOverlapRevokeConfirmation(key) {
+        return (bridgeAvailable && typeof bridge.rpcOverlapRevokeConfirmation === "function")
+            ? bridge.rpcOverlapRevokeConfirmation(String(key || ""))
+            : ""
+    }
     // Block-notice mutes and the "route this over the secondary" shortcut
     // offered alongside a block notice. Read-then-mutate, no elevation of
     // their own — the service scopes every one of them to the calling SID.

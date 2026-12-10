@@ -149,8 +149,8 @@ fn fixture_with_app_observation(
 fn an_app_observed_destination_is_not_pinned_per_destination() {
     // The BFE volume class: every observed P2P peer used to earn ~12
     // standing filters (ALE pair + packet pairs). The app's own pair is
-    // the leak-guard now; the observed IP keeps its /32 permit mirror but
-    // no destination-scoped block.
+    // the leak-guard now; the observed IP keeps destination evidence but
+    // no destination-scoped block or user-wide permit.
     let observed = Ipv4Addr::new(198, 51, 100, 7);
     let (api, orch) = fixture_with_app_observation(Some(full_ks_resolution()), observed);
     orch.install_for_sid("S-1-5-21-A").unwrap();
@@ -168,9 +168,10 @@ fn an_app_observed_destination_is_not_pinned_per_destination() {
         "the address-rule destination keeps its pin"
     );
     assert!(
-        live.iter()
-            .any(|f| f.action == WfpAction::Permit && f.covers_v4(observed)),
-        "the observed destination still has its /32 permit mirror"
+        !live.iter().any(|f| {
+            f.action == WfpAction::Permit && f.app_pattern.is_none() && f.covers_v4(observed)
+        }),
+        "an app observation must not widen to a user-wide permit"
     );
     assert!(
         live.iter().any(record_is_app_only_block),

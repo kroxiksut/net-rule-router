@@ -24,6 +24,7 @@ pub struct IpcHandlerDeps {
     /// `RouteBindingsRepository` connection.
     pub route_policy: Arc<dyn RoutePolicyProvider>,
     pub route_policy_writer: Arc<dyn RoutePolicyWriter>,
+    pub(super) browser_policy: Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
     pub migration_status: Arc<dyn MigrationStatusProvider>,
     pub migration_completion: Arc<dyn MigrationCompletionWriter>,
     /// Settings backends. Production wiring assembles these from the
@@ -283,6 +284,7 @@ impl IpcHandlerDeps {
             event_bus,
             route_policy,
             route_policy_writer,
+            browser_policy: None,
             migration_status,
             migration_completion,
             retention,
@@ -525,6 +527,14 @@ impl IpcHandlerDeps {
     /// `principal-data.purge` resolves to the real handler.
     pub fn with_principal_data_purger(mut self, purger: Arc<dyn PrincipalDataPurger>) -> Self {
         self.principal_data_purger = Some(purger);
+        self
+    }
+
+    pub fn with_browser_policy_state(
+        mut self,
+        conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ) -> Self {
+        self.browser_policy = Some(conn);
         self
     }
 

@@ -256,14 +256,14 @@ fn answered(
             }
         }
     }
-    // The put-back question numbers the deleted rules as listed; a different
-    // list would put back another one.
+    // The put-back question refers to the deleted rows as shown. A row can
+    // change its route or metadata even when its value and timestamp do not.
     let moved = recent.deleted.len() != fresh.deleted.len()
         || recent
             .deleted
             .iter()
             .zip(&fresh.deleted)
-            .any(|(was, now)| was.at != now.at || was.rule.value_key() != now.rule.value_key());
+            .any(|(was, now)| was.at != now.at || was.rule != now.rule);
     *recent = fresh;
     app.rules.table.clamp_cursor();
     let asking = matches!(

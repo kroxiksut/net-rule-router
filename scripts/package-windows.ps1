@@ -776,11 +776,11 @@ if (-not $SkipBuild) {
     & (Join-Path $PSScriptRoot 'clean-sync-duplicates.ps1')
     $targetNote = if ($archSpec.RustTarget) { " --target $($archSpec.RustTarget)" } else { '' }
     if ($Headless) {
-        Write-Step "cargo build --release --locked$targetNote (service, console, terminal interface)"
-        & cargo build --release --locked @cargoTarget -p nrr-windows-service -p nrr-cli -p nrr-tui
+        Write-Step "cargo build --release --locked$targetNote (service, console, terminal interface, browser host)"
+        & cargo build --release --locked @cargoTarget -p nrr-windows-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host
     } else {
-        Write-Step "cargo build --release --locked$targetNote (launcher, service, console, terminal interface)"
-        & cargo build --release --locked @cargoTarget -p nrr-launcher -p nrr-windows-service -p nrr-cli -p nrr-tui
+        Write-Step "cargo build --release --locked$targetNote (launcher, service, console, terminal interface, browser host)"
+        & cargo build --release --locked @cargoTarget -p nrr-launcher -p nrr-windows-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host
     }
     if ($LASTEXITCODE -ne 0) {
         throw 'Release build failed. A running service or open GUI holds its own binary - stop it and retry; or Cargo.lock is out of date (the build runs --locked) - update it in the checkout first.'
@@ -796,7 +796,7 @@ New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 # folder this script recognises as its own, so -Force can clean it up.
 Set-Content -Path (Join-Path $packageRoot $markerName) -Value 'Produced by scripts/package-windows.ps1' -Encoding ASCII
 
-$executables = @('nrr-service.exe', 'nrr-cli.exe', 'nrr-tui.exe')
+$executables = @('nrr-service.exe', 'nrr-cli.exe', 'nrr-tui.exe', 'nrr-browser-native-host.exe')
 if (-not $Headless) {
     $executables = @('NetRuleRouter.exe', 'NetRuleRouterTray.exe') + $executables
 }

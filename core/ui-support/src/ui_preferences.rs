@@ -44,7 +44,7 @@ pub const CURRENT_UI_PREFS_SCHEMA_VERSION: u32 = 13;
 /// the ceiling is refused rather than truncated: half a signature matches
 /// nothing, and a signature that matches nothing is a banner the user has to
 /// acknowledge again — a truncated one would ALSO look like a valid answer.
-pub const MAX_STORED_STRING_BYTES: usize = 16 * 1024;
+pub use nrr_shared::user_settings::MAX_STORED_UI_STRING_BYTES as MAX_STORED_STRING_BYTES;
 
 /// `value` when it fits on one line within [`MAX_STORED_STRING_BYTES`],
 /// otherwise `fallback` plus a diagnostic.

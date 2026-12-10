@@ -27,6 +27,14 @@ pub fn lower_route_rules(plan: &EnforcementPlan) -> Vec<WfpFilterSpec> {
     let mut out = Vec::new();
     let mut rules: Vec<(RuleChunkKey, Vec<IpAddr>)> = Vec::new();
     for flow in plan.flows.iter().filter(|f| !is_foreign_restatement(f)) {
+        // An application's observed host stays in the plan for routing and
+        // leak protection. A user-wide ALE permit requires an address rule.
+        if flow.observed_by_program
+            && flow.verdict == Verdict::Permit
+            && matches!(flow.precedence.class, PrecedenceClass::RouteRule(_))
+        {
+            continue;
+        }
         match rule_chunk_key(flow) {
             Some((key, ip)) => match rules.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, ips)) => ips.push(ip),

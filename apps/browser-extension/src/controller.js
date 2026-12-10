@@ -107,6 +107,17 @@ export function buildLanguageRules(state, resolveMode) {
 export function createController(api, resolveMode, capabilities = { webRtc: true }, connection = null) {
   let queue = Promise.resolve();
   let connectionIntent = null;
+  function integrationStatus() {
+    const service = connection?.serviceCheck?.();
+    return {
+      integration: connection?.status() || 'disconnected',
+      nrrCapabilityStates: connection?.capabilityStates?.() ?? null,
+      nrrBrowserSettings: connection?.browserSettings?.() ?? null,
+      nrrSecondaryPolicy: connection?.secondaryPolicy?.() ?? null,
+      nrrServiceStatus: service?.status ?? 'unknown',
+      nrrServiceCheckedAt: service?.checkedAt ?? null,
+    };
+  }
   async function read() {
     const data = await api.storage.local.get(STATE_KEY);
     if (!Object.hasOwn(data, STATE_KEY)) return emptyState();
@@ -173,7 +184,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     if (sender?.id !== api.runtime.id || sender.origin === 'null'
         || !trustedUrls.some(url => sender.url === url || sender.url?.startsWith(`${url}?`))) fail('untrusted_sender');
     if (!message || typeof message !== 'object' || typeof message.type !== 'string') fail('invalid_request');
-    if (message.type === 'getIntegration') return { ok: true, integration: connection?.status() || 'disconnected' };
+    if (message.type === 'getIntegration') return { ok: true, ...integrationStatus() };
     if (['beginConnectNrr', 'connectNrr', 'disconnectNrr'].includes(message.type)) {
       if (message.confirmed !== true) fail('consent_required');
       if (!connection) fail('unsupported');
@@ -190,7 +201,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         connectionIntent = null;
         connection.disconnect();
       }
-      return { ok: true, integration: connection.status() };
+      return { ok: true, ...integrationStatus() };
     }
     const state = await read();
     if (message.type === 'getState') {
@@ -203,7 +214,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
           state.webRtc.owned = false;
         }
       }
-      return { ok: true, state, integration: connection?.status() || 'disconnected', capabilities: {
+      return { ok: true, state, ...integrationStatus(), capabilities: {
         language: true, timezone: false, route: false,
         webRtc: capabilities.webRtc,
       } };

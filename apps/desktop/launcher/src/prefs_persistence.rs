@@ -27,6 +27,8 @@ use crate::user_settings_bridge::{
     overlay, preference_changes, UserSettingsMirror, FOLLOW_OPERATION,
 };
 
+pub(crate) const REVOKE_OVERLAP_OPERATION: &str = "local.overlaps.revoke-confirmation";
+
 /// How long a burst of publications may coalesce before the newest snapshot is
 /// written.
 ///
@@ -151,7 +153,7 @@ impl DebouncedPreferenceWriter {
         let coalesced = std::mem::replace(&mut self.coalesced, 0);
         let payload_bytes = payload.len();
 
-        let Some(updated) = preferences_to_persist(self.base.clone(), Some(payload)) else {
+        let Some(updated) = preferences_to_persist(self.base.clone(), Some(payload.clone())) else {
             return;
         };
         let Some(store) = self.store.as_ref() else {
@@ -176,8 +178,13 @@ impl DebouncedPreferenceWriter {
                 );
             }
             Err(error) => {
-                // Dropping the payload is safe: the baseline is left untouched,
-                // so the next publication rewrites the same state.
+                // Keep the newest intent for a later retry. The old baseline
+                // remains authoritative until a complete save succeeds.
+                self.pending = Some(payload);
+                // Do not hammer a broken or locked path every debounce window.
+                // A new snapshot, explicit follow/revoke, or final flush retries it.
+                self.due_at = None;
+                self.coalesced = coalesced;
                 diag_log(
                     self.surface_tag,
                     &format!(
@@ -187,6 +194,56 @@ impl DebouncedPreferenceWriter {
                 );
             }
         }
+    }
+
+    fn revoke_overlap_confirmation(&mut self, payload: &Value) -> Result<Value, (&'static str, String)> {
+        let key = payload
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or(("malformed-input", "A confirmation key is required.".to_string()))?;
+        if key.is_empty()
+            || key.len() > nrr_ui_support::ui_preferences::MAX_STORED_STRING_BYTES
+            || key.contains(['|', '\r', '\n'])
+        {
+            return Err((
+                "malformed-input",
+                "The confirmation key is invalid.".to_string(),
+            ));
+        }
+        let store = self.store.as_ref().ok_or((
+            "preferences-read-only",
+            "UI preferences could not be opened for writing.".to_string(),
+        ))?;
+        let mut updated = match self.pending.as_deref() {
+            Some(pending) => preferences_to_persist(self.base.clone(), Some(pending.to_owned()))
+                .ok_or(("preferences-invalid", "The pending preferences are invalid.".to_string()))?,
+            None => self.base.clone(),
+        };
+        let signature = updated
+            .route_overlaps_confirmed_signature
+            .split('|')
+            .filter(|confirmed| *confirmed != key)
+            .collect::<Vec<_>>()
+            .join("|");
+        updated.route_overlaps_confirmed_signature = signature.clone();
+        store.save(&updated).map_err(|error| {
+            (
+                "preferences-write-failed",
+                format!("UI preferences could not be saved: {error}"),
+            )
+        })?;
+
+        self.publish_user_settings(&updated);
+        self.base = updated;
+        self.pending = None;
+        self.due_at = None;
+        self.coalesced = 0;
+        self.writes = self.writes.saturating_add(1);
+        diag_log(
+            self.surface_tag,
+            &format!("NRR_LAUNCHER[prefs] overlap confirmation revoked writes={}", self.writes),
+        );
+        Ok(json!({ "route-overlaps-confirmed-sig": signature }))
     }
 
     /// `local.user-settings.follow` `{since, adopt}`: the shared fields as
@@ -310,15 +367,21 @@ impl DebouncedPreferenceWriter {
     /// preferences — or `None` for the dispatcher.
     pub(crate) fn answer_in_loop(&mut self, line: &str) -> Option<LauncherRpcResponse> {
         // Most lines name another operation; most payloads are not worth a parse.
-        if !line.contains(FOLLOW_OPERATION) {
+        if !line.contains(FOLLOW_OPERATION) && !line.contains(REVOKE_OVERLAP_OPERATION) {
             return None;
         }
         let request = parse_request_line(line)?.ok()?;
-        if request.operation != FOLLOW_OPERATION {
-            return None;
+        match request.operation.as_str() {
+            FOLLOW_OPERATION => {
+                let answer = self.follow_user_settings(&request.payload);
+                Some(LauncherRpcResponse::ok(request.correlation_id, answer))
+            }
+            REVOKE_OVERLAP_OPERATION => Some(match self.revoke_overlap_confirmation(&request.payload) {
+                Ok(answer) => LauncherRpcResponse::ok(request.correlation_id, answer),
+                Err((code, message)) => LauncherRpcResponse::err(request.correlation_id, code, message),
+            }),
+            _ => None,
         }
-        let answer = self.follow_user_settings(&request.payload);
-        Some(LauncherRpcResponse::ok(request.correlation_id, answer))
     }
 
     /// Best effort: the preferences already landed, and a field that failed
@@ -343,7 +406,7 @@ impl DebouncedPreferenceWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::{DebouncedPreferenceWriter, PREFS_WRITE_DEBOUNCE};
+    use super::{DebouncedPreferenceWriter, PREFS_WRITE_DEBOUNCE, REVOKE_OVERLAP_OPERATION};
     use nrr_shared::user_settings::{UserSettings, UserSettingsStore};
     use nrr_shared::ThemeMode;
     use nrr_ui_support::ui_preferences::{UiPreferences, UiPreferencesStore};
@@ -465,6 +528,214 @@ mod tests {
         assert_eq!(writer.writes, 1, "the armed deadline must produce a write");
         let reloaded = UiPreferencesStore::for_path(path).load().expect("reload");
         assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn a_failed_debounced_save_is_kept_for_an_explicit_retry_without_polling_the_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-preferences.json");
+        let store = UiPreferencesStore::for_path(path.clone());
+        let seed = UiPreferences {
+            theme_mode: ThemeMode::Light,
+            ..UiPreferences::default()
+        };
+        store.save(&seed).expect("first seed");
+        store.save(&seed).expect("seed backup");
+        std::fs::remove_file(&path).expect("remove primary");
+        std::fs::create_dir(&path).expect("occupy primary path");
+
+        let mut writer = writer_over(store, seed);
+        let now = Instant::now();
+        let payload = payload_with_theme("dark");
+        writer.observe(&payload, now);
+        writer.flush_if_due(now + DEBOUNCE);
+
+        assert!(writer.pending.is_some(), "the newest full snapshot remains retryable");
+        assert_eq!(writer.due_at(), None, "failure does not trigger a retry loop");
+        assert_eq!(writer.base.theme_mode, ThemeMode::Light, "failed save does not advance baseline");
+
+        std::fs::remove_dir(&path).expect("release primary path");
+        writer.flush();
+        let cold = UiPreferencesStore::for_path(path).load().expect("cold read after retry");
+        assert_eq!(cold.theme_mode, ThemeMode::Dark);
+        assert!(writer.pending.is_none());
+    }
+
+    #[test]
+    fn revoking_one_overlap_confirmation_is_acknowledged_only_after_the_store_save() {
+        use nrr_shared::launcher_rpc::{encode_request_line, LauncherRpcRequest};
+
+        const A: &str = "primary:exact-fqdn:a.example";
+        const B: &str = "secondary:suffix-domain:b.example";
+        const OPERATION: &str = "local.overlaps.revoke-confirmation";
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-preferences.conf");
+        let store = UiPreferencesStore::for_path(path.clone());
+        let seeded = UiPreferences {
+            route_overlaps_confirmed_signature: format!("{A}|{B}"),
+            ..UiPreferences::default()
+        };
+        store.save(&seeded).expect("first seed");
+        store.save(&seeded).expect("seed a good backup");
+
+        // A directory at the primary path makes the final staged-file rename
+        // fail on the actual filesystem, while the `.bak` remains a valid
+        // cold-read fallback. This does not depend on host-specific share flags.
+        std::fs::remove_file(&path).expect("remove seeded primary");
+        std::fs::create_dir(&path).expect("occupy primary path");
+        let base = store.load().expect("cold read the seeded backup");
+        assert_eq!(base.route_overlaps_confirmed_signature, format!("{A}|{B}"));
+
+        let mut writer = writer_over(store, base);
+        let mut latest: Value =
+            serde_json::from_str(&payload_with_theme("dark")).expect("full Qt snapshot");
+        latest["routeOverlapsConfirmedSig"] = format!("{A}|{B}").into();
+        let latest = latest.to_string();
+        writer.observe(&latest, Instant::now());
+        let original_due = writer.due_at();
+
+        let request = |correlation_id: &str| {
+            encode_request_line(&LauncherRpcRequest {
+                correlation_id: correlation_id.to_string(),
+                operation: OPERATION.to_string(),
+                payload: json!({ "key": A }),
+            })
+            .expect("encode launcher-local request")
+        };
+
+        let failed = writer
+            .answer_in_loop(&request("revoke-failed"))
+            .expect("the launcher must answer the correlated revoke");
+        assert!(!failed.ok, "a failed disk save must never be acknowledged");
+        assert_eq!(
+            failed.error.as_ref().map(|error| error.code.as_str()),
+            Some("preferences-write-failed")
+        );
+        assert_eq!(writer.due_at(), original_due, "failure keeps the debounce deadline");
+        assert_eq!(writer.pending.as_deref(), Some(latest.as_str()));
+        assert_eq!(
+            UiPreferencesStore::for_path(path.clone())
+                .load()
+                .expect("cold read after failed save")
+                .route_overlaps_confirmed_signature,
+            format!("{A}|{B}"),
+            "failed save leaves the old confirmed signature recoverable"
+        );
+
+        std::fs::remove_dir(&path).expect("release the primary path");
+        let retried = writer
+            .answer_in_loop(&request("revoke-retried"))
+            .expect("the retry is correlated too");
+        assert!(retried.ok, "the retry is acknowledged after save succeeds");
+        let answer = retried.payload.expect("successful revoke result");
+        assert_eq!(answer["route-overlaps-confirmed-sig"], B);
+
+        let cold = UiPreferencesStore::for_path(path)
+            .load()
+            .expect("cold read after acknowledged save");
+        assert_eq!(cold.route_overlaps_confirmed_signature, B);
+        assert_eq!(cold.theme_mode, ThemeMode::Dark, "the newest unrelated field survives");
+
+        // A later generic snapshot that omits the protected field must inherit
+        // the acknowledged baseline instead of restoring the old full snapshot.
+        writer.observe(&payload_with_theme("light"), Instant::now());
+        writer.flush();
+        let cold = UiPreferencesStore::for_path(dir.path().join("ui-preferences.conf"))
+            .load()
+            .expect("cold read after later generic snapshot");
+        assert_eq!(cold.route_overlaps_confirmed_signature, B);
+        assert_eq!(cold.theme_mode, ThemeMode::Light);
+    }
+
+    #[test]
+    fn overlap_confirmation_revoke_rejects_malformed_keys_and_read_only_stores() {
+        use nrr_shared::launcher_rpc::{encode_request_line, LauncherRpcRequest};
+
+        const A: &str = "primary:exact-fqdn:a.example";
+        let request = |key: &str| {
+            encode_request_line(&LauncherRpcRequest {
+                correlation_id: "revoke-invalid".to_string(),
+                operation: "local.overlaps.revoke-confirmation".to_string(),
+                payload: json!({ "key": key }),
+            })
+            .expect("encode request")
+        };
+        let base = UiPreferences {
+            route_overlaps_confirmed_signature: A.to_string(),
+            ..UiPreferences::default()
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("prefs.conf");
+        let store = UiPreferencesStore::for_path(path.clone());
+        store.save(&base).expect("seed preferences");
+        let mut writer = writer_over(store, base.clone());
+        for invalid in ["", "contains|separator", "line\nbreak"] {
+            let response = writer
+                .answer_in_loop(&request(invalid))
+                .expect("malformed revoke is answered");
+            assert!(!response.ok);
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code.as_str()),
+                Some("malformed-input")
+            );
+        }
+        assert_eq!(
+            UiPreferencesStore::for_path(path)
+                .load()
+                .expect("load unchanged preferences")
+                .route_overlaps_confirmed_signature,
+            A
+        );
+
+        let mut read_only =
+            DebouncedPreferenceWriter::with_debounce(TAG, None, base, DEBOUNCE);
+        let response = read_only
+            .answer_in_loop(&request(A))
+            .expect("read-only revoke is answered");
+        assert!(!response.ok, "a missing store cannot acknowledge persistence");
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code.as_str()),
+            Some("preferences-read-only")
+        );
+    }
+
+    #[test]
+    fn overlap_confirmation_revoke_is_idempotent_for_an_absent_key() {
+        use nrr_shared::launcher_rpc::{encode_request_line, LauncherRpcRequest};
+
+        const A: &str = "primary:exact-fqdn:a.example";
+        const B: &str = "secondary:suffix-domain:b.example";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("prefs.conf");
+        let store = UiPreferencesStore::for_path(path.clone());
+        let base = UiPreferences {
+            route_overlaps_confirmed_signature: B.to_string(),
+            ..UiPreferences::default()
+        };
+        store.save(&base).expect("seed without A");
+        let mut writer = writer_over(store, base);
+        let line = encode_request_line(&LauncherRpcRequest {
+            correlation_id: "revoke-idempotent".to_string(),
+            operation: "local.overlaps.revoke-confirmation".to_string(),
+            payload: json!({ "key": A }),
+        })
+        .expect("encode request");
+
+        let response = writer.answer_in_loop(&line).expect("answer idempotent retry");
+        assert!(response.ok, "an already absent exact key is a successful save");
+        assert_eq!(
+            response.payload.expect("result")["route-overlaps-confirmed-sig"],
+            B
+        );
+        assert_eq!(
+            UiPreferencesStore::for_path(path)
+                .load()
+                .expect("cold read")
+                .route_overlaps_confirmed_signature,
+            B
+        );
     }
 
     #[test]
@@ -920,6 +1191,11 @@ mod tests {
             json!({ "note": "local.user-settings.follow" }),
         );
         assert!(writer.answer_in_loop(&other).is_none());
+        let revoke_note = line(
+            "local.system-theme",
+            json!({ "note": REVOKE_OVERLAP_OPERATION }),
+        );
+        assert!(writer.answer_in_loop(&revoke_note).is_none());
     }
 
     #[test]

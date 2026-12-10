@@ -47,6 +47,7 @@ pub mod app_path_coverage;
 pub mod audit_list;
 pub mod auto_rules_handlers;
 pub mod block_notice_handlers;
+mod browser_policy;
 pub mod contract_negotiate;
 pub mod diagnostics_handlers;
 pub mod dns_compatibility;

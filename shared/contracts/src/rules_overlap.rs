@@ -24,7 +24,10 @@ use crate::rules_json::{
 
 mod across_routes;
 
-pub use across_routes::{find_route_overlaps, OverlapRule, RouteOverlap, RouteOverlapKind};
+pub use across_routes::{
+    find_route_overlaps, NameOverlapCoverage, NameOverlapScope, OverlapRule, RouteOverlap,
+    RouteOverlapKind,
+};
 
 /// Automatic removal requires proof at the enforcement-plan boundary.
 /// A hostname match alone cannot establish equal DNS seeds or shared-IP decisions.

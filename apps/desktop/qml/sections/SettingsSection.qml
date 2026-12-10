@@ -204,6 +204,15 @@ RowLayout {
                 Loader {
                     Layout.fillWidth: true
                     property bool keepLoaded: false
+                    active: section.activeCategory === "browser-extension" || keepLoaded
+                    onActiveChanged: if (active) keepLoaded = true
+                    visible: section.activeCategory === "browser-extension"
+                    asynchronous: root.sectionLoadsAsync
+                    sourceComponent: BrowserExtensionSettings { root: section.root; Layout.fillWidth: true }
+                }
+                Loader {
+                    Layout.fillWidth: true
+                    property bool keepLoaded: false
                     active: section.activeCategory === "service" || keepLoaded
                     onActiveChanged: if (active) keepLoaded = true
                     visible: section.activeCategory === "service"

@@ -208,6 +208,14 @@ pub enum PrefField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemId {
     None,
+    BrowserLanguageMode,
+    BrowserTimezoneMode,
+    BrowserLanguageValue,
+    BrowserTimezoneValue,
+    BrowserCountryMode,
+    BrowserCountryValue,
+    BrowserSave,
+    BrowserReload,
     /// Desktop window/tray notification preference, in DESKTOP_NOTICE_KEYS order.
     DesktopNotice(usize),
     /// A whole notice kind, or `block-notices` for every block notice.
@@ -521,6 +529,7 @@ pub fn items(app: &AppState, category: Category) -> Vec<Item> {
     match category {
         Category::Notifications => notifications(app),
         Category::Routing => routing(app),
+        Category::BrowserExtension => browser_extension(app),
         Category::FailurePolicy => failure_policy(app),
         Category::Service => service(app),
         Category::Presets => presets(app),
@@ -529,6 +538,86 @@ pub fn items(app: &AppState, category: Category) -> Vec<Item> {
         Category::Updates => about(app),
         Category::Terminal => terminal(app),
     }
+}
+
+fn browser_extension(app: &AppState) -> Vec<Item> {
+    use nrr_shared::ipc_payloads::BrowserRegionalChoiceDto as Regional;
+    fn mode(field: &Option<Regional>) -> &'static str {
+        match field {
+            None => "unknown",
+            Some(Regional::BrowserDefault) => "browser-default",
+            Some(Regional::FollowRoute) => "follow-route",
+            Some(Regional::Configured { .. }) => "configured",
+        }
+    }
+    fn options(current: &Option<Regional>) -> Vec<Opt> {
+        let mut choices = vec![
+            opt("unknown", t::BROWSER_UNKNOWN),
+            opt("browser-default", t::BROWSER_DEFAULT),
+            opt("configured", t::BROWSER_MANUAL),
+        ];
+        if matches!(current, Some(Regional::FollowRoute)) {
+            choices.push(opt("follow-route", t::BROWSER_FOLLOW));
+        }
+        choices
+    }
+    let mut rows = vec![
+        heading(t::BROWSER_REGIONAL),
+        info(Words::Key(t::BROWSER_SCOPE)),
+    ];
+    if !app.link.is_connected() {
+        rows.push(info(Words::Key(t::NO_DATA)));
+    } else if let Loadable::Ready(_) = &app.settings.data.browser_policy {
+        rows.push(info(Words::Key(t::BROWSER_STORED)));
+        if app.settings.browser_policy_saving {
+            rows.push(info(Words::Key(t::BROWSER_SAVING)));
+        }
+        rows.push(info(Words::Key(t::BROWSER_FOLLOW_UNAVAILABLE)));
+        let language = &app.settings.browser_language_draft;
+        let timezone = &app.settings.browser_timezone_draft;
+        let country = &app.settings.browser_country_draft;
+        rows.push(choice(
+            ItemId::BrowserLanguageMode,
+            t::BROWSER_LANGUAGE,
+            options(language),
+            mode(language),
+        ));
+        if let Some(Regional::Configured { value }) = language {
+            rows.push(Item::new(
+                ItemId::BrowserLanguageValue,
+                Words::Key(t::BROWSER_LANGUAGE),
+                Kind::Text(value.clone()),
+            ));
+        }
+        rows.push(choice(
+            ItemId::BrowserTimezoneMode,
+            t::BROWSER_TIMEZONE,
+            options(timezone),
+            mode(timezone),
+        ));
+        if let Some(Regional::Configured { value }) = timezone {
+            rows.push(Item::new(
+                ItemId::BrowserTimezoneValue,
+                Words::Key(t::BROWSER_TIMEZONE),
+                Kind::Text(value.clone()),
+            ));
+        }
+        rows.push(choice(ItemId::BrowserCountryMode, t::BROWSER_COUNTRY, options(country), mode(country)));
+        if let Some(Regional::Configured { value }) = country {
+            rows.push(Item::new(ItemId::BrowserCountryValue, Words::Key(t::BROWSER_COUNTRY), Kind::Text(value.clone())));
+        }
+        rows.push(action(ItemId::BrowserSave, t::BROWSER_SAVE, false));
+        rows.push(action(
+            ItemId::BrowserReload,
+            t::BROWSER_RELOAD,
+            app.settings.browser_policy_dirty,
+        ));
+    } else {
+        rows.push(pending(app, &app.settings.data.browser_policy));
+    }
+    rows.push(heading(t::BROWSER_LIST));
+    rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));
+    rows
 }
 
 // ── Notifications ────────────────────────────────────────────────────────────

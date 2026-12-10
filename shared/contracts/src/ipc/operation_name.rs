@@ -3,6 +3,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IpcOperationName {
     ContractNegotiate,
+    /// Read the authenticated caller's global browser preferences.
+    BrowserPolicyGet,
+    BrowserPolicySecondarySet,
     ServiceHealthGet,
     SnapshotInitialGet,
     SnapshotInterfacesGet,
@@ -402,8 +405,10 @@ pub enum IpcOperationName {
 }
 
 impl IpcOperationName {
-    pub const ALL: [Self; 89] = [
+    pub const ALL: [Self; 91] = [
         Self::ContractNegotiate,
+        Self::BrowserPolicyGet,
+        Self::BrowserPolicySecondarySet,
         Self::ServiceHealthGet,
         Self::SnapshotInitialGet,
         Self::SnapshotInterfacesGet,
@@ -497,6 +502,8 @@ impl IpcOperationName {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::ContractNegotiate => "contract.negotiate",
+            Self::BrowserPolicyGet => "browser.policy.get",
+            Self::BrowserPolicySecondarySet => "browser.policy.secondary.set",
             Self::ServiceHealthGet => "service.health.get",
             Self::SnapshotInitialGet => "snapshot.initial.get",
             Self::SnapshotInterfacesGet => "snapshot.interfaces.get",

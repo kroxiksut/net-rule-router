@@ -28,10 +28,14 @@ Dialog {
 
     /// ApplicationWindow that owns the dialog.
     property var ownerRoot: null
+    property Item rulesSection: null
     readonly property bool cleanupAvailable: !!(ownerRoot && ownerRoot.automaticRuleCleanupAvailable)
     readonly property var reviewGroups: (ownerRoot && ownerRoot.rulesOverlapReviewGroups) || []
     readonly property bool reviewCollapsed: !cleanupAvailable && !showDetails && reviewGroups.length > 0
     property bool showDetails: true
+    property string navigationMessage: ""
+    property int reviewRevision: -1
+    onAboutToShow: reviewRevision = ownerRoot ? ownerRoot.rulesOverlapSelectionRevision : -1
 
     /// Pair keys the user ticked for removal.
     property var checkedKeys: []
@@ -100,6 +104,7 @@ Dialog {
     }
 
     onOpened: {
+        navigationMessage = ""
         showDetails = true
         dialog.selectAllActionable()
     }
@@ -194,10 +199,15 @@ Dialog {
                 }
                 Repeater {
                     model: dialog._deliberate()
-                    delegate: RowLayout {
+                    delegate: ColumnLayout {
+                        id: reviewPair
+                        readonly property var pair: modelData
+                        readonly property var source: dialog.ownerRoot && dialog.ownerRoot.rulesOverlapSourceRows
+                            ? dialog.ownerRoot.rulesOverlapSourceRows[JSON.stringify([
+                                pair["covered-route"], pair["covered-rule-id"]])] : null
                         Layout.fillWidth: true
                         Layout.leftMargin: 12
-                        spacing: 8
+                        spacing: 4
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
@@ -208,6 +218,43 @@ Dialog {
                                 .replace("{coveredRoute}", dialog._routeLabel(modelData["covered-route"]))
                                 .replace("{apex}", String(modelData.apex || ""))
                                 .replace("{apexRoute}", dialog._routeLabel(modelData["apex-route"]))
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            visible: !dialog.reviewCollapsed && text !== ""
+                            color: dialog._mutedColor()
+                            text: reviewPair.source && reviewPair.source.comment
+                                ? dialog.tr("label.comment", "Comment") + ": " + reviewPair.source.comment : ""
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            visible: !dialog.reviewCollapsed && text !== ""
+                            color: dialog._mutedColor()
+                            text: {
+                                var origin = reviewPair.source && reviewPair.source.origin
+                                return origin && origin.reason
+                                    ? dialog.tr("rules.auto-origin." + origin.reason, origin.reason)
+                                        .replace("{site}", String(origin.anchor || dialog.tr(
+                                            "tray.auto-rules.site-fallback", "a site you use")))
+                                    : ""
+                            }
+                        }
+                        ThemedButton {
+                            objectName: "overlapCoveredRuleAction-" + reviewPair.pair["covered-route"]
+                                + "-" + reviewPair.pair["covered-rule-id"]
+                            theme: dialog._theme()
+                            visible: !dialog.cleanupAvailable && !dialog.reviewCollapsed
+                            text: dialog.tr("dialog.rules-overlap.go-to-rule", "Go to rule")
+                            Accessible.name: text + ": " + String(reviewPair.pair["covered-host"] || "")
+                            onClicked: {
+                                dialog.navigationMessage = dialog.ownerRoot.focusCoveredRule(
+                                    reviewPair.pair, dialog.reviewRevision, dialog.rulesSection)
+                                if (dialog.navigationMessage === "") dialog.close()
+                            }
                         }
                     }
                 }
@@ -232,6 +279,14 @@ Dialog {
             wrapMode: Text.WordWrap
             color: dialog._mutedColor()
             text: dialog.tr("dialog.rules-overlap.empty", "Nothing is covered twice right now.")
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: text !== ""
+            wrapMode: Text.WordWrap
+            color: dialog._textColor()
+            text: dialog.navigationMessage
         }
 
         RowLayout {

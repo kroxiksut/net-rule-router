@@ -180,6 +180,7 @@ ApplicationWindow {
     property var _rows: []
     /// What a pasted list left in the form, put back once the rest is applied.
     property string _bulkRemaining: ""
+    property string _commentRecoveryText: ""
 
     ColumnLayout {
         id: messagePane
@@ -238,6 +239,15 @@ ApplicationWindow {
             }
             ThemedButton {
                 theme: trayRuleWindow.uiTheme
+                visible: trayRuleWindow._state === "comment-save" && trayRuleWindow._commentRecoveryText !== ""
+                    && typeof nrrNativeBridge !== "undefined" && nrrNativeBridge
+                    && typeof nrrNativeBridge.copyToClipboard === "function"
+                text: trayRuleWindow.tr("action.copy", "Copy")
+                onClicked: nrrNativeBridge.copyToClipboard(trayRuleWindow._commentRecoveryText)
+                Accessible.name: text
+            }
+            ThemedButton {
+                theme: trayRuleWindow.uiTheme
                 text: trayRuleWindow.tr("action.back", "Back")
                 onClicked: trayRuleWindow._backToForm()
                 Accessible.name: text
@@ -281,6 +291,7 @@ ApplicationWindow {
         _message = ""
         _pendingItems = []
         _bulkRemaining = ""
+        _commentRecoveryText = ""
         Pure.clearModel(ruleTypesModel)
         var types = Rules.offeredRuleTypes((trayHost.context || {}).supportedRuleTypes || [],
             supports("appRouting"))
@@ -373,6 +384,22 @@ ApplicationWindow {
         })
     }
 
+    function _loadRowsForCommentEdit(done) {
+        support.beginCommentEdit(true, function(snapshot) {
+            trayRuleWindow._loadRows(function(ok) {
+                if (ok && snapshot && snapshot.comments) {
+                    for (var i = 0; i < trayRuleWindow._rows.length; i += 1) {
+                        var row = trayRuleWindow._rows[i]
+                        var sig = Rules.sidecarRuleSignatureString(row)
+                        if (Object.prototype.hasOwnProperty.call(snapshot.comments, sig))
+                            row.comment = String(snapshot.comments[sig])
+                    }
+                }
+                done(ok, snapshot && snapshot.checkpoint)
+            })
+        })
+    }
+
     function _loadRoutePolicy() {
         var bridge = rpc ? rpc.bridge : null
         if (!bridge || typeof bridge.rpcSnapshotInitialGet !== "function") return
@@ -390,7 +417,7 @@ ApplicationWindow {
     function _submit(items, moveElsewhere) {
         _pendingItems = items
         _setState("busy", tr("tray.add-rule.saving", "Adding the rule…"))
-        _loadRows(function(ok) {
+        _loadRowsForCommentEdit(function(ok, checkpoint) {
             if (!ok) {
                 trayRuleWindow._fail("error", tr("tray.add-rule.load-failed",
                     "Could not read your rules from the service, so nothing was added. Check that the service is running."))
@@ -407,7 +434,7 @@ ApplicationWindow {
                     tr("dialog.rule.duplicate-title", "Rule already exists"))
                 return
             }
-            trayRuleWindow._send(plan)
+            trayRuleWindow._send(plan, checkpoint)
         })
     }
 
@@ -419,7 +446,7 @@ ApplicationWindow {
         _pendingItems = []
         _bulkRemaining = ""
         _setState("busy", tr("tray.add-rule.saving", "Adding the rule\u2026"))
-        _loadRows(function(ok) {
+        _loadRowsForCommentEdit(function(ok, checkpoint) {
             if (!ok) {
                 trayRuleWindow._fail("error", tr("tray.add-rule.load-failed",
                     "Could not read your rules from the service, so nothing was added. Check that the service is running."))
@@ -446,7 +473,7 @@ ApplicationWindow {
                     tr("dialog.rule.duplicate-title", "Rule already exists"))
                 return
             }
-            trayRuleWindow._send(plan)
+            trayRuleWindow._send(plan, checkpoint)
         })
     }
 
@@ -512,7 +539,7 @@ ApplicationWindow {
         return tr("tray.add-rule.move", "Move to this connection")
     }
 
-    function _send(plan) {
+    function _send(plan, checkpoint) {
         var json = ""
         var refusal = ""
         try {
@@ -531,26 +558,41 @@ ApplicationWindow {
         submitter.applyNow(json, "tray-add-rule",
             { added: plan.added, removed: 0, changed: plan.changed },
             function(ok, r) {
-                if (ok) trayRuleWindow._succeeded(plan)
+                if (ok) trayRuleWindow._succeeded(plan, checkpoint)
                 else trayRuleWindow._failed(r)
             })
     }
 
-    function _succeeded(plan) {
+    function _succeeded(plan, checkpoint) {
         // Comments live in the sidecar, keyed by type, value and route: a moved
         // rule's comment is written again under its new route.
-        var touched = plan.addedRows.concat(plan.movedRows)
-        for (var i = 0; i < touched.length; i += 1) {
-            if (String(touched[i].comment || "") !== "") support.writeComment(touched[i])
+        var undo = Rules.additionUndoRecord(plan)
+        var touched = plan.addedRows.filter(function(row) { return String(row.comment || "") !== "" })
+        for (var i = 0; i < undo.moved.length; i += 1) {
+            var move = undo.moved[i]
+            if (move.after.comment !== "") touched.push(Object.assign({ commentSource: move.before }, move.after))
         }
-        trayHost.boundFileWriter.mirrorServiceIntoFiles()
-        trayHost.noteAddRuleOutcome(plan.bulk === true ? _bulkOutcomeText(plan) : _outcomeText(plan),
-            Rules.additionUndoRecord(plan), _awaitsConfirmation(plan))
-        _state = ""
-        // Lines a pasted list left behind come back into the form to be fixed.
-        if (plan.bulk === true && _giveBackRemaining()) return
-        _closeSoon()
-        _releaseIfIdle()
+        support.commitCommentEdit(checkpoint, touched, function(result) {
+            trayHost.boundFileWriter.mirrorServiceIntoFiles()
+            var message = plan.bulk === true ? _bulkOutcomeText(plan) : _outcomeText(plan)
+            var comments = support.commentEditMessage(result)
+            if (comments !== "") message += "\n" + comments
+            trayHost.noteAddRuleOutcome(message, undo, _awaitsConfirmation(plan))
+            // Keep the original text available for copying when a comment
+            // lost the comparison or the sidecar did not respond.
+            if (comments !== "" && visible) {
+                _commentRecoveryText = plan.bulk === true ? ruleDialog.bulkText
+                    : touched.map(function(row) { return String(row.comment || "") }).join("\n")
+                _setState("comment-save", message + "\n"
+                    + tr("status.sidecar-comments-copy-draft", "Use Copy to keep the original input."))
+                return
+            }
+            _state = ""
+            // Lines a pasted list left behind come back into the form to be fixed.
+            if (plan.bulk === true && _giveBackRemaining()) return
+            _closeSoon()
+            _releaseIfIdle()
+        })
     }
 
     function _bulkOutcomeText(plan) {
@@ -651,7 +693,7 @@ ApplicationWindow {
     function undoAddition(record) {
         if (_state === "busy") return
         _setState("busy", tr("tray.add-rule.undoing", "Undoing\u2026"))
-        _loadRows(function(ok) {
+        _loadRowsForCommentEdit(function(ok, checkpoint) {
             if (!ok) {
                 trayRuleWindow._undoDone(tr("tray.add-rule.undo-load-failed",
                     "Could not read your rules from the service, so nothing was undone. Check that the service is running."))
@@ -683,10 +725,21 @@ ApplicationWindow {
                 { added: 0, removed: plan.removed, changed: plan.restored },
                 function(applied, r) {
                     if (applied) {
-                        for (var c = 0; c < plan.comments.length; c += 1)
-                            support.writeComment(plan.comments[c])
-                        trayRuleWindow.trayHost.boundFileWriter.mirrorServiceIntoFiles()
-                        trayRuleWindow._undoDone(tr("tray.add-rule.undone", "Undone: the rules are as they were."))
+                        var restored = plan.comments.map(function(row) {
+                            var key = Rules.ruleValueKey(row)
+                            for (var i = 0; i < record.moved.length; i += 1) {
+                                var move = record.moved[i]
+                                if (Rules.ruleValueKey(move.before) === key)
+                                    return Object.assign({ commentSource: move.after }, row)
+                            }
+                            return row
+                        })
+                        support.commitCommentEdit(checkpoint, restored, function(result) {
+                            trayRuleWindow.trayHost.boundFileWriter.mirrorServiceIntoFiles()
+                            var message = tr("tray.add-rule.undone", "Undone: the rules are as they were.")
+                            var comments = support.commentEditMessage(result)
+                            trayRuleWindow._undoDone(comments === "" ? message : message + "\n" + comments)
+                        })
                     } else if (String((r && r.reason) || "") === "unexpected-diff") {
                         trayRuleWindow._undoDone(tr("tray.add-rule.undo-changed",
                             "The rule has been changed since, so nothing was undone."))

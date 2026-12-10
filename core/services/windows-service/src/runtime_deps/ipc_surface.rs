@@ -575,6 +575,7 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
         // Attach the state-schema
         // version read above (same `conn`) for `health.json`.
         .with_state_schema_version(state_schema_version)
+        .with_browser_policy_state(Arc::clone(conn))
         // Hand a finished archive to the user who asked for it. The service
         // tree is closed to ordinary accounts, so without this the export is a
         // file its requester cannot open.

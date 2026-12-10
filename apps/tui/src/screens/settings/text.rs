@@ -9,6 +9,55 @@ use crate::i18n::{key, Key};
 pub const SECTIONS: Key = key("tui.settings.sections", "Settings sections");
 pub const NOTIFICATIONS: Key = key("settings.category.notifications", "Notifications");
 pub const ROUTING: Key = key("settings.group.routing-behavior", "Routing behavior");
+pub const BROWSER_EXTENSION: Key = key("settings.browser-extension.title", "Browser extension");
+pub const BROWSER_REGIONAL: Key = key(
+    "settings.browser-extension.regional-title",
+    "Default regional settings",
+);
+pub const BROWSER_SCOPE: Key = key(
+    "settings.browser-extension.scope",
+    "For sites using the additional connection.",
+);
+pub const BROWSER_LIST: Key = key("settings.browser-extension.browsers", "Browsers");
+pub const BROWSER_LANGUAGE: Key = key("settings.browser-extension.language", "Language");
+pub const BROWSER_TIMEZONE: Key = key("settings.browser-extension.timezone", "Time zone");
+pub const BROWSER_COUNTRY: Key = key("settings.browser-extension.country", "Country (two-letter code)");
+pub const BROWSER_UNKNOWN: Key = key(
+    "settings.browser-extension.inherit",
+    "Use inherited settings",
+);
+pub const BROWSER_MANUAL: Key = key("settings.browser-extension.manual", "Specify a value");
+pub const BROWSER_SAVE: Key = key("settings.browser-extension.save", "Save");
+pub const BROWSER_RELOAD: Key = key("settings.browser-extension.reload", "Reload");
+pub const BROWSER_CONFLICT: Key = key(
+    "settings.browser-extension.conflict",
+    "Settings may have changed, or the service is busy. Reload before saving.",
+);
+pub const BROWSER_SAVED: Key = key(
+    "settings.browser-extension.saved",
+    "Saved in NRR; browser application requires separate consent.",
+);
+pub const BROWSER_SAVING: Key = key("settings.browser-extension.saving", "Saving…");
+pub const BROWSER_STORED: Key = key(
+    "settings.browser-extension.stored",
+    "Last service response; browser application is not confirmed.",
+);
+pub const BROWSER_DEFAULT: Key = key(
+    "settings.browser-extension.browser-default",
+    "Do not change — use browser settings",
+);
+pub const BROWSER_FOLLOW: Key = key(
+    "settings.browser-extension.follow",
+    "Choose from the additional connection",
+);
+pub const BROWSER_FOLLOW_UNAVAILABLE: Key = key(
+    "settings.browser-extension.follow-unavailable",
+    "Automatic selection is not available yet.",
+);
+pub const BROWSER_LIST_UNKNOWN: Key = key(
+    "settings.browser-extension.browsers-unknown",
+    "Browser and extension status is not available yet.",
+);
 pub const FAILURE_POLICY: Key = key(
     "settings.routing.failure-policy.title",
     "Apply failure policy",
@@ -1484,6 +1533,25 @@ pub fn all() -> Vec<Key> {
         SECTIONS,
         NOTIFICATIONS,
         ROUTING,
+        BROWSER_EXTENSION,
+        BROWSER_REGIONAL,
+        BROWSER_SCOPE,
+        BROWSER_LIST,
+        BROWSER_LANGUAGE,
+        BROWSER_TIMEZONE,
+        BROWSER_COUNTRY,
+        BROWSER_UNKNOWN,
+        BROWSER_MANUAL,
+        BROWSER_SAVE,
+        BROWSER_RELOAD,
+        BROWSER_CONFLICT,
+        BROWSER_SAVED,
+        BROWSER_SAVING,
+        BROWSER_STORED,
+        BROWSER_DEFAULT,
+        BROWSER_FOLLOW,
+        BROWSER_FOLLOW_UNAVAILABLE,
+        BROWSER_LIST_UNKNOWN,
         FAILURE_POLICY,
         SERVICE,
         PRESETS,

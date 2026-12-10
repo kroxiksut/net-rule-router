@@ -23,6 +23,9 @@ fuzz_target!(|data: &[u8]| {
     try_every!(value;
         ContractNegotiateRequest,
         ContractNegotiateResponse,
+        BrowserPolicyGetRequest,
+        BrowserPolicyGetResponse,
+        BrowserPolicySecondarySetRequest,
         ServiceHealthRequest,
         SnapshotInterfacesRequest,
         SnapshotDiagnosticsRequest,

@@ -611,6 +611,7 @@ pub(crate) fn build_ipc_surface(
     // Archives go under the runtime directory: the state tree is `0700`, and a
     // user cannot open a file below a directory they cannot traverse.
     let deps = deps
+        .with_browser_policy_state(Arc::clone(&stats_state_conn))
         .with_conn_trace_expectation(
             expectation_rules,
             Arc::new(

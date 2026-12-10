@@ -1,5 +1,6 @@
 import QtQuick 2.15
 import "../lib/pure.js" as Pure
+import "../lib/rules.js" as Rules
 
 // Non-visual controller owning the rules review/activation flow: the
 // unsaved-changes apply guard, the dry-run -> ReviewDiffDialog -> activate flow
@@ -131,6 +132,7 @@ QtObject {
         }
         root._guardRulesInFlight = true
         root._guardRulesResume = resume
+        var activation = _activationContext(false, false)
         submitter.applyNow(rulesJson, "apply-direct:" + String(origin || "unnamed"),
             expect || null,
             function(ok, r) {
@@ -160,8 +162,8 @@ QtObject {
                     adminBaseline: false,
                     baseRevision: r.state.baseRevision
                 }
-                _completeRulesActivation(r.payload)
-            })
+                _completeRulesActivation(r.payload, r.appliedBase, activation)
+            }, true /* deferBaseRevision */)
     }
 
 
@@ -340,9 +342,10 @@ QtObject {
         if (!_guardMutationElevation()) return
         // The confirm carries the admin-baseline flag of the preview, so the
         // client emits the elevated `mutation-request` class for it too.
+        var activation = _activationContext(root._mergeApplyPendingWrite, !!root.pendingReviewState.adminBaseline)
         var sent = submitter.commit(root.pendingReviewState, token, function(ok, r) {
             if (ok) {
-                _completeRulesActivation(r.payload)
+                _completeRulesActivation(r.payload, r.appliedBase, activation)
                 return
             }
             var failure = r.failure
@@ -350,7 +353,7 @@ QtObject {
             if (r.incomplete) {
                 _forgetMergeInFlight()
                 _resolveGuardRulesApply(false)
-                root._refreshRulesFromService({ silent: true })
+                root._refreshRulesFromService({ silent: true, ifStale: true })
                 root.refreshBackendStatus()
                 root.statusLine = submitter.describeFailure(r, root.tr)
                 return
@@ -390,18 +393,10 @@ QtObject {
             // unacknowledged security alert), not missing rights: rules
             // commit as a non-elevated `user-scoped-mutation`.
             _announceRulesActivationFailed(code, null)
-            // Clear the dirty flag even on failure: the user has
-            // completed the Save-and-review gesture and can't
-            // recover from non-retryable errors (forbidden, etc.)
-            // without restarting the app, so prompting them about
-            // "unsaved changes" on every navigation is noise. The
-            // `confirmation-expired` retry path above keeps the
-            // flag set because that one IS retryable in-session.
-            root.setUnsavedChanges("rules", false)
             // Release the guard without navigating on a
             // non-retryable failure (the error is shown in statusLine).
             _resolveGuardRulesApply(false)
-        })
+        }, true /* deferBaseRevision */)
         if (!sent) {
             console.log("review-flow: activate could not be sent, aborting")
             _resolveGuardRulesApply(false)
@@ -421,7 +416,21 @@ QtObject {
 
     function _forgetMergeInFlight() {
         root._mergeApplyPendingWrite = false
-        root._mergeTakenTexts = null
+    }
+
+    function _activationContext(merge, adminBaseline) {
+        return {
+            merge: merge,
+            adminBaseline: adminBaseline,
+            editGeneration: root._rulesLocalEditGeneration,
+            navigationGeneration: root._rulesNavigationReadGeneration,
+            listRequest: root._rulesListRequest,
+            files: _boundFilePaths()
+        }
+    }
+
+    function _boundFilePaths() {
+        return JSON.stringify([root.prefs.lastSavedPathPrimary, root.prefs.lastSavedPathSecondary])
     }
 
     // `args` are this refusal's own values; null words it by its code alone.
@@ -431,9 +440,10 @@ QtObject {
             { failure: String(code || "unknown"), failureArgs: args || null }, root.tr)
     }
 
-    function _completeRulesActivation(p) {
+    function _completeRulesActivation(p, appliedBase, activation) {
         console.log("review-flow: activate completed:", JSON.stringify(p))
         root._lastRulesActivationMs = Date.now()
+        if (activation.merge) _forgetMergeInFlight()
         // A second review raised BEFORE this one landed now describes a
         // revision that no longer exists: its diff renders empty and its
         // token dies on "revision-status-mismatch". One activation, one
@@ -441,7 +451,7 @@ QtObject {
         if (root.reviewDiffDialog && root.reviewDiffDialog.opened) {
             root.reviewDiffDialog.close()
         }
-        if (root.pendingReviewState.adminBaseline) {
+        if (activation.adminBaseline) {
             // Admin baseline edit succeeded.
             root.statusLine = root.tr("status.baseline-activate-completed",
                 "Baseline rules updated for all users on this computer.")
@@ -451,62 +461,38 @@ QtObject {
             root.statusLine = root.tr("status.rules-activate-completed",
                 "Rules activated.")
         }
-        // A per-principal apply is non-elevated: the broker is not asked.
-        // Successful submission of the
-        // current rules state means the in-memory model now
-        // matches what the service has. Drop the dirty flag so
-        // the next navigation/close doesn't re-prompt.
-        // And re-baseline so future edits compare against the
-        // just-activated content (also clears the dirty flag).
-        root._captureRulesDirtyBaseline()
-        // Mirror the count so the "no active rules" banner clears now,
-        // instead of waiting for a reconnect to re-fetch it.
-        root._serviceRuleCount = root.rulesModel ? root.rulesModel.count : 0
-        // Resume the pending navigation that the guard's
-        // "Apply" deferred (no-op when the apply wasn't guard-driven).
-        _resolveGuardRulesApply(true)
-        // Rules-update activation creates a new revision.
-        // Reconcile each route's dirty flag against the file on
-        // disk instead of blindly marking BOTH dirty: an activation that
-        // re-applies content already equal to the bound file must NOT raise the
-        // "Save to file" chip. The SaveBeforeCloseDialog then prompts only on a
-        // genuine divergence.
-        // A MERGE activates rules the merge preview built, not the rows on
-        // screen: exporting the model here wrote the pre-merge set straight
-        // back over the file the merge had just resolved, so the files came
-        // out of a merge diverged again. Pull the activated revision into
-        // the table first, then export from it.
-        if (root._mergeApplyPendingWrite) {
-            var taken = root._mergeTakenTexts
-            _forgetMergeInFlight()
-            root._refreshRulesFromService({ silent: true, onComplete: function() {
-                // The refresh already re-captured the drift baseline off the
-                // freshly loaded model. The files merged in are the program's
-                // now, unless they changed since the merge read them.
-                root.boundFilesController.noteMergedFrom(taken, function() {
-                    root.boundFilesController._reconcileBoundFileDirty()
-                    root.boundFilesController._persistBoundFilesAfterApply()
-                    Qt.callLater(root.driftController._driftRecheckNow)
-                })
-            } })
+        if (activation.editGeneration !== root._rulesLocalEditGeneration) {
+            // The acknowledgement refers to the submitted rules, and the
+            // editor now holds a newer draft.
+            _resolveGuardRulesApply(false)
+        } else if (activation.merge || (!activation.adminBaseline && appliedBase)) {
+            _reloadAndExportAppliedRules(appliedBase, activation)
+        } else if (activation.navigationGeneration !== root._rulesNavigationReadGeneration
+                   || activation.listRequest !== root._rulesListRequest
+                   || activation.files !== _boundFilePaths()) {
+            _resolveGuardRulesApply(false)
         } else {
+            root._captureRulesDirtyBaseline()
+            root._serviceRuleCount = root.rulesModel ? root.rulesModel.count : 0
+            if (!activation.adminBaseline) root._offlineRulesPendingPush = false
             // A rule deleted and applied takes its comment with it; the shared
             // baseline is not the user's own table.
-            if (!root.pendingReviewState.adminBaseline) root._gcSidecarCommentOrphans(true)
+            if (!activation.adminBaseline) root._gcSidecarCommentOrphans(true)
             root.boundFilesController._reconcileBoundFileDirty()
-            // The linked .txt mirrors what is enforced: re-export the
-            // just-activated rules so it never goes stale and the next
-            // launch's auto-open is never a false-delete.
-            root.boundFilesController._persistBoundFilesAfterApply()
-            // What was applied is read back in the service's own spelling: a
-            // set remembered as typed cannot name the rule the next edit
-            // deletes, and a merge then brings it back. Never over edits begun
-            // since.
-            Qt.callLater(function() {
-                if (!root.unsavedChangesRegistry["rules"])
-                    root._refreshRulesFromService({ silent: true })
+            var editorAtActivation = _exportFreshnessCheck()
+            root.driftController._driftCaptureServiceBaseline()
+            if (!activation.adminBaseline) _clearActivatedParkedChanges()
+            root.boundFilesController._persistBoundFilesAfterApply(editorAtActivation, function() {
+                Qt.callLater(function() {
+                    if (editorAtActivation()) root._refreshRulesFromService({ silent: true })
+                })
             })
+            _resolveGuardRulesApply(true)
         }
+        Qt.callLater(root.driftController._driftRecheckNow)
+    }
+
+    function _clearActivatedParkedChanges() {
         // Successful activation supersedes any
         // parked changeset. Clear sidecar so the post-connect
         // toast won't fire again on the next launch / reconnect.
@@ -520,8 +506,6 @@ QtObject {
                 if (!ok2) console.log("pending-apply.clear failed:", c2, m2)
             })
         }
-        // Parked offline import (if any) has been applied — lift the guard.
-        root._offlineRulesPendingPush = false
         // Same for the "changes made while the service was stopped" offer:
         // it stays open through "Preview" on purpose (a preview decides
         // nothing), so nothing took it down once the preview turned into an
@@ -530,15 +514,48 @@ QtObject {
         if (root.offlineBacklogDialog && root.offlineBacklogDialog.opened) {
             root.offlineBacklogDialog.close()
         }
-        // The just-activated rulesModel IS now
-        // the service state, so refresh the service baseline
-        // hash. Drops any prior GUI-vs-service drift that the
-        // activation just resolved.
-        root.driftController._driftCaptureServiceBaseline()
-        // The service leg just moved. Re-read all three legs from their
-        // real sources so the amber banner clears (or stays, honestly) at
-        // once rather than on the next poll.
-        Qt.callLater(root.driftController._driftRecheckNow)
+    }
+
+    function _exportFreshnessCheck(isCurrent) {
+        var revision = root.rulesBaseRevision
+        var navigationGeneration = root._rulesNavigationReadGeneration
+        var listRequest = root._rulesListRequest
+        var editGeneration = root._rulesLocalEditGeneration
+        var files = _boundFilePaths()
+        var table = JSON.stringify(Rules.rebaseSnapshot(root.rulesModel))
+        return function() {
+            return (isCurrent ? isCurrent() : navigationGeneration === root._rulesNavigationReadGeneration)
+                && listRequest === root._rulesListRequest && editGeneration === root._rulesLocalEditGeneration
+                && root.rulesBaseRevision === revision && !root.rulesBulkLoading
+                && !root.unsavedChangesRegistry["rules"]
+                && files === _boundFilePaths()
+                && table === JSON.stringify(Rules.rebaseSnapshot(root.rulesModel))
+        }
+    }
+
+    function _reloadAndExportAppliedRules(appliedBase, activation) {
+        if (!appliedBase) {
+            _resolveGuardRulesApply(false)
+            return
+        }
+        root._refreshRulesFromService({
+            silent: true,
+            expectedBaseRevision: appliedBase,
+            applied: true,
+            onComplete: function(ok, published, isCurrent) {
+                if (!ok || !published || root.rulesBaseRevision !== appliedBase
+                        || (isCurrent && !isCurrent())) {
+                    _resolveGuardRulesApply(false)
+                    return
+                }
+                var stillCurrent = _exportFreshnessCheck(isCurrent)
+                _clearActivatedParkedChanges()
+                _resolveGuardRulesApply(true)
+                if (!stillCurrent() || activation.files !== _boundFilePaths()) return
+                root.boundFilesController._persistBoundFilesAfterApply(stillCurrent)
+                Qt.callLater(root.driftController._driftRecheckNow)
+            }
+        })
     }
 
     /// "Reset to baseline" dry-run. Discards this user's

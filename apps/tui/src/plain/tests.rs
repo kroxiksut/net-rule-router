@@ -327,6 +327,7 @@ fn every_terminal_screen_and_settings_category_is_searchable() {
     for category in [
         "notifications",
         "routing",
+        "browser-extension",
         "failure-policy",
         "service",
         "presets",

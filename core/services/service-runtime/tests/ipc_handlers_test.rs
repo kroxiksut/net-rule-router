@@ -1945,6 +1945,52 @@ impl CountingAudit {
     }
 }
 
+#[test]
+fn browser_secondary_write_is_validated_before_audit_and_read_back_by_its_owner() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let conn = rusqlite::Connection::open_in_memory().expect("state DB");
+    let runner = SqliteMigrationRunner::for_state_db(conn);
+    runner.run_pending_migrations().expect("migrate state DB");
+    let state = Arc::new(Mutex::new(runner.into_connection()));
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(state);
+    let audit = Arc::new(CountingAudit::default());
+    let mut registry = IpcHandlerRegistry::default();
+    register_production_handlers(&mut registry, Arc::new(deps));
+    let router = IpcRouter::new(registry, audit.clone(), 8);
+    let ctx = unprivileged_gui_ctx();
+    let invalid = serde_json::json!({"expected": {"language": null, "timezone": null}, "desired": {"language": null, "timezone": null, "webrtc": "on"}});
+    let refused = router.dispatch(
+        read_envelope(IpcOperationName::BrowserPolicySecondarySet, invalid),
+        ctx.clone(),
+    );
+    assert_eq!(
+        refused.error.map(|error| error.code),
+        Some(IpcErrorCode::MalformedRequest)
+    );
+    assert_eq!(audit.records(), 0);
+    let payload = serde_json::json!({"expected": {"language": null, "timezone": null}, "desired": {"language": {"state": "configured", "value": "fr-CA"}, "timezone": {"state": "browser-default"}}});
+    let saved = router.dispatch(
+        read_envelope(IpcOperationName::BrowserPolicySecondarySet, payload),
+        ctx.clone(),
+    );
+    assert!(saved.ok, "{:?}", saved.error);
+    assert_eq!(audit.records(), 1);
+    let read = router.dispatch(
+        read_envelope(
+            IpcOperationName::BrowserPolicyGet,
+            serde_json::json!({"scope": "secondary"}),
+        ),
+        ctx,
+    );
+    assert!(read.ok, "{:?}", read.error);
+    let response = read.payload.expect("browser policy response");
+    assert_eq!(response["language"]["value"], "fr-CA");
+    assert_eq!(response["timezone"]["state"], "browser-default");
+}
+
 impl IpcAuditEmitter for CountingAudit {
     fn record_request(
         &self,

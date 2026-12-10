@@ -129,3 +129,41 @@ pub(crate) const SIDECAR_DB_V3_DDL: &[&str] = &[
     "CREATE INDEX idx_pending_apply_expires_at
         ON pending_apply(expires_at)",
 ];
+
+// Keep the released comment table intact. Triggers also see writes through a
+// connection that opened the previous schema before this migration ran.
+pub(crate) const SIDECAR_DB_V4_DDL: &[&str] = &[
+    "CREATE TABLE comment_clock (
+        id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+        generation TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK (sequence >= 0)
+    ) STRICT",
+    "INSERT INTO comment_clock VALUES (1, lower(hex(randomblob(16))), 0)",
+    "CREATE TABLE comment_versions (
+        rule_signature TEXT NOT NULL PRIMARY KEY,
+        sequence INTEGER NOT NULL,
+        edited_sequence INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX idx_comment_versions_sequence ON comment_versions(sequence)",
+    "CREATE TRIGGER comment_insert AFTER INSERT ON rule_metadata BEGIN
+        UPDATE comment_clock SET sequence = sequence + 1 WHERE id = 1;
+        INSERT INTO comment_versions
+            SELECT NEW.rule_signature, sequence, sequence FROM comment_clock WHERE id = 1
+            ON CONFLICT(rule_signature) DO UPDATE
+            SET sequence = excluded.sequence, edited_sequence = excluded.edited_sequence;
+    END",
+    "CREATE TRIGGER comment_update AFTER UPDATE ON rule_metadata BEGIN
+        UPDATE comment_clock SET sequence = sequence + 1 WHERE id = 1;
+        INSERT INTO comment_versions
+            SELECT NEW.rule_signature, sequence, sequence FROM comment_clock WHERE id = 1
+            ON CONFLICT(rule_signature) DO UPDATE
+            SET sequence = excluded.sequence, edited_sequence = excluded.edited_sequence;
+    END",
+    "CREATE TRIGGER comment_delete AFTER DELETE ON rule_metadata BEGIN
+        UPDATE comment_clock SET sequence = sequence + 1 WHERE id = 1;
+        INSERT INTO comment_versions
+            SELECT OLD.rule_signature, sequence, sequence FROM comment_clock WHERE id = 1
+            ON CONFLICT(rule_signature) DO UPDATE
+            SET sequence = excluded.sequence, edited_sequence = excluded.edited_sequence;
+    END",
+];

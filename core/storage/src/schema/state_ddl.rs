@@ -1621,3 +1621,17 @@ pub const STATE_DB_V83_DDL: &[&str] = &[
     "ALTER TABLE routing_pause_state ADD COLUMN resumes_at_ms INTEGER",
     "ALTER TABLE routing_pause_state ADD COLUMN until_restart INTEGER NOT NULL DEFAULT 0 CHECK(until_restart IN (0, 1))",
 ];
+
+pub const STATE_DB_V86_DDL: &[&str] = &["CREATE TABLE browser_policy_profiles (
+    sid TEXT NOT NULL CHECK(length(sid) > 0),
+    scope_kind TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    language TEXT CHECK(length(language) <= 63),
+    timezone TEXT CHECK(length(timezone) <= 127),
+    webrtc TEXT CHECK(webrtc IN ('', 'disable-non-proxied-udp')),
+    PRIMARY KEY (sid, scope_kind, scope_key),
+    CHECK((scope_kind = 'global' AND scope_key = '') OR
+          (scope_kind = 'route' AND scope_key IN ('primary', 'secondary')) OR
+          (scope_kind = 'site' AND length(scope_key) BETWEEN 1 AND 253)),
+    CHECK(language IS NOT NULL OR timezone IS NOT NULL OR webrtc IS NOT NULL)
+) STRICT"];

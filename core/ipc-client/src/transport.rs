@@ -137,10 +137,11 @@ fn impostor_reason_with(handle: HANDLE, browser_strict: bool) -> Option<String> 
             win32_code(&e)
         ));
     }
-    let service = crate::scm_probe::service_process_id();
     if browser_strict {
+        let service = crate::scm_probe::browser_service_process_id();
         crate::server_identity::browser_impostor_reason(server_pid, service)
     } else {
+        let service = crate::scm_probe::service_process_id();
         crate::server_identity::impostor_reason(server_pid, service, cfg!(debug_assertions))
     }
 }

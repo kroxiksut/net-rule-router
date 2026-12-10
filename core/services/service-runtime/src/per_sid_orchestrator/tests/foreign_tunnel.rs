@@ -203,11 +203,32 @@ fn matches(f: &WfpFilterRecord, flow: Flow<'_>) -> bool {
 
 /// The heaviest matching filter decides; nothing matching lets it through.
 fn verdict(filters: &[WfpFilterRecord], flow: Flow<'_>) -> WfpAction {
+    winning_action(filters, flow).unwrap_or(WfpAction::Permit)
+}
+
+fn winning_action(filters: &[WfpFilterRecord], flow: Flow<'_>) -> Option<WfpAction> {
     filters
         .iter()
         .filter(|f| matches(f, flow))
         .max_by_key(|f| (f.weight, f.action == WfpAction::Block))
-        .map_or(WfpAction::Permit, |f| f.action)
+        .map(|f| f.action)
+}
+
+pub(super) fn app_connect_action(
+    filters: &[WfpFilterRecord],
+    app: &str,
+    dst: Ipv4Addr,
+    egress: u64,
+) -> Option<WfpAction> {
+    winning_action(
+        filters,
+        Flow {
+            layer: WfpLayerKey::AleAuthConnectV4,
+            app: Some(app),
+            dst: IpAddr::V4(dst),
+            egress,
+        },
+    )
 }
 
 fn via_foreign(layer: WfpLayerKey, dst: IpAddr) -> Flow<'static> {

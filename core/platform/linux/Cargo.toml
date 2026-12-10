@@ -47,6 +47,7 @@ nrr-sqlite-support = { path = "../../sqlite-support" }
 # source address alone does not choose the egress interface on Linux. `all`
 # exposes `bind_device`; the crate is already in the graph via the service.
 socket2 = { version = "0.6", features = ["all"] }
+zbus = { path = "../../../third_party/nrr-zbus", optional = true, features = ["nrr-browser-verifier"] }
 # The TUN adapter for fake-IP: our fork of `tappers`, vendored until upstream
 # releases the fixes (`third_party/tappers/PROVENANCE.md`). No features: the
 # async back-ends stay out of the build. Windows keeps `wintun-bindings`.
@@ -68,6 +69,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 libc = "0.2"
 
 [features]
+browser-peer = ["dep:zbus"]
 # Opens the crate-private NFLOG datagram walk and the inotify event walk to the
 # fuzz targets under `fuzz/`; never set by a shipped build.
 fuzzing = []

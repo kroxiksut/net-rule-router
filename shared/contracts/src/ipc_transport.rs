@@ -656,7 +656,8 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // The caller's own recent rule changes, from stored revisions.
         | IpcOperationName::RulesRecentChangesList
         // The caller's own connection history.
-        | IpcOperationName::ConnHistoryList => IpcOperationClass::ReadSnapshot,
+        | IpcOperationName::ConnHistoryList
+        | IpcOperationName::BrowserPolicyGet => IpcOperationClass::ReadSnapshot,
         // StatusUpdatesSubscribe sets up a long-lived push channel —
         // classified as DiagnosticQuery (no mutation queue, no elevation).
         IpcOperationName::StatusUpdatesSubscribe => IpcOperationClass::DiagnosticQuery,
@@ -676,7 +677,8 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // Per-SID user configuration writes go through the mutation queue
         // (single-writer invariant) but do not require client elevation.
         // Slug differs from `mutation-request` so handlers can distinguish.
-        IpcOperationName::RoutePolicyUpdate
+        IpcOperationName::BrowserPolicySecondarySet
+        | IpcOperationName::RoutePolicyUpdate
         // Link-provider app set: same per-SID user-scoped write pattern as
         // RoutePolicyUpdate.
         | IpcOperationName::RouteLinkProviderSet

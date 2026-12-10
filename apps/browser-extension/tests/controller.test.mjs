@@ -39,6 +39,34 @@ function harness(stored = undefined, overrides = {}, connection = null) {
 
 const getState = { type: 'getState' };
 
+test('native reports are shown as assertions and never modify local browser settings', async () => {
+  const states = { language: 'supported', timezone: 'unknown', webrtc: 'applied' };
+  const unknown = { state: 'unknown', source: 'unknown', inheritance: 'unknown' };
+  const settings = { version: 1, language: unknown, timezone: unknown, webrtc: unknown };
+  const checkedAt = Date.now();
+  const connection = {
+    connect: async () => {},
+    status: () => 'host-responded-unverified',
+    capabilityStates: () => states,
+    browserSettings: () => settings,
+    serviceCheck: () => ({ status: 'negotiated', checkedAt }),
+  };
+  const h = harness(undefined, {}, connection);
+  const { intent } = await h.controller.handle({ type: 'beginConnectNrr', confirmed: true }, h.sender);
+  const connected = await h.controller.handle({ type: 'connectNrr', confirmed: true, intent }, h.sender);
+  const status = await h.controller.handle({ type: 'getIntegration' }, h.sender);
+  const state = await h.controller.handle(getState, h.sender);
+  for (const reply of [connected, status, state]) {
+    assert.deepEqual(reply.nrrCapabilityStates, states);
+    assert.deepEqual(reply.nrrBrowserSettings, settings);
+    assert.equal(reply.nrrServiceStatus, 'negotiated');
+    assert.equal(reply.nrrServiceCheckedAt, checkedAt);
+  }
+  assert.deepEqual(state.capabilities, { language: true, timezone: false, route: false, webRtc: true });
+  assert.deepEqual(state.state, emptyState());
+  assert.deepEqual(h.calls, [['storage.get', 'profilesV1']]);
+});
+
 test('a denied native permission cannot start the local application', async () => {
   let starts = 0;
   const connection = { connect: async () => { starts += 1; }, status: () => 'disconnected' };

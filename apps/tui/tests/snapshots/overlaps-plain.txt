@@ -55,19 +55,19 @@ Overlaps:
   4 overlaps not confirmed
   Show resolved: No
 Rules that cover the same sites:
-  1. ads.example.net (Domain) names the same sites as ads.example.net (Domain) on Main. They are denied: on a tie a deny wins over a choice of connection.
-     Why it wins: A deny wins a tie
+  1. The overlap covers ads.example.net and its subdomains. ads.example.net (Domain) names the same sites as ads.example.net (Domain) on Main. They are denied: on a tie a deny wins over a choice of connection.
+     Reason: A deny wins a tie
      Decision: Not confirmed
      The other rule names the same sites and never applies.
      A deny rule is part of this pair; change it in the rules list.
-  2. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
-     Why it wins: Narrower rule
+  2. The overlap covers api.chat.test and its subdomains. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
+     Reason: Narrower rule
      Decision: Not confirmed
-  3. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
-     Why it wins: Same rule on both connections
+  3. The overlap covers dup.test and its subdomains. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
+     Reason: Same rule on both connections
      Decision: Not confirmed
-  4. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
-     Why it wins: Narrower rule
+  4. The overlap covers video.example.com and its subdomains. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
+     Reason: Narrower rule
      Decision: Not confirmed
 Commands on this screen:
   c and an item number, for example c 2: confirm that item is correct; c all: confirm every item
@@ -83,14 +83,14 @@ Overlaps:
   3 overlaps not confirmed
   Show resolved: No
 Rules that cover the same sites:
-  1. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
-     Why it wins: Narrower rule
+  1. The overlap covers api.chat.test and its subdomains. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
+     Reason: Narrower rule
      Decision: Not confirmed
-  2. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
-     Why it wins: Same rule on both connections
+  2. The overlap covers dup.test and its subdomains. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
+     Reason: Same rule on both connections
      Decision: Not confirmed
-  3. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
-     Why it wins: Narrower rule
+  3. The overlap covers video.example.com and its subdomains. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
+     Reason: Narrower rule
      Decision: Not confirmed
 Commands on this screen:
   c and an item number, for example c 2: confirm that item is correct; c all: confirm every item
@@ -107,14 +107,14 @@ Overlaps:
   Show resolved: No
   There is no item 9 in the list. Use the number shown before an item.
 Rules that cover the same sites:
-  1. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
-     Why it wins: Narrower rule
+  1. The overlap covers api.chat.test and its subdomains. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
+     Reason: Narrower rule
      Decision: Not confirmed
-  2. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
-     Why it wins: Same rule on both connections
+  2. The overlap covers dup.test and its subdomains. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
+     Reason: Same rule on both connections
      Decision: Not confirmed
-  3. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
-     Why it wins: Narrower rule
+  3. The overlap covers video.example.com and its subdomains. video.example.com (Domain) goes over Additional: it is narrower than *.example.com (Domain) on Main.
+     Reason: Narrower rule
      Decision: Not confirmed
 Commands on this screen:
   c and an item number, for example c 2: confirm that item is correct; c all: confirm every item
@@ -132,11 +132,11 @@ Overlaps:
   Rule changes take effect only after you review and apply them.
   Review and apply the change on screen 4, Rules.
 Rules that cover the same sites:
-  1. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
-     Why it wins: Narrower rule
+  1. The overlap covers api.chat.test and its subdomains. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
+     Reason: Narrower rule
      Decision: Not confirmed
-  2. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
-     Why it wins: Same rule on both connections
+  2. The overlap covers dup.test and its subdomains. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
+     Reason: Same rule on both connections
      Decision: Not confirmed
 Commands on this screen:
   c and an item number, for example c 2: confirm that item is correct; c all: confirm every item
@@ -171,16 +171,16 @@ Overlaps:
   Rule changes take effect only after you review and apply them.
   Review and apply the change on screen 4, Rules.
 Rules that cover the same sites:
-  1. ads.example.net (Domain) names the same sites as ads.example.net (Domain) on Main. They are denied: on a tie a deny wins over a choice of connection.
-     Why it wins: A deny wins a tie
+  1. The overlap covers ads.example.net and its subdomains. ads.example.net (Domain) names the same sites as ads.example.net (Domain) on Main. They are denied: on a tie a deny wins over a choice of connection.
+     Reason: A deny wins a tie
      Decision: Confirmed
      The other rule names the same sites and never applies.
      A deny rule is part of this pair; change it in the rules list.
-  2. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
-     Why it wins: Narrower rule
+  2. The overlap covers api.chat.test and its subdomains. api.chat.test (Domain) goes over Main: it is narrower than *.chat.test (Domain) on Additional.
+     Reason: Narrower rule
      Decision: Confirmed
-  3. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
-     Why it wins: Same rule on both connections
+  3. The overlap covers dup.test and its subdomains. dup.test (Domain) is set on both connections. It goes over Main: on a tie the main connection wins.
+     Reason: Same rule on both connections
      Decision: Confirmed
 Commands on this screen:
   c and an item number, for example c 2: confirm that item is correct; c all: confirm every item

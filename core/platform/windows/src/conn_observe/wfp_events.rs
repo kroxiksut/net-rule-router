@@ -575,7 +575,8 @@ impl WfpConnectionObserver {
         tracing::info!(
             target: "nrr::conn-observe",
             msg_key = "win-conn-observe-started",
-            "WFP net-event connection observer started ({operation})",
+            operation,
+            "WFP net-event connection observer started",
         );
         Ok(Self {
             buffer,

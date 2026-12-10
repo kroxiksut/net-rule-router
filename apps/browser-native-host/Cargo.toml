@@ -13,10 +13,16 @@ fuzzing = []
 nrr-shared = { path = "../../shared/contracts" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+nrr-platform-api = { path = "../../core/platform/api" }
 
 [target.'cfg(windows)'.dependencies]
 nrr-platform-windows = { path = "../../core/platform/windows" }
 nrr-ipc-client = { path = "../../core/ipc-client" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nrr-platform-linux = { path = "../../core/platform/linux", features = ["browser-peer"] }
+nrr-ipc-client = { path = "../../core/ipc-client" }
+tempfile = "3"
 
 [lints]
 workspace = true

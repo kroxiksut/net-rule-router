@@ -788,7 +788,7 @@ fn app_observed_ips_are_marked_only_for_a_resolved_secondary_route_rule() {
         run(&secondary, &resolver).app_observed_secondary_ips,
         vec![observed]
     );
-    // Unresolved exe → mirrors still emit, but no mark: no pair, no cover.
+    // An unresolved executable keeps destination evidence and has no app pair.
     assert!(run(&secondary, &NoopAppPathResolver)
         .app_observed_secondary_ips
         .is_empty());
@@ -798,6 +798,51 @@ fn app_observed_ips_are_marked_only_for_a_resolved_secondary_route_rule() {
     assert!(run(&primary, &resolver)
         .app_observed_secondary_ips
         .is_empty());
+}
+
+/// An application's observed destination must not become a user-wide permit.
+/// The application-id permit is deliberately separate; a route-band filter
+/// without `app_pattern` would let every process of the user use the address.
+#[test]
+fn observed_application_destination_does_not_create_user_wide_route_permit() {
+    let cache = MockFqdnCacheLookup::new();
+    let observed = Ipv4Addr::new(203, 0, 113, 42);
+    let app_obs = MockAppObservationLookup::new();
+    app_obs.set_ips("worker.exe", vec![observed]);
+    let denylist = std::collections::HashSet::new();
+    let resolver =
+        MockAppPathResolver::new().with("worker.exe", vec![PathBuf::from(r"C:\Apps\worker.exe")]);
+
+    let assert_no_wide_permit = |rule_book: CanonicalRuleBook| {
+        let out = generate_filters(CodegenInput {
+            sid: "S-1-5-21-A",
+            rule_book: &rule_book,
+            fqdn_cache: &cache,
+            app_observations: &app_obs,
+            app_resolver: &resolver,
+            secondary_ip_denylist: &denylist,
+            zone_priority_over_ip: false,
+            app_rules_take_all_addresses: false,
+            families: crate::enforcement_planner::FamilyScope::V4Only,
+            packet_blocks: true,
+        });
+
+        assert!(out.filters.iter().any(|filter| {
+            filter.action == WfpAction::Permit
+                && filter.app_pattern.as_deref() == Some(r"C:\Apps\worker.exe")
+        }));
+        assert!(!out
+            .filters
+            .iter()
+            .any(|filter| filter.action == WfpAction::Permit
+                && filter.app_pattern.is_none()
+                && filter.covers_v4(observed)));
+    };
+
+    // Both route roles use the same app-observation path and must remain
+    // process-scoped.
+    assert_no_wide_permit(book(vec![], vec![app_rule("r-app", "worker.exe", false)]));
+    assert_no_wide_permit(book(vec![app_rule("r-app", "worker.exe", false)], vec![]));
 }
 
 // ── Built-in VPN glob resolution ──────────────────────────────────────
@@ -903,7 +948,8 @@ fn app_rule_with_unresolved_exe_emits_diagnostic_and_no_app_id_filter() {
     let cache = MockFqdnCacheLookup::new();
     // The resolver knows nothing → the name resolves to zero paths.
     let resolver = MockAppPathResolver::new();
-    // …but the app HAS observed destinations, so the /32 mirrors still emit.
+    // …but the app HAS observed destinations, so the kill-switch evidence
+    // still records them even though no address-wide WFP mirror is emitted.
     let app_obs = MockAppObservationLookup::new();
     app_obs.set_ips("chrome.exe", vec![Ipv4Addr::new(203, 0, 113, 7)]);
     let rule_book = book(vec![], vec![app_rule("r-app", "chrome.exe", false)]);
@@ -925,13 +971,19 @@ fn app_rule_with_unresolved_exe_emits_diagnostic_and_no_app_id_filter() {
         out.filters.iter().all(|f| f.app_pattern.is_none()),
         "an unresolved app emits no ALE_APP_ID filter"
     );
-    // The observed /32 mirror is still emitted (independent of resolution).
+    // The observation remains destination evidence for the kill-switch, but
+    // it must not become a user-wide WFP permit when the executable is
+    // unresolved and no app-id guard can be installed.
+    assert_eq!(
+        out.secondary_dest_ips,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]
+    );
     assert_eq!(
         out.filters
             .iter()
             .filter(|f| f.remote_ip.is_some() || !f.remote_ip_set.is_empty())
             .count(),
-        1
+        0
     );
     // And the diagnostic explains why the app-id filter is missing.
     assert!(out.diagnostics.contains(&CodegenDiagnostic::AppUnresolved {
@@ -1580,21 +1632,28 @@ fn app_rule_routes_observed_ips_as_secondary_dest() {
         families: crate::enforcement_planner::FamilyScope::V4Only,
         packet_blocks: true,
     });
-    // The app's observed IPs become secondary /32 destinations the
-    // kill-switch protects — same as a domain rule's resolved IPs.
+    // The app's observed IPs remain secondary destinations the kill-switch
+    // protects — same evidence as a domain rule's resolved IPs, without a
+    // user-wide WFP permit.
     assert_eq!(
         out.secondary_dest_ips,
         vec![Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(203, 0, 113, 8)]
     );
-    // Two /32 Permits (one per observed IP), each carrying remote_ip,
-    // plus the per-process Permit (no remote_ip).
+    // The destinations remain in the kill-switch evidence set, while no
+    // address-wide permit is emitted for every process of the user.
     assert_eq!(
         out.filters
             .iter()
             .filter(|f| f.remote_ip.is_some() || !f.remote_ip_set.is_empty())
             .count(),
-        2
+        0
     );
+    assert!(!out.filters.iter().any(|f| {
+        f.action == WfpAction::Permit
+            && f.app_pattern.is_none()
+            && (f.covers_v4(Ipv4Addr::new(203, 0, 113, 7))
+                || f.covers_v4(Ipv4Addr::new(203, 0, 113, 8)))
+    }));
 }
 
 /// A shared address the shared-address policy declined for the tunnel is

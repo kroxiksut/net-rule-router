@@ -252,6 +252,14 @@ QString NrrNativeBridge::rpcRetentionSettingsGet() {
     return emitRpcRequest(QStringLiteral("settings.retention.get"), QJsonObject());
 }
 
+QString NrrNativeBridge::rpcBrowserPolicyGet(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("browser.policy.get"), QJsonObject::fromVariantMap(payload));
+}
+
+QString NrrNativeBridge::rpcBrowserPolicySecondarySet(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("browser.policy.secondary.set"), QJsonObject::fromVariantMap(payload));
+}
+
 QString NrrNativeBridge::rpcRetentionSettingsSet(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("settings.retention.set"),
                           QJsonObject::fromVariantMap(payload));

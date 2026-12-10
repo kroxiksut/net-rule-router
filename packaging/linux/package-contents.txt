@@ -17,6 +17,7 @@
 # @unitdir@ where the package format puts systemd units.
 
 base     @libexec@/build-info.json
+base     @libexec@/nrr-browser-native-host
 base     @libexec@/scripts/reset-network.sh
 base     @libexec@/scripts/lib/service-paths.sh
 # The offline documentation the window's Help and nrr-tui's About point to.
@@ -28,6 +29,7 @@ base     @libexec@/docs/ru/index.html
 base     @libexec@/licenses/THIRD_PARTY_LICENSES.md
 base     @libexec@/licenses/tappers-LICENSE-MIT
 base     @libexec@/licenses/tappers-LICENSE-APACHE
+base     @libexec@/licenses/nrr-zbus-LICENSE
 
 service  @unitdir@/netrulerouter-after-crash.service
 service  @unitdir@/netrulerouter-early.service

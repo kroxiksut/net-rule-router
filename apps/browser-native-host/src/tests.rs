@@ -1,4 +1,7 @@
-use super::{serve, serve_with_probe, with_deadline, MAX_FRAME};
+use super::{
+    classify_probe, serve, serve_with_probe, with_deadline, BrowserServiceStatus, CapabilityState,
+    MAX_FRAME,
+};
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -26,6 +29,7 @@ fn a_browser_handshake_reports_only_an_unverified_host_and_unknown_service() {
         nrr_shared::product_identity::PRODUCT_NAME
     );
     assert_eq!(response["service"], "unknown");
+    assert_eq!(response["capabilitiesVersion"], 1);
 }
 
 #[test]
@@ -61,14 +65,17 @@ fn hello_does_not_contact_the_service_and_probe_does_not_accept_claimed_origin()
     let mut probes = 0;
     assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || {
         probes += 1;
-        true
+        BrowserServiceStatus::Negotiated
     })
     .is_ok());
     assert_eq!(probes, 0);
 
     let forged = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"p","origin":"chrome-extension://forged/"}"#);
     output.clear();
-    assert!(serve_with_probe(&mut Cursor::new(forged), &mut output, || true).is_err());
+    assert!(serve_with_probe(&mut Cursor::new(forged), &mut output, || {
+        BrowserServiceStatus::Negotiated
+    })
+    .is_err());
     assert!(output.is_empty());
 }
 
@@ -76,10 +83,83 @@ fn hello_does_not_contact_the_service_and_probe_does_not_accept_claimed_origin()
 fn explicit_probe_reports_only_negotiation_result() {
     let input = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"probe-2"}"#);
     let mut output = Vec::new();
-    assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || true).is_ok());
+    assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || {
+        BrowserServiceStatus::Negotiated
+    })
+    .is_ok());
     let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
     assert_eq!(response["service"], "negotiated");
     assert_eq!(response.as_object().map(|value| value.len()), Some(5));
+}
+
+#[test]
+fn capability_query_never_claims_unreported_browser_changes_or_trust() {
+    let input = frame(br#"{"type":"capabilities-get","protocol":1,"requestId":"cap-1"}"#);
+    let mut output = Vec::new();
+    let mut probes = 0;
+    assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || {
+        probes += 1;
+        BrowserServiceStatus::Negotiated
+    })
+    .is_ok());
+    assert_eq!(probes, 0, "a capability query must not contact the service");
+    let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
+    assert_eq!(response["type"], "capabilities");
+    assert_eq!(response["protocol"], 1);
+    assert_eq!(response["requestId"], "cap-1");
+    assert_eq!(response["hostIdentity"], "unverified");
+    assert_eq!(response["service"], "unknown");
+    for capability in ["language", "timezone", "webrtc"] {
+        assert_eq!(response["capabilities"][capability]["state"], "unknown");
+        assert_eq!(
+            response["capabilities"][capability]["reason"],
+            "service-settings-unavailable"
+        );
+        assert_eq!(
+            response["browserSettings"][capability],
+            serde_json::json!({"state": "unknown", "source": "unknown", "inheritance": "unknown"})
+        );
+    }
+    assert_eq!(response["browserSettings"]["version"], 1);
+}
+
+#[test]
+fn an_absent_endpoint_is_distinguished_from_an_unverifiable_service() {
+    for (result, expected) in [
+        (Err(std::io::ErrorKind::NotFound.into()), "unavailable"),
+        (
+            Err(std::io::ErrorKind::ConnectionRefused.into()),
+            "unavailable",
+        ),
+        (Err(std::io::ErrorKind::PermissionDenied.into()), "unknown"),
+        (Err(std::io::ErrorKind::TimedOut.into()), "unknown"),
+        (Ok(false), "unknown"),
+    ] {
+        let input = frame(br#"{"type":"service-negotiate","protocol":1,"requestId":"probe-3"}"#);
+        let mut output = Vec::new();
+        let status = classify_probe(result);
+        assert!(serve_with_probe(&mut Cursor::new(input), &mut output, || status).is_ok());
+        let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
+        assert_eq!(response["service"], expected);
+    }
+}
+
+#[test]
+fn capability_states_are_explicit_and_unrecognized_values_are_not_supported() {
+    for (state, wire) in [
+        (CapabilityState::Supported, "supported"),
+        (CapabilityState::Applied, "applied"),
+        (CapabilityState::Unsupported, "unsupported"),
+        (CapabilityState::Unknown, "unknown"),
+    ] {
+        let encoded = serde_json::to_string(&state).expect("state serializes");
+        assert_eq!(encoded, format!("\"{wire}\""));
+        assert_eq!(
+            serde_json::from_str::<CapabilityState>(&encoded).ok(),
+            Some(state)
+        );
+    }
+    assert!(serde_json::from_str::<CapabilityState>("\"new-state\"").is_err());
 }
 
 #[test]
@@ -92,6 +172,7 @@ fn hostile_or_truncated_frames_never_get_a_success_response() {
         frame(br#"{"type":"hello","protocol":2,"requestId":"x"}"#),
         frame(br#"{"type":"hello","protocol":1,"requestId":"../../other"}"#),
         frame(br#"{"type":"hello","protocol":1,"requestId":"x","site":"private"}"#),
+        frame(br#"{"type":"capabilities-get","protocol":1,"requestId":"x","origin":"chrome-extension://forged/"}"#),
         frame(b"{not-json}"),
     ] {
         let mut output = Vec::new();

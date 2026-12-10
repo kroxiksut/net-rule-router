@@ -114,12 +114,7 @@ pub use crate::wfp_bands::SLOTS_PER_RULE;
 /// resolve to several concrete binaries (32/64-bit installs, per-user +
 /// per-machine copies, a glob matching a family); the cap keeps a pathological
 /// glob from exhausting the per-rule weight band. Resolved-path filters occupy
-/// slots `0..APP_PATH_FANOUT_CAP`; the observed-IP `/32` mirrors start AFTER
-/// them (see [`emit_for_app_match`]). Invariant:
-/// `APP_PATH_FANOUT_CAP + 1 + PER_HOSTNAME_IP_CAP (16 + 1 + 64 = 81) <
-/// SLOTS_PER_RULE (256)`.
-/// Declared in `nrr-platform-api` because the Windows lowering needs the same
-/// split to recover a rule's own addresses from its app's observed ones.
+/// slots `0..APP_PATH_FANOUT_CAP`.
 pub use nrr_platform_api::enforcement::APP_PATH_FANOUT_CAP;
 use nrr_platform_api::enforcement::DENY_LOOPBACK_SLOT;
 /// Runaway backstop (NOT a product limit) on the number of cached subdomains
@@ -238,36 +233,19 @@ pub struct CodegenInput<'a> {
 pub struct CodegenOutput {
     pub filters: Vec<WfpFilterSpec>,
     pub diagnostics: Vec<CodegenDiagnostic>,
-    /// the deduplicated destination
-    /// IPv4 addresses the **secondary** (VPN) rules resolved to, in
-    /// emission order. The per-destination kill-switch protects this set
+    /// The deduplicated destination addresses of **secondary** (VPN) rules,
+    /// including destinations admitted from application observations.
+    /// The per-destination kill-switch protects this set
     /// minus [`Self::app_observed_secondary_ips`] (the orchestrator does the
     /// subtraction): if the secondary adapter drops, these must be blocked
     /// rather than leak out the primary NIC. Primary-rule destinations
     /// are deliberately excluded — they are meant to use the primary
     /// adapter and must never be killed.
     pub secondary_dest_ips: Vec<IpAddr>,
-    /// the deduplicated destination IPv4
-    /// addresses the **primary** (main-link) rules resolved to, in emission
-    /// order. Under an armed block-all (leak protection "everything", secondary
-    /// down) TCP/UDP to these already
-    /// escapes at the ALE layer (a primary rule permit at `BASE_PRIMARY`
-    /// outranks the catch-all block), but the packet-layer named blocks
-    /// (ICMP/IGMP/GRE/ESP) are unconditional, so **ping to a known-primary host
-    /// like `primary-host.example` was cut**. This set feeds a
-    /// packet-layer proto-agnostic permit per IP so a positively primary-routed
-    /// host stays fully reachable while "unknown" traffic is blocked. The
-    /// orchestrator subtracts [`Self::secondary_dest_ips`] before use: a
-    /// shared IP that is ALSO secondary-destined must stay blocked while the
-    /// secondary is down (fail-closed), never rescued via the primary permit.
-    /// Only used in the block-all branch; in the per-IP path primary IPs are
-    /// never blocked in the first place.
-    ///
-    /// Reports what THIS codegen emitted a permit for — not the answer to "is
-    /// this address named by a main-link rule". That question has one owner,
-    /// `address_ownership::AddressOwnership`, and the orchestrator's exemption
-    /// sets ask it directly; this field's fan-out caps made it a second,
-    /// quietly smaller answer to the same question.
+    /// The deduplicated destination addresses of **primary** (main-link)
+    /// rules, including destinations admitted from application observations.
+    /// The orchestrator derives packet-layer exemptions separately from the
+    /// addresses named by main-link rules in `address_ownership::AddressOwnership`.
     pub primary_dest_ips: Vec<IpAddr>,
     ///  — the deduplicated application id patterns the **secondary**
     /// (VPN) application route rules carry, in emission order. A secondary-
@@ -324,6 +302,9 @@ pub struct CodegenOutput {
     /// Addresses the current role's route rules permit, packed together once the
     /// role is done ([`flush_route_band`]).
     route_band_ips: Vec<IpAddr>,
+    /// App destinations for the current role, including unresolved programs
+    /// and script observations that still need a per-destination guard.
+    observed_dest_ips: Vec<IpAddr>,
 }
 
 impl CodegenOutput {
@@ -439,7 +420,7 @@ pub enum CodegenDiagnostic {
     /// filters emitted this pass — the WFP condition needs a real file path
     /// (`FwpmGetAppIdFromFileName0`), which a bare name/glob cannot supply — so
     /// the rule installs no per-process enforcement until the exe appears. The
-    /// observed-IP `/32` mirrors (if any) are still emitted. Surfaced so the GUI
+    /// observed destinations still participate in leak protection. Surfaced so the GUI
     /// can render "rule X names an app that isn't installed" style hints.
     AppUnresolved { rule_id: String, app: String },
     /// an `Application` rule's name/glob
@@ -705,8 +686,9 @@ pub fn generate_filters_with_shapes(
         .into_iter()
         .enumerate()
     {
+        let role_filter_start = out.filters.len();
         if role_idx == 1 {
-            secondary_filter_start = out.filters.len();
+            secondary_filter_start = role_filter_start;
         }
         let rule_set = match role {
             RouteRole::Primary => &input.rule_book.primary,
@@ -748,24 +730,21 @@ pub fn generate_filters_with_shapes(
             );
         }
         flush_route_band(input.sid, role, base, &mut out);
-    }
-
-    // Collect the secondary-rule destination IPs (deduped, in order) for
-    // the kill-switch. App-match filters carry no `remote_ip` and are
-    // skipped. Built from the secondary slice into a local first so the
-    // immutable borrow of `out.filters` ends before we write the field.
-    out.secondary_dest_ips = {
+        // Explicit address permits and app observations both describe the
+        // routed destinations. Only the former install address-wide permits.
         let mut seen = std::collections::HashSet::new();
-        out.filters[secondary_filter_start..]
+        let destinations = out.filters[role_filter_start..]
             .iter()
-            // A Block rule's destinations must NOT be fed to the kill-switch as
-            // "protect via secondary adapter" targets — we are dropping them, not routing
-            // them. Only Permit filters contribute protected destinations.
             .filter(|f| f.action == WfpAction::Permit)
             .flat_map(destination_ips)
+            .chain(out.observed_dest_ips.drain(..))
             .filter(|ip| seen.insert(*ip))
-            .collect()
-    };
+            .collect();
+        match role {
+            RouteRole::Primary => out.primary_dest_ips = destinations,
+            RouteRole::Secondary => out.secondary_dest_ips = destinations,
+        }
+    }
 
     //  — collect the secondary-rule application patterns (deduped, in
     // emission order) for the per-app kill-switch. Only Permit (route) app rules
@@ -781,23 +760,6 @@ pub fn generate_filters_with_shapes(
             .filter(|f| is_whole_app_permit(f))
             .filter_map(|f| f.app_pattern.clone())
             .filter(|p| seen.insert(p.clone()))
-            .collect()
-    };
-
-    // collect the PRIMARY-rule destination
-    // IPs (deduped, in emission order) over the primary slice
-    // (`[..secondary_filter_start]`). Only Permit (route) filters with a
-    // remote_ip contribute — a Block rule's dests are being dropped, and
-    // app-match filters carry no IP. These earn a packet-layer permit under a
-    // fail-closed block-all so ping/ICMP to a known-primary host is not cut
-    // alongside truly-unknown traffic. Mirrors `secondary_dest_ips`.
-    out.primary_dest_ips = {
-        let mut seen = std::collections::HashSet::new();
-        out.filters[..secondary_filter_start]
-            .iter()
-            .filter(|f| f.action == WfpAction::Permit)
-            .flat_map(destination_ips)
-            .filter(|ip| seen.insert(*ip))
             .collect()
     };
 
@@ -1010,17 +972,7 @@ fn emit_for_address_match(
         CanonicalAddressMatch::ExactIp(addr) => {
             let addr = *addr;
             if steerable(None, addr) {
-                emit_packed_ip_filters(
-                    sid,
-                    role_slug,
-                    ctx,
-                    pos,
-                    0,
-                    rule,
-                    "exact-ip",
-                    vec![addr],
-                    out,
-                );
+                emit_packed_ip_filters(sid, role_slug, ctx, pos, rule, "exact-ip", vec![addr], out);
             } else {
                 held.note(addr);
             }
@@ -1047,7 +999,6 @@ fn emit_for_address_match(
                 role_slug,
                 ctx,
                 pos,
-                0,
                 rule,
                 "exact-fqdn",
                 steerable_ips,
@@ -1194,9 +1145,7 @@ fn emit_suffix_fanout<F>(
             }
         }
     }
-    emit_packed_ip_filters(
-        sid, role_slug, ctx, pos, 0, rule, rule_kind, fanout_ips, out,
-    );
+    emit_packed_ip_filters(sid, role_slug, ctx, pos, rule, rule_kind, fanout_ips, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1342,15 +1291,6 @@ fn emit_for_app_match(
         }
     }
 
-    // App-routing via observation: route the IPs this app has
-    // been observed connecting to as `/32`s on this rule's route — the same
-    // mechanism `ExactFqdn` uses, so a secondary app rule's destinations also
-    // feed `secondary_dest_ips` and the kill-switch covers them. Both exact
-    // (`chrome.exe`) and glob (`*vpn*.exe`) patterns resolve through
-    // `ips_for_app` (the store unions matching processes for a glob). The
-    // `/32` fan-out starts AFTER the resolved-path band (slots
-    // `APP_PATH_FANOUT_CAP + 1 + i`) so it never collides with the per-path
-    // app-id filters above.
     // A program deny is the app-id block above and nothing wider: a block on
     // its observed addresses carries no app condition, so it would drop a CDN
     // front for every program of the user (the takeover setting admits such
@@ -1415,7 +1355,6 @@ fn emit_for_app_match(
             && !paths.is_empty();
         // App observations are IPv4: the destination memory records what the
         // conn observer saw, and it has no v6 half yet.
-        let mut observed = Vec::new();
         for ip in gate.mirrored(&pattern_str, &ips) {
             // A script's interpreter is outside the pair, so the address
             // its script taught keeps its own guard.
@@ -1425,23 +1364,8 @@ fn emit_for_app_match(
             {
                 out.app_observed_secondary_ips.push(ip);
             }
-            observed.push(IpAddr::V4(ip));
+            out.observed_dest_ips.push(IpAddr::V4(ip));
         }
-        // Packed like every other address group, but in the slot range that
-        // starts after the per-path app-id filters — the two must not share
-        // slots, and the neutral lowering recovers the same split from the
-        // ordinal.
-        emit_packed_ip_filters(
-            sid,
-            role_slug,
-            ctx,
-            pos,
-            APP_PATH_FANOUT_CAP + 1,
-            rule,
-            "application",
-            observed,
-            out,
-        );
     }
 }
 
@@ -1642,9 +1566,12 @@ fn network_spec(
 /// producer left after the kill switch was packed — about 2000 of 2260 on the
 /// first measured run.
 ///
-/// A route rule's permits go to the band's common set ([`flush_route_band`]). A
-/// Block rule's chunks keep their rule's slot range: the Block band also holds
-/// the app-scoped loopback permits, where order between rules decides.
+/// A route rule's permits go to the band's common set ([`flush_route_band`]).
+/// Application observations deliberately do not: their WFP permit is the
+/// app-id filter emitted above, and a route-band filter would widen it to every
+/// process of the user. A Block rule's chunks keep their rule's slot range: the
+/// Block band also holds the app-scoped loopback permits, where order between
+/// rules decides.
 ///
 /// Filter identity is content-addressed (the chunk's digest), like the kill
 /// switch's: the same address set always yields the same id, so a recompute
@@ -1655,7 +1582,6 @@ fn emit_packed_ip_filters(
     role_slug: &str,
     ctx: EmitContext,
     pos: u64,
-    slot_base: u64,
     rule: &CanonicalRule,
     rule_kind: &str,
     ips: Vec<IpAddr>,
@@ -1670,7 +1596,7 @@ fn emit_packed_ip_filters(
         .into_iter()
         .enumerate()
     {
-        let weight = rule_weight(ctx.base_weight, pos, slot_base + idx as u64);
+        let weight = rule_weight(ctx.base_weight, pos, idx as u64);
         let target = chunk.id_seg();
         let id = filter_id_for(sid, role_slug, rule.id.as_str(), &kind, &target);
         let mut spec = chunk_spec(&chunk, ale_layer(&chunk), ctx.action, weight, id);

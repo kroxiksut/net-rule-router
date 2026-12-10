@@ -545,6 +545,7 @@ mod audit;
 mod blocking_scope;
 mod cleanup;
 mod deny_without_policy;
+mod app_observation_scope;
 mod foreign_tunnel;
 mod kill_switch;
 mod machine_reading;

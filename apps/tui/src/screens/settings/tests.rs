@@ -19,6 +19,54 @@ use crate::testing::{
 
 const NOW_MS: i64 = 1_700_000_000_000;
 
+#[test]
+fn browser_editor_keeps_its_draft_when_another_client_changes_the_policy() {
+    let fake = service();
+    fake.answer(
+        IpcOperationName::BrowserPolicyGet,
+        json!({
+            "version": 1,
+            "language": {"state": "configured", "source": "secondary", "value": "en-GB"},
+            "timezone": {"state": "browser-default", "source": "secondary"},
+            "webrtc": {"state": "unknown"}
+        }),
+    );
+    fake.refuse(
+        IpcOperationName::BrowserPolicySecondarySet,
+        nrr_shared::ipc_transport::IpcErrorCode::BusyConflict,
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::BrowserExtension);
+    drain(&mut app, &fake);
+    let language = items::items(&app, Category::BrowserExtension)
+        .into_iter()
+        .find(|item| item.id == ItemId::BrowserLanguageValue)
+        .expect("language field");
+    activate(&mut app, &language, Input::Text("fr-CA".into()));
+    let save = items::items(&app, Category::BrowserExtension)
+        .into_iter()
+        .find(|item| item.id == ItemId::BrowserSave)
+        .expect("save action");
+    activate(&mut app, &save, Input::Run);
+    drain(&mut app, &fake);
+    let sent = fake.sent(IpcOperationName::BrowserPolicySecondarySet);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["expected"]["language"]["value"], "en-GB");
+    assert_eq!(sent[0]["desired"]["language"]["value"], "fr-CA");
+    assert!(app.settings.browser_policy_dirty);
+    assert!(!app.settings.browser_policy_saving);
+    assert_eq!(
+        said(&app),
+        "Settings may have changed, or the service is busy. Reload before saving."
+    );
+    assert_eq!(
+        app.settings.browser_language_draft,
+        Some(BrowserRegionalChoiceDto::Configured {
+            value: "fr-CA".into()
+        })
+    );
+}
+
 fn fixed_now() -> i64 {
     NOW_MS
 }

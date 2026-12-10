@@ -3361,6 +3361,62 @@ mod recent {
         assert_eq!(app.rules.table.rows.len(), count);
     }
 
+    fn stale_restore_question_is_withdrawn(changed: &str) {
+        let at = crate::timestamps::now_seconds() - 180;
+        let original = json!({
+            "changes": [{ "kind": "deleted", "at": at,
+                "rule": rule("", "domain", "gone.example", "primary") }]
+        });
+        let fake = with_recent(
+            vec![rule("r1", "domain", "old.example", "primary")],
+            original,
+        );
+        let mut app = on_rules(&fake);
+        answer(&mut app, &["R", "3"]);
+        drain(&mut app, &fake);
+        answer(&mut app, &["U"]);
+        assert!(matches!(app.rules.mode, Mode::Choice(_)));
+
+        let mut updated = rule("", "domain", "gone.example", "primary");
+        if changed == "route" {
+            updated["target-route"] = json!("secondary");
+        } else if changed == "comment" {
+            updated["comment"] = json!("new historical comment");
+        } else {
+            updated["origin"] = json!({
+                "kind": "auto", "reason": "site-companion",
+                "anchor": "anchor.example", "added": "2026-10-01"
+            });
+        }
+        fake.answer(
+            IpcOperationName::RulesRecentChangesList,
+            json!({
+                "changes": [{ "kind": "deleted", "at": at, "rule": updated }]
+            }),
+        );
+        super::super::recent::refresh(&mut app);
+        drain(&mut app, &fake);
+        assert!(
+            matches!(app.rules.mode, Mode::List),
+            "stale {changed} choice stayed open"
+        );
+    }
+
+    #[test]
+    fn restore_question_is_withdrawn_when_deleted_rule_changes_route() {
+        stale_restore_question_is_withdrawn("route");
+    }
+
+    #[test]
+    fn restore_question_is_withdrawn_when_deleted_rule_changes_comment() {
+        stale_restore_question_is_withdrawn("comment");
+    }
+
+    #[test]
+    fn restore_question_is_withdrawn_when_deleted_rule_changes_origin() {
+        stale_restore_question_is_withdrawn("origin");
+    }
+
     #[test]
     fn nothing_is_asked_while_recent_is_off() {
         let fake = with_recent(
@@ -4118,6 +4174,213 @@ fn c_explains_why_automatic_cleanup_is_unavailable_without_removing_a_rule() {
     press_key(&mut app, KeyCode::Enter);
     assert!(matches!(app.rules.mode, Mode::List));
     assert_eq!(app.rules.table.rows.len(), 2);
+}
+
+fn start_source_review() -> AppState {
+    use crossterm::event::KeyCode;
+    let mut child = rule("2", "domain", "api.example.com", "secondary");
+    child["comment"] = json!("Review source note");
+    child["origin"] = json!({
+        "kind": "auto", "reason": "site-companion", "anchor": "", "added": "2026-12-01"
+    });
+    let mut parent = rule("1", "suffix-domain", "example.com", "secondary");
+    parent["comment"] = json!("Covering parent note");
+    let fake = service(vec![
+        parent,
+        child,
+        rule("2", "domain", "other.example.com.invalid", "primary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.base_revision = Some("reviewed-revision".into());
+    app.rules.table.rows[2].rule.id = app.rules.table.rows[1].rule.id.clone();
+    app.rules.table.search = "example.com".into();
+    app.rules.table.rows[0].marked = true;
+    app.rules.table.rows[2].marked = true;
+    app.rules.table.set_cursor(0);
+    press_key(&mut app, KeyCode::Char('C'));
+    app
+}
+
+fn choose_source_rule(app: &mut AppState) {
+    use crossterm::event::KeyCode;
+    assert!(screen_text(app, ScreenId::Rules).contains("Go to rule"));
+    press_key(app, KeyCode::Char('3'));
+    press_key(app, KeyCode::Char('1'));
+}
+
+#[test]
+fn review_can_focus_the_exact_rule_and_preserve_the_marks_and_search() {
+    let mut app = start_source_review();
+    let view = screen_text(&app, ScreenId::Rules);
+    assert!(view.contains("Review source note"), "{view}");
+    assert!(view.contains("Needed for a site you use to work"), "{view}");
+    choose_source_rule(&mut app);
+    let selected = app.rules.table.selected().expect("source row selected");
+    assert_eq!(
+        app.rules.table.rows[selected].rule.match_value,
+        "api.example.com"
+    );
+    assert_eq!(app.rules.table.marked(), vec![0, 2]);
+    assert_eq!(app.rules.table.search, "example.com");
+    assert!(!app.rules.table.is_dirty());
+    assert!(matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_source_choices_distinguish_two_covering_wildcards() {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "primary"),
+        rule("2", "suffix-domain", "deep.example.com", "primary"),
+        rule("3", "domain", "api.deep.example.com", "primary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.base_revision = Some("reviewed-revision".into());
+    press_key(&mut app, KeyCode::Char('C'));
+    press_key(&mut app, KeyCode::Char('3'));
+    let view = screen_text(&app, ScreenId::Rules);
+    assert!(view.contains("under *.example.com"), "{view}");
+    assert!(view.contains("under *.deep.example.com"), "{view}");
+}
+
+#[test]
+fn review_can_focus_the_exact_rule_in_line_mode() {
+    let mut app = start_source_review();
+    answer(&mut app, &["3", "1"]);
+    let selected = app.rules.table.selected().expect("source row selected");
+    assert_eq!(
+        app.rules.table.rows[selected].rule.match_value,
+        "api.example.com"
+    );
+    assert!(matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_the_source_has_been_filtered_out() {
+    let mut app = start_source_review();
+    app.rules.table.search = "Covering parent note".into();
+    let selected = app.rules.table.selected();
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert_eq!(app.rules.table.search, "Covering parent note");
+    assert_eq!(app.rules.table.marked(), vec![0, 2]);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_the_covering_rule_has_been_filtered_out() {
+    let mut app = start_source_review();
+    app.rules.table.search = "api.example.com".into();
+    let selected = app.rules.table.selected();
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert_eq!(app.rules.table.search, "api.example.com");
+    assert_eq!(app.rules.table.marked(), vec![0, 2]);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_a_revision_push_queues_a_reread() {
+    let mut app = start_source_review();
+    let selected = app.rules.table.selected();
+    super::on_revision_changed(&mut app);
+    assert!(app.rules.reread_due);
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_rereads_when_a_revision_push_arrives_during_a_list_request() {
+    let rows = vec![rule("1", "domain", "api.example.com", "primary")];
+    let fake = service(rows.clone());
+    let mut app = on_rules(&fake);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({ "rows": rows, "supported-rule-types": ["domain"], "base-revision": "old-revision" }),
+    );
+    super::load(&mut app);
+    let jobs = app.outbox.take();
+    let delayed_list = jobs.into_iter().last().expect("rules.list job")(&fake);
+    super::on_revision_changed(&mut app);
+    (delayed_list.0)(&mut app);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({ "rows": rows, "supported-rule-types": ["domain"], "base-revision": "new-revision" }),
+    );
+    drain(&mut app, &fake);
+    assert_eq!(app.rules.base_revision.as_deref(), Some("new-revision"));
+}
+
+#[test]
+fn review_keeps_focus_when_the_applied_book_can_no_longer_be_verified() {
+    let mut app = start_source_review();
+    let selected = app.rules.table.selected();
+    app.link = Link::Offline;
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_a_new_revision_reuses_the_source_id() {
+    let mut app = start_source_review();
+    app.rules.base_revision = Some("new-revision".into());
+    app.rules.table.rows[1].rule.match_value = "new.example.com".into();
+    app.rules.table.mark_applied();
+    let selected = app.rules.table.selected();
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert_eq!(app.rules.table.marked(), vec![0, 2]);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_an_id_is_duplicated_within_the_same_route() {
+    use crossterm::event::KeyCode;
+    let mut app = start_source_review();
+    press_key(&mut app, KeyCode::Esc);
+    let mut duplicate = app.rules.table.rows[1].clone();
+    duplicate.rule.match_value = "another.example.com".into();
+    app.rules.table.rows.push(duplicate);
+    app.rules.table.mark_applied();
+    let selected = app.rules.table.selected();
+    press_key(&mut app, KeyCode::Char('C'));
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert_eq!(app.rules.table.marked(), vec![0, 2]);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_focus_when_the_source_route_is_unknown() {
+    use crossterm::event::KeyCode;
+    let fake = service(vec![
+        rule("1", "suffix-domain", "example.com", "primary"),
+        rule("2", "domain", "api.example.com", "primary"),
+    ]);
+    let mut app = on_rules(&fake);
+    app.rules.base_revision = Some("reviewed-revision".into());
+    app.rules.table.rows[1].rule.target_route = TargetRoute::Other("unknown-route".into());
+    app.rules.table.mark_applied();
+    app.rules.table.set_cursor(0);
+    let selected = app.rules.table.selected();
+    press_key(&mut app, KeyCode::Char('C'));
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert!(!matches!(app.rules.mode, Mode::List));
+}
+
+#[test]
+fn review_keeps_the_draft_when_the_rule_changes_before_selection() {
+    let mut app = start_source_review();
+    app.rules.table.rows[1].rule.comment = "unapplied note".into();
+    let selected = app.rules.table.selected();
+    choose_source_rule(&mut app);
+    assert_eq!(app.rules.table.selected(), selected);
+    assert_eq!(app.rules.table.rows[1].rule.comment, "unapplied note");
+    assert!(app.rules.table.is_dirty());
+    assert!(!matches!(app.rules.mode, Mode::List));
 }
 
 #[test]

@@ -555,6 +555,7 @@ pub fn write_qt_context_file_at(
         // Setting to scroll to and highlight, with its display-only context.
         "launchFocus": request.focus,
         "launchFocusContext": request.focus_context,
+        "overlapConfirmationMaxBytes": nrr_ui_support::ui_preferences::MAX_STORED_STRING_BYTES,
         "preferences": {
             "launchWindowOnStartup": preferences.launch_window_on_startup,
             "minimizeToTrayInsteadOfClose": preferences.minimize_to_tray_instead_of_close,

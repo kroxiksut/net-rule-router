@@ -24,6 +24,10 @@ use serde_json::{Map, Value};
 
 pub const USER_SETTINGS_FILE_NAME: &str = "user-settings.json";
 
+/// Byte limit for one-line values in the desktop UI preferences file. Both
+/// clients use it to keep overlap confirmations within the same bounds.
+pub const MAX_STORED_UI_STRING_BYTES: usize = 16 * 1024;
+
 /// Intent namespaces: the machine-wide stability settings, the user's route
 /// policy (wire keys of `route.policy.update`, adapter bindings included) and
 /// the user's notice mutes (the `block-notices.mutes.list` array).

@@ -18,6 +18,10 @@ pub const PENDING_COUNTED: Plural = Plural {
     other: "{count} overlaps not confirmed",
 };
 pub const SHOW_RESOLVED: Key = key("rules.overlaps.show-resolved", "Show resolved");
+pub const CONFIRMATION_LIMIT: Key = key(
+    "rules.overlaps.confirmation-limit",
+    "Could not confirm these overlaps. The confirmation limit was reached.",
+);
 pub const YES: Key = key("label.yes", "Yes");
 pub const NO: Key = key("label.no", "No");
 pub const EMPTY: Key = key(
@@ -27,9 +31,31 @@ pub const EMPTY: Key = key(
 pub const ALL_RESOLVED: Key = key("rules.overlaps.all-resolved", "Every overlap is resolved.");
 
 pub const RULE: Key = key("rules.overlaps.rule", "{value} ({type})");
+pub const RULE_ON_ROUTE: Key = key("rules.overlaps.rule-on-route", "{rule} on {route}");
+pub const DENY_RULE: Key = key("rules.overlaps.deny-rule", "{rule} (deny rule)");
+pub const SCOPE_APEX_ONLY: Key = key(
+    "rules.overlaps.scope.apex-only",
+    "The overlap covers only {name}.",
+);
+pub const SCOPE_DESCENDANTS_ONLY: Key = key(
+    "rules.overlaps.scope.descendants-only",
+    "The overlap covers only subdomains of {name}.",
+);
+pub const SCOPE_APEX_AND_DESCENDANTS: Key = key(
+    "rules.overlaps.scope.apex-and-descendants",
+    "The overlap covers {name} and its subdomains.",
+);
 pub const NESTED: Key = key(
     "rules.overlaps.nested",
     "{winner} goes over {winner-route}: it is narrower than {loser} on {loser-route}.",
+);
+pub const NESTED_BLOCK: Key = key(
+    "rules.overlaps.nested-block",
+    "{winner} blocks the shared matches because it is narrower than {loser}.",
+);
+pub const NESTED_PRIORITY: Key = key(
+    "rules.overlaps.nested-priority",
+    "{winner} takes priority because it is narrower than {loser}.",
 );
 pub const DUPLICATE: Key = key(
     "rules.overlaps.duplicate",
@@ -37,7 +63,11 @@ pub const DUPLICATE: Key = key(
 );
 pub const INTERSECTING: Key = key(
     "rules.overlaps.intersecting",
-    "{winner} and {loser} on {loser-route} share some addresses. Each shared address takes the narrower rule; most of them go over {winner-route}.",
+    "{winner} and {loser} share some addresses. Rule priority is evaluated separately for each shared address.",
+);
+pub const DUPLICATE_UNKNOWN: Key = key(
+    "rules.overlaps.duplicate-unknown",
+    "{winner} and {loser} cover the same matches.",
 );
 pub const BLOCK_TIE: Key = key(
     "rules.overlaps.block-tie",
@@ -51,16 +81,16 @@ pub const MAIN_STAYS: Key = key(
     "rules.overlaps.main-stays",
     "Addresses of the main connection inside this network stay on the main connection even when the additional connection is down. Leak protection does not block them.",
 );
-pub const REASON_LABEL: Key = key("rules.overlaps.column.reason", "Why it wins");
+pub const REASON_LABEL: Key = key("rules.overlaps.column.reason", "Reason");
 pub const REASON_NESTED: Key = key("rules.overlaps.reason.nested", "Narrower rule");
 pub const REASON_DUPLICATE: Key = key(
     "rules.overlaps.reason.duplicate",
     "Same rule on both connections",
 );
-pub const REASON_INTERSECTING: Key = key(
-    "rules.overlaps.reason.intersecting",
-    "Narrower where they meet",
-);
+pub const REASON_DUPLICATE_UNKNOWN: Key =
+    key("rules.overlaps.reason.duplicate-unknown", "Same coverage");
+pub const REASON_INTERSECTING: Key =
+    key("rules.overlaps.reason.intersecting", "Priority by address");
 pub const REASON_BLOCK_TIE: Key = key("rules.overlaps.reason.block-tie", "A deny wins a tie");
 pub const DECISION_LABEL: Key = key("rules.overlaps.column.decision", "Decision");
 pub const CONFIRMED: Key = key("rules.overlaps.confirmed", "Confirmed");
@@ -214,13 +244,22 @@ pub fn all() -> Vec<Key> {
         INTRO,
         PAIRS_TITLE,
         SHOW_RESOLVED,
+        CONFIRMATION_LIMIT,
         YES,
         NO,
         EMPTY,
         ALL_RESOLVED,
         RULE,
+        RULE_ON_ROUTE,
+        DENY_RULE,
+        SCOPE_APEX_ONLY,
+        SCOPE_DESCENDANTS_ONLY,
+        SCOPE_APEX_AND_DESCENDANTS,
         NESTED,
+        NESTED_BLOCK,
+        NESTED_PRIORITY,
         DUPLICATE,
+        DUPLICATE_UNKNOWN,
         INTERSECTING,
         BLOCK_TIE,
         BLOCK_TIE_WARNING,
@@ -228,6 +267,7 @@ pub fn all() -> Vec<Key> {
         REASON_LABEL,
         REASON_NESTED,
         REASON_DUPLICATE,
+        REASON_DUPLICATE_UNKNOWN,
         REASON_INTERSECTING,
         REASON_BLOCK_TIE,
         DECISION_LABEL,

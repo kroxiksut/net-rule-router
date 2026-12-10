@@ -229,6 +229,7 @@ function settingsCategories(updateCheckAvailable) {
         { id: "diagnostics", key: "settings.group.logs-diagnostics", fallback: "Logs and diagnostics", icon: "diagnostics" },
         { id: "traffic", key: "settings.traffic.category", fallback: "Traffic statistics", icon: "traffic-in" },
         { id: "routing", key: "settings.group.routing-behavior", fallback: "Routing behavior", icon: "routing" },
+        { id: "browser-extension", key: "settings.browser-extension.title", fallback: "Browser extension", icon: "" },
         { id: "service", key: "settings.service.title", fallback: "Service management", icon: "shield" },
         { id: "presets", key: "settings.category.presets", fallback: "Rules and settings files", icon: "load-list" },
         { id: "experimental", key: "settings.group.experimental", fallback: "Experimental", icon: "experimental" },
@@ -345,24 +346,6 @@ function trayAppearanceOf(raw) {
         fontScalePercent: normalizedFontScalePercent(raw.fontScalePercent),
         systemFont: TRAY_SYSTEM_FONTS.indexOf(font) >= 0 ? font : "system-default"
     }
-}
-
-// The bound files a merge now in force took: `paths` and `current` are each
-// route's bound file and its text now (`{ primary, secondary }`), `taken` the
-// texts the merge was built from (null for no merge). A file is taken only
-// while it still holds that text; an edit since, or an empty file, is not.
-function mergeTakenPaths(paths, taken, current) {
-    var out = []
-    if (!taken) return out
-    var routes = ["primary", "secondary"]
-    for (var i = 0; i < routes.length; i += 1) {
-        var r = routes[i]
-        var path = String((paths || {})[r] || "")
-        var was = taken[r]
-        var now = (current || {})[r]
-        if (path !== "" && typeof was === "string" && was !== "" && now === was) out.push(path)
-    }
-    return out
 }
 
 // The local path behind an own folder URL, "" for anything else.
@@ -918,7 +901,7 @@ function mergeDnsCompatibility(previous, incoming) {
         var reason = String(issue.reason || "")
         var evidence = String(issue.evidence || "")
         var knownProgram = Object.prototype.hasOwnProperty.call(programs, program)
-        if (!program || _ctUtf8Over(program, 4096) || _ctUtf8Over(reason, 64) || _ctUtf8Over(evidence, 32)
+        if (!program || utf8Over(program, 4096) || utf8Over(reason, 64) || utf8Over(evidence, 32)
                 || kept.length >= 384 || (!knownProgram && programCount >= 64)) {
             incomplete = true
             return
@@ -1220,7 +1203,7 @@ function cacheEntryPassesFilters(entry, sourceSlug, freshnessBucket, routeSlug) 
 }
 
 // Whether `s` holds more than `limit` bytes as UTF-8.
-function _ctUtf8Over(s, limit) {
+function utf8Over(s, limit) {
     var n = 0
     for (var i = 0; i < s.length; i += 1) {
         var u = s.charCodeAt(i)
@@ -1247,7 +1230,7 @@ function _ctHasControl(s) {
 // { root, folders, file } as spelled, or null when the path names no file.
 function _ctProgramPath(raw, windows) {
     var path = String(raw === undefined || raw === null ? "" : raw)
-    if (_ctUtf8Over(path, CONN_TRACE_PATH_MAX_BYTES) || _ctHasControl(path)) return null
+    if (utf8Over(path, CONN_TRACE_PATH_MAX_BYTES) || _ctHasControl(path)) return null
     path = path.trim()
     var root = ""
     var rest

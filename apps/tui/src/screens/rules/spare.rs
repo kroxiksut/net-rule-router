@@ -7,6 +7,7 @@ use nrr_client_logic::rules_overlaps::{review_groups, ReviewGroup};
 use nrr_client_logic::rules_table::RuleRow;
 use nrr_client_logic::Route;
 use nrr_shared::display_text::display_text;
+use nrr_shared::rules_json::{CanonicalRulesJsonV1, RuleDto};
 use nrr_shared::rules_overlap::{
     find_overlaps_with_subdomains, OverlapPair, AUTOMATIC_CLEANUP_AVAILABLE,
 };
@@ -47,20 +48,40 @@ fn report_unavailable(app: &mut AppState) -> bool {
 
 #[derive(Debug)]
 pub struct Inspection {
+    book: CanonicalRulesJsonV1,
+    base_revision: Option<String>,
+    include_subdomains: bool,
     pairs: Vec<OverlapPair>,
     groups: Vec<ReviewGroup>,
     page: usize,
     show_details: bool,
+    picking_source: bool,
+    navigation_message: Option<Key>,
 }
 
 impl Inspection {
-    fn new(pairs: Vec<OverlapPair>) -> Self {
-        Self {
+    fn new(app: &AppState) -> Option<Self> {
+        let book = apply::book_of(app.rules.table.rules()).ok()?;
+        let include_subdomains = include_subdomains(app);
+        let pairs = find_overlaps_with_subdomains(&book, include_subdomains);
+        if pairs.is_empty() {
+            return None;
+        }
+        Some(Self {
+            book,
+            base_revision: app
+                .rules
+                .base_revision
+                .clone()
+                .filter(|_| !app.rules.table.is_dirty()),
+            include_subdomains,
             groups: review_groups(&pairs),
             pairs,
             page: 0,
             show_details: true,
-        }
+            picking_source: false,
+            navigation_message: None,
+        })
     }
 
     fn visible_pairs(&self) -> impl Iterator<Item = &OverlapPair> {
@@ -81,7 +102,11 @@ impl Inspection {
         (self.visible_pairs().count() + self.visible_groups().len()).saturating_sub(1) / LISTED
     }
 
-    pub fn choices(&self) -> Vec<Key> {
+    fn page_pairs(&self) -> impl Iterator<Item = &OverlapPair> {
+        self.visible_pairs().skip(self.page * LISTED).take(LISTED)
+    }
+
+    fn choices(&self) -> Vec<Key> {
         let mut choices = vec![text::SPARE_CLOSE];
         if self.last_page() > 0 {
             choices.extend([text::SPARE_BACK, text::SPARE_NEXT]);
@@ -93,10 +118,54 @@ impl Inspection {
                 text::SPARE_SHOW_DETAILS
             });
         }
+        if self.show_details && self.page_pairs().next().is_some() {
+            choices.push(text::SPARE_GO_TO_RULE);
+        }
         choices
     }
 
+    pub fn choice_count(&self) -> usize {
+        if self.picking_source {
+            self.page_pairs().count() + 1
+        } else {
+            self.choices().len()
+        }
+    }
+
+    pub fn labels(&self, app: &AppState, texts: &Texts) -> Vec<String> {
+        if self.picking_source {
+            self.page_pairs()
+                .map(|pair| overlap_line(app, texts, pair))
+                .chain(std::iter::once(texts.get(text::SPARE_BACK)))
+                .collect()
+        } else {
+            self.choices()
+                .into_iter()
+                .map(|key| texts.get(key))
+                .collect()
+        }
+    }
+
     pub fn choose(mut self, app: &mut AppState, choice: usize) {
+        self.navigation_message = None;
+        if self.picking_source {
+            self.picking_source = false;
+            let result = self
+                .page_pairs()
+                .nth(choice)
+                .map(|pair| self.source_position(app, pair));
+            if let Some(result) = result {
+                match result {
+                    Ok(position) => {
+                        app.rules.table.set_cursor(position);
+                        return;
+                    }
+                    Err(reason) => self.navigation_message = Some(reason),
+                }
+            }
+            ask(app, ChoicePurpose::InspectOverlaps(self));
+            return;
+        }
         match self.choices().get(choice) {
             Some(&text::SPARE_BACK) => self.page = self.page.saturating_sub(1),
             Some(&text::SPARE_NEXT) => self.page = (self.page + 1).min(self.last_page()),
@@ -104,36 +173,97 @@ impl Inspection {
                 self.show_details = !self.show_details;
                 self.page = 0;
             }
+            Some(&text::SPARE_GO_TO_RULE) => self.picking_source = true,
             _ => return,
         }
         ask(app, ChoicePurpose::InspectOverlaps(self));
     }
 
-    pub fn details(&self, app: &AppState, texts: &Texts) -> Vec<String> {
-        let route_label = |route: &str| match Route::from_slug(route) {
-            Some(Route::Primary) => app.rules.route_names[0].as_str(),
-            Some(Route::Secondary) => app.rules.route_names[1].as_str(),
-            None => "",
+    fn source_position(&self, app: &AppState, pair: &OverlapPair) -> Result<usize, Key> {
+        let table = &app.rules.table;
+        if self.base_revision.is_none() || table.is_dirty() {
+            return Err(text::SPARE_SOURCE_DRAFT);
+        }
+        if !app.link.is_connected()
+            || app.rules.busy.is_some()
+            || app.rules.reread_due
+            || app.rules.load_error.is_some()
+            || self.base_revision != app.rules.base_revision
+            || self.include_subdomains != include_subdomains(app)
+            || apply::book_of(table.rules()).as_ref().ok() != Some(&self.book)
+        {
+            return Err(text::SPARE_SOURCE_STALE);
+        }
+        let shown = table.visible();
+        let visible_match = |route: &str, id: &str| {
+            let bucket = Route::from_slug(route)?;
+            if id.is_empty() {
+                return None;
+            }
+            let mut rows = table
+                .rules()
+                .enumerate()
+                .filter(|(_, rule)| rule.id == id && rule.target_route.bucket() == Some(bucket));
+            let (master, rule) = rows.next()?;
+            if rows.next().is_some() {
+                return None;
+            }
+            let position = shown.iter().position(|&i| i == master)?;
+            Some((position, rule.merge_key()))
         };
-        let pairs = self.visible_pairs();
+        visible_match(&pair.apex_route, &pair.apex_rule_id).ok_or(text::SPARE_SOURCE_HIDDEN)?;
+        let (position, anchor) = visible_match(&pair.covered_route, &pair.covered_rule_id)
+            .ok_or(text::SPARE_SOURCE_HIDDEN)?;
+        if table
+            .rules()
+            .filter(|row| row.merge_key() == anchor)
+            .count()
+            != 1
+        {
+            return Err(text::SPARE_SOURCE_HIDDEN);
+        }
+        Ok(position)
+    }
+
+    pub fn details(&self, app: &AppState, texts: &Texts) -> Vec<String> {
+        if self.picking_source {
+            return Vec::new();
+        }
         let pair_count = self.visible_pairs().count();
         let start = self.page * LISTED;
         let mut lines = vec![texts.get(text::SPARE_UNAVAILABLE)];
-        lines.extend(pairs.skip(start).take(LISTED).map(|pair| {
-            texts.fill(
-                text::SPARE_OVERLAP,
-                &[
-                    (
-                        "host",
-                        display_text(&ace::decode(&pair.covered_host)).into_owned(),
-                    ),
-                    ("apex", display_text(&ace::decode(&pair.apex)).into_owned()),
-                    ("coveredRoute", route_label(&pair.covered_route).to_owned()),
-                    ("apexRoute", route_label(&pair.apex_route).to_owned()),
-                ],
-            )
-        }));
-        let remaining = LISTED + 1 - lines.len();
+        if let Some(message) = self.navigation_message {
+            lines.push(texts.get(message));
+        }
+        for pair in self.page_pairs() {
+            lines.push(overlap_line(app, texts, pair));
+            if self.show_details {
+                if let Some(row) = self.covered_source(pair) {
+                    if !row.comment.is_empty() {
+                        lines.push(format!(
+                            "  {}: {}",
+                            texts.get(text::FIELD_COMMENT),
+                            display_text(&row.comment)
+                        ));
+                    }
+                    if let Some(origin) = &row.origin {
+                        let reason = origin.reason().as_slug();
+                        let site = if origin.anchor().is_empty() {
+                            texts.get(text::SPARE_ORIGIN_SITE_FALLBACK)
+                        } else {
+                            display_text(&ace::decode(origin.anchor())).into_owned()
+                        };
+                        lines.push(format!(
+                            "  {}",
+                            texts
+                                .dynamic(&format!("rules.auto-origin.{reason}"), reason)
+                                .replace("{site}", &site)
+                        ));
+                    }
+                }
+            }
+        }
+        let remaining = LISTED - self.page_pairs().count();
         lines.extend(
             self.visible_groups()
                 .iter()
@@ -144,7 +274,7 @@ impl Inspection {
                         text::SPARE_GROUP,
                         &[
                             ("apex", display_text(&ace::decode(&group.apex)).into_owned()),
-                            ("route", route_label(&group.route).to_owned()),
+                            ("route", route_label(app, &group.route).to_owned()),
                             ("n", group.members.len().to_string()),
                         ],
                     )
@@ -152,6 +282,44 @@ impl Inspection {
         );
         lines
     }
+
+    fn covered_source(&self, pair: &OverlapPair) -> Option<&RuleDto> {
+        let rows = match Route::from_slug(&pair.covered_route)? {
+            Route::Primary => &self.book.primary,
+            Route::Secondary => &self.book.secondary,
+        };
+        let mut matching = rows
+            .iter()
+            .filter(|row| !row.id.is_empty() && row.id == pair.covered_rule_id);
+        let row = matching.next()?;
+        matching.next().is_none().then_some(row)
+    }
+}
+
+fn route_label<'a>(app: &'a AppState, route: &str) -> &'a str {
+    match Route::from_slug(route) {
+        Some(Route::Primary) => &app.rules.route_names[0],
+        Some(Route::Secondary) => &app.rules.route_names[1],
+        None => "",
+    }
+}
+
+fn overlap_line(app: &AppState, texts: &Texts, pair: &OverlapPair) -> String {
+    texts.fill(
+        text::SPARE_OVERLAP,
+        &[
+            (
+                "host",
+                display_text(&ace::decode(&pair.covered_host)).into_owned(),
+            ),
+            ("apex", display_text(&ace::decode(&pair.apex)).into_owned()),
+            (
+                "coveredRoute",
+                route_label(app, &pair.covered_route).to_owned(),
+            ),
+            ("apexRoute", route_label(app, &pair.apex_route).to_owned()),
+        ],
+    )
 }
 
 /// One spare rule and the wildcard that covers it.
@@ -218,13 +386,11 @@ pub fn start(app: &mut AppState) -> bool {
         return true;
     }
     if !cleanup_available(app) {
-        let pairs = apply::book_of(app.rules.table.rules())
-            .map(|book| find_overlaps_with_subdomains(&book, include_subdomains(app)))
-            .unwrap_or_default();
-        if pairs.is_empty() {
-            report_unavailable(app);
-        } else {
-            ask(app, ChoicePurpose::InspectOverlaps(Inspection::new(pairs)));
+        match Inspection::new(app) {
+            Some(inspection) => ask(app, ChoicePurpose::InspectOverlaps(inspection)),
+            None => {
+                report_unavailable(app);
+            }
         }
         return true;
     }
@@ -233,13 +399,9 @@ pub fn start(app: &mut AppState) -> bool {
     }
     let spare = spare_rules(app);
     if spare.is_empty() {
-        let pairs = apply::book_of(app.rules.table.rules())
-            .map(|book| find_overlaps_with_subdomains(&book, include_subdomains(app)))
-            .unwrap_or_default();
-        if pairs.is_empty() {
-            app.rules.note = Some(Note::new(text::SPARE_NONE));
-        } else {
-            ask(app, ChoicePurpose::InspectOverlaps(Inspection::new(pairs)));
+        match Inspection::new(app) {
+            Some(inspection) => ask(app, ChoicePurpose::InspectOverlaps(inspection)),
+            None => app.rules.note = Some(Note::new(text::SPARE_NONE)),
         }
     } else {
         ask(app, ChoicePurpose::RemoveSpare(spare));

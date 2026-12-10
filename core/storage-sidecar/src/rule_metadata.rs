@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::db::SidecarDb;
 use crate::error::SidecarResult;
@@ -24,6 +24,86 @@ use nrr_sqlite_support::unix_now_ms;
 /// routing intent collide on a single comment entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RuleSignature(pub String);
+
+/// A comment operation's position in this database generation. The sequence
+/// is sent as a decimal string so QML never rounds an SQLite integer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CommentCheckpoint {
+    pub generation: String,
+    pub sequence: i64,
+}
+
+pub struct CommentEdit {
+    pub signature: RuleSignature,
+    pub comment: String,
+    /// The source of a copied comment must still match the captured snapshot.
+    pub source: Option<RuleSignature>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CommentCommit {
+    pub changed: usize,
+    pub conflicts: usize,
+}
+
+// Bound deleted-key history by the number of ordered operations. A marker
+// older than the retained history is rejected, even if its key has no row.
+const COMMENT_HISTORY: i64 = 65_536;
+
+fn comment_checkpoint(conn: &Connection) -> SidecarResult<CommentCheckpoint> {
+    Ok(conn.query_row(
+        "SELECT generation, sequence FROM comment_clock WHERE id = 1",
+        [],
+        |r| {
+            Ok(CommentCheckpoint {
+                generation: r.get(0)?,
+                sequence: r.get(1)?,
+            })
+        },
+    )?)
+}
+
+fn record_comment_version(conn: &Connection, signature: &str, sequence: i64) -> SidecarResult<()> {
+    conn.execute(
+        "INSERT INTO comment_versions (rule_signature, sequence, edited_sequence) VALUES (?1, ?2, ?2)
+         ON CONFLICT(rule_signature) DO UPDATE SET sequence = ?2, edited_sequence = ?2",
+        params![signature, sequence],
+    )?;
+    Ok(())
+}
+
+fn prune_comment_history(conn: &Connection) -> SidecarResult<()> {
+    conn.execute(
+        "DELETE FROM comment_versions
+         WHERE sequence < (SELECT sequence FROM comment_clock WHERE id = 1) - ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM rule_metadata WHERE rule_metadata.rule_signature = comment_versions.rule_signature
+           )",
+        [COMMENT_HISTORY],
+    )?;
+    Ok(())
+}
+
+fn store_comment(
+    conn: &Connection,
+    signature: &RuleSignature,
+    comment: &str,
+) -> SidecarResult<usize> {
+    if comment.is_empty() {
+        return Ok(conn.execute(
+            "DELETE FROM rule_metadata WHERE rule_signature = ?1",
+            [signature.as_str()],
+        )?);
+    }
+    // On conflict preserve the time the comment was first written.
+    Ok(conn.execute(
+        "INSERT INTO rule_metadata (rule_signature, comment, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(rule_signature) DO UPDATE SET
+             comment = excluded.comment, updated_at = excluded.updated_at",
+        params![signature.as_str(), comment, unix_now_ms()],
+    )?)
+}
 
 impl RuleSignature {
     /// Build a signature from the three rule identity axes, or `None` when a
@@ -135,23 +215,108 @@ impl SidecarDb {
     /// sparse and the GUI doesn't have to special-case "comment cleared"
     /// vs "comment never set" downstream.
     pub fn write_comment(&self, signature: &RuleSignature, comment: &str) -> SidecarResult<()> {
-        if comment.is_empty() {
-            return self.delete_comment(signature);
+        let mut conn = self.conn_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if store_comment(&tx, signature, comment)? == 0 {
+            // An explicit clear still defeats an older pending import even if
+            // the editor cleared an already sparse row. No SQL trigger fires.
+            tx.execute(
+                "UPDATE comment_clock SET sequence = sequence + 1 WHERE id = 1",
+                [],
+            )?;
+            record_comment_version(&tx, signature.as_str(), comment_checkpoint(&tx)?.sequence)?;
         }
-        let now = unix_now_ms();
-        let conn = self.conn_mut();
-        // INSERT ... ON CONFLICT preserves `created_at` on the first
-        // row so we can show "last edited" vs "first written" in a
-        // future UI; the upsert path bumps only `updated_at`.
-        conn.execute(
-            "INSERT INTO rule_metadata (rule_signature, comment, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT(rule_signature) DO UPDATE SET
-                 comment    = excluded.comment,
-                 updated_at = excluded.updated_at",
-            params![signature.as_str(), comment, now],
-        )?;
+        prune_comment_history(&tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Reserve an operation's order before it waits on parsing or the service.
+    /// A caller copying comments can capture their source in the same snapshot.
+    pub fn begin_comment_edit(
+        &self,
+        include_comments: bool,
+    ) -> SidecarResult<(CommentCheckpoint, BTreeMap<String, String>)> {
+        let mut conn = self.conn_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE comment_clock SET sequence = sequence + 1 WHERE id = 1",
+            [],
+        )?;
+        let checkpoint = comment_checkpoint(&tx)?;
+        let comments = if include_comments {
+            read_all_comments(&tx)?
+        } else {
+            BTreeMap::new()
+        };
+        prune_comment_history(&tx)?;
+        tx.commit()?;
+        Ok((checkpoint, comments))
+    }
+
+    /// Apply the edits whose source and destination have not been touched by
+    /// a later operation. A rejected key cannot discard unrelated edits.
+    pub fn commit_comment_edit(
+        &self,
+        checkpoint: &CommentCheckpoint,
+        edits: &[CommentEdit],
+    ) -> SidecarResult<CommentCommit> {
+        let mut conn = self.conn_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = comment_checkpoint(&tx)?;
+        if checkpoint.generation != current.generation
+            || checkpoint.sequence <= 0
+            || checkpoint.sequence > current.sequence
+            || checkpoint.sequence < current.sequence - COMMENT_HISTORY
+        {
+            return Ok(CommentCommit {
+                changed: 0,
+                conflicts: edits.len(),
+            });
+        }
+        let mut result = CommentCommit::default();
+        {
+            let mut version = tx.prepare_cached(
+                "SELECT sequence, edited_sequence FROM comment_versions WHERE rule_signature = ?1",
+            )?;
+            let mut latest = |signature: &RuleSignature, column: usize| -> rusqlite::Result<i64> {
+                Ok(version
+                    .query_row([signature.as_str()], |row| row.get(column))
+                    .optional()?
+                    .unwrap_or(0))
+            };
+            for edit in edits {
+                let target = latest(&edit.signature, 0)?;
+                let source = edit
+                    .source
+                    .as_ref()
+                    .map(|signature| latest(signature, 1))
+                    .transpose()?
+                    .unwrap_or(0);
+                if target > checkpoint.sequence || source > checkpoint.sequence {
+                    result.conflicts += 1;
+                    continue;
+                }
+                let previous: Option<String> = tx
+                    .query_row(
+                        "SELECT comment FROM rule_metadata WHERE rule_signature = ?1",
+                        [edit.signature.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if previous.as_deref().unwrap_or("") != edit.comment {
+                    store_comment(&tx, &edit.signature, &edit.comment)?;
+                    result.changed += 1;
+                }
+                // Even an equal value records the newer intent. For a
+                // deferred operation its order is when it started, not when
+                // the above row trigger ran.
+                record_comment_version(&tx, edit.signature.as_str(), checkpoint.sequence)?;
+            }
+        }
+        prune_comment_history(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// +4 — bulk read every stored comment as a
@@ -164,29 +329,13 @@ impl SidecarDb {
     /// Returns a `BTreeMap` for deterministic iteration order — keeps
     /// integration test output stable; the GUI looks rows up by key.
     pub fn read_all_comments(&self) -> SidecarResult<BTreeMap<String, String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT rule_signature, comment FROM rule_metadata")?;
-        let mut rows = stmt.query([])?;
-        let mut out = BTreeMap::new();
-        while let Some(row) = rows.next()? {
-            let sig: String = row.get(0)?;
-            let comment: String = row.get(1)?;
-            if !comment.is_empty() {
-                out.insert(sig, comment);
-            }
-        }
-        Ok(out)
+        read_all_comments(&self.conn())
     }
 
     /// Remove the comment row for `signature`. No-op when the row was
     /// already absent.
     pub fn delete_comment(&self, signature: &RuleSignature) -> SidecarResult<()> {
-        let conn = self.conn_mut();
-        conn.execute(
-            "DELETE FROM rule_metadata WHERE rule_signature = ?1",
-            params![signature.as_str()],
-        )?;
-        Ok(())
+        self.write_comment(signature, "")
     }
 
     /// Delete every comment whose signature is not in
@@ -208,17 +357,20 @@ impl SidecarDb {
         let active: HashSet<&str> = active_signatures.iter().map(|s| s.as_str()).collect();
         let mut conn = self.conn_mut();
         // Transaction requires &mut Connection; conn must remain `mut`.
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Collect the orphan signatures inside a scope so the
         // statement is dropped before the transaction is committed.
-        let mut to_delete: Vec<String> = Vec::new();
+        let mut to_delete = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT rule_signature FROM rule_metadata")?;
+            let mut stmt = tx.prepare(
+                "SELECT rule_signature, COALESCE(edited_sequence, 0)
+                 FROM rule_metadata LEFT JOIN comment_versions USING (rule_signature)",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let sig: String = row.get(0)?;
                 if !active.contains(sig.as_str()) {
-                    to_delete.push(sig);
+                    to_delete.push((sig, row.get::<_, i64>(1)?));
                 }
             }
         }
@@ -226,13 +378,27 @@ impl SidecarDb {
         if !to_delete.is_empty() {
             let mut delete_stmt =
                 tx.prepare("DELETE FROM rule_metadata WHERE rule_signature = ?1")?;
-            for sig in &to_delete {
+            let mut restore_source_edit = tx.prepare(
+                "UPDATE comment_versions SET edited_sequence = ?2 WHERE rule_signature = ?1",
+            )?;
+            for (sig, edited_sequence) in &to_delete {
                 delete_stmt.execute(params![sig])?;
+                // Sweeping the old route after a move fences a stale writer
+                // to that key. Only an intervening edit fences the copy.
+                restore_source_edit.execute(params![sig, edited_sequence])?;
             }
         }
+        prune_comment_history(&tx)?;
         tx.commit()?;
         Ok(removed)
     }
+}
+
+fn read_all_comments(conn: &Connection) -> SidecarResult<BTreeMap<String, String>> {
+    let mut stmt =
+        conn.prepare("SELECT rule_signature, comment FROM rule_metadata WHERE comment != ''")?;
+    let comments = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(comments.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]
@@ -468,6 +634,98 @@ mod tests {
         let sig = RuleSignature::build("domain", "absent.example", "secondary")
             .expect("a signature with no pipe");
         assert!(db.read_comment(&sig)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_move_copies_across_orphan_cleanup_but_not_across_a_user_clear() -> SidecarResult<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let tray = open_sidecar(&tmp)?;
+        let gui = open_sidecar(&tmp)?;
+        let key = |value, route| RuleSignature::build("domain", value, route).expect("signature");
+        let source = key("same.example", "primary");
+        let destination = key("same.example", "secondary");
+        let other_source = key("edited.example", "primary");
+        let other_destination = key("edited.example", "secondary");
+        for signature in [&source, &other_source] {
+            gui.write_comment(signature, "original")?;
+        }
+        let (checkpoint, captured) = tray.begin_comment_edit(true)?;
+        gui.write_comment(&other_source, "")?;
+        gui.gc_orphans(&[destination.clone(), other_destination.clone()])?;
+        let edits = [
+            CommentEdit {
+                signature: destination.clone(),
+                comment: captured[source.as_str()].clone(),
+                source: Some(source.clone()),
+            },
+            CommentEdit {
+                signature: other_destination.clone(),
+                comment: captured[other_source.as_str()].clone(),
+                source: Some(other_source),
+            },
+            CommentEdit {
+                signature: source.clone(),
+                comment: "stale".into(),
+                source: None,
+            },
+        ];
+        let outcome = tray.commit_comment_edit(&checkpoint, &edits)?;
+        assert_eq!(
+            outcome,
+            CommentCommit {
+                changed: 1,
+                conflicts: 2
+            }
+        );
+        assert_eq!(gui.read_comment(&destination)?.as_deref(), Some("original"));
+        assert_eq!(gui.read_comment(&source)?, None);
+        assert_eq!(gui.read_comment(&other_destination)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_the_same_text_is_still_a_newer_intent() -> SidecarResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let importer = open_sidecar(&tmp)?;
+        let editor = open_sidecar(&tmp)?;
+        let key = RuleSignature::build("domain", "edited.example", "primary").expect("signature");
+        editor.write_comment(&key, "original")?;
+        let (old, _) = importer.begin_comment_edit(false)?;
+        let (new, _) = editor.begin_comment_edit(false)?;
+        editor.write_comment(&key, "temporary")?;
+        editor.write_comment(&key, "original")?;
+        let stale = [CommentEdit {
+            signature: key.clone(),
+            comment: "stale".into(),
+            source: None,
+        }];
+        assert_eq!(importer.commit_comment_edit(&old, &stale)?.conflicts, 1);
+        assert_eq!(editor.commit_comment_edit(&new, &stale)?.conflicts, 1);
+        assert_eq!(editor.read_comment(&key)?.as_deref(), Some("original"));
+        Ok(())
+    }
+
+    #[test]
+    fn later_checkpoint_wins_even_if_it_finishes_last() -> SidecarResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let older = open_sidecar(&tmp)?;
+        let newer = open_sidecar(&tmp)?;
+        let key = RuleSignature::build("domain", "edited.example", "primary").expect("signature");
+        let (old, _) = older.begin_comment_edit(false)?;
+        let (new, _) = newer.begin_comment_edit(false)?;
+        let edit = |text: &str| {
+            [CommentEdit {
+                signature: key.clone(),
+                comment: text.into(),
+                source: None,
+            }]
+        };
+        assert_eq!(older.commit_comment_edit(&old, &edit("old"))?.changed, 1);
+        assert_eq!(newer.commit_comment_edit(&new, &edit("new"))?.changed, 1);
+        assert_eq!(older.commit_comment_edit(&old, &edit("old"))?.conflicts, 1);
+        assert_eq!(older.read_comment(&key)?.as_deref(), Some("new"));
         Ok(())
     }
 }

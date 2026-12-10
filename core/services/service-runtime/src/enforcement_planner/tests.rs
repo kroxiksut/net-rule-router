@@ -392,7 +392,7 @@ fn skips_disabled_and_unresolved_rules() {
 // The neutral pipeline `plan_route_rules` → `lower_windows::lower_route_rules`
 // must produce the SAME enforcement as today's `wfp_codegen::generate_filters`
 // for the full rule-driven surface (ExactIp + ExactFqdn/Suffix fan-out + Block
-// + Application: per-exe ALE_APP_ID filters and observed-dest /32s), checked
+// + Application: per-exe ALE_APP_ID filters and observed destinations), checked
 // by the behavioral oracle (weights/ids ignored, arbitration order preserved).
 // `lower_windows` lives in the Windows backend → this proof is `#[cfg(windows)]`.
 #[cfg(windows)]
@@ -400,6 +400,7 @@ fn skips_disabled_and_unresolved_rules() {
 fn slices123_neutral_pipeline_matches_current_codegen() {
     use crate::wfp_codegen::{generate_filters, CodegenInput};
     use nrr_platform_api::enforcement::EnforcementPlan;
+    use nrr_platform_api::types::WfpAction;
     use nrr_platform_api::wfp_behavioral::{arbitration_order_preserved, behaviorally_equivalent};
 
     let mut cache = MapCache::default();
@@ -479,9 +480,24 @@ fn slices123_neutral_pipeline_matches_current_codegen() {
     };
     let lowered = nrr_platform_windows::lower_windows::lower_route_rules(&plan);
 
-    // 1 ExactIp + 2 fqdn + 2 suffix + (1 ALE block + 1 mirror) + (2 app-id +
-    // 1 observed /32) = 10 filters.
-    assert_eq!(current.filters.len(), 10, "sanity: ten filters");
+    let observed = Ipv4Addr::new(203, 0, 113, 159);
+    assert!(route_destinations(&plan.flows, RouteRole::Secondary).contains(&IpAddr::V4(observed)));
+    let user_permit_for = |ip| {
+        lowered
+            .iter()
+            .any(|f| f.action == WfpAction::Permit && f.app_pattern.is_none() && f.covers_v4(ip))
+    };
+    assert!(user_permit_for(Ipv4Addr::new(192, 0, 2, 5)));
+    assert!(user_permit_for(Ipv4Addr::new(203, 0, 113, 1)));
+    assert!(
+        !user_permit_for(observed),
+        "observation widened the app permit"
+    );
+    assert!(lowered.iter().any(|f| {
+        f.action == WfpAction::Permit && f.app_pattern.as_deref() == Some(r"C:\Apps\aiclient.exe")
+    }));
+    // Five explicit address permits, two block filters, and two app-id permits.
+    assert_eq!(current.filters.len(), 9);
     assert!(
         behaviorally_equivalent(&current.filters, &lowered),
         "neutral pipeline must install the SAME filters as the current codegen"

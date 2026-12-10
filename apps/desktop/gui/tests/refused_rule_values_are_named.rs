@@ -103,7 +103,7 @@ const CONFIRMED_MUTATIONS: &[ConfirmedMutation] = &[
     },
     ConfirmedMutation {
         file: "apps/desktop/qml/flows/PresetImportController.qml",
-        confirm: "_executePresetImportActivation",
+        confirm: "_submitPresetImportActivation",
         completion: Some("_completePresetImportActivation"),
         markers: &[
             "status.preset-import-completed",
@@ -246,16 +246,19 @@ fn the_rules_apply_announces_success_only_from_its_outcome() {
         );
     }
     let (_, home) = function_body(file, &source, completion);
+    let (_, readback) = function_body(file, &source, "_reloadAndExportAppliedRules");
+    assert!(home.contains("_reloadAndExportAppliedRules("));
+    let settlement = format!("{home}\n{readback}");
     for marker in [
         "status.rules-activate-completed",
-        "_persistBoundFilesAfterApply()",
+        "_persistBoundFilesAfterApply(",
         "_captureRulesDirtyBaseline()",
     ] {
         let everywhere = source.matches(marker).count();
         assert!(everywhere > 0, "{file}: `{marker}` is gone");
         assert_eq!(
             everywhere,
-            home.matches(marker).count(),
+            settlement.matches(marker).count(),
             "{file}: `{marker}` must run only once the outcome is known"
         );
     }

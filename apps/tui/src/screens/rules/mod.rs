@@ -37,8 +37,7 @@ use nrr_client_logic::rules_table::{search_box_text, RuleRow, RuleType, TargetRo
 use nrr_shared::display_text::display_text;
 use nrr_shared::ipc_payloads::{RulesListResponse, RULES_CHANGED_ELSEWHERE};
 use nrr_shared::merge_dto::MergePolicyDto;
-use nrr_shared::rules_json::FREE_MAX_RULES;
-use nrr_shared::rules_overlap::{find_route_overlaps, RouteOverlap};
+use nrr_shared::rules_json::{CanonicalRulesJsonV1, FREE_MAX_RULES};
 use nrr_shared::user_settings::{UserSettings, UserSettingsError, UserSettingsStore};
 
 use self::apply::{Failure, Finished, Previewed, Review};
@@ -723,12 +722,11 @@ pub fn edits_locked(app: &AppState) -> bool {
     app.rules.busy.is_some() || matches!(app.rules.mode, Mode::Review(_) | Mode::Merge(_))
 }
 
-/// Rules of the two routes that cover the same sites, over the rules on
-/// screen rather than the applied ones. `None`: the rule set is one the wire
-/// refuses, so there is nothing to compare.
-pub fn route_overlaps(app: &AppState) -> Option<Vec<RouteOverlap>> {
+/// Inputs used to compare the working rules and to check that a displayed
+/// pair still belongs to the same rule book before editing it.
+pub(super) fn route_overlap_input(app: &AppState) -> Option<(CanonicalRulesJsonV1, bool)> {
     apply::book_of(app.rules.table.rules())
-        .map(|book| find_route_overlaps(&book, include_subdomains(app)))
+        .map(|book| (book, include_subdomains(app)))
         .ok()
 }
 
@@ -835,6 +833,7 @@ fn settle(app: &mut AppState) {
 // ── Answers from the service ────────────────────────────────────────────────
 
 fn load(app: &mut AppState) {
+    app.rules.reread_due = false;
     app.rules.busy = Some(Busy::Loading);
     // Read the lock before a pending form opens. The Linux service exposes
     // it even though the full stability settings page is unavailable there.
@@ -931,10 +930,17 @@ fn bound_paths_of(settings: Option<&Result<UserSettings, UserSettingsError>>) ->
 }
 
 fn loaded(app: &mut AppState, result: Result<RulesListResponse, Failure>) {
+    // A revision notification arriving after dispatch supersedes this reply.
+    if app.rules.reread_due {
+        app.rules.busy = None;
+        if app.link.is_connected() {
+            load(app);
+        }
+        return;
+    }
     refresh_bound_paths(app);
     let rules = &mut app.rules;
     rules.busy = None;
-    rules.reread_due = false;
     let mut rebased = false;
     match result {
         Ok(list) => {
@@ -2119,7 +2125,7 @@ fn pick(app: &mut AppState, choice: Choice) {
         }
         ChoicePurpose::Reload if at == 0 => load(app),
         ChoicePurpose::RemoveSpare(spare) if at == 0 => spare::remove(app, &spare),
-        ChoicePurpose::InspectOverlaps(inspection) if at > 0 => inspection.choose(app, at),
+        ChoicePurpose::InspectOverlaps(inspection) => inspection.choose(app, at),
         ChoicePurpose::Quit => match at {
             0 => {
                 app.rules.quit_after_apply = true;

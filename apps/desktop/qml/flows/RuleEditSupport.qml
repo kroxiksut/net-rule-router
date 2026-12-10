@@ -29,6 +29,72 @@ QtObject {
     readonly property bool _bridgeReady: typeof nrrNativeBridge !== "undefined"
         && nrrNativeBridge !== null
 
+    // Both saves and checkpoints leave the window in issue order. The
+    // launcher's worker mutex only orders requests after their workers start.
+    property var _commentRequests: []
+
+    function _queueCommentRequest(operation, send, answered) {
+        var start = function() {
+            var finish = function(ok, payload, code, message) {
+                try {
+                    if (!ok) console.log(operation + " failed:", code, message)
+                    answered(ok ? payload : null)
+                } finally {
+                    _commentRequests.shift()
+                    if (_commentRequests.length !== 0) _commentRequests[0]()
+                }
+            }
+            var corr = send()
+            if (corr) rpc.registerRpcCallback(corr, finish)
+            else finish(false, null, "", "")
+        }
+        _commentRequests.push(start)
+        if (_commentRequests.length === 1) start()
+    }
+
+    function beginCommentEdit(includeComments, done) {
+        if (!_bridgeReady || !rpc || typeof nrrNativeBridge.rpcSidecarCommentCheckpoint !== "function") {
+            done(null)
+            return
+        }
+        _queueCommentRequest("sidecar.comment.checkpoint", function() {
+            return nrrNativeBridge.rpcSidecarCommentCheckpoint(includeComments)
+        }, done)
+    }
+
+    function commitCommentEdit(checkpoint, rows, done) {
+        if (rows.length === 0) {
+            done({ changed: 0, conflicts: 0 })
+            return
+        }
+        if (!checkpoint || !_bridgeReady || !rpc
+                || typeof nrrNativeBridge.rpcSidecarCommentCommit !== "function") {
+            done(null)
+            return
+        }
+        var entries = []
+        for (var i = 0; i < rows.length; i += 1) {
+            var row = rows[i]
+            var parts = Rules.sidecarRuleSignatureParts(row)
+            if (parts.type === "" || parts.value === "" || parts.route === "") continue
+            parts.comment = String(row.comment || "")
+            if (row.commentSource) parts.source = Rules.sidecarRuleSignatureParts(row.commentSource)
+            entries.push(parts)
+        }
+        _queueCommentRequest("sidecar.comment.commit", function() {
+            return nrrNativeBridge.rpcSidecarCommentCommit(checkpoint, entries)
+        }, done)
+    }
+
+    function commentEditMessage(result) {
+        if (!result)
+            return host.tr("status.sidecar-comments-save-failed", "Could not save rule comments.")
+        if (result.conflicts > 0)
+            return host.tr("status.sidecar-comments-conflict",
+                "Some rule comments were skipped because the comment store changed.")
+        return ""
+    }
+
     function ruleTypeLabel(id) {
         var slug = String(id)
         var cached = _labelCache[slug]
@@ -102,26 +168,23 @@ QtObject {
         })
     }
 
-    /// Best-effort write of one row's comment into the sidecar; an empty one
-    /// deletes it. Comments are decoration: a failure is logged, never shown.
-    /// `answered`, when given, runs once the write has answered or was skipped.
+    /// Write one row's comment into the sidecar; an empty one deletes it.
+    /// `answered`, when given, receives the reply or null on failure.
     function writeComment(row, answered) {
         var done = (typeof answered === "function") ? answered : function() {}
         if (!_bridgeReady || !rpc
                 || typeof nrrNativeBridge.rpcSidecarCommentWrite !== "function") {
-            done()
+            done(null)
             return
         }
         var p = Rules.sidecarRuleSignatureParts(row)
         if (p.type === "" || p.value === "" || p.route === "") {
-            done()
+            done(null)
             return
         }
-        var corr = nrrNativeBridge.rpcSidecarCommentWrite(
-            p.type, p.value, p.route, String((row && row.comment) || ""))
-        rpc.registerRpcCallback(corr, function(ok, payload, code, msg) {
-            if (!ok) console.log("sidecar.comment.write failed:", code, msg)
-            done()
-        })
+        var comment = String((row && row.comment) || "")
+        _queueCommentRequest("sidecar.comment.write", function() {
+            return nrrNativeBridge.rpcSidecarCommentWrite(p.type, p.value, p.route, comment)
+        }, done)
     }
 }

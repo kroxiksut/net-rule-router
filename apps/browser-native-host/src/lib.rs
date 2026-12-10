@@ -1,3 +1,4 @@
+use nrr_platform_api::browser_service::{BrowserServiceProbe, BrowserServiceStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -5,6 +6,64 @@ use std::time::Duration;
 
 const MAX_FRAME: usize = 16 * 1024;
 const MAX_MESSAGES: usize = 64;
+
+pub fn read_secondary_policy() -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse> {
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+            .ok()?
+            .into_parts();
+        nrr_ipc_client::browser_probe_unix::read_secondary_policy_verified(stream, deadline, || {
+            lease.is_alive()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+struct PlatformBrowserProbe;
+
+impl BrowserServiceProbe for PlatformBrowserProbe {
+    fn negotiate(&self) -> BrowserServiceStatus {
+        #[cfg(windows)]
+        {
+            classify_probe(nrr_ipc_client::browser_probe::negotiate_service())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            classify_probe(
+                nrr_platform_linux::browser_peer::connect_verified(deadline).map(|peer| {
+                    let (stream, lease) = peer.into_parts();
+                    nrr_ipc_client::browser_probe_unix::negotiate_verified(stream, deadline, || {
+                        lease.is_alive()
+                    })
+                }),
+            )
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            BrowserServiceStatus::Unknown
+        }
+    }
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+fn classify_probe(result: io::Result<bool>) -> BrowserServiceStatus {
+    match result {
+        Ok(true) => BrowserServiceStatus::Negotiated,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            BrowserServiceStatus::Unavailable
+        }
+        _ => BrowserServiceStatus::Unknown,
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +84,92 @@ struct Response<'a> {
     request_id: &'a str,
     product: &'static str,
     service: &'static str,
+    #[serde(
+        rename = "capabilitiesVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    capabilities_version: Option<u32>,
+    #[serde(rename = "policyReadVersion", skip_serializing_if = "Option::is_none")]
+    policy_read_version: Option<u32>,
+}
+
+/// A report is an assertion, not proof of browser or service identity. In
+/// particular `Applied` must only be reported when its source can establish it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapabilityState {
+    Supported,
+    Applied,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct CapabilityReport {
+    state: CapabilityState,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct Capabilities {
+    language: CapabilityReport,
+    timezone: CapabilityReport,
+    webrtc: CapabilityReport,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct BrowserSettingReport {
+    state: CapabilityState,
+    source: &'static str,
+    inheritance: &'static str,
+}
+
+#[derive(Serialize)]
+struct BrowserSettingsReport {
+    version: u32,
+    language: BrowserSettingReport,
+    timezone: BrowserSettingReport,
+    webrtc: BrowserSettingReport,
+}
+
+impl BrowserSettingsReport {
+    fn unavailable() -> Self {
+        // The service only negotiates the browser protocol. No browser settings
+        // source is wired, so a successful negotiation cannot populate this report.
+        let report = BrowserSettingReport {
+            state: CapabilityState::Unknown,
+            source: "unknown",
+            inheritance: "unknown",
+        };
+        Self {
+            version: 1,
+            language: report,
+            timezone: report,
+            webrtc: report,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CapabilitiesResponse<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    protocol: u32,
+    #[serde(rename = "requestId")]
+    request_id: &'a str,
+    #[serde(rename = "hostIdentity")]
+    host_identity: &'static str,
+    service: &'static str,
+    capabilities: Capabilities,
+    #[serde(rename = "browserSettings")]
+    browser_settings: BrowserSettingsReport,
+}
+
+fn unreported_capability() -> CapabilityReport {
+    CapabilityReport {
+        state: CapabilityState::Unknown,
+        reason: "service-settings-unavailable",
+    }
 }
 
 fn invalid() -> io::Error {
@@ -33,13 +178,23 @@ fn invalid() -> io::Error {
 
 #[cfg(any(test, feature = "fuzzing"))]
 fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
-    serve_with_probe(input, output, || false)
+    serve_with_probe(input, output, || BrowserServiceStatus::Unknown)
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
 fn serve_with_probe(
     input: &mut impl Read,
     output: &mut impl Write,
-    mut probe: impl FnMut() -> bool,
+    mut probe: impl FnMut() -> BrowserServiceStatus,
+) -> io::Result<()> {
+    serve_with_policy(input, output, &mut probe, || None)
+}
+
+fn serve_with_policy(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut probe: impl FnMut() -> BrowserServiceStatus,
+    mut policy: impl FnMut() -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse>,
 ) -> io::Result<()> {
     // Request IDs identify one response within this connection only. They are
     // untrusted correlation tokens, not proof of the caller's identity.
@@ -59,8 +214,10 @@ fn serve_with_probe(
         let mut payload = vec![0; length];
         input.read_exact(&mut payload)?;
         let request: Request = serde_json::from_slice(&payload).map_err(|_| invalid())?;
-        if !matches!(request.kind.as_str(), "hello" | "service-negotiate")
-            || request.protocol != 1
+        if !matches!(
+            request.kind.as_str(),
+            "hello" | "service-negotiate" | "capabilities-get" | "secondary-policy-get"
+        ) || request.protocol != 1
             || request.request_id.is_empty()
             || request.request_id.len() > 64
             || !request
@@ -73,23 +230,51 @@ fn serve_with_probe(
         if !seen_request_ids.insert(request.request_id.clone()) {
             return Err(invalid());
         }
-        let is_probe = request.kind == "service-negotiate";
-        let response = Response {
-            kind: if is_probe {
-                "service-negotiate"
-            } else {
-                "hello"
-            },
-            protocol: 1,
-            request_id: &request.request_id,
-            product: nrr_shared::product_identity::PRODUCT_NAME,
-            service: if is_probe && probe() {
-                "negotiated"
-            } else {
-                "unknown"
-            },
-        };
-        let response = serde_json::to_vec(&response).map_err(|_| invalid())?;
+        let response = if request.kind == "capabilities-get" {
+            serde_json::to_vec(&CapabilitiesResponse {
+                kind: "capabilities",
+                protocol: 1,
+                request_id: &request.request_id,
+                host_identity: "unverified",
+                service: "unknown",
+                capabilities: Capabilities {
+                    language: unreported_capability(),
+                    timezone: unreported_capability(),
+                    webrtc: unreported_capability(),
+                },
+                browser_settings: BrowserSettingsReport::unavailable(),
+            })
+        } else if request.kind == "secondary-policy-get" {
+            let report = policy();
+            serde_json::to_vec(&serde_json::json!({
+                "type": "secondary-policy-get", "protocol": 1, "requestId": request.request_id,
+                "policy": report.map(|value| serde_json::json!({
+                    "version": value.version, "language": value.language, "timezone": value.timezone,
+                    "channel": "secondary",
+                    "country": value.country
+                }))
+            }))
+        } else {
+            let is_probe = request.kind == "service-negotiate";
+            serde_json::to_vec(&Response {
+                kind: if is_probe {
+                    "service-negotiate"
+                } else {
+                    "hello"
+                },
+                protocol: 1,
+                request_id: &request.request_id,
+                product: nrr_shared::product_identity::PRODUCT_NAME,
+                capabilities_version: (!is_probe).then_some(1),
+                policy_read_version: (!is_probe && cfg!(target_os = "linux")).then_some(1),
+                service: match is_probe.then(&mut probe) {
+                    Some(BrowserServiceStatus::Negotiated) => "negotiated",
+                    Some(BrowserServiceStatus::Unavailable) => "unavailable",
+                    Some(BrowserServiceStatus::Unknown) | None => "unknown",
+                },
+            })
+        }
+        .map_err(|_| invalid())?;
         let length = u32::try_from(response.len()).map_err(|_| invalid())?;
         output.write_all(&length.to_ne_bytes())?;
         output.write_all(&response)?;
@@ -123,16 +308,10 @@ fn with_deadline(
 pub fn run_stdio() -> io::Result<()> {
     with_deadline(
         || {
-            serve_with_probe(&mut io::stdin().lock(), &mut io::stdout().lock(), || {
-                #[cfg(windows)]
-                {
-                    nrr_ipc_client::browser_probe::negotiate_service()
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            })
+            serve_with_policy(
+                &mut io::stdin().lock(), &mut io::stdout().lock(),
+                || PlatformBrowserProbe.negotiate(), read_secondary_policy,
+            )
         },
         Duration::from_secs(60),
     )

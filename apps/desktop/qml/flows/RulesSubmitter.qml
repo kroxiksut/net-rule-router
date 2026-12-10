@@ -93,10 +93,11 @@ QtObject {
 
     // `done(ok, r)` confirms full application; partial results carry
     // `incomplete` and their warning code. False return means nothing was sent.
-    function commit(state, token, done) {
+    function commit(state, token, done, deferBaseRevision) {
         if (!bridgeReady || !rpc) return false
         var st = state || {}
-        var r = { payload: null, code: "", message: "", failure: "", failureArgs: null, incomplete: false }
+        var r = { payload: null, appliedBase: null, code: "", message: "",
+                  failure: "", failureArgs: null, incomplete: false }
         var payload = {
             "rules-json": st.rulesJson,
             "content-hash": st.contentHash,
@@ -124,9 +125,9 @@ QtObject {
                 function(failure, failureArgs, result) {
                     r.incomplete = failure === "applied-with-drift" || failure === "application-unconfirmed"
                     if (failure === "" || r.incomplete) {
-                        var moved = (result && result["base-revision"] !== undefined)
+                        r.appliedBase = (result && result["base-revision"] != null)
                             ? String(result["base-revision"]) : null
-                        submitter.baseRevisionMoved(moved)
+                        if (!deferBaseRevision) submitter.baseRevisionMoved(r.appliedBase)
                     }
                     if (failure === "") {
                         done(true, r)
@@ -150,7 +151,7 @@ QtObject {
     /// "bridge", "in-flight", "refused", "empty", "unexpected-diff" or
     /// "failed" (the call itself failed: `code` / `failure` say how). `state`
     /// is the committed request (as `dryRun` returns it), null before that.
-    function applyNow(rulesJson, origin, expect, done) {
+    function applyNow(rulesJson, origin, expect, done, deferBaseRevision) {
         var finish = function(ok, fields) {
             var r = { reason: "", summary: null, refusal: null, code: "", message: "",
                       failure: "", failureArgs: null, payload: null, state: null }
@@ -198,9 +199,10 @@ QtObject {
                         failure: c.failure,
                         failureArgs: c.failureArgs,
                         incomplete: c.incomplete,
-                        payload: c.payload
+                        payload: c.payload,
+                        appliedBase: c.appliedBase
                     })
-                })
+                }, deferBaseRevision)
                 if (!committing) finish(false, { reason: "bridge", summary: d.summary })
             })
         if (sent === null) finish(false, { reason: "bridge" })

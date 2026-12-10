@@ -34,7 +34,7 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         // that lock while the heavy preset-import is still committing, so a
         // short budget can time the refetch out (lost response → empty
         // table). 5s covers the contention window.
-        IpcOperationName::RulesList => Duration::from_secs(5),
+        IpcOperationName::RulesList | IpcOperationName::BrowserPolicyGet => Duration::from_secs(5),
         // MutationSubmit confirm does the real work — parse + canonicalise
         // a preset, persist the revision, and apply per-SID WFP filters.
         // For a large rule set on a debug build this routinely exceeds a 5s
@@ -74,7 +74,9 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         // still committing, leaving the setting unchanged and the user with no
         // explanation. Ten seconds covers the queue without turning a stuck
         // service into a frozen dialog.
-        IpcOperationName::RoutePolicyUpdate | IpcOperationName::RouteLinkProviderSet => {
+        IpcOperationName::BrowserPolicySecondarySet
+        | IpcOperationName::RoutePolicyUpdate
+        | IpcOperationName::RouteLinkProviderSet => {
             Duration::from_secs(10)
         }
         // Migration ledger: genuinely one row read/write.

@@ -42,7 +42,9 @@ fn fault(dialog: &str, tray: &str) -> Option<&'static str> {
         return Some("the form saves the plan it drew while the user typed");
     }
     let submit = block(tray, "function _submitBulk(");
-    let reread = submit.find("_loadRows(").unwrap_or(usize::MAX);
+    let reread = submit
+        .find("_loadRowsForCommentEdit(")
+        .unwrap_or(usize::MAX);
     let planned = submit
         .find("Rules.planBulkSubmission(ruleDialog.bulkPlanInput(), trayRuleWindow._rows)")
         .unwrap_or(0);
@@ -81,7 +83,8 @@ fn undo_writes_the_restored_comments() {
     let tray = qml("components/TrayRuleWindow.qml");
     let undo = block(&tray, "function undoAddition(");
     assert!(
-        undo.contains("support.writeComment(plan.comments[c])"),
+        undo.contains("plan.comments.map(")
+            && undo.contains("support.commitCommentEdit(checkpoint, restored,"),
         "a moved rule goes back without its comment under the old route"
     );
 }

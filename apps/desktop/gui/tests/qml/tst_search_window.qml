@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtTest
 import "../../../qml" as Product
+import "../../../qml/lib/rules.js" as Rules
 
 Item {
     id: fixture
@@ -19,8 +20,16 @@ Item {
         property int serial: 0
         property string reviewExport: ""
         property int reviewExportWrites: 0
+        property int emptyCommentGcCalls: 0
         function rpcRetentionSettingsGet() { return ""; }
         function rpcRulesOverlaps() { return "cleanup-" + (++serial); }
+        property int listSerial: 0
+        function rpcRulesList() { return "cleanup-list-" + (++listSerial); }
+        function rpcSidecarCommentReadAll() { return "review-comments"; }
+        function rpcSidecarCommentGc(kept) {
+            if (kept.length === 0) ++emptyCommentGcCalls;
+            return "";
+        }
         function rpcUserSettingsRulesFileWrite(payload) {
             if (payload.path !== "/nrr-test-overlap.rules") return "";
             reviewExport = payload.text;
@@ -38,6 +47,21 @@ Item {
         function listAllPresets(query) { return '[{"country":"ru","pack":"osnovnoy-i-zarubezh"}]'; }
         function resolvePresetPath(path) { return "/nrr-test-presets/" + path; }
         function readFileBytes(path) { return path.indexOf("/nrr-test-presets/") === 0 ? "dGVzdA==" : ""; }
+    }
+    QtObject {
+        id: driftHashBridge
+        property int serial: 0
+        property int listSerial: 0
+        function rpcRetentionSettingsGet() { return ""; }
+        function rpcRulesList() { return "drift-list-" + (++listSerial); }
+        function rpcCanonicalRulesHash(json) { return "drift-hash-" + (++serial); }
+    }
+    QtObject {
+        id: pendingCommentBridge
+        function rpcRetentionSettingsGet() { return ""; }
+        function rpcRulesList() { return "pending-list"; }
+        function rpcSidecarCommentReadAll() { return "pending-comments"; }
+        function rpcSidecarCommentWrite() { return "pending-write"; }
     }
     property var nrrLaunchContext: ({
         windowTitle: "NetRuleRouter",
@@ -243,14 +267,33 @@ Item {
         }
 
         function test_cleanup_review_can_hide_details_without_hiding_exceptions() {
+            app.requestSectionChange("rules");
+            var rulesSection = null;
+            tryVerify(function() {
+                rulesSection = findItem(app.contentItem, function(item) {
+                    return typeof item.rebuildDisplay === "function"
+                        && typeof item.filterRoute === "string";
+                });
+                return rulesSection !== null;
+            });
             fixture.nrrNativeBridge = cleanupBridge;
+            app.backendServiceBacked = true;
+            app.backendStatus = { kind: "connected" };
+            app.localeCatalog = { en: { "rules.auto-origin.site-companion": "Needed for {site} to work" } };
             app.rulesModel.clear();
             app.rulesModel.append({ id: "parent", targetRoute: "primary",
-                enabled: true, ruleType: "suffix-domain", matchValue: "example.com" });
+                enabled: true, ruleType: "suffix-domain", matchValue: "example.com",
+                comment: "Covering parent note" });
             app.rulesModel.append({ id: "child", targetRoute: "primary",
-                enabled: true, ruleType: "exact-fqdn", matchValue: "api.example.com" });
+                enabled: true, ruleType: "exact-fqdn", matchValue: "api.example.com",
+                comment: "Review source note", originReason: "site-companion",
+                originAnchor: "", originAdded: "2026-12-01" });
             app.rulesModel.append({ id: "exception", targetRoute: "primary",
                 enabled: false, ruleType: "exact-fqdn", matchValue: "off.example.com" });
+            app.rulesBaseRevision = "reviewed-revision";
+            app._captureRulesDirtyBaseline();
+            app._confirmRulesNavigationRevision(app._rulesNavigationReadGeneration,
+                "reviewed-revision", app._rulesModelToRowArray());
             var canonical = app._buildRulesJsonFromModel();
             cleanupBridge.reviewExport = "";
             cleanupBridge.reviewExportWrites = 0;
@@ -274,6 +317,7 @@ Item {
                   "review-groups": [{ apex: "example.com", route: "primary", count: 99,
                       members: [{ route: "primary", "rule-id": "child" }] }] }, "", "");
             var dialog = app.rulesOverlapCleanupDialog;
+            dialog.rulesSection = rulesSection;
             dialog.open();
             var toggle = findChild(dialog.contentItem, "overlapDetailsToggle");
             verify(toggle && toggle.visible, "details toggle for same-route matches");
@@ -283,6 +327,11 @@ Item {
                 });
             }
             verify(shows("api.example.com ("));
+            verify(shows("Comment: Review source note"));
+            verify(shows("Needed for a site you use to work"));
+            var sourceAction = findChild(dialog.contentItem, "overlapCoveredRuleAction-primary-child");
+            verify(sourceAction && sourceAction.visible,
+                   "an expanded pair exposes its exact source row");
             mouseClick(toggle);
             verify(!shows("api.example.com ("));
             verify(shows("off.example.com ("));
@@ -296,9 +345,427 @@ Item {
             compare(cleanupBridge.reviewExportWrites, 1);
             mouseClick(toggle);
             verify(shows("api.example.com ("));
-            dialog.close();
+            app.selectedRule = 0;
+            rulesSection._setRowSelected(0, true);
+            rulesSection.filterRoute = "secondary";
+            rulesSection.rebuildDisplay();
+            sourceAction = findChild(dialog.contentItem, "overlapCoveredRuleAction-primary-child");
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            compare(rulesSection.filterRoute, "secondary");
+            compare(rulesSection.selectedCount, 1);
+            rulesSection.filterRoute = "all";
+            rulesSection.searchText = "Covering parent note";
+            rulesSection.rebuildDisplay();
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            compare(rulesSection.searchText, "Covering parent note");
+            rulesSection.searchText = "api.example.com";
+            rulesSection.rebuildDisplay();
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            compare(rulesSection.searchText, "api.example.com");
+            rulesSection.searchText = "";
+            rulesSection.rebuildDisplay();
+            app.rulesBaseRevision = "replacement-revision";
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            verify(dialog.navigationMessage.indexOf("changed") >= 0);
+            app.rulesBaseRevision = "reviewed-revision";
+            app.setUnsavedChanges("rules", true);
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            verify(app.rulesNotAppliedToService);
+            app.setUnsavedChanges("rules", false);
+            app._offlineRulesPendingPush = true;
+            sourceAction.clicked();
+            var parkedDraftRejected = dialog.visible && app.selectedRule === 0;
+            if (!dialog.visible) dialog.open();
+            app.selectedRule = 0;
+            app._offlineRulesPendingPush = false;
+            app.rulesBulkLoading = true;
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 0);
+            verify(dialog.navigationMessage.indexOf("changed") >= 0);
+            app.rulesBulkLoading = false;
+            compare(app.section, "rules");
+            verify(rulesSection._uniqueVisibleOverlapRule("primary", "parent") >= 0,
+                "the parent is in the refreshed table");
+            verify(rulesSection._uniqueVisibleOverlapRule("primary", "child") >= 0,
+                "the child is in the refreshed table");
+            sourceAction.clicked();
+            tryVerify(function() { return !dialog.visible; }, 5000,
+                "source action should close the review: " + dialog.navigationMessage);
+            compare(app.selectedRule, 1);
+            compare(rulesSection.selectedCount, 1);
             compare(app.rulesModel.count, 3);
             compare(app._buildRulesJsonFromModel(), canonical);
+            app.rulesModel.append({ id: "child", targetRoute: "primary",
+                enabled: true, ruleType: "exact-fqdn", matchValue: "another.example.com" });
+            app._captureRulesDirtyBaseline();
+            rulesSection.rebuildDisplay();
+            compare(rulesSection._uniqueVisibleOverlapRule("primary", "child"), -1,
+                "the duplicated source ID is ambiguous even with the filters cleared");
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair, exception], "cleanup-available": false }, "", "");
+            dialog.open();
+            sourceAction = findChild(dialog.contentItem, "overlapCoveredRuleAction-primary-child");
+            sourceAction.clicked();
+            verify(dialog.visible);
+            compare(app.selectedRule, 1);
+            verify(dialog.navigationMessage !== "");
+            compare(rulesSection.selectedCount, 1);
+            dialog.close();
+            app.rulesModel.remove(3);
+            app._captureRulesDirtyBaseline();
+            rulesSection.rebuildDisplay();
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": false }, "", "");
+            app.selectedRule = 0;
+            dialog.open();
+            sourceAction = findChild(dialog.contentItem, "overlapCoveredRuleAction-primary-child");
+            app._refreshRulesFromService({ silent: true, ifStale: true });
+            var oldList = "cleanup-list-" + cleanupBridge.listSerial;
+            app.handlePushEvent("review-subscription", 1, {
+                type: "revision-status-changed", "revision-id": "new-active-revision", status: "active"
+            });
+            app.rpc.handleRpcResponse(oldList, true, { "base-revision": "reviewed-revision" }, "", "");
+            sourceAction.clicked();
+            var deferredRereadRejected = dialog.visible && app.selectedRule === 0;
+            compare([parkedDraftRejected, deferredRereadRejected], [true, true],
+                "the parked draft and the revision awaiting reread must both preserve focus");
+            compare(rulesSection.selectedCount, 1);
+            // A broadcast baseline event can leave this user's revision unchanged.
+            app._refreshRulesFromService({ silent: true, ifStale: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "reviewed-revision" }, "", "");
+            sourceAction.clicked();
+            tryCompare(dialog, "visible", false);
+            compare(app.selectedRule, 1);
+
+            app._overlaySidecarCommentsOntoRulesModel();
+            var comments = {};
+            comments[Rules.sidecarRuleSignatureString(app.rulesModel.get(1))] = "Loaded local comment";
+            app.rpc.handleRpcResponse("review-comments", true, { comments: comments }, "", "");
+            verify(!app.rulesNotAppliedToService);
+            rulesSection.rebuildDisplay();
+            app.refreshRulesOverlaps();
+            app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                { pairs: [pair], "cleanup-available": false }, "", "");
+            app.selectedRule = 0;
+            dialog.open();
+            verify(shows("Comment: Loaded local comment"));
+            sourceAction = findChild(dialog.contentItem, "overlapCoveredRuleAction-primary-child");
+            sourceAction.clicked();
+            tryVerify(function() { return !dialog.visible; }, 5000,
+                "the applied source must still be reachable after its local comment was read: "
+                + dialog.navigationMessage);
+            compare(app.selectedRule, 1);
+        }
+
+        function test_cleanup_review_does_not_confirm_a_chunked_list_interleaved_with_an_import() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.backendServiceBacked = true;
+            app.backendStatus = { kind: "connected" };
+            var rows = [];
+            for (var i = 0; i < 76; i++) {
+                rows.push({ id: String(i), "rule-type": "exact-fqdn",
+                    "match-value": "service-" + i + ".example.com", "target-route": "primary", enabled: true });
+            }
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "chunked-service-revision", rows: rows }, "", "");
+            verify(app.rulesBulkLoading);
+            app.presetImportController._applyImportReplace("both", {
+                primary: [ { ruleType: "suffix-domain", matchValue: "draft.example.com", targetRoute: "primary", enabled: true },
+                    { ruleType: "exact-fqdn", matchValue: "api.draft.example.com", targetRoute: "primary", enabled: true } ]
+            });
+            app._offlineRulesPendingPush = true;
+            tryCompare(app, "rulesBulkLoading", false);
+            compare(app.rulesModel.count, 2, "an older service batch must not enter the imported book");
+            verify(app._offlineRulesPendingPush);
+            compare(app.rulesModel.get(0).matchValue, "draft.example.com");
+            verify(app._rulesNavigationConfirmedRevision !== "chunked-service-revision");
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "chunked-service-revision", rows: rows }, "", "");
+            tryCompare(app, "rulesBulkLoading", false);
+            compare(app.rulesModel.count, rows.length);
+            verify(!app._offlineRulesPendingPush);
+            compare(app._rulesNavigationConfirmedRevision, app.rulesBaseRevision);
+            compare(app._rulesNavigationConfirmedGeneration, app._rulesNavigationReadGeneration);
+        }
+
+        function test_cleanup_review_does_not_confirm_a_form_edit_during_a_chunked_list() {
+            app.requestSectionChange("rules");
+            var rulesSection = null;
+            tryVerify(function() {
+                rulesSection = findItem(app.contentItem, function(item) {
+                    return typeof item.focusCoveredRule === "function"
+                        && typeof item.filterRoute === "string";
+                });
+                return rulesSection !== null;
+            });
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.backendServiceBacked = true;
+            app.backendStatus = { kind: "connected" };
+            var rows = [];
+            for (var i = 0; i < 76; i++) {
+                rows.push({ id: "wire-" + (75 - i), "rule-type": i === 1 ? "suffix-domain" : "exact-fqdn",
+                    "match-value": i === 1 ? "example.com" : "service-" + i + ".example.com",
+                    "target-route": "primary", enabled: true });
+            }
+            function analyzeSource() {
+                var pair = { apex: "example.com", "apex-route": "primary",
+                    "apex-rule-id": Rules.sequentialRuleId(1), "covered-host": app.rulesModel.get(0).matchValue,
+                    "covered-route": "primary", "covered-rule-id": Rules.sequentialRuleId(0), redundant: true };
+                tryVerify(function() {
+                    if (!app._rulesOverlapInFlight) app.refreshRulesOverlaps();
+                    app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
+                        { pairs: [pair], "cleanup-available": false }, "", "");
+                    return app._rulesOverlapBookJson === app._buildRulesJsonFromModel() && !app._rulesOverlapStale;
+                });
+                return pair;
+            }
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "previous-revision", rows: rows.slice(0, 2) }, "", "");
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "chunked-service-revision", rows: rows }, "", "");
+            verify(app.rulesBulkLoading);
+            app.editingRule = 0;
+            app.ruleDialog.resetForEdit();
+            app.ruleDialog.localValue = "draft.example.com";
+            app.saveRule();
+            compare(app.rulesModel.get(0).matchValue, "draft.example.com");
+            tryCompare(app, "rulesBulkLoading", false);
+            compare(app.rulesModel.get(0).matchValue, "draft.example.com");
+            verify(app.unsavedChangesRegistry.rules, "a service read must not clear a draft made during loading");
+            compare(app.rulesBaseRevision, "previous-revision");
+            verify(app._rulesNavigationConfirmedIdentity !== app._rulesNavigationIdentity(app._buildRulesJsonFromModel()),
+                "the response must never confirm a form edit the service did not return");
+            rulesSection.rebuildDisplay();
+            var draftPair = analyzeSource();
+            app.selectedRule = 1;
+            verify(app.focusCoveredRule(draftPair, app.rulesOverlapSelectionRevision, rulesSection) !== "");
+            compare(app.selectedRule, 1);
+
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "chunked-service-revision", rows: rows }, "", "");
+            tryCompare(app, "rulesBulkLoading", false);
+            compare(app.rulesModel.get(0).matchValue, "service-0.example.com");
+            compare(app._rulesNavigationConfirmedRevision, app.rulesBaseRevision);
+            compare(app._rulesNavigationConfirmedGeneration, app._rulesNavigationReadGeneration);
+            compare(app._rulesNavigationConfirmedIdentity, app._rulesNavigationIdentity(app._buildRulesJsonFromModel()));
+            compare(app.rulesModel.get(0).id, Rules.sequentialRuleId(0));
+            compare(app.rulesModel.get(1).id, Rules.sequentialRuleId(1));
+            rulesSection.rebuildDisplay();
+            var appliedPair = analyzeSource();
+            compare(app.focusCoveredRule(appliedPair, app.rulesOverlapSelectionRevision, rulesSection), "");
+            compare(app.selectedRule, 0);
+
+            app.rulesModel.move(0, 1, 1);
+            rulesSection.rebuildDisplay();
+            verify(app.focusCoveredRule(appliedPair, app.rulesOverlapSelectionRevision, rulesSection) !== "",
+                "the active review cannot focus a source moved after analysis");
+        }
+
+        function test_rules_list_ignores_out_of_order_replies() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            function reply(serial, revision) {
+                app.rpc.handleRpcResponse("cleanup-list-" + serial, true, {
+                    "base-revision": revision, rows: [{ "rule-type": "exact-fqdn",
+                        "match-value": revision + ".example.com", "target-route": "primary", enabled: true }]
+                }, "", "");
+            }
+            var oldResult = null;
+            app._refreshRulesFromService({ silent: true, onComplete: function(ok) { oldResult = ok; } });
+            var oldList = cleanupBridge.listSerial;
+            app._refreshRulesFromService({ silent: true });
+            reply(cleanupBridge.listSerial, "new-revision");
+            reply(oldList, "old-revision");
+            compare(app.rulesBaseRevision, "new-revision");
+            compare(app.rulesModel.get(0).matchValue, "new-revision.example.com");
+            compare(oldResult, false);
+        }
+
+        function test_rules_list_push_invalidates_a_batch_before_publish() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.backendServiceBacked = true;
+            app.backendStatus = { kind: "connected" };
+            app._refreshRulesFromService({ silent: true });
+            var baseline = { "rule-type": "exact-fqdn", "match-value": "published.example.com",
+                "target-route": "primary", enabled: true };
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "published", rows: [baseline] }, "", "");
+            var result = null;
+            app._refreshRulesFromService({ silent: true, onComplete: function(ok) { result = ok; } });
+            var rows = [];
+            for (var i = 0; i < 76; i++) rows.push(Object.assign({}, baseline, {
+                "match-value": "unpublished-" + i + ".example.com"
+            }));
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "superseded", rows: rows }, "", "");
+            verify(app.rulesBulkLoading);
+            app.handlePushEvent("review-subscription", 1, {
+                type: "revision-status-changed", "revision-id": "new-active-revision", status: "active"
+            });
+            tryCompare(app, "rulesBulkLoading", false);
+            compare(app.rulesBaseRevision, "published");
+            compare(app.rulesModel.count, 1);
+            compare(app.rulesModel.get(0).matchValue, "published.example.com");
+            compare(result, false);
+        }
+
+        function test_rules_comments_ignore_a_read_older_than_a_form_save() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "R-0001", ruleType: "exact-fqdn", targetRoute: "primary",
+                matchValue: "example.com", enabled: true, comment: "original" });
+            app._overlaySidecarCommentsOntoRulesModel();
+            var comments = {};
+            comments[Rules.sidecarRuleSignatureString(app.rulesModel.get(0))] = "original";
+            app.editingRule = 0;
+            app.ruleDialog.resetForEdit();
+            app.ruleDialog.localComment = "";
+            app.saveRule();
+            compare(app.rulesModel.get(0).comment, "");
+            app.rpc.handleRpcResponse("review-comments", true, { comments: comments }, "", "");
+            compare(app.rulesModel.get(0).comment, "");
+        }
+
+        function test_rules_list_exact_revision_waits_for_current_comments_data() {
+            return [
+                { tag: "own-active", event: { type: "revision-status-changed",
+                    "revision-id": "merged", status: "active" }, success: true },
+                { tag: "other-active", event: { type: "revision-status-changed",
+                    "revision-id": "other", status: "active" }, success: false },
+                { tag: "push-gap", event: { type: "push-gap" }, success: false }
+            ];
+        }
+
+        function test_rules_list_exact_revision_waits_for_current_comments(data) {
+            fixture.nrrNativeBridge = cleanupBridge;
+            app.backendServiceBacked = true;
+            app.backendStatus = { kind: "connected" };
+            var result = null;
+            app._refreshRulesFromService({ silent: true, expectedBaseRevision: "merged",
+                onComplete: function(ok) { result = ok; } });
+            var serial = cleanupBridge.listSerial;
+            app.handlePushEvent("review-subscription", 1, {
+                type: "revision-status-changed", "revision-id": "merged", status: "active"
+            });
+            app.rpc.handleRpcResponse("cleanup-list-" + serial, true, { "base-revision": "merged",
+                rows: [{ "rule-type": "exact-fqdn", "match-value": "example.com",
+                    "target-route": "primary", enabled: true }] }, "", "");
+            compare(app.rulesBaseRevision, "merged");
+            compare(result, null, "exact refresh waits for the comment snapshot");
+            app.handlePushEvent("review-subscription", 2, data.event);
+            var comments = {};
+            comments[Rules.sidecarRuleSignatureString(app.rulesModel.get(0))] = "merged comment";
+            app.rpc.handleRpcResponse("review-comments", true, { comments: comments }, "", "");
+            compare(result, data.success);
+            if (data.success) compare(app.rulesModel.get(0).comment, "merged comment");
+        }
+
+        function test_rules_list_late_hash_cannot_replace_the_latest_baseline() {
+            fixture.nrrNativeBridge = driftHashBridge;
+            function load(revision) {
+                app._refreshRulesFromService({ silent: true });
+                app.rpc.handleRpcResponse("drift-list-" + driftHashBridge.listSerial, true, {
+                    "base-revision": revision, rows: [{ "rule-type": "exact-fqdn",
+                        "match-value": revision + ".example.com", "target-route": "primary", enabled: true }]
+                }, "", "");
+                return driftHashBridge.serial;
+            }
+            function answerHashes(lastHash, revision) {
+                app.rpc.handleRpcResponse("drift-hash-" + (lastHash - 1), true,
+                    { hash: revision + "-primary" }, "", "");
+                app.rpc.handleRpcResponse("drift-hash-" + lastHash, true,
+                    { hash: revision + "-secondary" }, "", "");
+            }
+            var oldHash = load("old");
+            var newHash = load("new");
+            answerHashes(newHash, "new");
+            answerHashes(oldHash, "old");
+            compare(app.rulesBaseRevision, "new");
+            compare(app._driftServiceHashPrimary, "new-primary");
+            compare(app._driftServiceHashSecondary, "new-secondary");
+            compare(app._driftGuiHashPrimary, "new-primary");
+            compare(app._driftGuiHashSecondary, "new-secondary");
+        }
+
+        function test_rules_list_exact_revision_keeps_a_pending_local_comment() {
+            fixture.nrrNativeBridge = pendingCommentBridge;
+            app.rulesModel.clear();
+            app.rulesModel.append({ id: "R-0001", ruleType: "exact-fqdn", targetRoute: "primary",
+                matchValue: "example.com", enabled: true, comment: "original" });
+            app.editingRule = 0;
+            app.ruleDialog.resetForEdit();
+            app.ruleDialog.localComment = "pending local comment";
+            app.saveRule();
+            compare(app.rulesModel.get(0).comment, "pending local comment");
+            var result = null;
+            app._refreshRulesFromService({ silent: true, expectedBaseRevision: "merged",
+                onComplete: function(ok) { result = ok; } });
+            app.rpc.handleRpcResponse("pending-list", true, { "base-revision": "merged",
+                rows: [{ "rule-type": "exact-fqdn", "match-value": "example.com",
+                    "target-route": "primary", enabled: true }] }, "", "");
+            var comments = {};
+            comments[Rules.sidecarRuleSignatureString(app.rulesModel.get(0))] = "original";
+            app.rpc.handleRpcResponse("pending-comments", true, { comments: comments }, "", "");
+            compare(result, true);
+            compare(app.rulesModel.get(0).comment, "pending local comment");
+            app.rpc.handleRpcResponse("pending-write", true, {}, "", "");
+        }
+
+        function test_rules_linked_export_waits_for_sidecar_comments_data() {
+            return [{ tag: "explicit", start: "explicit" }, { tag: "push", start: "push" },
+                { tag: "tray", start: "tray" }];
+        }
+
+        function test_rules_linked_export_waits_for_sidecar_comments(data) {
+            fixture.nrrNativeBridge = cleanupBridge;
+            cleanupBridge.reviewExport = "";
+            cleanupBridge.reviewExportWrites = 0;
+            app.updatePrefs({ lastSavedPathPrimary: "/nrr-test-overlap.rules" });
+            if (data.start === "explicit") app._refreshRulesFromService({ silent: false });
+            else if (data.start === "push") app.boundFilesController._rereadAfterServiceWrite();
+            else app.boundFilesController.handleRulesAddedFromTray();
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true, {
+                "base-revision": "published", rows: [{ "rule-type": "exact-fqdn",
+                    "match-value": "example.com", "target-route": "primary", enabled: true }]
+            }, "", "");
+            compare(cleanupBridge.reviewExportWrites, 0, "linked export must wait for comments");
+            var comments = {};
+            comments[Rules.sidecarRuleSignatureString(app.rulesModel.get(0))] = "local comment";
+            app.rpc.handleRpcResponse("review-comments", true, { comments: comments }, "", "");
+            compare(cleanupBridge.reviewExportWrites, 1);
+            verify(cleanupBridge.reviewExport.indexOf("local comment") >= 0);
+            app.rpc.handleRpcResponse("review-export-1", true, {}, "", "");
+        }
+
+        function test_rules_empty_read_only_collects_comments_after_a_confirmed_apply() {
+            fixture.nrrNativeBridge = cleanupBridge;
+            cleanupBridge.emptyCommentGcCalls = 0;
+            app._refreshRulesFromService({ silent: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "empty", rows: [] }, "", "");
+            compare(cleanupBridge.emptyCommentGcCalls, 0);
+            app._refreshRulesFromService({ silent: true, expectedBaseRevision: "applied-empty", applied: true });
+            app.rpc.handleRpcResponse("cleanup-list-" + cleanupBridge.listSerial, true,
+                { "base-revision": "applied-empty", rows: [] }, "", "");
+            compare(cleanupBridge.emptyCommentGcCalls, 1);
         }
 
         function test_cleanup_preserves_a_disabled_rule_with_the_same_host() {

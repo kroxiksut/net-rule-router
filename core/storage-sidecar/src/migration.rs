@@ -9,7 +9,7 @@ use nrr_sqlite_support::{Migration, MigrationError};
 use rusqlite::Connection;
 
 use crate::error::{SidecarError, SidecarResult};
-use crate::schema::{SIDECAR_DB_V1_DDL, SIDECAR_DB_V2_DDL, SIDECAR_DB_V3_DDL};
+use crate::schema::{SIDECAR_DB_V1_DDL, SIDECAR_DB_V2_DDL, SIDECAR_DB_V3_DDL, SIDECAR_DB_V4_DDL};
 
 /// Latest schema version this binary knows how to produce or open, read off
 /// the last entry of [`MIGRATIONS`] so the two cannot disagree.
@@ -31,6 +31,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "pending_apply_without_rules_snapshot",
         stmts: SIDECAR_DB_V3_DDL,
+    },
+    Migration {
+        version: 4,
+        name: "comment_write_order",
+        stmts: SIDECAR_DB_V4_DDL,
     },
 ];
 
@@ -94,6 +99,7 @@ mod tests {
                 "initial_sidecar_schema",
                 "external_ip_cache",
                 "pending_apply_without_rules_snapshot",
+                "comment_write_order",
             ]
         );
         // Every table across both migrations exists.
@@ -268,6 +274,7 @@ mod tests {
             (1, "d80a0f4a3f2b0718"),
             (2, "6c866594fe9fdcb4"),
             (3, "7905dfe410d06a0e"),
+            (4, "2dcb6fcae9458266"),
         ];
         assert_eq!(got.len(), want.len());
         for ((v, c), (wv, wc)) in got.iter().zip(want) {

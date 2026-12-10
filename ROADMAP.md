@@ -40,7 +40,7 @@ a configuration mistake always leaves a clear way to restore connectivity.
 | Network recovery after a stop or failure | After a normal stop, crash, full reset or removal, the app's DNS settings, routes, filters and virtual adapters do not leave the computer without connectivity |
 | Main and additional connections checked before use | The app explains up front when the additional network connection is absent or not ready. A system HTTP/SOCKS proxy is not presented as a network interface through which the current version can route rules |
 | Corporate DNS alongside multiple VPNs | Internal names continue resolving through the corporate connection's normal DNS. The app does not bypass NRPT, GPO or other managed policies and clearly reports when it cannot operate alongside them |
-| Every promise checked before each release | Each promise in the README and the guide — nothing leaks while protection is on, rules route traffic as written, your rules and settings survive an update, users of one computer stay apart, name lookups are given back — has automatic checks that try to break it, plus live Windows and Linux checks for VPN drops, network-resource conflicts and system recovery |
+| Every promise checked before each release | Automated and live checks cover routing and leak protection, settings preservation, user isolation and DNS recovery. For 0.1.1 we publish the verified scope by platform and scenario. An unresolved confirmed leak in that scope blocks release. TURN and IPv6 scenarios without a test setup are marked untested |
 
 ## Early alpha development — A1
 
@@ -319,10 +319,7 @@ its own network mechanism.
 
 ### Full-release readiness
 
-Before Beta, RC and the full release, supported Windows and Linux, VPN and proxy
-combinations go through repeated live checks. Upgrades preserve rules and
-settings, installation and removal leave networking intact, and recovery still
-works after an abnormal termination.
+Before Beta, RC and the full release, supported Windows and Linux, VPN and proxy combinations go through repeated live checks. Upgrades preserve rules and settings. For upgrades that migrate data, we separately verify reverting to the previous version, restoring data from a compatible backup and recovering the network. Installation and removal leave networking intact, and recovery still works after an abnormal termination.
 
 ## Later
 

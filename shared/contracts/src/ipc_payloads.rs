@@ -20,6 +20,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod browser_policy;
+pub use browser_policy::*;
+
 mod dns_compatibility;
 pub use dns_compatibility::{
     dns_compatibility_actions, DnsCompatibilityAction, DnsCompatibilityDto,

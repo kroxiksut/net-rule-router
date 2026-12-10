@@ -83,6 +83,239 @@ fn every_key_is_in_both_locale_files() {
 }
 
 #[test]
+fn intersecting_ranges_explain_priority_for_each_shared_address() {
+    // Each route wins one address in the intersection (.3 and .4).
+    let fake = FakeService::new(ConnectionStatus::Connected);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({
+            "rows": [
+                row("p", "ip-range", "10.0.0.1-10.0.0.4", "primary"),
+                row("s", "ip-range", "10.0.0.3-10.0.0.6", "secondary"),
+            ],
+            "supported-rule-types": ["ip-range"]
+        }),
+    );
+    let app = on_screen(&fake);
+    let [pair] = app.overlaps.pairs.as_slice() else {
+        panic!("expected one overlap, got {:?}", app.overlaps.pairs);
+    };
+    assert_eq!(pair.kind, RouteOverlapKind::Intersecting);
+    let wide = render(&app, 200, 60);
+    assert!(wide.contains("Reason: Priority by address"), "{wide}");
+    for (texts, explanation, majority) in [
+        (
+            texts_en(),
+            "Rule priority is evaluated separately for each shared address.",
+            "most of them",
+        ),
+        (
+            Texts::fallback_only(),
+            "Rule priority is evaluated separately for each shared address.",
+            "most of them",
+        ),
+        (
+            Texts::load(Some("ru"), &[]),
+            "Для каждого общего адреса приоритет правил определяется отдельно.",
+            "большая часть",
+        ),
+    ] {
+        let sentence = explain(
+            pair,
+            route_of(&app, &pair.winner),
+            route_of(&app, &pair.loser),
+            &texts,
+        );
+        for side in [&pair.winner, &pair.loser] {
+            let rule = describe(side, &texts);
+            let route = route_label(route_of(&app, side), &texts);
+            let named_side = if texts.language() == "ru" {
+                format!("{rule} («{route}»)")
+            } else {
+                format!("{rule} on {route}")
+            };
+            assert!(sentence.contains(&named_side), "{sentence}");
+        }
+        assert!(sentence.contains(explanation), "{sentence}");
+        assert!(!sentence.contains(majority), "{sentence}");
+        let expected = if texts.language() == "ru" {
+            ("Причина", "Приоритет по адресам")
+        } else {
+            ("Reason", "Priority by address")
+        };
+        assert_eq!(texts.get(keys::REASON_LABEL), expected.0);
+        assert_eq!(
+            texts.get(reason(
+                pair,
+                route_of(&app, &pair.winner),
+                route_of(&app, &pair.loser),
+            )),
+            expected.1
+        );
+    }
+}
+
+#[test]
+fn nested_deny_explains_the_outcome_instead_of_naming_a_deny_connection() {
+    let fake = FakeService::new(ConnectionStatus::Connected);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({
+            "rows": [
+                row("p1", "suffix-domain", "example.com", "primary"),
+                row("b1", "exact-fqdn", "ads.example.com", "block"),
+                row("p2", "exact-fqdn", "news.example.net", "primary"),
+                row("b2", "suffix-domain", "example.net", "block"),
+            ],
+            "supported-rule-types": ["domain"]
+        }),
+    );
+    let app = on_screen(&fake);
+    assert_eq!(app.overlaps.pairs.len(), 2);
+    for pair in &app.overlaps.pairs {
+        assert_eq!(pair.kind, RouteOverlapKind::Nested);
+        assert!(!pair.block_wins_tie);
+        for texts in [
+            texts_en(),
+            Texts::fallback_only(),
+            Texts::load(Some("ru"), &[]),
+        ] {
+            let winner = route_of(&app, &pair.winner);
+            let loser = route_of(&app, &pair.loser);
+            let sentence = explain(pair, winner, loser, &texts);
+            let denied = route_label("block", &texts);
+            assert!(!sentence.contains(&denied), "{sentence}");
+            assert!(sentence.contains(&pair.winner.value), "{sentence}");
+            assert!(sentence.contains(&pair.loser.value), "{sentence}");
+            let outcome = match (texts.language(), winner) {
+                ("ru", "block") => "блокирует",
+                ("ru", _) => "запрещающее правило",
+                (_, "block") => "blocks",
+                _ => "deny rule",
+            };
+            assert!(sentence.contains(outcome), "{sentence}");
+        }
+    }
+}
+
+#[test]
+fn intersecting_deny_explains_priority_and_names_both_rules() {
+    let fake = FakeService::new(ConnectionStatus::Connected);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({
+            "rows": [
+                row("p1", "ip-range", "10.0.0.1-10.0.0.5", "primary"),
+                row("b1", "ip-range", "10.0.0.3-10.0.0.7", "block"),
+                row("p2", "ip-range", "10.0.1.3-10.0.1.7", "primary"),
+                row("b2", "ip-range", "10.0.1.1-10.0.1.5", "block"),
+            ],
+            "supported-rule-types": ["ip-range"]
+        }),
+    );
+    let app = on_screen(&fake);
+    assert_eq!(app.overlaps.pairs.len(), 2);
+    assert!(app
+        .overlaps
+        .pairs
+        .iter()
+        .any(|pair| route_of(&app, &pair.winner) == "block"));
+    assert!(app
+        .overlaps
+        .pairs
+        .iter()
+        .any(|pair| route_of(&app, &pair.loser) == "block"));
+    for pair in &app.overlaps.pairs {
+        assert_eq!(pair.kind, RouteOverlapKind::Intersecting);
+        for texts in [
+            texts_en(),
+            Texts::fallback_only(),
+            Texts::load(Some("ru"), &[]),
+        ] {
+            let sentence = explain(
+                pair,
+                route_of(&app, &pair.winner),
+                route_of(&app, &pair.loser),
+                &texts,
+            );
+            assert!(
+                !sentence.contains(&route_label("block", &texts)),
+                "{sentence}"
+            );
+            assert!(sentence.contains(&pair.winner.value), "{sentence}");
+            assert!(sentence.contains(&pair.loser.value), "{sentence}");
+            let (action, priority) = if texts.language() == "ru" {
+                (
+                    "запрещающее правило",
+                    "Для каждого общего адреса приоритет правил определяется отдельно.",
+                )
+            } else {
+                (
+                    "deny rule",
+                    "Rule priority is evaluated separately for each shared address.",
+                )
+            };
+            assert!(sentence.contains(action), "{sentence}");
+            assert!(sentence.contains(priority), "{sentence}");
+        }
+    }
+}
+
+#[test]
+fn missing_side_is_not_described_as_a_connection_or_offered_for_rerouting() {
+    let mut app = on_screen(&service());
+    let mut pair = app
+        .overlaps
+        .pairs
+        .iter()
+        .find(|pair| pair.kind == RouteOverlapKind::Nested && pair.loser.route == "secondary")
+        .expect("one nested overlap with a secondary loser")
+        .clone();
+    pair.loser.rule_id = "missing".into();
+    let sentence = explain(
+        &pair,
+        route_of(&app, &pair.winner),
+        route_of(&app, &pair.loser),
+        &texts_en(),
+    );
+    assert!(sentence.contains(&pair.loser.value), "{sentence}");
+    assert!(!sentence.contains("Additional"), "{sentence}");
+    assert!(!can_reroute(&app, &pair));
+    app.overlaps.pairs = vec![pair];
+    let wide = render(&app, 200, 60);
+    assert!(!wide.contains("A deny rule is part of this pair"), "{wide}");
+}
+
+#[test]
+fn duplicate_id_in_one_bucket_is_not_used_to_pick_an_action() {
+    let mut app = on_screen(&service());
+    let pair = app
+        .overlaps
+        .pairs
+        .iter()
+        .find(|pair| pair.kind == RouteOverlapKind::Nested && pair.loser.route == "secondary")
+        .expect("one nested overlap with a secondary loser")
+        .clone();
+    let index = app
+        .rules
+        .table
+        .find(Route::Secondary, &pair.loser.rule_id)
+        .expect("original secondary rule");
+    let mut duplicate = app.rules.table.rows[index].clone();
+    duplicate.rule.target_route = TargetRoute::Block;
+    app.rules.table.rows.push(duplicate);
+    let sentence = explain(
+        &pair,
+        route_of(&app, &pair.winner),
+        route_of(&app, &pair.loser),
+        &texts_en(),
+    );
+    assert!(!sentence.contains("Additional"), "{sentence}");
+    assert!(!sentence.contains("Denied"), "{sentence}");
+    assert!(!can_reroute(&app, &pair));
+}
+
+#[test]
 fn pairs_say_which_route_the_sites_take() {
     let fake = service();
     let app = on_screen(&fake);
@@ -109,7 +342,8 @@ fn pairs_say_which_route_the_sites_take() {
         "{wide}"
     );
     assert!(
-        wide.contains("They are denied: on a tie a deny wins"),
+        wide.contains("They are denied: on a tie")
+            && wide.contains("deny wins over a choice of connection."),
         "{wide}"
     );
     assert!(
@@ -140,6 +374,161 @@ fn the_rows_counted_for_scrolling_are_the_rows_drawn() {
 }
 
 #[test]
+fn scrolling_to_next_pair_starts_after_the_rows_drawn_for_a_missing_side() {
+    let mut app = on_screen(&service());
+    let mut stale = app.overlaps.pairs[1].clone();
+    assert_eq!(stale.kind, RouteOverlapKind::Nested);
+    stale.loser.rule_id = "missing".into();
+    let next = app.overlaps.pairs[2].clone();
+    app.overlaps.pairs = vec![stale.clone(), next];
+    let drawn = pair_item_lines(&app, &stale, 0, true, &texts_en()).len();
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.overlaps.selected, 1);
+    assert_eq!(usize::from(app.scroll), drawn);
+}
+
+#[test]
+fn confirmation_limit_counts_utf8_after_deduplication() {
+    let mut app = on_screen(&service());
+    let mut pair = app.overlaps.pairs[0].clone();
+    pair.key = format!("{}é", "a".repeat(16_382));
+    app.overlaps.pairs = vec![pair.clone(), pair.clone()];
+    confirm_all(&mut app);
+    assert_eq!(app.overlaps.confirmed, BTreeSet::from([pair.key.clone()]));
+    for key in [
+        format!("{}é", "b".repeat(16_383)),
+        "line\nbreak".into(),
+        "line\rbreak".into(),
+    ] {
+        app.overlaps.confirmed.clear();
+        pair.key = key;
+        app.overlaps.pairs = vec![pair.clone()];
+        command(&mut app, 'c', 0);
+        assert!(app.overlaps.confirmed.is_empty());
+    }
+}
+
+#[test]
+fn rejected_batch_leaves_accepted_confirmation_available_to_ask_again() {
+    let mut app = on_screen(&service());
+    let mut accepted = app.overlaps.pairs[0].clone();
+    accepted.key = "first".into();
+    let mut next = app.overlaps.pairs[1].clone();
+    next.key = format!("{}é", "b".repeat(16_377));
+    app.overlaps.pairs = vec![accepted.clone(), next.clone()];
+    app.overlaps.show_resolved = true;
+    app.overlaps.confirm([accepted.key.clone()]);
+    confirm_all(&mut app);
+    assert_eq!(
+        app.overlaps.confirmed,
+        BTreeSet::from([accepted.key.clone()])
+    );
+    assert!(render(&app, 120, 45)
+        .contains("Could not confirm these overlaps. The confirmation limit was reached."));
+    command(&mut app, 'u', 1);
+    assert!(app.overlaps.confirmed.is_empty());
+}
+
+#[test]
+fn subdomain_toggle_reopens_only_the_pair_whose_shared_scope_changes() {
+    let fake = FakeService::new(ConnectionStatus::Connected);
+    fake.answer(
+        IpcOperationName::RulesList,
+        json!({
+            "rows": [
+                row("p1", "suffix-domain", "example.com", "primary"),
+                row("p2", "zone", "example.net", "primary"),
+                row("s1", "exact-fqdn", "api.example.com", "secondary"),
+                row("s2", "suffix-domain", "api.example.net", "secondary"),
+            ],
+            "supported-rule-types": ["zone", "domain"]
+        }),
+    );
+    let mut app = on_screen(&fake);
+    let set_subdomains = |app: &mut AppState, include_subdomains| {
+        app.snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.route_policy.as_mut())
+            .expect("the fixture has a route policy")
+            .include_subdomains = include_subdomains;
+        refresh(app);
+    };
+    set_subdomains(&mut app, false);
+    assert_eq!(app.overlaps.pending_count(), 2);
+    assert!(render(&app, 120, 45).contains("The overlap covers only api.example.com."));
+    confirm_all(&mut app);
+    assert_eq!(app.overlaps.pending_count(), 0);
+
+    set_subdomains(&mut app, true);
+    let shown = app.overlaps.shown();
+    let [changed] = shown.as_slice() else {
+        panic!("one changed pair should become pending");
+    };
+    assert_eq!(changed.winner.value, "api.example.com");
+    let winner_id = changed.winner.rule_id.clone();
+    press(&mut app, KeyCode::Enter);
+    let first = render(&app, 80, 24);
+    assert!(
+        first.contains("> 1. The overlap covers api.example.com"),
+        "{first}"
+    );
+    let russian = Texts::load(Some("ru"), &[]);
+    let changed = app.overlaps.shown()[0];
+    let explanation = explain(changed, "secondary", "primary", &russian);
+    assert!(
+        explanation.contains("Правила пересекаются на домене api.example.com и его поддоменах."),
+        "{explanation}"
+    );
+
+    app.overlaps.show_resolved = true;
+    press(&mut app, KeyCode::Down);
+    let second = render(&app, 80, 24);
+    assert!(
+        second.contains("> 2. The overlap covers api.example.net"),
+        "{second}"
+    );
+
+    app.overlaps.show_resolved = false;
+    confirm_own_edit(&mut app, &winner_id);
+    assert_eq!(app.overlaps.pending_count(), 0);
+}
+
+#[test]
+fn a_confirmed_overlap_is_pending_again_after_the_same_rule_changes_action() {
+    for (route, verify) in [(TargetRoute::Block, false), (TargetRoute::Secondary, true)] {
+        let mut app = on_screen(&service());
+        let original = app
+            .overlaps
+            .pairs
+            .iter()
+            .find(|pair| pair.winner.value == "video.example.com")
+            .expect("one overlap for the nested host")
+            .clone();
+        app.overlaps.confirm([original.key.clone()]);
+        assert!(app.overlaps.is_confirmed(&original));
+
+        let at = app
+            .rules
+            .table
+            .find(Route::Secondary, &original.winner.rule_id)
+            .expect("the exact name rule");
+        let rule = &mut app.rules.table.rows[at].rule;
+        rule.target_route = route;
+        rule.verify = verify;
+        refresh(&mut app);
+
+        let changed = app
+            .overlaps
+            .shown()
+            .into_iter()
+            .find(|pair| pair.winner == original.winner)
+            .expect("the changed rule must be shown as pending again");
+        assert!(!app.overlaps.is_confirmed(changed));
+    }
+}
+
+#[test]
 fn a_confirmed_pair_leaves_the_list_until_asked_for() {
     let fake = service();
     let mut app = on_screen(&fake);
@@ -160,6 +549,49 @@ fn a_confirmed_pair_leaves_the_list_until_asked_for() {
     press(&mut app, KeyCode::Char('C'));
     assert_eq!(app.overlaps.pending_count(), 0);
     assert_eq!(rule_calls(&fake).len(), 1, "confirming is local");
+}
+
+#[test]
+fn sending_over_a_displayed_pair_cannot_move_a_replacement_with_the_same_id() {
+    let mut app = on_screen(&service());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::End);
+    let selected = app.overlaps.selected;
+    let pair = app.overlaps.shown()[selected].clone();
+    assert_eq!(pair.winner.value, "video.example.com");
+    let index = app
+        .rules
+        .table
+        .find(Route::Secondary, &pair.winner.rule_id)
+        .expect("displayed secondary rule");
+    app.rules.table.rows[index].rule.match_value = "replacement.example".into();
+    let expected = app.rules.table.rules().cloned().collect::<Vec<_>>();
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(
+        app.rules.table.rules().cloned().collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(app.overlaps.selected, selected);
+    let wide = render(&app, 200, 60);
+    assert!(wide.contains("changed in the meantime"), "{wide}");
+}
+
+#[test]
+fn sending_over_a_displayed_pair_cannot_move_a_rule_after_its_action_changes() {
+    let mut app = on_screen(&service());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::End);
+    let pair = app.overlaps.shown()[app.overlaps.selected].clone();
+    let index = app
+        .rules
+        .table
+        .find(Route::Secondary, &pair.winner.rule_id)
+        .expect("displayed secondary rule");
+    app.rules.table.rows[index].rule.verify = true;
+    let expected = app.rules.table.rows[index].rule.clone();
+    assert!(expected.is_verify());
+    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.rules.table.rows[index].rule, expected);
 }
 
 #[test]

@@ -94,6 +94,25 @@ export function renderIntegration(integration) {
 
 export function renderConnection(reply) {
   renderIntegration(reply.integration);
+  const service = document.getElementById('nrr-service-status');
+  if (service) {
+    const status = ['negotiated', 'unavailable', 'unknown'].includes(reply.nrrServiceStatus)
+      ? reply.nrrServiceStatus : 'unknown';
+    service.textContent = tr(`nrr_service_${status}`);
+    const checkedAt = document.getElementById('nrr-service-checked-at');
+    const date = new Date(reply.nrrServiceCheckedAt);
+    checkedAt.textContent = typeof reply.nrrServiceCheckedAt === 'number' && Number.isFinite(date.getTime())
+      ? tr('nrr_service_checked_at', date.toLocaleString(api.i18n.getUILanguage())) : '';
+  }
+  const report = document.getElementById('nrr-capabilities');
+  if (report) {
+    const states = reply.nrrCapabilityStates;
+    report.hidden = !states;
+    for (const name of ['language', 'timezone', 'webrtc']) {
+      const state = states?.[name];
+      document.getElementById(`nrr-capability-${name}`).textContent = state ? tr(`nrr_capability_${state}`) : '';
+    }
+  }
   document.getElementById('pending').hidden = !reply.state.pending;
 }
 

@@ -17,6 +17,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+zbus = { path = "../third_party/nrr-zbus", features = ["nrr-fuzzing"] }
 nrr-shared = { path = "../shared/contracts", features = ["fuzzing"] }
 nrr-client-logic = { path = "../core/client-logic" }
 nrr-browser-native-host = { path = "../apps/browser-native-host", features = ["fuzzing"] }
@@ -32,6 +33,27 @@ nrr-service-runtime = { path = "../core/services/service-runtime", features = ["
 debug = 1
 debug-assertions = true
 overflow-checks = true
+
+[[bin]]
+name = "browser_dbus_message"
+path = "fuzz_targets/browser_dbus_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "browser_dbus_auth"
+path = "fuzz_targets/browser_dbus_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "browser_dbus_header"
+path = "fuzz_targets/browser_dbus_header.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "browser_native_message"

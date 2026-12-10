@@ -70,10 +70,46 @@ pub fn probe() -> ServiceProbe {
 /// installed or has no process; `Err` with the Win32 code when SCM could not
 /// be asked.
 pub fn service_process_id() -> Result<Option<u32>, u32> {
-    match query_status() {
+    process_id(query_status(), false)
+}
+
+/// A pending SCM status can contain an invalid PID.
+pub(crate) fn browser_service_process_id() -> Result<Option<u32>, u32> {
+    process_id(query_status(), true)
+}
+
+fn process_id(
+    status: Result<SERVICE_STATUS_PROCESS, QueryError>,
+    require_running: bool,
+) -> Result<Option<u32>, u32> {
+    match status {
+        Ok(s) if require_running && s.dwCurrentState != SERVICE_RUNNING => Ok(None),
         Ok(s) => Ok(Some(s.dwProcessId).filter(|&pid| pid != 0)),
         Err(QueryError::NotFound) => Ok(None),
         Err(QueryError::Code(code)) => Err(code),
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use crate::server_identity::browser_impostor_reason;
+
+    #[test]
+    fn browser_probe_must_refuse_pending_scm_pid_and_recover_when_running() {
+        let pipe_pid = 42;
+        let mut status = SERVICE_STATUS_PROCESS {
+            dwCurrentState: SERVICE_RUNNING,
+            dwProcessId: pipe_pid,
+            ..Default::default()
+        };
+        assert!(browser_impostor_reason(pipe_pid, process_id(Ok(status), true)).is_none());
+        for state in [SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_START_PENDING] {
+            status.dwCurrentState = state;
+            assert!(browser_impostor_reason(pipe_pid, process_id(Ok(status), true)).is_some());
+        }
+        status.dwCurrentState = SERVICE_RUNNING;
+        assert!(browser_impostor_reason(pipe_pid, process_id(Ok(status), true)).is_none());
     }
 }
 

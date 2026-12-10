@@ -38,6 +38,7 @@ const LOADER: &[&str] = &[
     "_announcePresetImportFailed",
     "_completePresetImportActivation",
     "_executePresetImportActivation",
+    "_submitPresetImportActivation",
     "_reviewOrApply",
     "_resumeAfterAlertAck",
     "startPresetImportReviewFlow",
@@ -59,6 +60,7 @@ var _op = "", _opDone = false, _failure = "", _waiters = [];
 var _watch = { attempts: 0, stop: function() {}, restart: function() {} };
 var serviceStarter = globalThis;
 var dryRunAnswer = null;
+var commentEditor = null;
 var _afterAlertAck = null;
 var nrrNativeBridge = {
     rpcMutationSubmit: function(kind, payload, dryRun) {

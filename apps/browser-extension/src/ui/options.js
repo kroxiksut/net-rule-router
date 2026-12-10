@@ -1,4 +1,5 @@
 import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
+import { decideSiteRegion, rememberMismatch, savedMismatch } from '../site-region.js';
 
 localize();
 const globalForm = document.getElementById('global-form');
@@ -8,6 +9,78 @@ let snapshot;
 let busy = false;
 let connectionIntent = 0;
 let connectionRequest = 0;
+let nrrLanguage = null;
+const policyPanel = document.getElementById('nrr-secondary-policy');
+const useLanguage = document.getElementById('nrr-use-language');
+const exitStatus = document.getElementById('nrr-site-exit-status');
+const rememberButton = document.getElementById('nrr-remember-mismatch');
+const regionComparison = document.getElementById('nrr-region-comparison');
+const manualTimezone = document.getElementById('nrr-manual-timezone');
+let currentPolicy = null;
+let regionSequence = 0;
+
+function currentRegion(remembered) {
+  let host;
+  try { host = readProfile(profileForm).host; } catch { /* No site selected. */ }
+  const saved = snapshot?.profiles.find(item => item.host === host && !item.includeSubdomains);
+  const manual = manualTimezone?.value.trim();
+  const timezone = manual || (currentPolicy?.timezone.state === 'configured' ? currentPolicy.timezone.value : null);
+  return {
+    host, mode: manual ? 'manual' : 'follow', profile: currentPolicy,
+    choice: { timezone, language: saved?.language }, remembered,
+  };
+}
+
+async function renderRegion() {
+  if (!exitStatus || !rememberButton) return;
+  const sequence = ++regionSequence;
+  const decision = decideSiteRegion(currentRegion(await savedMismatch(api.storage.local)));
+  if (sequence !== regionSequence) return;
+  if (regionComparison) regionComparison.hidden = currentPolicy?.channel !== 'secondary';
+  const key = decision.status === 'conflict' ? 'nrr_site_exit_conflict'
+    : decision.status === 'acknowledged' ? 'nrr_site_exit_acknowledged'
+    : decision.status === 'ready' || decision.status === 'consistent' ? 'nrr_site_exit_observed'
+    : decision.status === 'invalid' ? 'nrr_site_exit_invalid'
+    : 'nrr_site_exit_unknown';
+  exitStatus.textContent = tr(key, decision.timezone);
+  rememberButton.hidden = !(decision.status === 'conflict' && decision.acknowledgement);
+}
+
+rememberButton?.addEventListener('click', async () => {
+  try {
+    await rememberMismatch(api.storage.local, currentRegion());
+    await renderRegion();
+  } catch (error) {
+    reportError(error);
+  }
+});
+manualTimezone?.addEventListener('input', () => renderRegion().catch(reportError));
+profileForm.addEventListener('input', () => renderRegion().catch(reportError));
+
+function renderPolicy(reply) {
+  if (!policyPanel || !useLanguage) return;
+  const policy = reply.nrrSecondaryPolicy;
+  currentPolicy = policy;
+  renderRegion().catch(reportError);
+  nrrLanguage = policy?.language.state === 'configured' ? policy.language.value : null;
+  policyPanel.hidden = !policy;
+  useLanguage.hidden = !nrrLanguage;
+  document.getElementById('nrr-policy-language').textContent =
+    nrrLanguage ? tr('nrr_policy_language', nrrLanguage) : tr('nrr_policy_language_unresolved');
+  document.getElementById('nrr-policy-timezone').textContent = policy?.timezone.state === 'configured'
+    ? tr('nrr_policy_timezone_unavailable', policy.timezone.value) : '';
+  const country = document.getElementById('nrr-policy-country');
+  if (country) country.textContent = policy?.country?.state === 'configured'
+    ? tr('nrr_policy_country_manual', policy.country.value) : '';
+}
+
+useLanguage?.addEventListener('click', () => {
+  if (!nrrLanguage || busy) return;
+  profileForm.elements.languageMode.value = 'manual';
+  profileForm.elements.language.value = nrrLanguage;
+  updateLanguageField(profileForm);
+  profileForm.elements.host.focus();
+});
 
 function setBusy(value) {
   busy = value;
@@ -35,6 +108,7 @@ function renderProfiles() {
     edit.setAttribute('aria-label', tr('edit_host', profile.host));
     edit.addEventListener('click', () => {
       writeProfile(profileForm, profile);
+      renderRegion().catch(reportError);
       profileForm.elements.host.focus();
       profileForm.scrollIntoView({ block: 'center' });
     });
@@ -49,9 +123,14 @@ function renderProfiles() {
 }
 
 async function refresh() {
+  const sequence = connectionRequest;
   const reply = await request({ type: 'getState' });
   snapshot = reply.state;
-  renderConnection(reply);
+  if (sequence === connectionRequest) {
+    renderConnection(reply);
+    renderPolicy(reply);
+  }
+  else document.getElementById('pending').hidden = !snapshot.pending;
   globalForm.elements.languageMode.value = snapshot.global.languageMode;
   globalForm.elements.language.value = snapshot.global.language || '';
   updateLanguageField(globalForm);
@@ -76,7 +155,10 @@ async function finishMutation(message, successKey) {
 async function refreshConnection() {
   const sequence = ++connectionRequest;
   const reply = await request({ type: 'getIntegration' });
-  if (sequence === connectionRequest) renderConnection({ integration: reply.integration, state: snapshot });
+  if (sequence === connectionRequest) {
+    renderConnection({ ...reply, state: snapshot });
+    renderPolicy(reply);
+  }
 }
 
 document.getElementById('connect-nrr').addEventListener('click', async event => {
@@ -93,6 +175,7 @@ document.getElementById('connect-nrr').addEventListener('click', async event => 
     if (intent !== connectionIntent) return;
     connectionRequest += 1;
     renderConnection({ integration: 'connecting', state: snapshot });
+    renderPolicy({});
     await request({ type: 'connectNrr', confirmed: true, intent: reserved.intent });
     await refreshConnection();
   } catch (error) {

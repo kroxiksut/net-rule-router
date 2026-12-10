@@ -954,7 +954,7 @@ pub fn choice_len(purpose: &ChoicePurpose) -> usize {
         | ChoicePurpose::Shipped(_)
         | ChoicePurpose::ClearAll
         | ChoicePurpose::RemoveSpare(_) => 2,
-        ChoicePurpose::InspectOverlaps(inspection) => inspection.choices().len(),
+        ChoicePurpose::InspectOverlaps(inspection) => inspection.choice_count(),
         ChoicePurpose::ExportRoute => 3,
         ChoicePurpose::Marked => super::MARKED_ACTIONS,
         ChoicePurpose::DeleteMarked => 2,
@@ -1014,7 +1014,7 @@ fn choice_lines(app: &AppState, choice: &Choice, texts: &Texts) -> Vec<ViewLine>
         ChoicePurpose::InspectOverlaps(inspection) => (
             get(text::SPARE_REVIEW),
             inspection.details(app, texts),
-            inspection.choices().into_iter().map(get).collect(),
+            inspection.labels(app, texts),
         ),
         ChoicePurpose::Reload => (
             get(text::RELOAD_QUESTION),
@@ -1187,7 +1187,13 @@ fn choice_lines(app: &AppState, choice: &Choice, texts: &Texts) -> Vec<ViewLine>
     let mut lines = vec![ViewLine::new(vec![Segment::strong(question)])];
     lines.extend(details.into_iter().map(ViewLine::text));
     lines.extend(labels.iter().enumerate().map(|(i, label)| {
-        ViewLine::text(format!("{}{}. {label}", marker(i == choice.cursor), i + 1))
+        let current = i == choice.cursor;
+        let line = format!("{}{}. {label}", marker(current), i + 1);
+        if current && matches!(choice.purpose, ChoicePurpose::InspectOverlaps(_)) {
+            ViewLine::new(vec![Segment::selected(line)])
+        } else {
+            ViewLine::text(line)
+        }
     }));
     lines.push(ViewLine::text(get(text::CHOICE_HINT)));
     lines

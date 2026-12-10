@@ -112,6 +112,11 @@ impl SidecarDb {
         let mut conn = self.conn_mut();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM rule_metadata", [])?;
+        tx.execute("DELETE FROM comment_versions", [])?;
+        tx.execute(
+            "UPDATE comment_clock SET generation = lower(hex(randomblob(16))), sequence = 0",
+            [],
+        )?;
         tx.execute("DELETE FROM passthrough", [])?;
         tx.execute("DELETE FROM pending_apply", [])?;
         tx.execute("DELETE FROM external_ip_cache", [])?;

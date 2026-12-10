@@ -122,6 +122,14 @@ fn profile_for_program(program: &str) -> Option<IpcClientProfile> {
         p if p == BinaryRole::Tray.unix_file_name() => Some(IpcClientProfile::TrayLightweight),
         p if p == BinaryRole::Console.unix_file_name() => Some(IpcClientProfile::AdminConsole),
         p if p == BinaryRole::Tui.unix_file_name() => Some(IpcClientProfile::Tui),
+        // A basename is not authentication. This only removes privileges from
+        // the default profile before a browser host sends its first request.
+        p if nrr_shared::product_identity::BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME
+            .strip_suffix(".exe")
+            == Some(p) =>
+        {
+            Some(IpcClientProfile::BrowserNative)
+        }
         _ => None,
     }
 }
@@ -462,7 +470,8 @@ fn handle_connection(
     // so anything on the socket could ask for everything a GUI can simply by
     // saying nothing. An unidentifiable program gets the most restricted
     // profile; its own handshake can still narrow it further, never widen it.
-    let mut profile = connection_profile(identity.program_name.as_deref());
+    let original_profile = connection_profile(identity.program_name.as_deref());
+    let mut profile = original_profile;
 
     let mut reader = match stream.try_clone() {
         Ok(r) => r,
@@ -530,8 +539,18 @@ fn handle_connection(
         match reader_rx.recv_timeout(PUSH_SAFETY_INTERVAL) {
             Ok(ReaderMsg::Request(request)) => {
                 profile = narrow_profile_from_handshake(profile, &request);
+                // A declared browser kind can narrow any client to handshake-only
+                // use, but it cannot grant access to personal policy.
+                let request_profile = if request.operation == nrr_shared::ipc::IpcOperationName::BrowserPolicyGet
+                    && profile == IpcClientProfile::BrowserNative
+                    && original_profile != IpcClientProfile::BrowserNative
+                {
+                    IpcClientProfile::AdminConsole
+                } else {
+                    profile
+                };
                 let ctx = IpcRequestContext {
-                    client_profile: profile,
+                    client_profile: request_profile,
                     caller_is_elevated: identity.caller_is_elevated,
                     caller_principal: principal.clone(),
                     // Named so the router can ask polkit about this caller: on
@@ -723,6 +742,22 @@ mod tests {
             profile_for_program(BinaryRole::Tui.unix_file_name()),
             Some(IpcClientProfile::Tui)
         );
+    }
+
+    #[test]
+    fn browser_host_cannot_start_with_console_read_privileges() {
+        // A browser host must be restricted before it sends its first request;
+        // it cannot be trusted to declare its own profile in a handshake.
+        assert_eq!(
+            profile_for_program("nrr-browser-native-host"),
+            Some(IpcClientProfile::BrowserNative)
+        );
+        for declared in IpcClientProfile::ALL {
+            assert_eq!(
+                IpcClientProfile::BrowserNative.narrowed_by(declared),
+                IpcClientProfile::BrowserNative
+            );
+        }
     }
 
     /// The terminal declaring itself the console is held to the console; a

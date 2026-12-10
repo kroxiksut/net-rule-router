@@ -471,6 +471,20 @@ pub const SPARE_BACK: Key = key("action.back", "Back");
 pub const SPARE_NEXT: Key = key("action.next", "Next");
 pub const SPARE_SHOW_DETAILS: Key = key("action.show-details", "Show details");
 pub const SPARE_HIDE_DETAILS: Key = key("action.hide-details", "Hide details");
+pub const SPARE_GO_TO_RULE: Key = key("dialog.rules-overlap.go-to-rule", "Go to rule");
+pub const SPARE_ORIGIN_SITE_FALLBACK: Key = key("tray.auto-rules.site-fallback", "a site you use");
+pub const SPARE_SOURCE_DRAFT: Key = key(
+    "dialog.rules-overlap.source-draft",
+    "Rule navigation is available for the applied rules.",
+);
+pub const SPARE_SOURCE_STALE: Key = key(
+    "dialog.rules-overlap.source-stale",
+    "The reviewed rules changed. Reopen the review to find the rule.",
+);
+pub const SPARE_SOURCE_HIDDEN: Key = key(
+    "dialog.rules-overlap.source-hidden",
+    "The source rule or its covering rule is hidden or unavailable in the rules list.",
+);
 pub const SPARE_REMOVED: Plural = Plural {
     stem: "status.rules-overlap-removed.",
     one: "{count} rule removed as already covered. Apply to put the change into effect.",
@@ -1792,6 +1806,11 @@ pub const ALL: &[Key] = &[
     SPARE_NEXT,
     SPARE_SHOW_DETAILS,
     SPARE_HIDE_DETAILS,
+    SPARE_GO_TO_RULE,
+    SPARE_ORIGIN_SITE_FALLBACK,
+    SPARE_SOURCE_DRAFT,
+    SPARE_SOURCE_STALE,
+    SPARE_SOURCE_HIDDEN,
     HELP_SPARE,
     PLAIN_SPARE,
     HELP_APP_GROUPS,

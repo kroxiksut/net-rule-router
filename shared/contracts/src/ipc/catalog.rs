@@ -32,6 +32,11 @@ pub struct IpcOperationSpec {
 /// window-only operation.
 const CLIENTS_GUI_AND_TUI: [IpcClientProfile; 2] =
     [IpcClientProfile::GuiInteractive, IpcClientProfile::Tui];
+const CLIENTS_BROWSER_POLICY_READ: [IpcClientProfile; 3] = [
+    IpcClientProfile::GuiInteractive,
+    IpcClientProfile::Tui,
+    IpcClientProfile::BrowserNative,
+];
 /// Negotiation is available even to the reserved browser profile. This is not
 /// an authorization check: peers must still be admitted by the OS transport.
 const CLIENTS_HANDSHAKE: [IpcClientProfile; IpcClientProfile::ALL.len()] = IpcClientProfile::ALL;
@@ -58,7 +63,21 @@ const CLIENTS_POLICY_SURFACES: [IpcClientProfile; 3] = [
     IpcClientProfile::Tui,
 ];
 
-const IPC_OPERATION_CATALOG: [IpcOperationSpec; 89] = [
+const IPC_OPERATION_CATALOG: [IpcOperationSpec; 91] = [
+    IpcOperationSpec {
+        name: IpcOperationName::BrowserPolicySecondarySet,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::BrowserPolicyGet,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_BROWSER_POLICY_READ,
+        requires_service_mutation_privilege: false,
+    },
     IpcOperationSpec {
         name: IpcOperationName::AutoRuleDiscoveryFeedback,
         class: IpcInteractionClass::Command,

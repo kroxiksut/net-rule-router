@@ -46,11 +46,13 @@ fn only_the_rule_dialog_save_notes_an_own_edit() {
 #[test]
 fn a_stale_pass_does_not_settle_an_edit_it_has_not_read() {
     let main = qml("Main.qml");
-    assert!(main.contains("ok && !_rulesOverlapStale, !!ok)"));
+    assert!(main.contains("ok && !_rulesOverlapStale, !!ok, function()"));
     let controller = qml("flows/RuleOverlapsController.qml");
     let update = function_body(&controller, "update");
-    assert!(update.contains("fresh === false"));
-    assert!(update.contains("Pure.overlapsConfirmedByOwnEdit(overlaps, _ownEdits)"));
+    assert!(update.contains("fresh !== false && ok !== false"));
+    assert!(update.contains("_settleOwnEdits()"));
+    let settle = function_body(&controller, "_settleOwnEdits");
+    assert!(settle.contains("Pure.overlapsConfirmedByOwnEdit(overlaps, editedIds)"));
 }
 
 #[test]
@@ -63,4 +65,28 @@ fn the_dialog_and_the_table_say_a_pair_in_one_sentence() {
         !section.contains("\"rules.overlaps.nested\""),
         "the sentence is built once, in the controller"
     );
+}
+
+#[test]
+fn an_unresolved_revoke_omits_the_old_signature_from_generic_preference_snapshots() {
+    let main = qml("Main.qml");
+    let emit = function_body(&main, "emitPrefs");
+    assert!(emit.contains("ruleOverlapsController.suppressSignatureSnapshots"));
+    assert!(emit.contains("delete payload.routeOverlapsConfirmedSig"));
+    let controller = qml("flows/RuleOverlapsController.qml");
+    let unconfirm = function_body(&controller, "unconfirm");
+    assert!(unconfirm.contains("rpcOverlapRevokeConfirmation(key)"));
+    assert!(unconfirm.contains("registerRpcCallback"));
+    assert!(
+        !unconfirm.contains("commitPrefs"),
+        "Ask again must wait for the correlated durable result"
+    );
+    let transport = qml("flows/RpcTransport.qml");
+    let forward = function_body(&transport, "rpcOverlapRevokeConfirmation");
+    assert!(forward.contains("bridge.rpcOverlapRevokeConfirmation"));
+    assert!(forward.contains("String(key || \"\")"));
+    assert!(controller.contains("function retryRevocation()"));
+    let section = qml("sections/RuleOverlapsSection.qml");
+    assert!(section.contains("section.controller.retryRevocation()"));
+    assert!(section.contains("!section.revokeRowVisible"));
 }

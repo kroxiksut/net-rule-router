@@ -214,6 +214,18 @@ QString NrrNativeBridge::rpcSidecarCommentReadAll() {
                           QJsonObject());
 }
 
+QString NrrNativeBridge::rpcSidecarCommentCheckpoint(bool includeComments) {
+    return emitRpcRequest(QStringLiteral("sidecar.comment.checkpoint"),
+                          {{QStringLiteral("include-comments"), includeComments}});
+}
+
+QString NrrNativeBridge::rpcSidecarCommentCommit(const QVariantMap &checkpoint,
+                                                 const QVariantList &entries) {
+    return emitRpcRequest(QStringLiteral("sidecar.comment.commit"),
+                          {{QStringLiteral("checkpoint"), QJsonObject::fromVariantMap(checkpoint)},
+                           {QStringLiteral("entries"), QJsonArray::fromVariantList(entries)}});
+}
+
 QString NrrNativeBridge::rpcSidecarCommentWrite(const QString &type_,
                                                const QString &value,
                                                const QString &route,

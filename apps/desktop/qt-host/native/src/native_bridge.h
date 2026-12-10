@@ -411,6 +411,8 @@ public:
     Q_INVOKABLE QString rpcRulesOverrideRevoke(const QString &value, const QString &route);
 
     Q_INVOKABLE QString rpcRetentionSettingsGet();
+    Q_INVOKABLE QString rpcBrowserPolicyGet(const QVariantMap &payload);
+    Q_INVOKABLE QString rpcBrowserPolicySecondarySet(const QVariantMap &payload);
     Q_INVOKABLE QString rpcRetentionSettingsSet(const QVariantMap &payload);
 
     // Operational-log + audit NDJSON retention config get/set.
@@ -626,6 +628,9 @@ public:
     /// changed in the user's settings file since the stamp `since`. Answers
     /// `{stamp, changed, preferences?, rules-files?, unreadable?}`.
     Q_INVOKABLE QString rpcUserSettingsFollow(const QVariantMap &payload);
+    /// `local.overlaps.revoke-confirmation` (`{key}`): durably remove one
+    /// exact overlap-confirmation key from this window's preference store.
+    Q_INVOKABLE QString rpcOverlapRevokeConfirmation(const QString &key);
 
     /// Async wrapper over the launcher-local `local.update-check.run` RPC: the
     /// Help menu's "Check for updates". Answers `{status: "update-available",
@@ -978,6 +983,10 @@ public:
     /// QML builds the signature client-side via `_sidecarRuleSignature`
     /// and looks rows up; missing keys mean the rule has no comment.
     Q_INVOKABLE QString rpcSidecarCommentReadAll();
+
+    Q_INVOKABLE QString rpcSidecarCommentCheckpoint(bool includeComments);
+    Q_INVOKABLE QString rpcSidecarCommentCommit(const QVariantMap &checkpoint,
+                                                const QVariantList &entries);
 
     Q_INVOKABLE QString rpcSidecarCommentWrite(const QString &type_,
                                                const QString &value,

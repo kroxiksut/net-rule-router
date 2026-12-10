@@ -29,6 +29,18 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             IpcOperationName::ContractNegotiate => {
                 registry.register(op, ContractNegotiateHandler::new());
             }
+            IpcOperationName::BrowserPolicyGet => {
+                registry.register(
+                    op,
+                    browser_policy::BrowserPolicyGet(deps.browser_policy.clone()),
+                );
+            }
+            IpcOperationName::BrowserPolicySecondarySet => {
+                registry.register_checked(
+                    op,
+                    browser_policy::BrowserPolicySecondarySet(deps.browser_policy.clone()),
+                );
+            }
             IpcOperationName::ServiceHealthGet => {
                 let mut handler =
                     ServiceHealthHandler::new(deps.health.clone(), deps.policy.clone());

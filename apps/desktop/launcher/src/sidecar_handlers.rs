@@ -20,6 +20,8 @@
 //! |-------------------------------|----------------------------------------------------------------|
 //! | `sidecar.comment.read-all`    | Bulk read every stored comment (one RPC for the snapshot bind) |
 //! | `sidecar.comment.write`       | Write/replace one comment (empty string deletes)               |
+//! | `sidecar.comment.checkpoint`  | Reserve the order of a deferred edit                           |
+//! | `sidecar.comment.commit`     | Save edits conditionally at that checkpoint                    |
 //! | `sidecar.comment.gc`          | Drop comments not in the supplied active-signature list        |
 //! | `sidecar.passthrough.read`    | Read all passthrough sections for a route                      |
 //! | `sidecar.passthrough.write`   | Atomically replace the route's passthrough sections            |
@@ -40,7 +42,8 @@ use nrr_shared::preset_parser::{app_section_os_label, other_os_app_rules};
 use serde_json::{json, Value};
 
 use nrr_storage_sidecar::{
-    rule_metadata::sanitize_comment, RuleSignature, SidecarDb, SidecarError,
+    rule_metadata::{sanitize_comment, CommentCheckpoint, CommentEdit},
+    RuleSignature, SidecarDb, SidecarError,
 };
 
 /// Shared handle to the launcher's singleton `SidecarDb`. Wrapped in
@@ -143,6 +146,8 @@ fn dispatch(db: &SidecarDb, operation: &str, payload: &Value) -> SidecarHandlerR
     match operation {
         "sidecar.comment.read-all" => handle_comment_read_all(db),
         "sidecar.comment.write" => handle_comment_write(db, payload),
+        "sidecar.comment.checkpoint" => handle_comment_checkpoint(db, payload),
+        "sidecar.comment.commit" => handle_comment_commit(db, payload),
         "sidecar.comment.gc" => handle_comment_gc(db, payload),
         "sidecar.passthrough.read" => handle_passthrough_read(db, payload),
         "sidecar.passthrough.write" => handle_passthrough_write(db, payload),
@@ -178,6 +183,57 @@ fn handle_comment_write(db: &SidecarDb, payload: &Value) -> SidecarHandlerResult
     let sanitised = sanitize_comment(comment);
     db.write_comment(&sig, &sanitised)?;
     Ok(json!({ "comment": sanitised }))
+}
+
+fn handle_comment_checkpoint(db: &SidecarDb, payload: &Value) -> SidecarHandlerResult {
+    let include_comments = payload.get("include-comments").and_then(Value::as_bool) == Some(true);
+    let (checkpoint, comments) = db.begin_comment_edit(include_comments)?;
+    Ok(json!({
+        "checkpoint": {"generation": checkpoint.generation, "sequence": checkpoint.sequence.to_string()},
+        "comments": comments,
+    }))
+}
+
+fn handle_comment_commit(db: &SidecarDb, payload: &Value) -> SidecarHandlerResult {
+    let mark = &payload["checkpoint"];
+    let generation = mark["generation"]
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| missing("checkpoint.generation"))?;
+    let sequence = mark["sequence"]
+        .as_str()
+        .filter(|s| s.len() <= 19)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| missing("checkpoint.sequence"))?;
+    let checkpoint = CommentCheckpoint {
+        generation: generation.to_owned(),
+        sequence,
+    };
+    // Both routes can each come from a file, with room for generated rules.
+    // The launcher bounds the full request envelope before parsing it.
+    let entries = payload["entries"]
+        .as_array()
+        .filter(|entries| entries.len() <= 24_000)
+        .ok_or_else(|| missing("entries (up to 24000 edits)"))?;
+    let edits = entries
+        .iter()
+        .map(|entry| {
+            let signature = read_signature(entry)?;
+            let comment = sanitize_comment(
+                entry["comment"]
+                    .as_str()
+                    .ok_or_else(|| missing("comment"))?,
+            );
+            let source = entry.get("source").map(read_signature).transpose()?;
+            Ok(CommentEdit {
+                signature,
+                comment,
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, SidecarError>>()?;
+    let result = db.commit_comment_edit(&checkpoint, &edits)?;
+    Ok(json!({"changed": result.changed, "conflicts": result.conflicts}))
 }
 
 fn handle_comment_gc(db: &SidecarDb, payload: &Value) -> SidecarHandlerResult {
@@ -665,6 +721,82 @@ mod tests {
         let seen = handle_sidecar_request(&tray, "sidecar.comment.read-all", &json!({}))
             .expect("read after rebuild");
         assert_eq!(seen["comments"], json!({ "zone|new|primary": "new" }));
+    }
+
+    #[test]
+    fn a_delayed_comment_batch_yields_to_an_edit_and_create_then_clear() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let path = tmp.path().join("sidecar.db");
+        let importer = fresh_handle(&path);
+        let editor = fresh_handle(&path);
+        let edited =
+            json!({"type":"domain", "value":"edited.example", "route":"primary", "comment":""});
+        let cleared = json!({"type":"domain", "value":"cleared.example", "route":"primary", "comment":"stale"});
+        let independent = json!({"type":"domain", "value":"new.example", "route":"primary", "comment":"from file"});
+        let checkpoint =
+            handle_sidecar_request(&importer, "sidecar.comment.checkpoint", &json!({}))
+                .ok()
+                .map(|payload| payload["checkpoint"].clone());
+        for (domain, comment) in [
+            ("edited.example", "newer"),
+            ("cleared.example", "created"),
+            ("cleared.example", ""),
+        ] {
+            handle_sidecar_request(
+                &editor,
+                "sidecar.comment.write",
+                &json!({"type":"domain", "value":domain, "route":"primary", "comment":comment}),
+            )
+            .expect("editor saves from the other launcher");
+        }
+        let entries = [edited, cleared, independent];
+        if let Some(checkpoint) = checkpoint {
+            let result = handle_sidecar_request(
+                &importer,
+                "sidecar.comment.commit",
+                &json!({"checkpoint":checkpoint, "entries":entries}),
+            )
+            .expect("conditional import batch");
+            assert_eq!(result["conflicts"], 2);
+        } else {
+            // The pre-checkpoint import emitted ordinary writes after its read.
+            for entry in &entries {
+                handle_sidecar_request(&importer, "sidecar.comment.write", entry)
+                    .expect("old import write");
+            }
+        }
+        let actual = handle_sidecar_request(&editor, "sidecar.comment.read-all", &json!({}))
+            .expect("read both launchers' writes");
+        assert_eq!(
+            actual["comments"],
+            json!({
+                "domain|edited.example|primary": "newer", "domain|new.example|primary": "from file"
+            })
+        );
+    }
+
+    #[test]
+    fn a_full_reset_invalidates_even_a_checkpoint_taken_in_an_empty_store() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let path = tmp.path().join("sidecar.db");
+        let importer = fresh_handle(&path);
+        let resetter = fresh_handle(&path);
+        let checkpoint =
+            handle_sidecar_request(&importer, "sidecar.comment.checkpoint", &json!({}))
+                .expect("checkpoint")["checkpoint"]
+                .clone();
+        handle_sidecar_request(&resetter, RESET_OPERATION, &json!({})).expect("full reset");
+        let result = handle_sidecar_request(&importer, "sidecar.comment.commit",
+            &json!({"checkpoint":checkpoint, "entries":[
+                {"type":"domain", "value":"late.example", "route":"primary", "comment":"before reset"}
+            ]})).expect("conditional import batch");
+        assert_eq!(result["conflicts"], 1);
+        assert!(
+            handle_sidecar_request(&resetter, "sidecar.comment.read-all", &json!({}))
+                .expect("comments after reset")["comments"]
+                .as_object()
+                .is_some_and(|o| o.is_empty())
+        );
     }
 
     #[test]

@@ -811,6 +811,38 @@ ColumnLayout {
         if (masterIndex < 0 || !root.rulesModel || masterIndex >= root.rulesModel.count) return ""
         return Rules.mergeKey(root.rulesModel.get(masterIndex))
     }
+
+    function _uniqueVisibleOverlapRule(route, id) {
+        if (!id || (route !== "primary" && route !== "secondary")) return -1
+        var master = -1
+        for (var i = 0; i < root.rulesModel.count; i += 1) {
+            var row = root.rulesModel.get(i)
+            if (String(row.id) !== id || Rules.routeBucket(row.targetRoute) !== route) continue
+            if (master >= 0) return -1
+            master = i
+        }
+        if (master < 0 || !section.passesFilter(root.rulesModel.get(master))) return -1
+        var key = section._ruleKeyAt(master)
+        for (var at = 0; at < root.rulesModel.count; at += 1) {
+            if (at !== master && section._ruleKeyAt(at) === key) return -1
+        }
+        for (var j = 0; j < displayModel.count; j += 1) {
+            var shown = displayModel.get(j)
+            if (shown.masterIndex === master && shown.masterId === id
+                    && shown.ruleKey === key) return j
+        }
+        return -1
+    }
+
+    function focusCoveredRule(pair) {
+        var parent = _uniqueVisibleOverlapRule(pair["apex-route"], pair["apex-rule-id"])
+        var child = _uniqueVisibleOverlapRule(pair["covered-route"], pair["covered-rule-id"])
+        if (parent < 0 || child < 0) return false
+        rulesListView.currentIndex = child
+        root.selectedRule = displayModel.get(child).masterIndex
+        rulesListView.positionViewAtIndex(child, ListView.Contain)
+        return true
+    }
     /// After every change of the list: drop the rules that left it, and keep
     /// the single selection on its rule wherever that rule now stands.
     function _followSelection(indexByKey) {
@@ -1585,6 +1617,7 @@ ColumnLayout {
                 // Re-read before showing: the table may have changed since the
                 // count was last computed.
                 root.refreshRulesOverlaps()
+                root.rulesOverlapCleanupDialog.rulesSection = section
                 root.rulesOverlapCleanupDialog.open()
             }
         }

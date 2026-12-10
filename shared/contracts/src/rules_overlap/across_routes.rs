@@ -11,7 +11,9 @@
 //! address sits under a name rule is a question of resolution, not of the rule
 //! book. The address pass is [`addresses`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -44,16 +46,45 @@ pub struct OverlapRule {
     pub value: String,
 }
 
+/// Which names both rules cover under their common domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NameOverlapCoverage {
+    ApexOnly,
+    DescendantsOnly,
+    ApexAndDescendants,
+}
+
+impl NameOverlapCoverage {
+    /// Compact tags for confirmation keys, separate from the wire labels.
+    fn key_part(self) -> &'static str {
+        match self {
+            Self::ApexOnly => "a",
+            Self::DescendantsOnly => "d",
+            Self::ApexAndDescendants => "b",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameOverlapScope {
+    pub name: String,
+    pub coverage: NameOverlapCoverage,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RouteOverlap {
-    /// What a confirmation is remembered by: both rules with their routes, so
-    /// editing either rule or moving it to the other route asks again.
+    /// What a confirmation is remembered by: both matches, routes, actions,
+    /// and the shared scope for name pairs.
     pub key: String,
     pub kind: RouteOverlapKind,
     /// The rule whose route the shared hosts take.
     pub winner: OverlapRule,
     pub loser: OverlapRule,
+    /// Absent on address pairs and on name pairs sent by earlier builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_scope: Option<NameOverlapScope>,
     /// A Block won a tie against a route: the route names the hosts just as
     /// narrowly and never applies, which the screen warns about.
     #[serde(default)]
@@ -108,6 +139,24 @@ pub fn find_route_overlaps(
 
 const PRIMARY: &str = "primary";
 const SECONDARY: &str = "secondary";
+
+fn confirmation_key_part(route: &str, action: &RuleAction, rule_type: &str, value: &str) -> String {
+    let action = match action {
+        RuleAction::Route => Cow::Borrowed("route"),
+        RuleAction::Block => Cow::Borrowed("block"),
+        RuleAction::VerifyPrimary => Cow::Borrowed("verify-primary"),
+        RuleAction::Unrecognized(value) => {
+            // Confirmations are stored in a pipe-delimited preference. Keep
+            // future action names distinct without adding any delimiters.
+            let mut encoded = String::from("unknown-");
+            for byte in value.bytes() {
+                let _ = write!(encoded, "{byte:02x}");
+            }
+            Cow::Owned(encoded)
+        }
+    };
+    format!("{route}:{action}:{rule_type}:{value}")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameKind {
@@ -172,7 +221,7 @@ impl NameRule<'_> {
     }
 
     fn key_part(&self) -> String {
-        format!("{}:{}:{}", self.route, self.written_type, self.name)
+        confirmation_key_part(self.route, &self.rule.action, self.written_type, &self.name)
     }
 }
 
@@ -250,12 +299,13 @@ fn name_rules<'a>(
             let name = folded_rule_name(address)?;
             // Under coverage a zone of several labels is `*.` of its name too.
             let site_zone = kind == NameKind::Zone && name.contains('.');
-            let kind = if site_zone && include_subdomains {
+            // The engine adds no sibling when this route already has the suffix.
+            let without_apex = site_zone && !own_suffixes.contains(&name);
+            let kind = if without_apex && include_subdomains {
                 NameKind::Suffix
             } else {
                 kind
             };
-            let without_apex = site_zone && !own_suffixes.contains(&name);
             (!name.is_empty()).then_some(NameRule {
                 rule,
                 route,
@@ -273,11 +323,15 @@ fn push_if_overlapping(narrow: &NameRule<'_>, wide: &NameRule<'_>, found: &mut V
     // A host both rules cover: the narrow name itself, or one label below it
     // when the narrow rule is a zone and never covers its own name.
     let child = format!("x.{}", narrow.name);
-    let shares_a_host = (narrow.covers(&narrow.name) && wide.covers(&narrow.name))
-        || (narrow.covers(&child) && wide.covers(&child));
-    if !shares_a_host {
-        return;
-    }
+    let coverage = match (
+        narrow.covers(&narrow.name) && wide.covers(&narrow.name),
+        narrow.covers(&child) && wide.covers(&child),
+    ) {
+        (true, false) => NameOverlapCoverage::ApexOnly,
+        (false, true) => NameOverlapCoverage::DescendantsOnly,
+        (true, true) => NameOverlapCoverage::ApexAndDescendants,
+        (false, false) => return,
+    };
     // Only a Block against a route: two Blocks drop the hosts either way.
     let narrow_blocks = narrow.rule.action == RuleAction::Block;
     let one_blocks = narrow_blocks != (wide.rule.action == RuleAction::Block);
@@ -292,10 +346,19 @@ fn push_if_overlapping(narrow: &NameRule<'_>, wide: &NameRule<'_>, found: &mut V
         Ordering::Equal => (wide, narrow, RouteOverlapKind::Duplicate),
     };
     found.push(RouteOverlap {
-        key: format!("{}>{}", winner.key_part(), loser.key_part()),
+        key: format!(
+            "{}:{}>{}",
+            coverage.key_part(),
+            winner.key_part(),
+            loser.key_part()
+        ),
         kind,
         winner: winner.side(),
         loser: loser.side(),
+        name_scope: Some(NameOverlapScope {
+            name: narrow.name.clone(),
+            coverage,
+        }),
         block_wins_tie: one_blocks && kind == RouteOverlapKind::Duplicate,
         main_stays_when_additional_down: false,
     });
