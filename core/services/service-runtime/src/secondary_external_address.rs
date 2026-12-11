@@ -18,8 +18,7 @@
 //!   or where there is none by [`bound_secondary_link`].
 //!   A change of identity — or an appearance after an absence — is a new
 //!   incarnation of the link, i.e. a connection.
-//! - **Deciding whether to speak** is pure and lives in [`ExternalAddressAnnouncer::observe`]
-//!   and [`ExternalAddressAnnouncer::on_probe_result`], both of which take
+//! - **Deciding whether to speak** lives in `observe` and `on_probe_result`, both of which take
 //!   `now: Instant` so the whole anti-spam policy is testable without sleeping.
 //! - **Asking the network** happens on a detached thread, never on the caller's.
 //! - **Whether to ask at all** is the user's: a per-user setting
@@ -233,9 +232,9 @@ pub fn bound_secondary_link(
     })
 }
 
-/// What [`ExternalAddressAnnouncer::on_probe_result`] did, for logging and tests.
+/// What completing a probe did, for logging and tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnnounceOutcome {
+enum AnnounceOutcome {
     /// The event was published.
     Announced,
     /// The probe came back without an address — nothing is shown.
@@ -250,6 +249,12 @@ pub enum AnnounceOutcome {
 
 // ── Announcer ────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+struct PendingProbe {
+    link: SecondaryLink,
+    id: u64,
+}
+
 /// Per-principal bookkeeping. The announcement timestamp outlives the link on
 /// purpose — it is the floor a flapping tunnel is measured against.
 #[derive(Clone, Debug)]
@@ -261,8 +266,8 @@ struct LinkState {
     since: Instant,
     /// A probe has already been started for this attempt.
     probed: bool,
-    /// A probe worker is running right now.
-    in_flight: bool,
+    /// The only probe allowed to complete this attempt.
+    in_flight: Option<u64>,
     /// Probes started for this incarnation, answered or not.
     attempts: u8,
     announced_at: Option<Instant>,
@@ -284,7 +289,7 @@ impl LinkState {
             identity: None,
             since: now,
             probed: false,
-            in_flight: false,
+            in_flight: None,
             attempts: 0,
             announced_at: None,
             touched: now,
@@ -298,6 +303,7 @@ impl LinkState {
     /// The incarnation the user was told about has ended. `true` when they
     /// hold an address that must now be withdrawn.
     fn end_incarnation(&mut self) -> bool {
+        self.in_flight = None;
         self.told_address = None;
         self.recheck = false;
         std::mem::take(&mut self.told)
@@ -324,6 +330,8 @@ pub struct ExternalAddressAnnouncer {
     events: Option<Arc<EventBus>>,
     probe: ExternalAddressProbeFn,
     state: Mutex<HashMap<String, LinkState>>,
+    // Independent of the per-principal state, which can disappear and return.
+    next_probe_id: AtomicU64,
     /// Where wakes are counted: an exit learned before a sleep is checked
     /// again after it.
     sleeps: Arc<SleepLedger>,
@@ -350,6 +358,7 @@ impl ExternalAddressAnnouncer {
             events,
             probe,
             state: Mutex::new(HashMap::new()),
+            next_probe_id: AtomicU64::new(1),
             wakes_seen: AtomicU64::new(sleeps.wakes()),
             sleeps,
             observed_sink: None,
@@ -388,15 +397,18 @@ impl ExternalAddressAnnouncer {
 
     fn tick_at(self: &Arc<Self>, links: &[SecondaryLink], now: Instant) -> Vec<SecondaryLink> {
         let due = self.observe(links, now);
-        for link in &due {
-            self.spawn_probe(link.clone());
-        }
-        due
+        due.into_iter()
+            .map(|probe| {
+                let link = probe.link.clone();
+                self.spawn_probe(probe);
+                link
+            })
+            .collect()
     }
 
     /// The pure half of the tick: update the state machine and report which
     /// links are due a probe. No network, no threads, injected clock.
-    pub fn observe(&self, links: &[SecondaryLink], now: Instant) -> Vec<SecondaryLink> {
+    fn observe(&self, links: &[SecondaryLink], now: Instant) -> Vec<PendingProbe> {
         let mut state = self.lock();
         let mut due = Vec::new();
         let mut withdrawn = Vec::new();
@@ -420,10 +432,6 @@ impl ExternalAddressAnnouncer {
                 entry.identity = Some(identity);
                 entry.path = path;
                 entry.rearm(now);
-                // Whatever probe is still in the air belongs to the previous
-                // incarnation and will be discarded on arrival; leaving the
-                // flag set would keep this one from ever being probed.
-                entry.in_flight = false;
                 continue;
             }
             // Same link, but a sleep or another network behind it: the exit
@@ -434,16 +442,25 @@ impl ExternalAddressAnnouncer {
                 entry.recheck = entry.told;
                 entry.rearm(now);
             }
-            if entry.probed || entry.in_flight || entry.attempts >= MAX_PROBE_ATTEMPTS {
+            if entry.probed || entry.in_flight.is_some() || entry.attempts >= MAX_PROBE_ATTEMPTS {
                 continue;
             }
             if now.saturating_duration_since(entry.since) < LINK_SETTLE {
                 continue;
             }
+            let Ok(id) =
+                self.next_probe_id
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            else {
+                continue;
+            };
             entry.probed = true;
-            entry.in_flight = true;
+            entry.in_flight = Some(id);
             entry.attempts = entry.attempts.saturating_add(1);
-            due.push(link.clone());
+            due.push(PendingProbe {
+                link: link.clone(),
+                id,
+            });
         }
 
         // Principals whose link is gone: forget the identity so its return
@@ -490,25 +507,23 @@ impl ExternalAddressAnnouncer {
 
     /// Fold one probe answer into the state and publish if the anti-spam rules
     /// allow it.
-    pub fn on_probe_result(
+    fn on_probe_result(
         &self,
-        link: &SecondaryLink,
+        probe: &PendingProbe,
         observed: Option<Ipv4Addr>,
         now: Instant,
     ) -> AnnounceOutcome {
+        let link = &probe.link;
         let mut state = self.lock();
         let Some(entry) = state.get_mut(&link.sid) else {
             return AnnounceOutcome::Stale;
         };
-        // The answer must belong to the incarnation that asked. A link that
-        // re-connected while its probe was in the air has a different identity
-        // now, and publishing the old exit as the current one is worse than
-        // publishing nothing — the flag is left alone because it belongs to the
-        // probe of the new incarnation, not to this one.
-        if entry.identity != Some(link.identity()) {
+        // A reconnect can reuse the same interface index and source address.
+        // Only the exact active attempt can consume the slot or report an exit.
+        if entry.in_flight != Some(probe.id) {
             return AnnounceOutcome::Stale;
         }
-        entry.in_flight = false;
+        entry.in_flight = None;
 
         let Some(address) = observed else {
             // Usually "the client raised the adapter but has not installed its
@@ -598,20 +613,25 @@ impl ExternalAddressAnnouncer {
     /// thread must never be the one waiting. Nothing joins it; if the service is
     /// stopping when it finishes, it simply takes a mutex and finds no state
     /// worth changing.
-    fn spawn_probe(self: &Arc<Self>, link: SecondaryLink) {
+    fn spawn_probe(self: &Arc<Self>, probe: PendingProbe) {
         let announcer = Arc::clone(self);
-        let probed = link.clone();
+        let sid = probe.link.sid.clone();
+        let id = probe.id;
         let spawned = thread::Builder::new()
             .name("nrr-secondary-extip".to_string())
             .spawn(move || {
-                let observed = (announcer.probe)(probed.source_ipv4);
-                announcer.on_probe_result(&probed, observed, Instant::now());
+                let observed = (announcer.probe)(probe.link.source_ipv4);
+                announcer.on_probe_result(&probe, observed, Instant::now());
             });
         if let Err(error) = spawned {
             // Could not start the worker: release the in-flight latch so the
             // next tick can retry rather than leaving the link silent forever.
-            if let Some(entry) = self.lock().get_mut(&link.sid) {
-                entry.in_flight = false;
+            if let Some(entry) = self
+                .lock()
+                .get_mut(&sid)
+                .filter(|entry| entry.in_flight == Some(id))
+            {
+                entry.in_flight = None;
                 entry.probed = false;
             }
             tracing::debug!(
@@ -664,6 +684,26 @@ mod tests {
         Ipv4Addr::new(203, 0, 113, last)
     }
 
+    fn start_probe(
+        a: &ExternalAddressAnnouncer,
+        link: &SecondaryLink,
+        at: Instant,
+    ) -> PendingProbe {
+        let [probe]: [PendingProbe; 1] = a
+            .observe(std::slice::from_ref(link), at)
+            .try_into()
+            .expect("exactly one probe is due");
+        assert_eq!(&probe.link, link);
+        probe
+    }
+
+    fn reconnect(a: &ExternalAddressAnnouncer, link: &SecondaryLink, at: Instant) -> PendingProbe {
+        let returned = at - LINK_SETTLE;
+        a.observe(&[], returned);
+        a.observe(std::slice::from_ref(link), returned);
+        start_probe(a, link, at)
+    }
+
     #[test]
     fn a_link_is_probed_only_after_it_settles() {
         let a = announcer();
@@ -681,10 +721,7 @@ mod tests {
             .is_empty(),
             "still inside the settle window"
         );
-        assert_eq!(
-            a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE),
-            vec![l.clone()]
-        );
+        start_probe(&a, &l, t0 + LINK_SETTLE);
         assert!(
             a.observe(&[l], t0 + LINK_SETTLE * 4).is_empty(),
             "one probe per incarnation, not one per tick"
@@ -709,13 +746,7 @@ mod tests {
         assert!(a
             .observe(std::slice::from_ref(&l), t0 + LINK_SETTLE)
             .is_empty());
-        assert_eq!(
-            a.observe(
-                std::slice::from_ref(&l),
-                t0 + Duration::from_secs(10) + LINK_SETTLE
-            ),
-            vec![l]
-        );
+        start_probe(&a, &l, t0 + Duration::from_secs(10) + LINK_SETTLE);
     }
 
     #[test]
@@ -724,9 +755,9 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE),
             AnnounceOutcome::Announced
         );
 
@@ -735,14 +766,9 @@ mod tests {
         // unchanged address is still the answer to "did it come up, and as
         // whom?".
         let later = t0 + ANNOUNCE_MIN_INTERVAL * 2;
-        a.observe(&[], later);
-        a.observe(std::slice::from_ref(&l), later);
+        let probe = reconnect(&a, &l, later + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&l), later + LINK_SETTLE),
-            vec![l.clone()]
-        );
-        assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), later + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(10)), later + LINK_SETTLE),
             AnnounceOutcome::Announced,
         );
     }
@@ -754,14 +780,13 @@ mod tests {
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
         let mut at = t0;
-        for attempt in 1..=u32::from(MAX_PROBE_ATTEMPTS) {
+        for _ in 0..MAX_PROBE_ATTEMPTS {
             at += LINK_SETTLE;
+            let probe = start_probe(&a, &l, at);
             assert_eq!(
-                a.observe(std::slice::from_ref(&l), at),
-                vec![l.clone()],
-                "attempt {attempt} should have been started",
+                a.on_probe_result(&probe, None, at),
+                AnnounceOutcome::NoAddress
             );
-            assert_eq!(a.on_probe_result(&l, None, at), AnnounceOutcome::NoAddress);
         }
         // Spent: a path that never answered is not polled for the rest of this
         // incarnation.
@@ -771,10 +796,7 @@ mod tests {
         // A reconnect is a new incarnation and starts the attempts over.
         let renewed = link(7, [10, 88, 1, 77]);
         a.observe(std::slice::from_ref(&renewed), at + LINK_SETTLE * 4);
-        assert_eq!(
-            a.observe(std::slice::from_ref(&renewed), at + LINK_SETTLE * 6),
-            vec![renewed]
-        );
+        start_probe(&a, &renewed, at + LINK_SETTLE * 6);
     }
 
     #[test]
@@ -785,23 +807,23 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE),
             AnnounceOutcome::Announced
         );
 
         let soon = t0 + ANNOUNCE_MIN_INTERVAL / 2;
+        let probe = reconnect(&a, &l, soon);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(11)), soon),
+            a.on_probe_result(&probe, Some(addr(11)), soon),
             AnnounceOutcome::SuppressedTooSoon,
         );
-        // Suppression does not rewrite the remembered address, so once the
-        // floor has passed the next observation is still judged against what
-        // the user was actually told.
+        // Suppression does not move the time of the last announcement.
         let after = t0 + LINK_SETTLE + ANNOUNCE_MIN_INTERVAL + Duration::from_secs(1);
+        let probe = reconnect(&a, &l, after);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(11)), after),
+            a.on_probe_result(&probe, Some(addr(11)), after),
             AnnounceOutcome::Announced,
         );
     }
@@ -812,19 +834,17 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, None, t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, None, t0 + LINK_SETTLE),
             AnnounceOutcome::NoAddress
         );
         // Nothing was announced, so the very next answer — whatever it is — is
         // still news and is not held back by a floor that never started.
+        let retry = t0 + LINK_SETTLE * 2;
+        let probe = start_probe(&a, &l, retry);
         assert_eq!(
-            a.on_probe_result(
-                &l,
-                Some(addr(10)),
-                t0 + LINK_SETTLE + Duration::from_secs(1)
-            ),
+            a.on_probe_result(&probe, Some(addr(10)), retry),
             AnnounceOutcome::Announced,
         );
     }
@@ -837,19 +857,13 @@ mod tests {
         let t0 = Instant::now();
         let first = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&first), t0);
-        assert_eq!(
-            a.observe(std::slice::from_ref(&first), t0 + LINK_SETTLE),
-            vec![first.clone()]
-        );
-        a.on_probe_result(&first, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &first, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
 
         let renewed = link(7, [10, 88, 2, 9]);
         let t1 = t0 + LINK_SETTLE + Duration::from_secs(1);
         assert!(a.observe(std::slice::from_ref(&renewed), t1).is_empty());
-        assert_eq!(
-            a.observe(std::slice::from_ref(&renewed), t1 + LINK_SETTLE),
-            vec![renewed]
-        );
+        start_probe(&a, &renewed, t1 + LINK_SETTLE);
     }
 
     #[test]
@@ -860,10 +874,7 @@ mod tests {
         let t0 = Instant::now();
         let only = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&only), t0);
-        assert_eq!(
-            a.observe(std::slice::from_ref(&only), t0 + LINK_SETTLE),
-            vec![only.clone()]
-        );
+        start_probe(&a, &only, t0 + LINK_SETTLE);
         assert!(
             a.observe(std::slice::from_ref(&only), t0 + LINK_SETTLE * 2)
                 .is_empty(),
@@ -880,56 +891,66 @@ mod tests {
         let t0 = Instant::now();
         let first = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&first), t0);
-        assert_eq!(
-            a.observe(std::slice::from_ref(&first), t0 + LINK_SETTLE),
-            vec![first.clone()]
-        );
+        let old_probe = start_probe(&a, &first, t0 + LINK_SETTLE);
 
         let renewed = link(7, [10, 88, 2, 9]);
         let t1 = t0 + LINK_SETTLE + Duration::from_secs(1);
         a.observe(std::slice::from_ref(&renewed), t1);
+        let new_probe = start_probe(&a, &renewed, t1 + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&renewed), t1 + LINK_SETTLE),
-            vec![renewed.clone()],
-            "the new incarnation must not wait on the old probe"
-        );
-        assert_eq!(
-            a.on_probe_result(&first, Some(addr(10)), t1 + LINK_SETTLE),
+            a.on_probe_result(&old_probe, Some(addr(10)), t1 + LINK_SETTLE),
             AnnounceOutcome::Stale,
             "an answer about the previous connection is not the current address"
         );
         // And the live probe still owns its slot: its own answer lands.
         assert_eq!(
-            a.on_probe_result(&renewed, Some(addr(11)), t1 + LINK_SETTLE * 2),
+            a.on_probe_result(&new_probe, Some(addr(11)), t1 + LINK_SETTLE * 2),
             AnnounceOutcome::Announced
         );
     }
 
     #[test]
     fn a_disconnected_probe_cannot_publish_after_the_same_link_reconnects() {
-        let a = announcer();
+        let (a, bus) = announcer_on_bus();
         let t0 = Instant::now();
         let current = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&current), t0);
-        assert_eq!(a.observe(std::slice::from_ref(&current), t0 + LINK_SETTLE), vec![current.clone()]);
+        let old_probe = start_probe(&a, &current, t0 + LINK_SETTLE);
         a.observe(&[], t0 + LINK_SETTLE + Duration::from_secs(1));
-        a.observe(std::slice::from_ref(&current), t0 + LINK_SETTLE + Duration::from_secs(2));
+        let returned = t0 + LINK_SETTLE + Duration::from_secs(2);
+        a.observe(std::slice::from_ref(&current), returned);
         assert_eq!(
-            a.on_probe_result(&current, Some(addr(10)), t0 + LINK_SETTLE + Duration::from_secs(3)),
+            a.on_probe_result(&old_probe, Some(addr(10)), returned),
             AnnounceOutcome::Stale,
             "an answer from the disconnected incarnation must not be published"
         );
+        let due = returned + LINK_SETTLE;
+        let new_probe = start_probe(&a, &current, due);
+        assert_ne!(old_probe.id, new_probe.id);
+        assert_eq!(
+            a.on_probe_result(&old_probe, None, due),
+            AnnounceOutcome::Stale
+        );
+        assert_eq!(a.lock()[SID].in_flight, Some(new_probe.id));
+        assert_eq!(bus.buffer_len(), 0, "the old answer published an event");
+        assert_eq!(
+            a.on_probe_result(&new_probe, Some(addr(11)), due),
+            AnnounceOutcome::Announced
+        );
+        assert_eq!(a.lock()[SID].in_flight, None);
+        assert_eq!(bus.buffer_len(), 1);
     }
 
     #[test]
     fn a_probe_answer_for_an_unknown_principal_is_dropped() {
         let a = announcer();
-        let stranger = SecondaryLink {
-            sid: "S-1-5-21-someone-else".to_string(),
-            ..link(7, [10, 88, 1, 41])
-        };
+        let l = link(7, [10, 88, 1, 41]);
+        let t0 = Instant::now();
+        a.observe(std::slice::from_ref(&l), t0);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        a.forget(SID);
         assert_eq!(
-            a.on_probe_result(&stranger, Some(addr(10)), Instant::now()),
+            a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE),
             AnnounceOutcome::Stale
         );
     }
@@ -973,9 +994,9 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, None, t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, None, t0 + LINK_SETTLE),
             AnnounceOutcome::NoAddress
         );
         assert_eq!(
@@ -991,17 +1012,21 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
-        a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
         // Same exit node on the next cycle, then a different one while the
         // quiet period still holds — the shape of a tunnel flapping through a
         // load-balanced pool.
-        a.on_probe_result(&l, Some(addr(10)), t0 + ANNOUNCE_MIN_INTERVAL / 4);
-        a.on_probe_result(&l, Some(addr(11)), t0 + ANNOUNCE_MIN_INTERVAL / 2);
+        let same = t0 + ANNOUNCE_MIN_INTERVAL / 4;
+        let probe = reconnect(&a, &l, same);
+        a.on_probe_result(&probe, Some(addr(10)), same);
+        let different = t0 + ANNOUNCE_MIN_INTERVAL / 2;
+        let probe = reconnect(&a, &l, different);
+        a.on_probe_result(&probe, Some(addr(11)), different);
 
         let observed: Vec<(String, bool)> = published(&bus)
             .into_iter()
-            .map(|event| match event {
+            .filter_map(|event| match event {
                 StatusUpdateEvent::SecondaryExternalAddressObserved {
                     sid,
                     adapter_name,
@@ -1010,8 +1035,9 @@ mod tests {
                 } => {
                     assert_eq!(sid, SID);
                     assert_eq!(adapter_name, "Test VPN Adapter");
-                    (external_address, quiet)
+                    Some((external_address, quiet))
                 }
+                StatusUpdateEvent::SecondaryExternalAddressCleared { sid } if sid == SID => None,
                 other => panic!("unexpected event: {other:?}"),
             })
             .collect();
@@ -1021,6 +1047,7 @@ mod tests {
             "one notice per quiet period, whatever the flapping"
         );
         assert_eq!(observed[0], ("203.0.113.10".to_string(), false));
+        assert_eq!(withdrawals(&bus), 2);
         assert_eq!(
             observed.last(),
             Some(&("203.0.113.11".to_string(), true)),
@@ -1047,8 +1074,8 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
-        a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
         a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE * 2);
         assert_eq!(withdrawals(&bus), 0, "the link is still up");
 
@@ -1064,8 +1091,8 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
-        a.on_probe_result(&l, None, t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, None, t0 + LINK_SETTLE);
         a.observe(&[], t0 + LINK_SETTLE * 2);
         assert_eq!(
             bus.buffer_len(),
@@ -1080,8 +1107,8 @@ mod tests {
         let t0 = Instant::now();
         let first = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&first), t0);
-        a.observe(std::slice::from_ref(&first), t0 + LINK_SETTLE);
-        a.on_probe_result(&first, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &first, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
 
         let renewed = link(7, [10, 88, 2, 9]);
         a.observe(std::slice::from_ref(&renewed), t0 + LINK_SETTLE * 2);
@@ -1094,17 +1121,12 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
-        a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
         let down = t0 + LINK_SETTLE * 2;
-        a.observe(&[], down);
-        a.observe(std::slice::from_ref(&l), down);
+        let probe = reconnect(&a, &l, down + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&l), down + LINK_SETTLE),
-            vec![l.clone()]
-        );
-        assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), down + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(10)), down + LINK_SETTLE),
             AnnounceOutcome::SuppressedTooSoon
         );
         match published(&bus).last() {
@@ -1146,15 +1168,16 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
-        a.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, None, t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, None, t0 + LINK_SETTLE),
             AnnounceOutcome::NoAddress
         );
         assert!(filed.lock().expect("filed").is_empty(), "nothing observed");
 
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE * 2);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE * 2),
+            a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE * 2),
             AnnounceOutcome::Announced
         );
         assert_eq!(
@@ -1166,11 +1189,9 @@ mod tests {
 
         // A quick reconnect refills the value quietly; the screens follow it.
         let down = t0 + LINK_SETTLE * 3;
-        a.observe(&[], down);
-        a.observe(std::slice::from_ref(&l), down);
-        a.observe(std::slice::from_ref(&l), down + LINK_SETTLE);
+        let probe = reconnect(&a, &l, down + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(&l, Some(addr(11)), down + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(11)), down + LINK_SETTLE),
             AnnounceOutcome::SuppressedTooSoon
         );
         assert_eq!(filed.lock().expect("filed").last(), Some(&(7, addr(11), 2)));
@@ -1179,9 +1200,9 @@ mod tests {
     /// `l` settles and its exit `address` is announced at `t0 + LINK_SETTLE`.
     fn told(a: &ExternalAddressAnnouncer, l: &SecondaryLink, t0: Instant, address: Ipv4Addr) {
         a.observe(std::slice::from_ref(l), t0);
-        a.observe(std::slice::from_ref(l), t0 + LINK_SETTLE);
+        let probe = start_probe(a, l, t0 + LINK_SETTLE);
         assert_eq!(
-            a.on_probe_result(l, Some(address), t0 + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(address), t0 + LINK_SETTLE),
             AnnounceOutcome::Announced
         );
     }
@@ -1203,13 +1224,9 @@ mod tests {
         let wall = std::time::SystemTime::now();
         sleeps.record(wall, Duration::from_secs(8 * 3600));
         assert!(a.observe(std::slice::from_ref(&l), woke).is_empty());
+        let probe = start_probe(&a, &l, woke + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&l), woke + LINK_SETTLE),
-            vec![l.clone()],
-            "the exit learned before the sleep is not checked again"
-        );
-        assert_eq!(
-            a.on_probe_result(&l, Some(addr(10)), woke + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(10)), woke + LINK_SETTLE),
             AnnounceOutcome::Unchanged
         );
         assert!(
@@ -1225,12 +1242,9 @@ mod tests {
             Duration::from_secs(3600),
         );
         a.observe(std::slice::from_ref(&l), next);
+        let probe = start_probe(&a, &l, next + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&l), next + LINK_SETTLE),
-            vec![l.clone()]
-        );
-        assert_eq!(
-            a.on_probe_result(&l, Some(addr(11)), next + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(11)), next + LINK_SETTLE),
             AnnounceOutcome::Announced
         );
         let notices: Vec<String> = published(&bus)
@@ -1269,13 +1283,9 @@ mod tests {
         };
         let moved = t0 + ANNOUNCE_MIN_INTERVAL * 2;
         assert!(a.observe(std::slice::from_ref(&office), moved).is_empty());
+        let probe = start_probe(&a, &office, moved + LINK_SETTLE);
         assert_eq!(
-            a.observe(std::slice::from_ref(&office), moved + LINK_SETTLE),
-            vec![office.clone()],
-            "the exit of the previous network is still shown as this one's"
-        );
-        assert_eq!(
-            a.on_probe_result(&office, Some(addr(12)), moved + LINK_SETTLE),
+            a.on_probe_result(&probe, Some(addr(12)), moved + LINK_SETTLE),
             AnnounceOutcome::Announced
         );
     }
@@ -1302,8 +1312,8 @@ mod tests {
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         announcer.observe(std::slice::from_ref(&l), t0);
-        announcer.observe(std::slice::from_ref(&l), t0 + LINK_SETTLE);
-        announcer.on_probe_result(&l, Some(addr(10)), t0 + LINK_SETTLE);
+        let probe = start_probe(&announcer, &l, t0 + LINK_SETTLE);
+        announcer.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE);
 
         opted_in.store(false, Ordering::SeqCst);
         wiring.tick_at(t0 + LINK_SETTLE * 2);
