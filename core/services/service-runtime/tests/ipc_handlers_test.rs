@@ -941,6 +941,16 @@ fn production_handlers_register_every_operation_in_catalog() {
                 }),
                 None,
             ),
+            IpcOperationName::IpInsightConsentGet => {
+                (serde_json::json!({"provider":"ip2location.io"}), None)
+            }
+            IpcOperationName::IpInsightConsentPrepare => {
+                (serde_json::json!({"provider":"ip2location.io"}), None)
+            }
+            IpcOperationName::IpInsightConsentSet => (
+                serde_json::json!({"provider":"ip2location.io", "expected_revision":"0000000000000000000000000000000000000000000000000000000000000000", "allowed":false}),
+                None,
+            ),
             // ExplainGet requires exactly one of
             // decision-id / input-sample. Synthetic with empty fields
             // is a valid request — the facade returns Unavailable.
@@ -958,6 +968,17 @@ fn production_handlers_register_every_operation_in_catalog() {
             let err = resp.error.expect("browser policy storage is not wired");
             assert_eq!(err.code, IpcErrorCode::RecoveryRequired);
             assert_eq!(err.message, "browser policy unavailable");
+            continue;
+        }
+        if matches!(
+            op,
+            IpcOperationName::IpInsightConsentGet
+                | IpcOperationName::IpInsightConsentPrepare
+                | IpcOperationName::IpInsightConsentSet
+        ) {
+            let err = resp.error.expect("consent storage is not wired");
+            assert_eq!(err.code, IpcErrorCode::RecoveryRequired);
+            assert_eq!(err.message, "source consent unavailable");
             continue;
         }
 
@@ -1957,6 +1978,204 @@ impl CountingAudit {
     fn records(&self) -> usize {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
+}
+
+#[test]
+fn geo_consent_survives_database_reopen_without_enabling_lookup() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("isolated-state.db");
+    let create_router = || {
+        let conn = rusqlite::Connection::open(&db_path).expect("db");
+        let runner = SqliteMigrationRunner::for_state_db(conn);
+        runner.run_pending_migrations().expect("migrate");
+        let deps = Arc::try_unwrap(deps_default())
+            .ok()
+            .expect("unique deps")
+            .with_browser_policy_state(Arc::new(Mutex::new(runner.into_connection())));
+        make_router(Arc::new(deps))
+    };
+    let prepare = IpcOperationName::from_slug("ip-insight.consent.prepare").expect("prepare");
+    let write = IpcOperationName::from_slug("ip-insight.consent.set").expect("set");
+    let read = IpcOperationName::from_slug("ip-insight.consent.get").expect("get");
+    let payload = || serde_json::json!({"provider":"ip2location.io"});
+    let context = unprivileged_gui_ctx();
+    let router = create_router();
+    let prepared = router.dispatch(read_envelope(prepare, payload()), context.clone());
+    assert!(prepared.ok, "{:?}", prepared.error);
+    let revision = prepared.payload.expect("payload")["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    let saved = router.dispatch(read_envelope(write, serde_json::json!({"provider":"ip2location.io", "expected_revision":revision, "allowed":true})), context.clone());
+    assert!(saved.ok, "{:?}", saved.error);
+    drop(router);
+    let reopened = create_router().dispatch(read_envelope(read, payload()), context);
+    assert!(reopened.ok, "{:?}", reopened.error);
+    let response = reopened.payload.expect("payload");
+    assert_eq!(response["allowed"], true);
+    assert_eq!(response["lookup_available"], false);
+}
+
+#[test]
+fn concurrent_consent_preparations_return_one_denied_revision() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let state = Arc::new(Mutex::new(runner.into_connection()));
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(state);
+    let router = Arc::new(make_router(Arc::new(deps)));
+    let prepare = IpcOperationName::from_slug("ip-insight.consent.prepare").expect("prepare");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let router = Arc::clone(&router);
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            router.dispatch(
+                read_envelope(prepare, serde_json::json!({"provider":"ip2location.io"})),
+                unprivileged_gui_ctx(),
+            )
+        }));
+    }
+    let responses: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("worker"))
+        .collect();
+    assert!(
+        responses.iter().all(|response| response.ok),
+        "{responses:?}"
+    );
+    let first = responses[0].payload.as_ref().expect("first");
+    let second = responses[1].payload.as_ref().expect("second");
+    assert_eq!(first["allowed"], false);
+    assert_eq!(second["allowed"], false);
+    assert_eq!(first["revision"], second["revision"]);
+}
+
+#[test]
+fn a_missing_revision_cannot_grant_a_source() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let state = Arc::new(Mutex::new(runner.into_connection()));
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(state);
+    let router = make_router(Arc::new(deps));
+    let set =
+        IpcOperationName::from_slug("ip-insight.consent.set").expect("consent write operation");
+    let payload =
+        serde_json::json!({"provider":"ip2location.io", "expected_revision":null, "allowed":true});
+    assert!(
+        !router
+            .dispatch(read_envelope(set, payload), unprivileged_gui_ctx())
+            .ok,
+        "a missing version cannot authorize a choice after reset"
+    );
+    let payload = serde_json::json!({"provider":"ip2location.io", "allowed":true});
+    assert!(
+        !router
+            .dispatch(read_envelope(set, payload), unprivileged_gui_ctx())
+            .ok,
+        "an omitted version cannot authorize a choice"
+    );
+}
+
+#[test]
+fn geo_source_consent_is_owned_by_authenticated_user_and_rejects_stale_edits() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let state = Arc::new(Mutex::new(runner.into_connection()));
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(state.clone());
+    let router = make_router(Arc::new(deps));
+    let read =
+        IpcOperationName::from_slug("ip-insight.consent.get").expect("consent read operation");
+    let prepare = IpcOperationName::from_slug("ip-insight.consent.prepare")
+        .expect("consent prepare operation");
+    let write =
+        IpcOperationName::from_slug("ip-insight.consent.set").expect("consent write operation");
+    let alice = unprivileged_gui_ctx();
+    let bob = elevated_gui_ctx();
+    let get = || read_envelope(read, serde_json::json!({"provider":"ip2location.io"}));
+    let prep = || read_envelope(prepare, serde_json::json!({"provider":"ip2location.io"}));
+    let set = |revision, allowed| {
+        read_envelope(
+            write,
+            serde_json::json!({"provider":"ip2location.io", "expected_revision":revision, "allowed":allowed}),
+        )
+    };
+    let missing = router.dispatch(get(), alice.clone());
+    assert!(missing.ok, "{:?}", missing.error);
+    assert_eq!(missing.payload.expect("payload")["allowed"], false);
+    let initial = router
+        .dispatch(prep(), alice.clone())
+        .payload
+        .expect("prepare payload")["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    let saved = router.dispatch(set(Some(initial.as_str()), true), alice.clone());
+    assert!(saved.ok, "{:?}", saved.error);
+    let first = saved.payload.expect("payload")["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    let stale = router.dispatch(set(Some(initial.as_str()), false), alice.clone());
+    assert!(!stale.ok, "a stale editor must not revoke a newer choice");
+    let other = router.dispatch(get(), bob);
+    assert!(other.ok, "{:?}", other.error);
+    assert_eq!(other.payload.expect("payload")["allowed"], false);
+    let mut unknown = alice.clone();
+    unknown.caller_principal = None;
+    assert!(
+        !router.dispatch(set(Some(&first), true), unknown).ok,
+        "an unattributed caller cannot grant consent"
+    );
+    let mut browser = alice.clone();
+    browser.client_profile = IpcClientProfile::BrowserNative;
+    assert!(
+        !router.dispatch(set(Some(&first), false), browser).ok,
+        "the extension cannot change consent"
+    );
+    assert!(
+        router.dispatch(set(Some(&first), false), alice.clone()).ok,
+        "the owner can revoke"
+    );
+    {
+        let mut db = state.lock().expect("db lock");
+        nrr_storage::principal_purge::purge_principal_data(&mut db, alice.caller_stored())
+            .expect("purge");
+    }
+    let after_reset = router
+        .dispatch(prep(), alice.clone())
+        .payload
+        .expect("prepare payload")["revision"]
+        .as_str()
+        .expect("revision")
+        .to_owned();
+    assert!(
+        router
+            .dispatch(set(Some(&after_reset), true), alice.clone())
+            .ok,
+        "fresh choice after reset"
+    );
+    assert!(
+        !router.dispatch(set(Some(&first), false), alice).ok,
+        "a pre-reset revision must not affect a new choice"
+    );
 }
 
 #[test]

@@ -48,6 +48,7 @@ pub mod audit_list;
 pub mod auto_rules_handlers;
 pub mod block_notice_handlers;
 mod browser_policy;
+mod ip_insight_consent;
 pub mod contract_negotiate;
 pub mod diagnostics_handlers;
 pub mod dns_compatibility;

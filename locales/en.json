@@ -194,7 +194,7 @@
       "inherit": "Use inherited settings",
       "browser-default": "Do not change — use browser settings",
       "follow": "Choose from the additional connection",
-      "follow-unavailable": "Automatic selection is not available yet.",
+      "follow-unavailable": "Automatic selection of country, language and time zone is not available yet. You can enter values manually.",
       "loading": "Loading settings…",
       "read-failed": "Could not read settings from the service.",
       "stored": "Last service response; browser application is not confirmed.",

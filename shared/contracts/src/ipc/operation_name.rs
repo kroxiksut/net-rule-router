@@ -6,6 +6,9 @@ pub enum IpcOperationName {
     /// Read the authenticated caller's global browser preferences.
     BrowserPolicyGet,
     BrowserPolicySecondarySet,
+    IpInsightConsentGet,
+    IpInsightConsentPrepare,
+    IpInsightConsentSet,
     ServiceHealthGet,
     SnapshotInitialGet,
     SnapshotInterfacesGet,
@@ -405,10 +408,13 @@ pub enum IpcOperationName {
 }
 
 impl IpcOperationName {
-    pub const ALL: [Self; 91] = [
+    pub const ALL: [Self; 94] = [
         Self::ContractNegotiate,
         Self::BrowserPolicyGet,
         Self::BrowserPolicySecondarySet,
+        Self::IpInsightConsentGet,
+        Self::IpInsightConsentPrepare,
+        Self::IpInsightConsentSet,
         Self::ServiceHealthGet,
         Self::SnapshotInitialGet,
         Self::SnapshotInterfacesGet,
@@ -504,6 +510,9 @@ impl IpcOperationName {
             Self::ContractNegotiate => "contract.negotiate",
             Self::BrowserPolicyGet => "browser.policy.get",
             Self::BrowserPolicySecondarySet => "browser.policy.secondary.set",
+            Self::IpInsightConsentGet => "ip-insight.consent.get",
+            Self::IpInsightConsentPrepare => "ip-insight.consent.prepare",
+            Self::IpInsightConsentSet => "ip-insight.consent.set",
             Self::ServiceHealthGet => "service.health.get",
             Self::SnapshotInitialGet => "snapshot.initial.get",
             Self::SnapshotInterfacesGet => "snapshot.interfaces.get",

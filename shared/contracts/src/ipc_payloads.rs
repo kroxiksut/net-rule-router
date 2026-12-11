@@ -23,6 +23,28 @@ use serde::{Deserialize, Serialize};
 mod browser_policy;
 pub use browser_policy::*;
 
+/// A choice for the authenticated caller; requests never name a principal.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpInsightConsentGetRequest {
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpInsightConsentSetRequest {
+    pub provider: String,
+    pub expected_revision: String,
+    pub allowed: bool,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct IpInsightConsentResponse {
+    pub revision: Option<String>,
+    pub allowed: bool,
+    pub lookup_available: bool,
+}
+
 mod dns_compatibility;
 pub use dns_compatibility::{
     dns_compatibility_actions, DnsCompatibilityAction, DnsCompatibilityDto,

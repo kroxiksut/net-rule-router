@@ -281,6 +281,8 @@ fn run_state_migrations_empty_db() {
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
             "add_browser_policy_country",
+            "add_ip_insight_observations",
+            "add_ip_insight_source_consents",
         ]
     );
 }
@@ -310,6 +312,124 @@ fn state_runner_stopped_at(dir: &tempfile::TempDir, count: usize) -> SqliteMigra
         required_indexes: STATE_REQUIRED_INDEXES,
         snapshot_first: false,
     }
+}
+
+#[test]
+fn upgrade_to_v89_keeps_snapshot_and_refuses_v88_reader() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = state_runner_stopped_at(&dir, 88);
+    old.run_pending_migrations().expect("v88");
+    old.into_connection().execute(
+        "INSERT INTO browser_policy_profiles (sid, scope_kind, scope_key, language) VALUES ('alice', 'global', '', 'en-US')", [],
+    ).expect("old preference");
+    let upgraded = state_runner(&dir);
+    assert_eq!(
+        upgraded.run_pending_migrations().expect("v89").to_version,
+        89
+    );
+    drop(upgraded);
+    let old_again = state_runner_stopped_at(&dir, 88);
+    assert!(matches!(
+        old_again.run_pending_migrations(),
+        Err(StorageError::UnsupportedSchemaVersion {
+            found: 89,
+            max_supported: 88
+        })
+    ));
+    drop(old_again);
+    let backups = dir.path().join("backups").join("migrations");
+    let snapshot = std::fs::read_dir(backups)
+        .expect("backups")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("v88 snapshot");
+    let copy = dir.path().join("restored-copy.db");
+    std::fs::copy(snapshot, &copy).expect("copy snapshot");
+    let recovered = open_connection(&copy).expect("open snapshot");
+    assert_eq!(read_schema_version(&recovered).expect("version"), 88);
+    let language: String = recovered
+        .query_row(
+            "SELECT language FROM browser_policy_profiles WHERE sid = 'alice'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("preserved preference");
+    assert_eq!(language, "en-US");
+}
+
+#[test]
+fn upgrade_to_v88_preserves_a_v87_backup_and_old_reader_refuses_new_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = state_runner_stopped_at(&dir, 87);
+    assert_eq!(old.run_pending_migrations().expect("v87").to_version, 87);
+    old.into_connection().execute(
+        "INSERT INTO browser_policy_profiles (sid, scope_kind, scope_key, language) VALUES ('alice', 'global', '', 'en-US')",
+        [],
+    ).expect("old preference");
+
+    let mut upgraded = state_runner_stopped_at(&dir, 88);
+    upgraded.snapshot_first = true;
+    assert_eq!(
+        upgraded
+            .run_pending_migrations()
+            .expect("upgrade")
+            .to_version,
+        88
+    );
+    let current = upgraded.into_connection();
+    current
+        .execute(
+            "UPDATE browser_policy_profiles SET language = 'fr-CA' WHERE sid = 'alice'",
+            [],
+        )
+        .expect("new preference");
+    drop(current);
+
+    let old_again = state_runner_stopped_at(&dir, 87);
+    assert!(matches!(
+        old_again.run_pending_migrations(),
+        Err(StorageError::UnsupportedSchemaVersion {
+            found: 88,
+            max_supported: 87
+        })
+    ));
+    drop(old_again);
+    let current = open_connection(&dir.path().join("state.db")).expect("reopen v88");
+    assert_eq!(read_schema_version(&current).expect("version"), 88);
+    assert_eq!(
+        current
+            .query_row(
+                "SELECT language FROM browser_policy_profiles WHERE sid = 'alice'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .expect("v88 preference"),
+        "fr-CA"
+    );
+    drop(current);
+
+    let backups = dir.path().join("backups").join("migrations");
+    let backup = std::fs::read_dir(backups)
+        .expect("backups")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("v87 snapshot");
+    let recovered_path = dir.path().join("recovered-copy.db");
+    std::fs::copy(backup, &recovered_path).expect("copy snapshot for inspection");
+    let recovered = open_connection(&recovered_path).expect("open snapshot copy");
+    assert_eq!(read_schema_version(&recovered).expect("version"), 87);
+    assert_eq!(
+        recovered
+            .query_row(
+                "SELECT language FROM browser_policy_profiles WHERE sid = 'alice'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .expect("v87 preference"),
+        "en-US"
+    );
 }
 
 /// Servers remembered before sets had owners stay machine-wide: the Windows
@@ -616,6 +736,8 @@ fn shipped_state_checksums_are_unchanged() {
             (85, "5e7f4b6ff972a662"),
             (86, "2931187ce3f68b5c"),
             (87, "17706223c847b0e3"),
+            (88, "72f8ac8a1bda518b"),
+            (89, "a3f4e2bb78592fb6"),
         ],
     );
 }
@@ -1159,6 +1281,8 @@ fn upgrade_state_db_from_v1_to_v2() {
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
             "add_browser_policy_country",
+            "add_ip_insight_observations",
+            "add_ip_insight_source_consents",
         ]
     );
 
@@ -1288,6 +1412,8 @@ fn upgrade_state_db_from_v2_to_v3() {
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
             "add_browser_policy_country",
+            "add_ip_insight_observations",
+            "add_ip_insight_source_consents",
         ]
     );
 

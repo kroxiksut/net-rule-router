@@ -45,6 +45,8 @@ pub mod block_notice_journal;
 pub mod block_notice_mutes;
 pub mod bootstrap;
 pub mod browser_policy;
+pub mod ip_insight_observation;
+pub mod ip_insight_consent;
 pub mod change_generation;
 // Connection history over the rebuildable nrr_conn_history.db, and each
 // user's choices about it in the state DB.

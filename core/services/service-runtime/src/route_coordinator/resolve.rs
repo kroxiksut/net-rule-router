@@ -115,12 +115,16 @@ impl SecondaryRouteCoordinator {
         let target = self
             .resolve_inner(sid, None, Some(infos.as_slice()))
             .secondary?;
-        let info = infos.iter().find(|i| i.index == target.interface_index)?;
+        let info = crate::secondary_external_address::unambiguous_probe_adapter(
+            &infos,
+            target.interface_index,
+        )?;
         Some(crate::secondary_external_address::SecondaryLink {
             sid: sid.to_string(),
             interface_index: target.interface_index,
             source_ipv4: info.ipv4_addresses.first().copied()?,
             adapter_name: info.description.clone(),
+            os_adapter_id: info.adapter_name.clone(),
             gateways: info.gateways.clone(),
         })
     }

@@ -150,6 +150,77 @@ fn an_external_address_check_is_the_askers_own() {
     );
 }
 
+#[test]
+fn automatic_probe_records_the_matching_os_adapter_for_the_caller() {
+    let mut rows = nrr_platform_api::fallback_rows();
+    rows[0].local_ip = "10.88.1.41".to_owned();
+    rows[0].adapter_name = "matching-os-adapter".to_owned();
+    let id = rows[0].persistent_id.clone();
+    let recorder = Arc::new(FakeAddressRecorder::new());
+    let provider = MonitoredAdaptersSnapshotProvider::new(
+        Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
+        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
+            as Arc<dyn InterfaceRowsPort>,
+    )
+    .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
+    let alice = "S-1-5-21-1-2-3-1001";
+    provider.remember_observed_external_for_id(
+        alice,
+        "matching-os-adapter",
+        Ipv4Addr::new(10, 88, 1, 41),
+        Ipv4Addr::new(198, 51, 100, 9),
+    );
+    assert_eq!(recorder.calls.lock().expect("lock").len(), 1);
+    assert_eq!(external_of(&provider.adapters_snapshot_for(false, alice), &id), Some("198.51.100.9"));
+    assert_eq!(external_of(&provider.adapters_snapshot_for(false, "S-1-5-21-1-2-3-1002"), &id), None);
+}
+
+#[test]
+fn automatic_probe_does_not_assign_a_reused_ip_to_another_os_adapter() {
+    let mut rows = nrr_platform_api::fallback_rows();
+    rows[0].local_ip = "10.88.1.41".to_owned();
+    rows[0].adapter_name = "replacement-os-adapter".to_owned();
+    let recorder = Arc::new(FakeAddressRecorder::new());
+    let provider = MonitoredAdaptersSnapshotProvider::new(
+        Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
+        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
+            as Arc<dyn InterfaceRowsPort>,
+    )
+    .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
+    provider.remember_observed_external_for_id(
+        "S-1-5-21-1-2-3-1001",
+        "old-os-adapter",
+        Ipv4Addr::new(10, 88, 1, 41),
+        Ipv4Addr::new(198, 51, 100, 9),
+    );
+    assert!(recorder.calls.lock().expect("lock").is_empty(), "the replacement must not receive the old adapter's result");
+}
+
+#[test]
+fn automatic_probe_does_not_assign_a_shared_source_ip_to_an_arbitrary_adapter() {
+    let mut rows = nrr_platform_api::fallback_rows();
+    rows[0].local_ip = "10.88.1.41".to_owned();
+    rows[1].local_ip = "10.88.1.41".to_owned();
+    let adapter_id = rows[0].adapter_name.clone();
+    let recorder = Arc::new(FakeAddressRecorder::new());
+    let provider = MonitoredAdaptersSnapshotProvider::new(
+        Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
+        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
+            as Arc<dyn InterfaceRowsPort>,
+    )
+    .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
+    provider.remember_observed_external_for_id(
+        "S-1-5-21-1-2-3-1001",
+        &adapter_id,
+        Ipv4Addr::new(10, 88, 1, 41),
+        Ipv4Addr::new(198, 51, 100, 9),
+    );
+    assert!(recorder.calls.lock().expect("lock").is_empty(), "an ambiguous source must not be assigned to any adapter");
+    for principal in ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] {
+        assert!(provider.adapters_snapshot_for(false, principal).rows.iter().all(|row| row.observed_facts.external_ip.is_none()), "no caller should see an ambiguously assigned address");
+    }
+}
+
 /// The exit the automatic check found on connect is on the interfaces screen
 /// at the next read, without the user pressing "Check external address" —
 /// for that user only, and kept on disk like their own check's result.

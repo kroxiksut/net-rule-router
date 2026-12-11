@@ -972,7 +972,7 @@ pub(crate) fn build_supervised_runtime_deps(
                 announcer = announcer.with_observed_sink(Arc::new(
                     move |link: &nrr_service_runtime::secondary_external_address::SecondaryLink,
                           address: std::net::Ipv4Addr| {
-                        rows.remember_observed_external(&link.sid, link.source_ipv4, address)
+                        rows.remember_observed_external_for_id(&link.sid, &link.os_adapter_id, link.source_ipv4, address)
                     },
                 ));
             }

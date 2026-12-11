@@ -1540,6 +1540,40 @@ fn external_cache_key(row: &nrr_platform_api::InterfaceRouteRow) -> &str {
 }
 
 impl MonitoredAdaptersSnapshotProvider {
+    /// File an automatic observation only when the OS adapter id captured by
+    /// the probe still selects the same unique source in the live rows.
+    /// This does not prove that the interface was not recreated with the same id.
+    pub fn remember_observed_external_for_id(
+        &self,
+        sid: &str,
+        os_adapter_id: &str,
+        local_ip: std::net::Ipv4Addr,
+        external_ip: std::net::Ipv4Addr,
+    ) {
+        if os_adapter_id.is_empty() {
+            return;
+        }
+        let (source, rows) = self.interface_rows.collect_rows(false);
+        if !source.is_live() {
+            return;
+        }
+        let mut sources = rows.iter().filter(|row| {
+            row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(local_ip)
+        });
+        let Some(row) = sources.next() else {
+            return;
+        };
+        if sources.next().is_some() || row.adapter_name != os_adapter_id {
+            return;
+        }
+        if rows.iter().filter(|item| item.adapter_name == os_adapter_id).count() != 1 {
+            return;
+        }
+        let Ok(mut cache) = self.last_external.lock() else {
+            return;
+        };
+        self.file_fresh_external(&mut cache, row, &external_ip.to_string(), sid);
+    }
     pub fn new(
         api: Arc<dyn nrr_platform_api::route_table::RouteTablePort>,
         interface_rows: Arc<dyn nrr_platform_api::InterfaceRowsPort>,
@@ -1593,11 +1627,10 @@ impl MonitoredAdaptersSnapshotProvider {
         self
     }
 
-    /// File an exit the automatic connect-time check observed for `sid`, on
-    /// the adapter holding `local_ip`, exactly as their own check would: the
-    /// next read of the interfaces screens shows it. Runs on the probe's
-    /// thread, once per probe; an address no live adapter holds files nothing.
-    pub fn remember_observed_external(
+    /// Compatibility helper for older tests: resolve a unique test row, then
+    /// exercise the same identity-checked path as the production sink.
+    #[cfg(test)]
+    fn remember_observed_external(
         &self,
         sid: &str,
         local_ip: std::net::Ipv4Addr,
@@ -1607,16 +1640,18 @@ impl MonitoredAdaptersSnapshotProvider {
         if !source.is_live() {
             return;
         }
-        let Some(row) = rows
+        let mut matches = rows
             .iter()
-            .find(|row| row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(local_ip))
-        else {
+            .filter(|row| row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(local_ip));
+        let Some(row) = matches.next() else {
             return;
         };
-        let Ok(mut cache) = self.last_external.lock() else {
+        // A shared source address does not identify which adapter was probed.
+        // Refuse the observation until the platform can establish identity.
+        if matches.next().is_some() {
             return;
-        };
-        self.file_fresh_external(&mut cache, row, &external_ip.to_string(), sid);
+        }
+        self.remember_observed_external_for_id(sid, &row.adapter_name, local_ip, external_ip);
     }
 
     /// Remember a fresh result for `row` under whoever obtained it, and keep

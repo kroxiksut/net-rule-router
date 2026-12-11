@@ -14,6 +14,8 @@ use crate::schema::BASELINE_PRINCIPAL;
 const PURGED_TABLES: &[&str] = &[
     "route_bindings",
     "browser_policy_profiles",
+    "ip_insight_observations",
+    "ip_insight_source_consents",
     "behavior_mode",
     "secondary_block_policy",
     "route_link_provider_apps",
@@ -215,6 +217,15 @@ mod tests {
     }
 
     fn seed_sid(conn: &Connection, sid: &str) {
+        conn.execute(
+            "INSERT INTO ip_insight_source_consents (sid, provider, revision, allowed) VALUES (?1, 'ip2location.io', '1111111111111111111111111111111111111111111111111111111111111111', 1)",
+            params![sid],
+        ).expect("ip_insight_source_consents");
+        conn.execute(
+            "INSERT INTO ip_insight_observations (sid, family, generation, connection_generation) VALUES (?1, 4, zeroblob(32), zeroblob(32))",
+            params![sid],
+        )
+        .expect("ip_insight_observations");
         conn.execute(
             "INSERT INTO browser_policy_profiles (sid, scope_kind, scope_key, language)
              VALUES (?1, 'global', '', 'fr-CA')",

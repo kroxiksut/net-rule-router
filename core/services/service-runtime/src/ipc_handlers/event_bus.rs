@@ -235,6 +235,22 @@ impl EventBus {
     }
 
     fn publish_to(&self, audience: Option<String>, event: StatusUpdateEvent) -> u64 {
+        let id = self.enqueue_to(audience.clone(), event);
+        self.wake_subscribers(audience.as_deref());
+        id
+    }
+
+    /// Append without invoking subscribers, for callers that must order an
+    /// event under their own state lock. Call `wake_for` after unlocking.
+    pub(crate) fn enqueue_for(&self, principal: String, event: StatusUpdateEvent) -> u64 {
+        self.enqueue_to(Some(principal), event)
+    }
+
+    pub(crate) fn wake_for(&self, principal: &str) {
+        self.wake_subscribers(Some(principal));
+    }
+
+    fn enqueue_to(&self, audience: Option<String>, event: StatusUpdateEvent) -> u64 {
         // Numbered under the buffer's lock: numbered outside it, a smaller id
         // could land behind a larger one and a reader that saw the larger would
         // never be pushed the smaller.
@@ -243,10 +259,8 @@ impl EventBus {
         buf.push(EventEntry {
             event_id: id,
             event,
-            audience: audience.clone(),
+            audience,
         });
-        drop(buf);
-        self.wake_subscribers(audience.as_deref());
         id
     }
 

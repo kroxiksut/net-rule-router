@@ -22,6 +22,8 @@ license = "MPL-2.0"
 
 [features]
 fuzzing = []
+# Unwired lifecycle prototype; consent and ordered producer are not implemented.
+ip-insight-prototype = ["dep:ip-insight-rs"]
 
 [dependencies]
 # NOTE: `nrr-application` is deliberately absent. It was declared here and used
@@ -35,6 +37,7 @@ nrr-domain = { path = "../../domain" }
 nrr-platform-api = { path = "../../platform/api" }
 nrr-shared = { path = "../../../shared/contracts" }
 nrr-storage = { path = "../../storage" }
+ip-insight-rs = { version = "=0.1.0", optional = true, default-features = false }
 # The IPC server uses serde-friendly DTOs to wire request/response
 # envelopes; the actual Named Pipe transport (see `ipc.rs` doc-block)
 # layers on top of these types.

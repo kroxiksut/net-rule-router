@@ -55,7 +55,7 @@ pub const BROWSER_FOLLOW: Key = key(
 );
 pub const BROWSER_FOLLOW_UNAVAILABLE: Key = key(
     "settings.browser-extension.follow-unavailable",
-    "Automatic selection is not available yet.",
+    "Automatic selection of country, language and time zone is not available yet. You can enter values manually.",
 );
 pub const BROWSER_LIST_UNKNOWN: Key = key(
     "settings.browser-extension.browsers-unknown",

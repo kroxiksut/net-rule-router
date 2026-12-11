@@ -13,6 +13,16 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
     attach_own_resolver_offers(&deps);
     for op in IpcOperationName::ALL {
         match op {
+            IpcOperationName::IpInsightConsentGet => {
+                registry.register(op, ip_insight_consent::Get(deps.browser_policy.clone()));
+            }
+            IpcOperationName::IpInsightConsentSet => {
+                registry.register_checked(op, ip_insight_consent::Set(deps.browser_policy.clone()));
+            }
+            IpcOperationName::IpInsightConsentPrepare => {
+                registry
+                    .register_checked(op, ip_insight_consent::Prepare(deps.browser_policy.clone()));
+            }
             IpcOperationName::DnsCompatibilityRecheck => {
                 let center = deps
                     .block_notice_center

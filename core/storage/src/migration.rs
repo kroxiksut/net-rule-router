@@ -720,6 +720,16 @@ pub(crate) const STATE_MIGRATIONS: &[MigrationDef] = &[
         name: "add_browser_policy_country",
         stmts: &["ALTER TABLE browser_policy_profiles ADD COLUMN country TEXT"],
     },
+    MigrationDef {
+        version: 88,
+        name: "add_ip_insight_observations",
+        stmts: &["CREATE TABLE ip_insight_observations (sid TEXT NOT NULL, family INTEGER NOT NULL CHECK (family IN (4, 6)), generation BLOB NOT NULL CHECK (length(generation) = 32), connection_generation BLOB NOT NULL CHECK (length(connection_generation) = 32), current_ip TEXT, result_ip TEXT, result_generation BLOB, result_connection_generation BLOB, provider TEXT, country TEXT, timezone TEXT, observed_at INTEGER, PRIMARY KEY (sid, family), CHECK (result_ip IS NULL OR (result_generation IS NOT NULL AND length(result_generation) = 32 AND result_connection_generation IS NOT NULL AND length(result_connection_generation) = 32 AND provider IS NOT NULL AND observed_at IS NOT NULL)))"],
+    },
+    MigrationDef {
+        version: 89,
+        name: "add_ip_insight_source_consents",
+        stmts: &["CREATE TABLE ip_insight_source_consents (sid TEXT NOT NULL, provider TEXT NOT NULL, revision TEXT NOT NULL CHECK (length(revision) = 64), allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)), PRIMARY KEY (sid, provider))"],
+    },
 ];
 
 // nrr_conn_history.db. Rebuildable and versioned on its own, like the traffic
@@ -781,6 +791,8 @@ const CONN_HISTORY_REQUIRED_INDEXES: &[&str] = &["idx_conn_history_hour"];
 
 const STATE_REQUIRED_TABLES: &[&str] = &[
     "schema_migrations",
+    "ip_insight_observations",
+    "ip_insight_source_consents",
     "browser_policy_profiles",
     "route_bindings",
     "behavior_mode",

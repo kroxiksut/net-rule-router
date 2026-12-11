@@ -36,6 +36,9 @@ impl MachineScopedSetting {
             Op::ContractNegotiate
             | Op::BrowserPolicyGet
             | Op::BrowserPolicySecondarySet
+            | Op::IpInsightConsentGet
+            | Op::IpInsightConsentPrepare
+            | Op::IpInsightConsentSet
             | Op::DnsCompatibilityRecheck
             | Op::ServiceHealthGet
             | Op::SnapshotInitialGet

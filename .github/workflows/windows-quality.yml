@@ -92,6 +92,10 @@ jobs:
 
     env:
       NRR_SKIP_QT_HOST: "1"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout
@@ -108,8 +112,15 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Rust artifacts
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.21.0"
+
+      - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
 
       # The same crates and thread count as `check.ps1 -IncludePrivileged`:
       # one thread, because the tests share the machine-wide filter engine and
@@ -134,6 +145,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
 
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 2G
+
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,8 +167,15 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       # Unlike the release, CI may reuse a cache: nothing built here ships.
-      - name: Cache Rust artifacts
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.21.0"
+
+      - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
 
       # The documentation component carries the LGPL/GPL texts the package copies.
       - name: Install Qt

@@ -172,7 +172,7 @@ ColumnLayout {
                 wrapMode: Text.WordWrap
                 color: panel.root.mutedTextColor
                 visible: panel.policy !== null
-                text: panel.root.tr("settings.browser-extension.follow-unavailable", "Automatic selection is not available yet.")
+                text: panel.root.tr("settings.browser-extension.follow-unavailable", "Automatic selection of country, language and time zone is not available yet. You can enter values manually.")
             }
             Label {
                 visible: panel.policy !== null

@@ -73,6 +73,8 @@ pub mod block_notice_journal_store;
 pub mod block_notice_mute_store;
 pub mod boot_clock;
 pub mod boot_integrity;
+#[cfg(feature = "ip-insight-prototype")]
+pub mod ip_insight_coordinator;
 pub mod boot_settings;
 pub mod bootstrap;
 pub mod bounded_set;

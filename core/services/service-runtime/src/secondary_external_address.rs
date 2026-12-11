@@ -129,6 +129,29 @@ pub type SecondaryLinkOfFn = Arc<dyn Fn(&str) -> Option<SecondaryLink> + Send + 
 /// makes the clients re-read.
 pub type ObservedExitSinkFn = Arc<dyn Fn(&SecondaryLink, Ipv4Addr) + Send + Sync>;
 
+/// A source-bound probe is meaningful only if one live snapshot identifies a
+/// unique adapter, OS name and IPv4 source. This does not attest its route.
+pub(crate) fn unambiguous_probe_adapter(
+    adapters: &[nrr_platform_api::adapters::AdapterInfo],
+    index: u32,
+) -> Option<&nrr_platform_api::adapters::AdapterInfo> {
+    if index == 0 {
+        return None;
+    }
+    let mut by_index = adapters.iter().filter(|item| item.index == index);
+    let adapter = by_index.next()?;
+    if by_index.next().is_some() || !adapter.oper_status.is_up() || adapter.adapter_name.is_empty() {
+        return None;
+    }
+    let source = adapter.ipv4_addresses.first()?;
+    if adapters.iter().filter(|item| item.adapter_name == adapter.adapter_name).count() != 1
+        || adapters.iter().filter(|item| item.ipv4_addresses.contains(source)).count() != 1
+    {
+        return None;
+    }
+    Some(adapter)
+}
+
 // ── Values ───────────────────────────────────────────────────────────────────
 
 /// One user's usable additional link, as the announcer needs to see it.
@@ -141,16 +164,19 @@ pub struct SecondaryLink {
     pub source_ipv4: Ipv4Addr,
     /// Human-readable adapter description, carried into the notice.
     pub adapter_name: String,
+    /// OS adapter identity observed with the index and source address.
+    pub os_adapter_id: String,
     /// The link's own next hops: a different set under the same identity is
     /// a move to another network, whose exit may differ.
     pub gateways: Vec<Ipv4Addr>,
 }
 
 impl SecondaryLink {
-    /// What makes this the *same* link as before. The description deliberately
-    /// plays no part: a driver renaming its adapter is not a reconnection.
-    fn identity(&self) -> (u32, Ipv4Addr) {
-        (self.interface_index, self.source_ipv4)
+    /// What makes this the *same observed* link as before. The description is
+    /// display-only; the OS adapter id comes from the same adapter snapshot.
+    /// Equal fields cannot prove that an unobserved recreate did not occur.
+    fn identity(&self) -> (u32, Ipv4Addr, String) {
+        (self.interface_index, self.source_ipv4, self.os_adapter_id.clone())
     }
 }
 
@@ -215,9 +241,12 @@ pub fn bound_secondary_link(
     bound_name: &str,
 ) -> Option<SecondaryLink> {
     let adapter = crate::catch_all_exemptions::bound_adapter(adapters, Some(bound_name))?;
-    if !adapter.oper_status.is_up() {
+    if adapters.iter().filter(|item| item.friendly_name == bound_name || item.adapter_name == bound_name).count() != 1
+    {
         return None;
     }
+    let adapter = unambiguous_probe_adapter(adapters, adapter.index)?;
+    let source_ipv4 = adapter.ipv4_addresses.first().copied()?;
     let name = if adapter.friendly_name.is_empty() {
         &adapter.description
     } else {
@@ -226,8 +255,9 @@ pub fn bound_secondary_link(
     Some(SecondaryLink {
         sid: sid.to_string(),
         interface_index: adapter.index,
-        source_ipv4: adapter.ipv4_addresses.first().copied()?,
+        source_ipv4,
         adapter_name: name.clone(),
+        os_adapter_id: adapter.adapter_name.clone(),
         gateways: adapter.gateways.clone(),
     })
 }
@@ -260,7 +290,7 @@ struct PendingProbe {
 #[derive(Clone, Debug)]
 struct LinkState {
     /// Identity of the link as of the last tick; `None` while it is absent.
-    identity: Option<(u32, Ipv4Addr)>,
+    identity: Option<(u32, Ipv4Addr, String)>,
     /// When `identity` was first seen with its current value, or when the last
     /// unanswered probe came back — both gate the next attempt.
     since: Instant,
@@ -268,6 +298,8 @@ struct LinkState {
     probed: bool,
     /// The only probe allowed to complete this attempt.
     in_flight: Option<u64>,
+    /// Most recent accepted result; invalidated on a change of path.
+    accepted_result: Option<u64>,
     /// Probes started for this incarnation, answered or not.
     attempts: u8,
     announced_at: Option<Instant>,
@@ -290,6 +322,7 @@ impl LinkState {
             since: now,
             probed: false,
             in_flight: None,
+            accepted_result: None,
             attempts: 0,
             announced_at: None,
             touched: now,
@@ -304,6 +337,7 @@ impl LinkState {
     /// hold an address that must now be withdrawn.
     fn end_incarnation(&mut self) -> bool {
         self.in_flight = None;
+        self.accepted_result = None;
         self.told_address = None;
         self.recheck = false;
         std::mem::take(&mut self.told)
@@ -422,7 +456,7 @@ impl ExternalAddressAnnouncer {
             entry.touched = now;
             let identity = link.identity();
             let path = path_of(link);
-            if entry.identity != Some(identity) {
+            if entry.identity.as_ref() != Some(&identity) {
                 // A new incarnation: a fresh connection, a re-IP, or a move to
                 // a different adapter. The announcement time survives — it is
                 // the floor a flapping tunnel is measured against.
@@ -440,6 +474,9 @@ impl ExternalAddressAnnouncer {
             if woke || entry.path != path {
                 entry.path = path;
                 entry.recheck = entry.told;
+                entry.accepted_result = None;
+                // The old answer describes a path that may no longer exist.
+                entry.in_flight = None;
                 entry.rearm(now);
             }
             if entry.probed || entry.in_flight.is_some() || entry.attempts >= MAX_PROBE_ATTEMPTS {
@@ -477,9 +514,24 @@ impl ExternalAddressAnnouncer {
             entry.attempts = 0;
         }
         evict_overflow(&mut state);
+        if let Some(bus) = self.events.as_ref() {
+            for sid in &withdrawn {
+                bus.enqueue_for(sid.clone(), StatusUpdateEvent::SecondaryExternalAddressCleared { sid: sid.clone() });
+            }
+        }
         drop(state);
-        for sid in withdrawn {
-            self.withdraw(sid);
+        for sid in &withdrawn {
+            tracing::info!(
+                target: "nrr::interfaces",
+                msg_key = "secext-withdrawn",
+                sid = %sid,
+                "additional route went down or changed — its external address is no longer shown",
+            );
+        }
+        if let Some(bus) = self.events.as_ref() {
+            for sid in &withdrawn {
+                bus.wake_for(sid);
+            }
         }
         due
     }
@@ -488,21 +540,6 @@ impl ExternalAddressAnnouncer {
     /// check off, which ends nothing about the link itself.
     pub fn forget(&self, sid: &str) {
         self.lock().remove(sid);
-    }
-
-    fn withdraw(&self, sid: String) {
-        tracing::info!(
-            target: "nrr::interfaces",
-            msg_key = "secext-withdrawn",
-            sid = %sid,
-            "additional route went down or changed — its external address is no longer shown",
-        );
-        if let Some(bus) = self.events.as_ref() {
-            bus.publish_for(
-                sid.clone(),
-                StatusUpdateEvent::SecondaryExternalAddressCleared { sid },
-            );
-        }
     }
 
     /// Fold one probe answer into the state and publish if the anti-spam rules
@@ -545,35 +582,42 @@ impl ExternalAddressAnnouncer {
             );
             return AnnounceOutcome::NoAddress;
         };
+        entry.accepted_result = Some(probe.id);
         if std::mem::take(&mut entry.recheck) && entry.told_address == Some(address) {
             drop(state);
             self.file_observed(link, address);
-            return AnnounceOutcome::Unchanged;
+            return if self.result_is_current(probe) {
+                AnnounceOutcome::Unchanged
+            } else {
+                AnnounceOutcome::Stale
+            };
         }
 
         let too_soon = entry
             .announced_at
             .is_some_and(|at| now.saturating_duration_since(at) < ANNOUNCE_MIN_INTERVAL);
-        entry.told = true;
-        entry.told_address = Some(address);
         if too_soon {
             drop(state);
             self.file_observed(link, address);
+            // The previous address was withdrawn when the link went down, so
+            // the value is still owed; only the announcement is held back.
+            if !self.publish_observed_if_current(probe, address, true, now) {
+                return AnnounceOutcome::Stale;
+            }
             tracing::debug!(
                 target: "nrr::interfaces",
                 sid = %link.sid,
                 "additional route changed its external address again within the quiet period — notice suppressed",
             );
-            // The previous address was withdrawn when the link went down, so
-            // the value is still owed; only the announcement is held back.
-            self.publish_observed(link, address, true);
             return AnnounceOutcome::SuppressedTooSoon;
         }
 
-        entry.announced_at = Some(now);
         drop(state);
         self.file_observed(link, address);
 
+        if !self.publish_observed_if_current(probe, address, false, now) {
+            return AnnounceOutcome::Stale;
+        }
         tracing::info!(
             target: "nrr::interfaces",
             msg_key = "secext-observed",
@@ -581,7 +625,6 @@ impl ExternalAddressAnnouncer {
             adapter = %link.adapter_name,
             "external address of the additional route observed after it connected — telling the user",
         );
-        self.publish_observed(link, address, false);
         AnnounceOutcome::Announced
     }
 
@@ -592,9 +635,23 @@ impl ExternalAddressAnnouncer {
         }
     }
 
-    fn publish_observed(&self, link: &SecondaryLink, address: Ipv4Addr, quiet: bool) {
+    fn result_is_current(&self, probe: &PendingProbe) -> bool {
+        self.lock().get(&probe.link.sid).is_some_and(|entry| entry.accepted_result == Some(probe.id))
+    }
+
+    fn publish_observed_if_current(&self, probe: &PendingProbe, address: Ipv4Addr, quiet: bool, now: Instant) -> bool {
+        let link = &probe.link;
+        let mut state = self.lock();
+        let Some(entry) = state.get_mut(&link.sid).filter(|entry| entry.accepted_result == Some(probe.id)) else {
+            return false;
+        };
+        entry.told = true;
+        entry.told_address = Some(address);
+        if !quiet {
+            entry.announced_at = Some(now);
+        }
         if let Some(bus) = self.events.as_ref() {
-            bus.publish_for(
+            bus.enqueue_for(
                 link.sid.clone(),
                 StatusUpdateEvent::SecondaryExternalAddressObserved {
                     sid: link.sid.clone(),
@@ -604,6 +661,11 @@ impl ExternalAddressAnnouncer {
                 },
             );
         }
+        drop(state);
+        if let Some(bus) = self.events.as_ref() {
+            bus.wake_for(&link.sid);
+        }
+        true
     }
 
     /// Run one probe off the caller's thread and report back.
@@ -671,6 +733,7 @@ mod tests {
             interface_index: index,
             source_ipv4: Ipv4Addr::from(source),
             adapter_name: "Test VPN Adapter".to_string(),
+            os_adapter_id: format!("test-{index}"),
             gateways: Vec::new(),
         }
     }
@@ -907,6 +970,38 @@ mod tests {
             a.on_probe_result(&new_probe, Some(addr(11)), t1 + LINK_SETTLE * 2),
             AnnounceOutcome::Announced
         );
+    }
+
+    #[test]
+    fn a_probe_from_before_a_gateway_change_cannot_publish() {
+        let a = announcer();
+        let t0 = Instant::now();
+        let old = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&old), t0);
+        let pending = start_probe(&a, &old, t0 + LINK_SETTLE);
+        let mut changed = old.clone();
+        changed.gateways = vec![Ipv4Addr::new(10, 88, 1, 1)];
+        let changed_at = t0 + LINK_SETTLE + Duration::from_secs(1);
+        a.observe(std::slice::from_ref(&changed), changed_at);
+        assert_eq!(a.on_probe_result(&pending, Some(addr(10)), changed_at), AnnounceOutcome::Stale);
+        assert_eq!(a.observe(std::slice::from_ref(&changed), changed_at + LINK_SETTLE).len(), 1);
+    }
+
+    #[test]
+    fn a_reused_index_and_source_with_a_different_os_identity_rejects_old_probe() {
+        let a = announcer();
+        let t0 = Instant::now();
+        let original = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&original), t0);
+        let old_probe = start_probe(&a, &original, t0 + LINK_SETTLE);
+        let replacement = SecondaryLink {
+            os_adapter_id: "replacement-interface".into(),
+            ..original.clone()
+        };
+        let changed_at = t0 + LINK_SETTLE + Duration::from_secs(1);
+        a.observe(std::slice::from_ref(&replacement), changed_at);
+        assert_eq!(a.on_probe_result(&old_probe, Some(addr(10)), changed_at), AnnounceOutcome::Stale);
+        assert_eq!(a.observe(std::slice::from_ref(&replacement), changed_at + LINK_SETTLE).len(), 1);
     }
 
     #[test]
@@ -1148,6 +1243,100 @@ mod tests {
     /// The interfaces screens re-read their rows when the push arrives, so an
     /// observed exit must already be filed there by then; an unanswered probe
     /// files nothing.
+    #[test]
+    fn disconnect_during_sink_does_not_publish_a_stale_address() {
+        use std::sync::mpsc;
+        let bus = Arc::new(EventBus::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let a = Arc::new(ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+            .with_sleeps(Arc::default())
+            .with_observed_sink(Arc::new(move |_, _| {
+                entered_tx.send(()).expect("notify");
+                release_rx.lock().expect("lock").recv().expect("release");
+            })));
+        let t0 = Instant::now();
+        let l = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&l), t0);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        let worker_a = Arc::clone(&a);
+        let worker = std::thread::spawn(move || worker_a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("sink entered");
+        a.observe(&[], t0 + LINK_SETTLE + Duration::from_secs(1));
+        release_tx.send(()).expect("release sink");
+        worker.join().expect("worker");
+        assert!(published(&bus).iter().all(|event| !matches!(event, StatusUpdateEvent::SecondaryExternalAddressObserved { .. })), "a disconnected probe must not publish the stale address");
+    }
+
+    #[test]
+    fn event_waker_can_reenter_state_after_publish_and_withdrawal() {
+        use crate::ipc_handlers::event_bus::PushWaker;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bus = Arc::new(EventBus::new());
+        let a = Arc::new(
+            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+                .with_sleeps(Arc::default()),
+        );
+        let observed_locked = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&a);
+        let seen = Arc::clone(&observed_locked);
+        let sub = bus.subscribe_as("reentry".into(), Some(SID.into()), None);
+        bus.set_waker(
+            &sub.subscription_id,
+            PushWaker::new(move || {
+                if let Some(a) = weak.upgrade() {
+                    if a.state.try_lock().is_err() {
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                }
+            }),
+        );
+        let now = Instant::now();
+        let current = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&current), now);
+        let pending = start_probe(&a, &current, now + LINK_SETTLE);
+        assert_eq!(a.on_probe_result(&pending, Some(addr(11)), now + LINK_SETTLE), AnnounceOutcome::Announced);
+        a.observe(&[], now + LINK_SETTLE + Duration::from_secs(1));
+        assert!(!observed_locked.load(Ordering::SeqCst), "event waker must run outside the state mutex");
+    }
+
+    #[test]
+    fn old_sink_finishing_after_reconnect_cannot_overwrite_the_new_event() {
+        use std::sync::mpsc;
+        let bus = Arc::new(EventBus::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let stored = Arc::new(Mutex::new(None));
+        let sink_stored = Arc::clone(&stored);
+        let a = Arc::new(ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+            .with_sleeps(Arc::default())
+            .with_observed_sink(Arc::new(move |_, address| {
+                if address == addr(10) {
+                    entered_tx.send(()).expect("notify");
+                    release_rx.lock().expect("lock").recv().expect("release");
+                }
+                *sink_stored.lock().expect("stored") = Some(address);
+            })));
+        let t0 = Instant::now();
+        let l = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&l), t0);
+        let old = start_probe(&a, &l, t0 + LINK_SETTLE);
+        let worker_a = Arc::clone(&a);
+        let worker = std::thread::spawn(move || worker_a.on_probe_result(&old, Some(addr(10)), t0 + LINK_SETTLE));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("sink entered");
+        let down = t0 + LINK_SETTLE + Duration::from_secs(1);
+        a.observe(&[], down);
+        a.observe(std::slice::from_ref(&l), down + Duration::from_secs(1));
+        let next = start_probe(&a, &l, down + Duration::from_secs(1) + LINK_SETTLE);
+        assert_eq!(a.on_probe_result(&next, Some(addr(11)), down + Duration::from_secs(1) + LINK_SETTLE), AnnounceOutcome::Announced);
+        release_tx.send(()).expect("release sink");
+        assert_eq!(worker.join().expect("worker"), AnnounceOutcome::Stale);
+        assert!(matches!(published(&bus).last(), Some(StatusUpdateEvent::SecondaryExternalAddressObserved { external_address, .. }) if external_address == "203.0.113.11"));
+        assert_eq!(*stored.lock().expect("stored"), Some(addr(11)), "a late sink must not overwrite the new stored address");
+    }
+
     #[test]
     fn an_observed_exit_is_filed_for_the_interfaces_screens_before_the_push() {
         let bus = Arc::new(EventBus::new());
@@ -1468,6 +1657,33 @@ mod tests {
         }
         assert!(!opted_in(SID), "the user switched it off");
         assert!(opted_in("S-1-5-21-someone-else"), "the choice is per user");
+    }
+
+    #[test]
+    fn a_bound_link_with_an_ambiguous_interface_index_is_not_probed() {
+        use nrr_platform_api::adapters::{AdapterInfo, IfOperStatus, InterfaceType};
+        let first = AdapterInfo {
+            index: 9,
+            adapter_name: "wg0".into(),
+            description: String::new(),
+            friendly_name: "wg0".into(),
+            mac: None,
+            interface_type: InterfaceType::Tunnel,
+            oper_status: IfOperStatus::Up,
+            ipv4_addresses: vec![Ipv4Addr::new(10, 88, 1, 41)],
+            ipv6_addresses: Vec::new(),
+            gateways: Vec::new(),
+        };
+        let duplicate = AdapterInfo {
+            adapter_name: "wg1".into(),
+            friendly_name: "wg1".into(),
+            ..first.clone()
+        };
+        assert!(bound_secondary_link(SID, &[first.clone(), duplicate], "wg0").is_none());
+        let reused_name = AdapterInfo { index: 10, ..first.clone() };
+        assert!(bound_secondary_link(SID, &[first.clone(), reused_name], "wg0").is_none());
+        let unknown_index = AdapterInfo { index: 0, ..first };
+        assert!(bound_secondary_link(SID, &[unknown_index], "wg0").is_none());
     }
 
     #[test]

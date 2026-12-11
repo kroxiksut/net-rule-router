@@ -391,6 +391,32 @@ fn an_unruled_os_cached_host_can_be_named_without_becoming_enforced() {
 }
 
 #[test]
+fn documentation_dns_answers_do_not_enter_cache_from_observation_or_os_cache() {
+    use nrr_platform_api::dns::{MockDnsCacheRead, OsCachedResolution};
+    let (cache, lookup) = in_memory_cache();
+    let reader = Arc::new(MockDnsCacheRead::new());
+    let c = consumer(
+        vec![zone_rule("r1", "example")],
+        cache,
+        Arc::clone(&lookup) as Arc<dyn FqdnCacheLookup>,
+        active_sid("S-A"),
+    )
+    .with_dns_cache_read(Arc::clone(&reader) as Arc<dyn DnsCacheReadPort>);
+    for (index, address) in [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]].into_iter().enumerate() {
+        let observed = format!("observed{index}.example");
+        let seeded = format!("seeded{index}.example");
+        c.consume(&[obs(&observed, address)], SystemTime::now());
+        reader.set_entries(vec![OsCachedResolution {
+            canonical_hostname: seeded.clone(),
+            addresses: vec![IpAddr::V4(Ipv4Addr::from(address))],
+        }]);
+        c.seed_from_os_cache(SystemTime::now());
+        assert!(lookup.ips_for_hostname(&observed).is_empty(), "observed {observed}");
+        assert!(lookup.ips_for_hostname(&seeded).is_empty(), "seeded {seeded}");
+    }
+}
+
+#[test]
 fn seed_from_os_cache_caches_rule_matches_skips_others_and_loopback() {
     use nrr_platform_api::dns::{MockDnsCacheRead, OsCachedResolution};
     let (cache, lookup) = in_memory_cache();
