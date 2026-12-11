@@ -18,7 +18,9 @@ fn repo_file(relative: &str) -> String {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .join(relative);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 fn locale_leaf(locale: &str, key: &str) -> String {
@@ -77,7 +79,10 @@ fn function_body<'a>(file: &str, source: &'a str, name: &str) -> (usize, &'a str
         .find(&format!("function {name}("))
         .unwrap_or_else(|| panic!("{file}: `{name}` is gone"));
     let rest = &source[start..];
-    (start, &rest[..rest.find("\n    }\n").unwrap_or(rest.len())])
+    let end = rest
+        .find("\n    }\n")
+        .unwrap_or_else(|| panic!("{file}: cannot find the end of `{name}`"));
+    (start, &rest[..end])
 }
 
 /// Where success is announced for one confirmed mutation: `confirm` sends the

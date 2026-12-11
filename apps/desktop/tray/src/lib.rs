@@ -237,6 +237,9 @@ pub const WINDOW_WORDS: &[&str] = &[
     "status.settings-restore-adapter-missing",
     "status.settings-restore-nothing",
     "status.settings-restored",
+    "status.sidecar-comments-conflict",
+    "status.sidecar-comments-copy-draft",
+    "status.sidecar-comments-save-failed",
     // What is left of the family in the main files: the window shows it too.
     "tray.",
 ];

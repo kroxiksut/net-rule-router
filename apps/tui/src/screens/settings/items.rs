@@ -323,6 +323,11 @@ impl ItemId {
     /// deliberately excluded from static navigation.
     pub fn search_id(self) -> Option<String> {
         let id = match self {
+            Self::BrowserCountryMode => "browser:country",
+            Self::BrowserLanguageMode => "browser:language",
+            Self::BrowserLanguageValue => "browser:language-value",
+            Self::BrowserTimezoneMode => "browser:timezone",
+            Self::BrowserTimezoneValue => "browser:timezone-value",
             Self::DesktopNotice(i) => {
                 return [
                     "desktop-notice:show",

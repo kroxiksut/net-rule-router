@@ -26,6 +26,20 @@ struct DeadlineStream {
 // owned by its thread; once spawn returns the child is killed and reaped.
 static LAUNCH_BUSY: AtomicBool = AtomicBool::new(false);
 
+fn worker_slot_name() -> String {
+    // SAFETY: getuid has no arguments or memory safety preconditions.
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(test))]
+    {
+        format!("nrr-peer-verifier-{uid}")
+    }
+    // Each nextest test is a separate process under the same UID.
+    #[cfg(test)]
+    {
+        format!("nrr-peer-verifier-test-{uid}-{}", std::process::id())
+    }
+}
+
 fn bounded_worker(mut cmd: Command, deadline: Instant) -> io::Result<Vec<u8>> {
     LAUNCH_BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -35,8 +49,7 @@ fn bounded_worker(mut cmd: Command, deadline: Instant) -> io::Result<Vec<u8>> {
     let slot = (|| {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixListener};
-        // SAFETY: getuid has no arguments or memory safety preconditions.
-        let name = format!("nrr-peer-verifier-{}", unsafe { libc::getuid() });
+        let name = worker_slot_name();
         UnixListener::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)
     })();
     let slot = match slot {
@@ -567,18 +580,16 @@ mod tests {
                 Ok(())
             });
         }
-        let result = bounded_worker(command, Instant::now() + Duration::from_secs(2));
-        assert!(
-            result.is_ok(),
-            "verifier inherited the connected service socket"
-        );
+        bounded_worker(command, Instant::now() + Duration::from_secs(2))
+            .expect("verifier must launch without inheriting the service socket");
     }
 
     #[test]
     fn another_process_holding_the_worker_slot_denies_a_new_launch() {
         let _serial = TEST_WORKER_SLOT.lock().expect("test slot");
         use std::io::BufRead;
-        let mut holder = Command::new("python3").args(["-c", "import os,socket,time; s=socket.socket(socket.AF_UNIX); s.bind('\\0nrr-peer-verifier-'+str(os.getuid())); print('ready',flush=True); time.sleep(3)"])
+        let mut holder = Command::new("python3").args(["-c", "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind('\\0'+sys.argv[1]); print('ready',flush=True); time.sleep(3)"])
+            .arg(worker_slot_name())
             .stdout(Stdio::piped()).spawn().expect("start other process");
         let mut ready = String::new();
         std::io::BufReader::new(holder.stdout.take().expect("holder stdout"))
@@ -591,9 +602,11 @@ mod tests {
         );
         let _ = holder.kill();
         let _ = holder.wait();
-        assert!(
-            result.is_err(),
-            "another host's active worker did not prevent launch"
+        assert_eq!(
+            result
+                .expect_err("the other process owns the worker slot")
+                .kind(),
+            io::ErrorKind::AddrInUse
         );
     }
 

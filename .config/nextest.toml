@@ -7,3 +7,10 @@
 # the whole gate.
 slow-timeout = { period = "60s", terminate-after = 5 }
 fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'test(=every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space)'
+# The window runs several offscreen Qt processes across themes and scales.
+# Keep their CPU available and allow for the combined duration of the cases.
+threads-required = "num-test-threads"
+slow-timeout = { period = "60s", terminate-after = 8 }

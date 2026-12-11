@@ -31,6 +31,7 @@ Item {
         property color mutedTextColor: theme.colorTextMuted
         property bool ruleEditsLocked: false
         readonly property var context: ({ overlapConfirmationMaxBytes: 16384 })
+        property var rpc: revokeRpc
         function tr(key, fallback) { return fallback }
         function ruleTypeLabel(type) { return type }
         function routeLabel(route) {
@@ -41,7 +42,24 @@ Item {
         function rulesModelEdited() {}
         function _recomputeRulesDirty() {}
         function commitPrefs(changes) { prefs = Object.assign({}, prefs, changes) }
+        function installDurableOverlapSignature(signature) {
+            commitPrefs({ routeOverlapsConfirmedSig: signature })
+        }
         property string statusLine
+    }
+
+    QtObject {
+        id: revokeRpc
+        property string requestedKey: ""
+        function rpcOverlapRevokeConfirmation(key) {
+            requestedKey = key
+            return "revoke"
+        }
+        function registerRpcCallback(request, callback) {
+            const remaining = String(stub.prefs.routeOverlapsConfirmedSig || "")
+                .split("|").filter(key => key !== requestedKey).join("|")
+            callback(true, { "route-overlaps-confirmed-sig": remaining }, "", "")
+        }
     }
 
     Theme.ThemeTokens { id: theme }

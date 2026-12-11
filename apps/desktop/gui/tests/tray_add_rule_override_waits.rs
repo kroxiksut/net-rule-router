@@ -27,7 +27,9 @@ fn the_tray_outcome_names_the_confirmation_and_opens_the_rules() {
         "a held rule is reported as plainly added"
     );
     assert!(
-        window.contains("Rules.additionUndoRecord(plan), _awaitsConfirmation(plan))"),
+        window.contains("var undo = Rules.additionUndoRecord(plan)")
+            && window
+                .contains("trayHost.noteAddRuleOutcome(message, undo, _awaitsConfirmation(plan))"),
         "the notice is not told that the rule waits"
     );
     let tray = repo_file("apps/desktop/qml/Tray.qml");

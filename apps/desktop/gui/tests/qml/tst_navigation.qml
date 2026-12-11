@@ -283,7 +283,7 @@ Item {
             sidebar.diagnosticsNavExpanded = false;
             wait(150);
             var buttons = canvas.subButtons();
-            var ids = ["application", "notifications", "diagnostics", "traffic", "routing", "service", "presets", "experimental", "updates"];
+            var ids = ["application", "notifications", "diagnostics", "traffic", "routing", "browser-extension", "service", "presets", "experimental", "updates"];
             compare(buttons.length, ids.length);
             for (var i = 0; i < buttons.length; i++)
                 activate(buttons[i], "settings", ids[i]);

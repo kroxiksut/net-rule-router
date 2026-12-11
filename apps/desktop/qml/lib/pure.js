@@ -229,7 +229,7 @@ function settingsCategories(updateCheckAvailable) {
         { id: "diagnostics", key: "settings.group.logs-diagnostics", fallback: "Logs and diagnostics", icon: "diagnostics" },
         { id: "traffic", key: "settings.traffic.category", fallback: "Traffic statistics", icon: "traffic-in" },
         { id: "routing", key: "settings.group.routing-behavior", fallback: "Routing behavior", icon: "routing" },
-        { id: "browser-extension", key: "settings.browser-extension.title", fallback: "Browser extension", icon: "" },
+        { id: "browser-extension", key: "settings.browser-extension.title", fallback: "Browser extension", icon: "browser-extension" },
         { id: "service", key: "settings.service.title", fallback: "Service management", icon: "shield" },
         { id: "presets", key: "settings.category.presets", fallback: "Rules and settings files", icon: "load-list" },
         { id: "experimental", key: "settings.group.experimental", fallback: "Experimental", icon: "experimental" },

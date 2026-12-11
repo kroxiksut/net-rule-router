@@ -224,6 +224,9 @@ fn every_setter_is_held_to_what_it_read() {
         "rpcTrafficHistoryMergeSet",
         "rpcApplyFailurePolicySet",
     ];
+    // These setters carry the observed and desired values together. The
+    // browser settings QML test checks the observed draft on a rejected save.
+    const COMPARE_AND_SET: &[&str] = &["rpcBrowserPolicySecondarySet"];
     let mut called = std::collections::BTreeSet::new();
     let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../qml")];
     while let Some(dir) = stack.pop() {
@@ -257,7 +260,11 @@ fn every_setter_is_held_to_what_it_read() {
     );
     let unplaced: Vec<&String> = called
         .iter()
-        .filter(|n| !WHOLE.contains(&n.as_str()) && !PARTIAL.contains(&n.as_str()))
+        .filter(|n| {
+            !WHOLE.contains(&n.as_str())
+                && !PARTIAL.contains(&n.as_str())
+                && !COMPARE_AND_SET.contains(&n.as_str())
+        })
         .collect();
     assert!(
         unplaced.is_empty(),

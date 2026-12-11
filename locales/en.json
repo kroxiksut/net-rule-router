@@ -188,6 +188,8 @@
       "language": "Language",
       "timezone": "Time zone",
       "country": "Country (two-letter code)",
+      "language-value": "Custom language code",
+      "timezone-value": "Custom time zone",
       "unknown": "Unknown",
       "inherit": "Use inherited settings",
       "browser-default": "Do not change — use browser settings",

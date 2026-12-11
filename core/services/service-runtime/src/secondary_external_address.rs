@@ -906,6 +906,22 @@ mod tests {
     }
 
     #[test]
+    fn a_disconnected_probe_cannot_publish_after_the_same_link_reconnects() {
+        let a = announcer();
+        let t0 = Instant::now();
+        let current = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&current), t0);
+        assert_eq!(a.observe(std::slice::from_ref(&current), t0 + LINK_SETTLE), vec![current.clone()]);
+        a.observe(&[], t0 + LINK_SETTLE + Duration::from_secs(1));
+        a.observe(std::slice::from_ref(&current), t0 + LINK_SETTLE + Duration::from_secs(2));
+        assert_eq!(
+            a.on_probe_result(&current, Some(addr(10)), t0 + LINK_SETTLE + Duration::from_secs(3)),
+            AnnounceOutcome::Stale,
+            "an answer from the disconnected incarnation must not be published"
+        );
+    }
+
+    #[test]
     fn a_probe_answer_for_an_unknown_principal_is_dropped() {
         let a = announcer();
         let stranger = SecondaryLink {

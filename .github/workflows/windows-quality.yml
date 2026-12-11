@@ -22,6 +22,10 @@ jobs:
     # only moves the failure to whichever step runs first.
     env:
       NRR_SKIP_QT_HOST: "1"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout
@@ -40,8 +44,15 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache Rust artifacts
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.21.0"
+
+      - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
 
       # Prebuilt binaries; bootstrap.ps1 then finds nextest and builds nothing.
       # check.ps1 runs the tests through nextest when present.

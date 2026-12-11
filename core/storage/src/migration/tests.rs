@@ -280,6 +280,7 @@ fn run_state_migrations_empty_db() {
             "kill_switch_strict_shared_ips_by_default",
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
+            "add_browser_policy_country",
         ]
     );
 }
@@ -613,6 +614,8 @@ fn shipped_state_checksums_are_unchanged() {
             (83, "09991a8bfe859891"),
             (84, "ceb379253d3fec7d"),
             (85, "5e7f4b6ff972a662"),
+            (86, "2931187ce3f68b5c"),
+            (87, "17706223c847b0e3"),
         ],
     );
 }
@@ -1155,6 +1158,7 @@ fn upgrade_state_db_from_v1_to_v2() {
             "kill_switch_strict_shared_ips_by_default",
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
+            "add_browser_policy_country",
         ]
     );
 
@@ -1283,6 +1287,7 @@ fn upgrade_state_db_from_v2_to_v3() {
             "kill_switch_strict_shared_ips_by_default",
             "external_address_auto_check_by_default",
             "add_browser_policy_profiles",
+            "add_browser_policy_country",
         ]
     );
 

@@ -109,9 +109,14 @@ fn run_qml_fixture(runner: &Path, case: &Path, fixture: &str) {
     let mut child = command
         .spawn()
         .unwrap_or_else(|error| panic!("launch {}: {error}", runner.display()));
-    // The full-window fixture can exceed 30 seconds on a busy test machine.
-    // Keep a finite deadline for each runner, including when invoked without nextest.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // The full window takes longer to start and tear down on software-rendered
+    // Qt. Keep a separate finite deadline for every child process.
+    let budget = if fixture == "tst_search_window.qml" {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(60)
+    };
+    let deadline = Instant::now() + budget;
     let status = loop {
         if let Some(status) = child
             .try_wait()

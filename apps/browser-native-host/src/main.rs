@@ -2,6 +2,8 @@
 mod firefox_session;
 
 fn main() {
+    #[cfg(windows)]
+    let _ = nrr_platform_windows::dll_search::restrict_dll_search();
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--firefox-timezone-session"))
@@ -22,7 +24,5 @@ fn main() {
             1
         });
     }
-    #[cfg(windows)]
-    let _ = nrr_platform_windows::dll_search::restrict_dll_search();
     let _ = nrr_browser_native_host::run_stdio();
 }

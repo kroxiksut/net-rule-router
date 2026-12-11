@@ -108,7 +108,7 @@ fn a_write_the_service_caused_waits_for_the_bound_files() {
     for caller in ["handleRulesAddedFromTray", "_rereadAfterServiceWrite"] {
         let body = function_body(&controller, caller);
         assert!(
-            body.contains("_followServiceIntoBoundFiles()"),
+            body.contains("_followServiceIntoBoundFiles(stillCurrent)"),
             "{caller} writes before the window knows a binding made elsewhere"
         );
         assert!(!body.contains("_followServiceIntoFiles(false)"), "{caller}");

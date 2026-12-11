@@ -18,11 +18,16 @@ Item {
     QtObject {
         id: cleanupBridge
         property int serial: 0
+        property var overlapRequests: ({})
         property string reviewExport: ""
         property int reviewExportWrites: 0
         property int emptyCommentGcCalls: 0
         function rpcRetentionSettingsGet() { return ""; }
-        function rpcRulesOverlaps() { return "cleanup-" + (++serial); }
+        function rpcRulesOverlaps(rulesJson) {
+            const id = "cleanup-" + (++serial);
+            overlapRequests[id] = rulesJson;
+            return id;
+        }
         property int listSerial: 0
         function rpcRulesList() { return "cleanup-list-" + (++listSerial); }
         function rpcSidecarCommentReadAll() { return "review-comments"; }
@@ -100,6 +105,7 @@ Item {
         function cleanup() {
             if (app) app.destroy();
             fixture.nrrNativeBridge = null;
+            cleanupBridge.overlapRequests = ({});
         }
 
         function openResult(id) {
@@ -524,14 +530,22 @@ Item {
                     "target-route": "primary", enabled: true });
             }
             function analyzeSource() {
+                const book = app._buildRulesJsonFromModel();
                 var pair = { apex: "example.com", "apex-route": "primary",
                     "apex-rule-id": Rules.sequentialRuleId(1), "covered-host": app.rulesModel.get(0).matchValue,
                     "covered-route": "primary", "covered-rule-id": Rules.sequentialRuleId(0), redundant: true };
                 tryVerify(function() {
                     if (!app._rulesOverlapInFlight) app.refreshRulesOverlaps();
-                    app.rpc.handleRpcResponse("cleanup-" + cleanupBridge.serial, true,
-                        { pairs: [pair], "cleanup-available": false }, "", "");
-                    return app._rulesOverlapBookJson === app._buildRulesJsonFromModel() && !app._rulesOverlapStale;
+                    // A preview can send another request while the full book
+                    // is still in flight. Reply to each pending request once.
+                    for (const id of Object.keys(app.rpc.pendingRpc)) {
+                        if (!Object.prototype.hasOwnProperty.call(cleanupBridge.overlapRequests, id)) continue;
+                        const pairs = cleanupBridge.overlapRequests[id] === book ? [pair] : [];
+                        app.rpc.handleRpcResponse(id, true, { pairs: pairs, "cleanup-available": false }, "", "");
+                    }
+                    return app._rulesOverlapBookJson === book && !app._rulesOverlapStale
+                        && app.rulesOverlapPairs.length === 1
+                        && app.rulesOverlapPairs[0]["covered-host"] === pair["covered-host"];
                 });
                 return pair;
             }

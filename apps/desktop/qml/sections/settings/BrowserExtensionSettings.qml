@@ -180,6 +180,7 @@ ColumnLayout {
                 text: panel.root.tr("settings.browser-extension.country", "Country (two-letter code)")
             }
             ThemedTextField {
+                property string searchTargetId: "setting.browser-extension.country"
                 theme: panel.root.uiTheme
                 Layout.fillWidth: true
                 visible: panel.policy !== null
@@ -198,6 +199,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: languageCombo
+                property string searchTargetId: "setting.browser-extension.language"
                 theme: panel.root.uiTheme
                 Layout.fillWidth: true
                 visible: panel.policy !== null
@@ -212,6 +214,7 @@ ColumnLayout {
             }
             ThemedTextField {
                 id: languageInput
+                property string searchTargetId: "setting.browser-extension.language-value"
                 theme: panel.root.uiTheme
                 Layout.fillWidth: true
                 visible: panel.policy !== null && panel.languageMode === "configured"
@@ -229,6 +232,7 @@ ColumnLayout {
             }
             ThemedComboBox {
                 id: timezoneCombo
+                property string searchTargetId: "setting.browser-extension.timezone"
                 theme: panel.root.uiTheme
                 Layout.fillWidth: true
                 visible: panel.policy !== null
@@ -243,6 +247,7 @@ ColumnLayout {
             }
             ThemedTextField {
                 id: timezoneInput
+                property string searchTargetId: "setting.browser-extension.timezone-value"
                 theme: panel.root.uiTheme
                 Layout.fillWidth: true
                 visible: panel.policy !== null && panel.timezoneMode === "configured"

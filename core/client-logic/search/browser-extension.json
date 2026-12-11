@@ -15,5 +15,110 @@
     "gui_category": "browser-extension",
     "tui_category": "browser-extension",
     "surfaces": ["gui", "tui"]
+  },
+  {
+    "owner": "browser-extension",
+    "id": "setting.browser-extension.country",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.browser-extension.country",
+    "title_fallback": "Country (two-letter code)",
+    "path_key": "settings.browser-extension.title",
+    "path_fallback": "Browser extension",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "tui_item": "browser:country",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "browser-extension",
+    "id": "setting.browser-extension.language",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.browser-extension.language",
+    "title_fallback": "Language",
+    "path_key": "settings.browser-extension.title",
+    "path_fallback": "Browser extension",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "tui_item": "browser:language",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "browser-extension",
+    "id": "setting.browser-extension.language-value",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.browser-extension.language-value",
+    "title_fallback": "Custom language code",
+    "path_key": "settings.browser-extension.title",
+    "path_fallback": "Browser extension",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "tui_item": "browser:language-value",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "browser-extension",
+    "id": "setting.browser-extension.timezone",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.browser-extension.timezone",
+    "title_fallback": "Time zone",
+    "path_key": "settings.browser-extension.title",
+    "path_fallback": "Browser extension",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "tui_item": "browser:timezone",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "browser-extension",
+    "id": "setting.browser-extension.timezone-value",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.browser-extension.timezone-value",
+    "title_fallback": "Custom time zone",
+    "path_key": "settings.browser-extension.title",
+    "path_fallback": "Browser extension",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "browser-extension",
+    "tui_category": "browser-extension",
+    "tui_item": "browser:timezone-value",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
   }
 ]
