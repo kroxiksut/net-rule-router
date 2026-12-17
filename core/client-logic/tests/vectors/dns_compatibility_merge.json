@@ -1,6 +1,38 @@
 {
   "cases": [
     {
+      "name": "component readiness cannot clear a reported outage without a system DNS reply",
+      "input": {
+        "previous": {"instance-id":"service-a","sequence":1,"status":"limited","issues":[{"program":"browser","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":false}]},
+        "incoming": {"instance-id":"service-a","sequence":2,"status":"unchecked","last-checked-ms":30,"resolver":{"listener":"ready","redirect":"ready","upstream":"ready"},"issues":[]}
+      },
+      "expected": {"status":"needs-recheck","issues":[{"program":"browser","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":true}]}
+    },
+    {
+      "name": "an older successful system DNS reply cannot clear a newer resolver outage",
+      "input": {
+        "previous": {"instance-id":"service-a","sequence":1,"status":"limited","issues":[{"program":"browser","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":false}]},
+        "incoming": {"instance-id":"service-a","sequence":2,"status":"unchecked","last-checked-ms":19,"resolver":{"listener":"ready","redirect":"ready","upstream":"ready","system-path":"reachable"},"issues":[]}
+      },
+      "expected": {"status":"needs-recheck","issues":[{"program":"browser","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":true}]}
+    },
+    {
+      "name": "another incident cannot discard an unverified system DNS outage",
+      "input": {
+        "previous": {"instance-id":"service-a","sequence":1,"status":"limited","issues":[{"program":"browser-a","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":false}]},
+        "incoming": {"instance-id":"service-a","sequence":2,"status":"limited","last-checked-ms":30,"resolver":{"listener":"ready","redirect":"ready","upstream":"ready","system-path":"filter-block"},"issues":[{"program":"browser-b","reason":"our-dns-block","evidence":"confirmed","first-seen-ms":30,"last-seen-ms":30,"attempts":1,"needs-recheck":false}]}
+      },
+      "expected": {"status":"needs-recheck","issues":[{"program":"browser-b","reason":"our-dns-block","evidence":"confirmed","first-seen-ms":30,"last-seen-ms":30,"attempts":1,"needs-recheck":false},{"program":"browser-a","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":true}]}
+    },
+    {
+      "name": "a fresh system DNS reply clears only the resolver outage and preserves the browser incident",
+      "input": {
+        "previous": {"instance-id":"service-a","sequence":1,"status":"limited","issues":[{"program":"browser","reason":"local-resolver-unavailable","evidence":"confirmed","first-seen-ms":10,"last-seen-ms":20,"attempts":2,"needs-recheck":false},{"program":"browser","reason":"our-dns-block","evidence":"confirmed","first-seen-ms":11,"last-seen-ms":21,"attempts":1,"needs-recheck":false}]},
+        "incoming": {"instance-id":"service-a","sequence":2,"status":"unchecked","last-checked-ms":30,"resolver":{"listener":"ready","redirect":"ready","upstream":"ready","system-path":"reachable"},"issues":[]}
+      },
+      "expected": {"status":"needs-recheck","issues":[{"program":"browser","reason":"our-dns-block","evidence":"confirmed","first-seen-ms":11,"last-seen-ms":21,"attempts":1,"needs-recheck":true}]}
+    },
+    {
       "name": "new service evidence for another browser cannot silently drop the old browser incident",
       "input": {
         "previous": {"instance-id":"old-service","sequence":20,"status":"limited","issues":[{"program":"browser-a","reason":"our-dns-block","evidence":"confirmed","first-seen-ms":1,"last-seen-ms":2,"attempts":3,"needs-recheck":false}]},

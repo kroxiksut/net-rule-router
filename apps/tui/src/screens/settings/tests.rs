@@ -20,6 +20,100 @@ use crate::testing::{
 const NOW_MS: i64 = 1_700_000_000_000;
 
 #[test]
+fn ip_insight_read_never_grants_and_confirmed_write_keeps_the_displayed_revision() {
+    let fake = service();
+    let revision = "a".repeat(64);
+    fake.answer(
+        IpcOperationName::IpInsightConsentGet,
+        json!({
+            "revision": revision, "allowed": false, "grant_available": true, "lookup_available": false
+        }),
+    );
+    fake.refuse(
+        IpcOperationName::IpInsightConsentSet,
+        IpcErrorCode::BusyConflict,
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::BrowserExtension);
+    drain(&mut app, &fake);
+    assert!(fake
+        .sent(IpcOperationName::IpInsightConsentPrepare)
+        .is_empty());
+    assert!(fake.sent(IpcOperationName::IpInsightConsentSet).is_empty());
+    let allow = items::items(&app, Category::BrowserExtension)
+        .into_iter()
+        .find(|item| item.label.resolve(&texts_en()) == "Allow IP2Location.io")
+        .expect("explicit source consent action");
+    assert!(matches!(allow.kind, Kind::Action { confirm: true }));
+    activate(&mut app, &allow, Input::Run);
+    drain(&mut app, &fake);
+    let sent = fake.sent(IpcOperationName::IpInsightConsentSet);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0],
+        json!({"provider": "ip2location.io", "expected_revision": revision, "allowed": true})
+    );
+    assert!(fake
+        .sent(IpcOperationName::IpInsightConsentPrepare)
+        .is_empty());
+    assert!(!items::items(&app, Category::BrowserExtension)
+        .iter()
+        .any(|item| item.label.resolve(&texts_en()) == "Allow IP2Location.io"));
+}
+
+#[test]
+fn ip_insight_unverified_service_offers_legacy_revocation_only() {
+    let revision = "a".repeat(64);
+    for allowed in [false, true] {
+        let fake = service();
+        fake.answer(
+            IpcOperationName::IpInsightConsentGet,
+            json!({"revision": revision, "allowed": allowed, "lookup_available": false}),
+        );
+        fake.answer(
+            IpcOperationName::IpInsightConsentSet,
+            json!({"revision": "b".repeat(64), "allowed": false, "grant_available": false, "lookup_available": false}),
+        );
+        let mut app = on_settings();
+        open_category(&mut app, Category::BrowserExtension);
+        drain(&mut app, &fake);
+        let rows = items::items(&app, Category::BrowserExtension);
+        assert!(!rows.iter().any(|item| item.id == ItemId::IpInsightAllow));
+        let revoke = rows.iter().find(|item| item.id == ItemId::IpInsightRevoke);
+        assert_eq!(revoke.is_some(), allowed);
+        if let Some(revoke) = revoke {
+            activate(&mut app, revoke, Input::Run);
+            drain(&mut app, &fake);
+            assert_eq!(
+                fake.sent(IpcOperationName::IpInsightConsentSet),
+                vec![json!({"provider": "ip2location.io", "expected_revision": revision, "allowed": false})]
+            );
+        }
+    }
+}
+
+#[test]
+fn ip_insight_unsupported_service_offers_no_consent_write() {
+    let fake = service();
+    fake.refuse(
+        IpcOperationName::IpInsightConsentGet,
+        IpcErrorCode::UnsupportedOperation,
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::BrowserExtension);
+    drain(&mut app, &fake);
+    let rows = items::items(&app, Category::BrowserExtension);
+    assert!(rows.iter().any(|item| item
+        .label
+        .resolve(&texts_en())
+        .contains("Source choice is unavailable")));
+    assert!(!rows
+        .iter()
+        .any(|item| item.label.resolve(&texts_en()) == "Allow IP2Location.io"));
+    assert!(fake.sent(IpcOperationName::IpInsightConsentSet).is_empty());
+}
+
+#[test]
 fn browser_editor_keeps_its_draft_when_another_client_changes_the_policy() {
     let fake = service();
     fake.answer(
@@ -236,6 +330,37 @@ fn every_static_setting_row_has_a_search_destination() {
         missing.is_empty(),
         "TUI settings missing from search: {missing:?}"
     );
+}
+
+#[test]
+fn dns_compatibility_search_focuses_the_status_without_running_a_check() {
+    let catalog = nrr_client_logic::search_navigation::catalog();
+    let descriptor = catalog
+        .iter()
+        .find(|entry| entry.id == "setting.settings.routing.dns-compatibility.title")
+        .expect("DNS compatibility is searchable by its title");
+    for language in ["en", "ru"] {
+        let texts = Texts::load(Some(language), &[]);
+        let title = texts.dynamic(&descriptor.title_key, &descriptor.title_fallback);
+        let target = PlainSession::<Vec<u8>>::search_targets(&title, &texts)
+            .into_iter()
+            .find(|target| matches!(target, crate::plain::SearchTarget::Setting(entry) if entry.id == descriptor.id))
+            .unwrap_or_else(|| panic!("{language}: DNS compatibility is missing from search"));
+        let mut app = on_settings();
+        app.dns_compatibility.available_actions.clear();
+        target.open(&mut app);
+        let fake = service();
+        drain(&mut app, &fake);
+        assert_eq!(app.settings.open, Some(Category::Routing));
+        assert_eq!(
+            focused_item(&app).map(|item| item.id),
+            Some(ItemId::DnsCompatibilityStatus)
+        );
+        assert!(matches!(app.settings.mode, Mode::Browse));
+        assert!(fake
+            .sent(IpcOperationName::DnsCompatibilityRecheck)
+            .is_empty());
+    }
 }
 
 #[test]
@@ -1911,6 +2036,39 @@ fn routing_refinements_do_not_wait_for_leak_protection() {
     assert!(shown_routing_rows(&app).contains(&"dns-via-secondary"));
     unbind_secondary(&mut app);
     assert!(!shown_routing_rows(&app).contains(&"dns-via-secondary"));
+}
+
+#[test]
+fn changing_virtual_addresses_invalidates_old_advice_and_requests_a_snapshot() {
+    let fake = service();
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigGet,
+        json!({"fake-ip-enabled": false}),
+    );
+    fake.answer(
+        IpcOperationName::ServiceStabilityConfigSet,
+        json!({"fake-ip-enabled": true}),
+    );
+    let mut app = on_settings();
+    app.fake_ip_snapshot_fresh = true;
+    let partial = json!({"fake-ip-enabled": true})
+        .as_object()
+        .expect("object")
+        .clone();
+    let reply = jobs::write_stability(partial)(&fake);
+    let effects = app.apply(
+        crate::backend::BackendEvent::Reply(reply),
+        &texts_en(),
+        std::time::Instant::now(),
+    );
+    assert!(
+        !app.fake_ip_snapshot_fresh,
+        "the previous advice is stale after a setting change"
+    );
+    assert!(
+        effects.contains(&crate::state::Effect::Refresh),
+        "request a fresh service snapshot"
+    );
 }
 
 /// A stability write the row already holds is not sent: the Set would still

@@ -504,17 +504,111 @@ fn with_the_dns_setting_on_the_public_resolvers_ride_the_tunnel_instead() {
         "S-IVANOV",
         CanonicalRuleSet::from_rules(vec![name_rule("r1", "tunnel.example")]),
     );
-    let coord = coordinator_with_dns_setting(Arc::clone(&api), Arc::clone(&rules), true);
-
-    coord
-        .recompute_for("S-IVANOV", &res(Some(target())))
-        .unwrap();
+    let tracker = Arc::new(crate::secondary_liveness::SecondaryLivenessTracker::new(10));
+    let coord = coordinator_with_dns_setting(Arc::clone(&api), rules, true).with_liveness_probe(
+        Arc::clone(&tracker),
+        Arc::new(nrr_platform_api::reachability::MockReachabilityProbe::new(
+            true,
+        )),
+    );
+    let secondary = target();
+    let recompute = || {
+        coord
+            .recompute_for("S-IVANOV", &res(Some(secondary.clone())))
+            .unwrap();
+        table_dests(&api)
+    };
+    let public_dns: HashSet<_> = crate::dns_egress::PUBLIC_DNS_SERVERS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(recompute(), public_dns);
+    tracker.record(
+        secondary.interface_index,
+        false,
+        crate::boot_clock::BootInstant::now(),
+    );
+    assert!(
+        recompute().is_empty(),
+        "VPN bootstrap needs the public DNS routes released immediately"
+    );
+    tracker.record(
+        secondary.interface_index,
+        true,
+        crate::boot_clock::BootInstant::now(),
+    );
+    assert!(
+        recompute().is_empty(),
+        "a single response must not cut off VPN bootstrap"
+    );
+    for _ in 0..2 {
+        tracker.record(
+            secondary.interface_index,
+            true,
+            crate::boot_clock::BootInstant::now(),
+        );
+    }
     assert_eq!(
-        table_dests(&api),
-        crate::dns_egress::PUBLIC_DNS_SERVERS
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>()
+        recompute(),
+        public_dns,
+        "stable recovery restores public DNS routes"
+    );
+}
+
+#[test]
+fn a_failed_probe_does_not_expose_the_rule_host_resolver_to_the_primary_route() {
+    use crate::boot_clock::{simulate_sleep, BootInstant};
+    use std::time::Duration;
+
+    let api = Arc::new(MockWindowsApi::new());
+    let rules = Arc::new(FakeRules::new());
+    rules.set_secondary(
+        "S-IVANOV",
+        CanonicalRuleSet::from_rules(vec![name_rule("r1", "tunnel.example")]),
+    );
+    let tracker = Arc::new(crate::secondary_liveness::SecondaryLivenessTracker::new(10));
+    let coord = coordinator_with_dns_setting(Arc::clone(&api), rules, false).with_liveness_probe(
+        Arc::clone(&tracker),
+        Arc::new(nrr_platform_api::reachability::MockReachabilityProbe::new(
+            false,
+        )),
+    );
+    let secondary = target();
+    let resolver = IpAddr::V4(crate::dns_egress::RULE_HOST_RESOLVER);
+    let recompute = || {
+        let resolved = coord.gate_secondary_on_liveness("S-IVANOV", Some(secondary.clone()));
+        coord.recompute_for("S-IVANOV", &res(resolved)).unwrap();
+        api.get_ip_forward_table()
+            .unwrap()
+            .into_iter()
+            .filter(|route| route.destination == resolver)
+            .map(|route| (route.prefix_length, route.interface_index))
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(32, secondary.interface_index)];
+    tracker.record(secondary.interface_index, true, BootInstant::now());
+    assert_eq!(
+        recompute(),
+        expected,
+        "the tunnel starts with the resolver route"
+    );
+    tracker.record(secondary.interface_index, false, BootInstant::now());
+    assert_eq!(
+        recompute(),
+        expected,
+        "a probe failure must not expose protected DNS"
+    );
+    simulate_sleep(Duration::from_secs(10));
+    tracker.record(secondary.interface_index, false, BootInstant::now());
+    assert!(
+        recompute().is_empty(),
+        "a dead tunnel must release its resolver route"
+    );
+    tracker.record(secondary.interface_index, true, BootInstant::now());
+    assert_eq!(
+        recompute(),
+        expected,
+        "recovery must restore the protected /32"
     );
 }
 

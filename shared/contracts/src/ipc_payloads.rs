@@ -42,6 +42,9 @@ pub struct IpInsightConsentSetRequest {
 pub struct IpInsightConsentResponse {
     pub revision: Option<String>,
     pub allowed: bool,
+    /// The service has a mechanism to verify an interactive grant.
+    #[serde(default)]
+    pub grant_available: bool,
     pub lookup_available: bool,
 }
 
@@ -49,7 +52,7 @@ mod dns_compatibility;
 pub use dns_compatibility::{
     dns_compatibility_actions, DnsCompatibilityAction, DnsCompatibilityDto,
     DnsCompatibilityIssueDto, DnsCompatibilityRecheckRequest, DnsCompatibilityStatus,
-    DnsResolverReadinessDto,
+    DnsResolverReadinessDto, SystemDnsPathStatus,
 };
 
 use crate::auto_rule::RuleOrigin;

@@ -1,3 +1,5 @@
+import { siteTimezone } from './site-timezone.js';
+
 const STATE_KEY = 'profilesV1';
 const MAX_PROFILES = 100;
 const MODES = { inherit: 0, system: 1, manual: 2, route: 3 };
@@ -80,13 +82,22 @@ function hostRegex(host, includeSubdomains) {
   return `^https?://${prefix}${escaped}\\.?(?::[0-9]+)?/`;
 }
 
-export function buildLanguageRules(state, resolveMode) {
+export function buildLanguageRules(state, resolveMode, routeLanguage = null) {
+  const routeKnown = typeof routeLanguage === 'string' && routeLanguage.length > 0;
   const rules = [];
   const add = (profile, priority, condition, isSite) => {
-    const mode = resolveMode(isSite ? MODES[profile.languageMode] : 0, MODES[state.global.languageMode], 1, 0, 1);
-    if (![1, 2].includes(mode)) fail(mode === 5 ? 'route_unavailable' : 'unsupported');
+    const mode = resolveMode(
+      isSite ? MODES[profile.languageMode] : 0,
+      MODES[state.global.languageMode],
+      1,
+      routeKnown ? 1 : 0,
+      1,
+    );
+    if (![1, 2, MODES.route].includes(mode)) fail(mode === 5 ? 'route_unavailable' : 'unsupported');
     if (mode === 1 && !isSite) return;
-    const selectedLanguage = profile.languageMode === 'inherit' ? state.global.language : profile.language;
+    const selectedLanguage = mode === MODES.route
+      ? routeLanguage
+      : profile.languageMode === 'inherit' ? state.global.language : profile.language;
     const action = mode === 1
       ? { type: 'allow' }
       : { type: 'modifyHeaders', requestHeaders: [{ header: 'accept-language', operation: 'set', value: selectedLanguage }] };
@@ -117,6 +128,11 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       nrrServiceStatus: service?.status ?? 'unknown',
       nrrServiceCheckedAt: service?.checkedAt ?? null,
     };
+  }
+  function routeLanguage() {
+    const policy = connection?.secondaryPolicy?.();
+    return policy?.language?.state === 'configured' && typeof policy.language.value === 'string'
+      && policy.language.value.length > 0 ? policy.language.value : null;
   }
   async function read() {
     const data = await api.storage.local.get(STATE_KEY);
@@ -150,7 +166,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
   async function apply(state, scopes = { language: state.pendingLanguage, webRtc: state.pendingWebRtc }) {
     await ensurePermissions({ ...state, pendingLanguage: scopes.language, pendingWebRtc: scopes.webRtc });
     if (state.pendingLanguage && scopes.language) {
-      const rules = buildLanguageRules(state, resolveMode);
+      const rules = buildLanguageRules(state, resolveMode, routeLanguage());
       const currentRules = await api.declarativeNetRequest.getDynamicRules();
       await api.declarativeNetRequest.updateDynamicRules({ removeRuleIds: currentRules.map(rule => rule.id), addRules: rules });
       state.pendingLanguage = false;
@@ -182,7 +198,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
   async function execute(message, sender) {
     const trustedUrls = ['ui/popup.html', 'ui/options.html'].map(path => api.runtime.getURL(path));
     if (sender?.id !== api.runtime.id || sender.origin === 'null'
-        || !trustedUrls.some(url => sender.url === url || sender.url?.startsWith(`${url}?`))) fail('untrusted_sender');
+        || !trustedUrls.includes(sender.url?.split(/[?#]/u, 1)[0])) fail('untrusted_sender');
     if (!message || typeof message !== 'object' || typeof message.type !== 'string') fail('invalid_request');
     if (message.type === 'getIntegration') return { ok: true, ...integrationStatus() };
     if (['beginConnectNrr', 'connectNrr', 'disconnectNrr'].includes(message.type)) {
@@ -204,6 +220,15 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       return { ok: true, ...integrationStatus() };
     }
     const state = await read();
+    if (message.type === 'setSiteTimezone') {
+      if (message.confirmed !== true) fail('consent_required');
+      if (message.baseRevision !== state.revision) fail('conflict');
+      const host = normalizeHost(message.host);
+      if (message.mode === 'inherit') await siteTimezone(api, host, null);
+      else if (message.mode === 'manual') await siteTimezone(api, host, message.timezone);
+      else fail('invalid_request');
+      return { ok: true };
+    }
     if (message.type === 'getState') {
       const setting = api.privacy?.network?.webRTCIPHandlingPolicy;
       if (state.webRtc.owned) {
@@ -249,7 +274,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       default:
         fail('invalid_request');
     }
-    buildLanguageRules(state, resolveMode);
+    buildLanguageRules(state, resolveMode, routeLanguage());
     const scopes = { language: message.type !== 'setWebRtc', webRtc: message.type === 'setWebRtc' };
     if (scopes.webRtc) state.pendingWebRtc = true;
     else state.pendingLanguage = true;

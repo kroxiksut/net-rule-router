@@ -8,6 +8,9 @@ use std::process::Command;
 mod version_rank {
     include!("../../../packaging/windows/version_rank.rs");
 }
+mod source_provenance {
+    include!("../../../packaging/windows/source_provenance.rs");
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
@@ -145,10 +148,13 @@ fn main() {
     // Single-config generators take the build type at configure time; the
     // multi-config ones ignore it and take `--build --config` instead.
     configure.arg(format!("-DCMAKE_BUILD_TYPE={config}"));
-    configure.arg(format!(
-        "-DNRR_VERSION={}",
-        env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION")
-    ));
+    let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    configure.arg(format!("-DNRR_VERSION={version}"));
+    if cfg!(windows) {
+        let product_version =
+            source_provenance::product_version(&manifest_dir.join("../../.."), &version);
+        configure.arg(format!("-DNRR_PRODUCT_VERSION={product_version}"));
+    }
     // The same four numbers as every Rust executable, pre-release included.
     let rank =
         version_rank::prerelease_rank(&env::var("CARGO_PKG_VERSION_PRE").unwrap_or_default())

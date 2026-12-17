@@ -186,12 +186,12 @@ impl BrowserHistorySeeder {
                     continue;
                 };
                 ttl_seconds = ttl_seconds.or(record.ttl_seconds);
-                routable.extend(
-                    record
-                        .addresses
-                        .into_iter()
-                        .filter(|ip| !is_non_routable(ip)),
-                );
+                routable.extend(record.addresses.into_iter().filter(|ip| match ip {
+                    std::net::IpAddr::V4(ip) => {
+                        !crate::dns_address_sanity::is_reserved_answer_address_v4(ip)
+                    }
+                    std::net::IpAddr::V6(_) => !is_non_routable(ip),
+                }));
             }
             if routable.is_empty() {
                 continue;
@@ -302,6 +302,48 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_history_dns_placeholder_does_not_enter_the_cache() {
+        use nrr_domain::decision_lookup::FreshnessThresholds;
+        use nrr_storage::resolution_source::CachePriorityStrategy;
+
+        let history = Arc::new(MockBrowserHistoryRead {
+            hostnames: vec!["placeholder.example".into(), "mixed.example".into()],
+        });
+        let rules = Arc::new(ScriptedRules(CanonicalRuleSet::from_rules(vec![
+            zone_rule("r-zone", "example"),
+        ])));
+        let reserved = Ipv4Addr::new(203, 0, 113, 9);
+        let private = Ipv4Addr::new(10, 0, 0, 9);
+        let mut map = std::collections::HashMap::new();
+        map.insert("placeholder.example".into(), vec![reserved]);
+        map.insert("mixed.example".into(), vec![reserved, private]);
+        let cache = in_memory_cache();
+        let seeder = BrowserHistorySeeder::new(
+            history,
+            rules,
+            Arc::new(FakeResolver { map }),
+            Arc::clone(&cache),
+        );
+        seeder.seed_for("S-1-5-21-A", SystemTime::now());
+        let guard = cache.lock().expect("cache");
+        let lookup = |host: &str| {
+            guard
+                .get_by_hostname(
+                    host,
+                    &FreshnessThresholds::default_production(),
+                    CachePriorityStrategy::default(),
+                )
+                .expect("lookup")
+                .resolved_ips
+                .into_iter()
+                .map(|entry| entry.addr)
+                .collect::<Vec<_>>()
+        };
+        assert!(lookup("placeholder.example").is_empty());
+        assert_eq!(lookup("mixed.example"), vec![IpAddr::V4(private)]);
+    }
+
+    #[test]
     fn seeds_only_rule_matching_hosts_and_caches_routable() {
         let history = Arc::new(MockBrowserHistoryRead {
             hostnames: vec![
@@ -317,11 +359,11 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         map.insert(
             "feed.example".to_string(),
-            vec![Ipv4Addr::new(203, 0, 113, 100)],
+            vec![Ipv4Addr::new(10, 77, 0, 100)],
         );
         map.insert(
             "shop.example".to_string(),
-            vec![Ipv4Addr::new(203, 0, 113, 101)],
+            vec![Ipv4Addr::new(10, 77, 0, 101)],
         );
         map.insert(
             "loopback.example".to_string(),
@@ -377,7 +419,7 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         map.insert(
             "feed.example".to_string(),
-            vec![Ipv4Addr::new(203, 0, 113, 100)],
+            vec![Ipv4Addr::new(10, 77, 0, 100)],
         );
         Arc::new(FakeResolver { map })
     }
@@ -448,7 +490,7 @@ mod tests {
         use crate::enforcement_planner::Ipv6Guard;
         use crate::ipv6_disposition::Ipv6Dispositions;
         use nrr_platform_api::dns::MockDnsResolver;
-        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 100));
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 100));
         let v6: IpAddr = "2001:db8::100".parse().expect("v6");
         for enforced in [false, true] {
             let board = Arc::new(Ipv6Dispositions::default());

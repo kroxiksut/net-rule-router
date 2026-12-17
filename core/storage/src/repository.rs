@@ -159,7 +159,7 @@ pub trait CacheRepository {
     /// Rows carry the same join and ordering `get_by_hostname` uses
     /// (`resolved_at DESC` within a hostname), so a snapshot built from them
     /// answers exactly what the per-hostname path answers.
-    fn snapshot_resolutions(&self) -> StorageResult<Vec<(String, std::net::IpAddr, SystemTime)>>;
+    fn snapshot_resolutions(&self) -> StorageResult<Vec<crate::dto::ResolutionSnapshotRow>>;
 
     /// Every cached hostname as `(canonical_host, last_seen_at_ms)`, in ONE
     /// query, ordered exactly like [`Self::list_hostnames_under_suffix`]

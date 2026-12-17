@@ -137,6 +137,27 @@ impl DnsObservationConsumer {
         source: StorageResolutionSource,
         summary: &mut ConsumeSummary,
     ) {
+        // DNS and OS-cache answers can contain provider placeholders. Keep
+        // their IPv4 address policy here so those addresses cannot become
+        // cached resolutions, while the observer can still recognize the
+        // signal. Other provenance (notably traffic observation) is not DNS
+        // evidence and keeps its own address semantics.
+        let filters_dns_answers = matches!(
+            &source,
+            StorageResolutionSource::Dns | StorageResolutionSource::OsCacheSeed
+        );
+        let mut ips = ips
+            .into_iter()
+            .filter(|ip| match ip {
+                IpAddr::V4(ip) if filters_dns_answers => {
+                    !crate::dns_address_sanity::is_reserved_answer_address_v4(ip)
+                }
+                _ => true,
+            })
+            .peekable();
+        if ips.peek().is_none() {
+            return;
+        }
         let before: HashSet<IpAddr> = self
             .fqdn_lookup
             .ips_for_hostname(hostname)

@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 members = [
   "core/domain",
   "core/application",
@@ -41,7 +41,7 @@ exclude = ["fuzz", "third_party/tappers", "third_party/nrr-zbus"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 edition = "2021"
 rust-version = "1.94.1"
 license = "MPL-2.0"

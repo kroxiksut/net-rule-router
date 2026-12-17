@@ -2,6 +2,35 @@
 
 use nrr_shared::ipc_payloads::SnapshotInitialResponse;
 
+/// A possible shared-IP limitation, not evidence that a specific flow leaked.
+/// The service's datapath state is optional on older versions; an absent
+/// answer never becomes a claim that the feature is enabled or unavailable.
+/// Twin of `fakeIpAdvice` in `pure.js`.
+#[must_use]
+pub fn fake_ip_advice(
+    secondary_bound: bool,
+    secondary_rule_count: Option<u32>,
+    supported: Option<bool>,
+    desired: Option<bool>,
+    running: Option<bool>,
+) -> &'static str {
+    if !secondary_bound {
+        return "none";
+    }
+    match secondary_rule_count {
+        Some(0) => return "none",
+        None => return "unknown",
+        Some(_) => {}
+    }
+    match (supported, desired, running) {
+        (Some(false), _, _) => "unsupported",
+        (Some(true), Some(false), _) => "consider",
+        (Some(true), Some(true), Some(false)) => "not-running",
+        (Some(true), Some(true), Some(true)) => "none",
+        _ => "unknown",
+    }
+}
+
 /// Service health is reported beside routing readiness, never used as a
 /// substitute for it. Counts stay unknown when the service did not provide
 /// them. Twin of `routingReadiness` in `pure.js`.

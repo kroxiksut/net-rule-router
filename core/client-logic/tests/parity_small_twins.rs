@@ -170,6 +170,36 @@ fn first_run_finish_state_matches_js() {
 }
 
 #[test]
+fn fake_ip_advice_matches_js() {
+    check(
+        "fake_ip_advice",
+        &mut JsLib::pure(),
+        |input| {
+            format!(
+                "fakeIpAdvice({}, {}, {}, {}, {})",
+                arg(input, "secondaryBound"),
+                arg(input, "secondaryRuleCount"),
+                arg(input, "supported"),
+                arg(input, "desired"),
+                arg(input, "running")
+            )
+        },
+        |input| {
+            json!(nrr_client_logic::routing_readiness::fake_ip_advice(
+                input.get("secondaryBound").and_then(Value::as_bool) == Some(true),
+                input
+                    .get("secondaryRuleCount")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                input.get("supported").and_then(Value::as_bool),
+                input.get("desired").and_then(Value::as_bool),
+                input.get("running").and_then(Value::as_bool),
+            ))
+        },
+    );
+}
+
+#[test]
 fn routing_readiness_matches_js() {
     check(
         "routing_readiness",

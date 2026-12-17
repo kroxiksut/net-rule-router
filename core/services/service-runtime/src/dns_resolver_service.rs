@@ -1490,6 +1490,7 @@ impl DnsReadinessObservation {
             listener: snapshot.listener.as_slug().to_owned(),
             redirect: snapshot.redirect.as_slug().to_owned(),
             upstream: snapshot.upstream.as_slug().to_owned(),
+            system_path: Default::default(),
         }
     }
 }

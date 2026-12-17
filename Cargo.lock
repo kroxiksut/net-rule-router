@@ -1097,9 +1097,9 @@ checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "ip-insight-rs"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0da05f2f17fbdc525720df3488e0bdbb98ff7475b496069d7367e2aa104598fc"
+checksum = "1342ecbb4b8f5b5ed3498ce588f97d0adcaf5eda0454866f2842c86b66296b8f"
 dependencies = [
  "serde",
  "serde_json",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-application"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-domain",
  "nrr-mock-backend",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-broker"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "getrandom 0.2.17",
  "nrr-ipc-client",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-browser-native-host"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-ipc-client",
  "nrr-platform-api",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "embed-resource",
  "nrr-ipc-client",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-client-logic"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "boa_engine",
  "nrr-shared",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-desktop-gui"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "boa_engine",
  "nrr-application",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-desktop-tray"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-platform-api",
  "nrr-shared",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-diagnostics"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "getrandom 0.3.4",
  "hmac",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-docs-html"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-shared",
  "pulldown-cmark",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-domain"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "idna",
  "nrr-shared",
@@ -1492,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-ipc-client"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-service-runtime",
  "nrr-shared",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-launcher"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "embed-resource",
  "jiff",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-linux-service"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-diagnostics",
  "nrr-platform-api",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-mock-backend"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-diagnostics",
  "nrr-domain",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-api"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-linux"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "libc",
  "nftables",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-windows"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
@@ -1620,11 +1620,11 @@ dependencies = [
 
 [[package]]
 name = "nrr-qt-host"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 
 [[package]]
 name = "nrr-service-runtime"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-shared"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-sqlite-support"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-storage"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "bitflags 2.13.2",
  "hmac",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-storage-sidecar"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-sqlite-support",
  "rusqlite",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-tui"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-ui-support"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "nrr-platform-api",
  "nrr-shared",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-windows-service"
-version = "0.1.0-alpha.1"
+version = "0.1.1-dev-171226-1"
 dependencies = [
  "embed-resource",
  "nrr-diagnostics",

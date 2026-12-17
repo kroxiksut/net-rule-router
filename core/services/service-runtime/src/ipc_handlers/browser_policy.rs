@@ -8,9 +8,13 @@ use nrr_shared::ipc::IpcClientProfile;
 use nrr_shared::ipc_payloads::{
     BrowserPolicyField, BrowserPolicyGetRequest, BrowserPolicyGetResponse, BrowserPolicyQueryScope,
     BrowserPolicySecondarySetRequest, BrowserPolicySourceDto, BrowserRegionalChoiceDto,
-    BrowserRegionalProfileDto, BrowserWebRtcPreferenceDto, BROWSER_POLICY_GET_VERSION,
+    BrowserRegionalProfileDto, BrowserRegionalSnapshotDto, BrowserRegionalSnapshotState,
+    BrowserWebRtcPreferenceDto, BROWSER_POLICY_GET_VERSION,
 };
-use nrr_storage::browser_policy::BrowserPolicyRepository;
+use nrr_storage::{
+    browser_policy::BrowserPolicyRepository,
+    ip_insight_observation::{IpInsightRepository, ObservationSnapshot},
+};
 use rusqlite::Connection;
 
 use crate::ipc::{
@@ -206,7 +210,7 @@ impl IpcHandler for BrowserPolicyGet {
         let allowed = matches!(
             ctx.client_profile,
             IpcClientProfile::GuiInteractive | IpcClientProfile::Tui
-        ) || (cfg!(target_os = "linux")
+        ) || (cfg!(any(windows, target_os = "linux"))
             && ctx.client_profile == IpcClientProfile::BrowserNative);
         if !allowed {
             return Err(error(
@@ -251,12 +255,21 @@ impl IpcHandler for BrowserPolicyGet {
         }
         let unavailable = || error(IpcErrorCode::RecoveryRequired, "browser policy unavailable");
         let state = self.0.as_ref().ok_or_else(unavailable)?;
-        let profile = {
+        let (profile, regional_snapshot) = {
             let conn = state.lock().map_err(|_| unavailable())?;
-            BrowserPolicyRepository::new(&conn)
+            let profile = BrowserPolicyRepository::new(&conn)
                 .load(principal, &scope)
                 .map_err(|_| unavailable())?
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let snapshot = if query.scope == BrowserPolicyQueryScope::Secondary {
+                IpInsightRepository::new(&conn)
+                    .latest(principal)
+                    .map_err(|_| unavailable())?
+                    .map(snapshot_dto)
+            } else {
+                None
+            };
+            (profile, snapshot)
         };
         serde_json::to_value(BrowserPolicyGetResponse {
             version: BROWSER_POLICY_GET_VERSION,
@@ -272,8 +285,31 @@ impl IpcHandler for BrowserPolicyGet {
                     }
                 })
             },
+            regional_snapshot,
         })
         .map_err(|_| error(IpcErrorCode::Internal, "encode browser policy"))
+    }
+}
+
+fn snapshot_dto(snapshot: ObservationSnapshot) -> BrowserRegionalSnapshotDto {
+    let ip = snapshot.observation.ip;
+    BrowserRegionalSnapshotDto {
+        state: if snapshot.current {
+            BrowserRegionalSnapshotState::Current
+        } else {
+            BrowserRegionalSnapshotState::Stale
+        },
+        ip: ip.to_string(),
+        family: if ip.is_ipv4() { 4 } else { 6 },
+        generation: snapshot
+            .connection_generation
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        provider: snapshot.observation.provider,
+        country: snapshot.observation.country,
+        timezone: snapshot.observation.timezone,
+        observed_at: snapshot.observation.observed_at,
     }
 }
 
@@ -314,8 +350,13 @@ mod tests {
     use crate::ipc::IpcOperationClass;
     use nrr_domain::browser_policy::BrowserProfile;
     use nrr_shared::ipc::{IpcOperationName, IPC_PROTOCOL_VERSION};
-    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    use nrr_storage::{
+        ip_insight_observation::{IpInsightRepository, Observation},
+        repository::MigrationRunner,
+        SqliteMigrationRunner,
+    };
     use serde_json::json;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn simultaneous_secondary_writes_from_two_editors_do_not_lose_an_update() {
@@ -475,6 +516,24 @@ mod tests {
                 },
             )
             .expect("store Alice's secondary preferences");
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let observations = IpInsightRepository::new(&conn);
+        assert!(observations
+            .begin(&alice, ip, [7; 32], None)
+            .expect("begin observation"));
+        assert!(observations
+            .commit(
+                &alice,
+                [7; 32],
+                &Observation {
+                    ip,
+                    provider: "ip2location.io".into(),
+                    country: Some("CY".into()),
+                    timezone: Some("Asia/Nicosia".into()),
+                    observed_at: 123,
+                },
+            )
+            .expect("commit observation"));
 
         let handler = BrowserPolicyGet(Some(Arc::new(Mutex::new(conn))));
         let request = |payload| IpcRequestEnvelope {
@@ -503,6 +562,11 @@ mod tests {
                 "language": {"state": "follow-route", "source": "secondary"},
                 "timezone": {"state": "configured", "source": "secondary", "value": "Europe/Paris"},
                 "webrtc": {"state": "unknown"},
+                "regional_snapshot": {
+                    "state": "current", "ip": "192.0.2.1", "family": 4,
+                    "generation": "0707070707070707070707070707070707070707070707070707070707070707",
+                    "provider": "ip2location.io", "country": "CY", "timezone": "Asia/Nicosia", "observed_at": 123,
+                },
             })
         );
         assert_eq!(
@@ -558,7 +622,7 @@ mod tests {
             );
         }
         let browser = ctx(Some(alice), IpcClientProfile::BrowserNative);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let reply = handler
                 .handle(&request(json!({"scope":"secondary"})), &browser)

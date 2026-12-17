@@ -208,6 +208,9 @@ pub enum PrefField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemId {
     None,
+    IpInsightAllow,
+    IpInsightRevoke,
+    IpInsightReload,
     BrowserLanguageMode,
     BrowserTimezoneMode,
     BrowserLanguageValue,
@@ -256,6 +259,7 @@ pub enum ItemId {
     SharedExemptionsDetails,
     /// Opens or closes the machine-wide DoH/DoT resolver list.
     DohManage,
+    DnsCompatibilityStatus,
     DnsCompatibilityRecheck,
     DnsCompatibilityHelp,
     DnsCompatibilityOpenChrome,
@@ -397,6 +401,7 @@ impl ItemId {
             Self::RollbackLookup => "rollback-lookup",
             Self::RollbackRun => "rollback-run",
             Self::DohManage => "doh-manage",
+            Self::DnsCompatibilityStatus => "dns-compatibility-status",
             Self::DnsCompatibilityRecheck => "dns-compatibility-recheck",
             Self::DnsCompatibilityHelp => "dns-compatibility-help",
             Self::DnsCompatibilityOpenChrome => "dns-compatibility-open-chrome",
@@ -474,8 +479,10 @@ impl Item {
     }
 
     pub fn selectable(&self) -> bool {
-        self.id == ItemId::ServiceStartInfo
-            || !matches!(self.kind, Kind::Heading | Kind::Info | Kind::State(..))
+        matches!(
+            self.id,
+            ItemId::ServiceStartInfo | ItemId::DnsCompatibilityStatus
+        ) || !matches!(self.kind, Kind::Heading | Kind::Info | Kind::State(..))
     }
 
     /// The value as the row shows it after its label.
@@ -631,6 +638,34 @@ fn browser_extension(app: &AppState) -> Vec<Item> {
     }
     rows.push(heading(t::BROWSER_LIST));
     rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));
+    rows.push(heading(t::IP_INSIGHT_TITLE));
+    rows.push(info(Words::Key(t::IP_INSIGHT_DISCLOSURE)));
+    rows.push(info(Words::Key(t::IP_INSIGHT_UNAVAILABLE)));
+    if app.link.is_connected() {
+        match &app.settings.data.ip_insight_consent {
+            Loadable::Ready(consent) => {
+                rows.push(info(Words::Key(if consent.allowed {
+                    t::IP_INSIGHT_ALLOWED
+                } else {
+                    t::IP_INSIGHT_DENIED
+                })));
+                if consent.allowed {
+                    rows.push(action(ItemId::IpInsightRevoke, t::IP_INSIGHT_REVOKE, false));
+                } else if consent.grant_available {
+                    rows.push(action(ItemId::IpInsightAllow, t::IP_INSIGHT_ALLOW, true));
+                } else {
+                    rows.push(info(Words::Key(t::IP_INSIGHT_GRANT_UNAVAILABLE)));
+                }
+            }
+            Loadable::Loading => rows.push(info(Words::Key(t::LOADING))),
+            _ => rows.push(info(Words::Key(t::IP_INSIGHT_READ_FAILED))),
+        }
+        if !matches!(app.settings.data.ip_insight_consent, Loadable::Loading) {
+            rows.push(action(ItemId::IpInsightReload, t::BROWSER_RELOAD, false));
+        }
+    } else {
+        rows.push(info(Words::Key(t::IP_INSIGHT_READ_FAILED)));
+    }
     rows
 }
 
@@ -1284,7 +1319,15 @@ fn default_route_note(mode: &str) -> Words {
 fn dns_compatibility_rows(app: &AppState) -> Vec<Item> {
     use crate::dns_compatibility as dns;
     let state = &app.dns_compatibility;
-    let mut rows = vec![heading(dns::TITLE), info(Words::Key(dns::status(state)))];
+    let mut rows = vec![
+        heading(dns::TITLE),
+        Item::new(
+            ItemId::DnsCompatibilityStatus,
+            Words::Key(dns::status(state)),
+            Kind::Info,
+        ),
+    ];
+    rows.push(info(Words::Key(dns::system_path(state.resolver.system_path))));
     if state.history_incomplete {
         rows.push(info(Words::Key(dns::HISTORY_INCOMPLETE)));
     }

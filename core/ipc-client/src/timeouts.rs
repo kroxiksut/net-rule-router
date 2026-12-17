@@ -35,6 +35,9 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         // short budget can time the refetch out (lost response → empty
         // table). 5s covers the contention window.
         IpcOperationName::RulesList | IpcOperationName::BrowserPolicyGet => Duration::from_secs(5),
+        IpcOperationName::IpInsightConsentGet
+        | IpcOperationName::IpInsightConsentPrepare
+        | IpcOperationName::IpInsightConsentSet => Duration::from_secs(5),
         // MutationSubmit confirm does the real work — parse + canonicalise
         // a preset, persist the revision, and apply per-SID WFP filters.
         // For a large rule set on a debug build this routinely exceeds a 5s

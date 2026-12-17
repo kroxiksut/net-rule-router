@@ -604,7 +604,9 @@ fn a_row_stamped_in_the_future_reads_as_now_and_is_due_for_refresh() {
     let at = got.resolved_ips[0].resolved_at.expect("stamp");
     assert!(at <= SystemTime::now(), "the stamp stayed in the future");
     let snapshot = store.snapshot_resolutions().expect("snapshot");
-    assert!(snapshot.iter().all(|(_, _, at)| *at <= SystemTime::now()));
+    assert!(snapshot
+        .iter()
+        .all(|(_, _, at, _)| *at <= SystemTime::now()));
 
     let due = store.list_expired_resolutions(now, 10).expect("due");
     assert!(due.iter().any(|h| h.canonical_hostname == "future.example"));

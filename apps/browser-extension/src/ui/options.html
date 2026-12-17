@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="options.js"></script>
+  <script type="module" src="settings-navigation.js"></script>
 </head>
 <body class="options" data-title="options_title">
   <header class="brand-row">
@@ -12,29 +13,37 @@
     <strong data-i18n="app_name"></strong>
     <span id="connection" class="badge" data-i18n="standalone"></span>
   </header>
+  <div class="settings-shell">
+    <nav class="settings-nav" data-i18n-label="settings">
+      <a href="#site-profiles" aria-current="page" data-i18n="sites_title"></a>
+      <a href="#browser-defaults" data-i18n="global_profile"></a>
+      <a href="#connection-settings" data-i18n="connection_title"></a>
+      <a href="#browser-controls" data-i18n="capabilities"></a>
+      <a href="#appearance-settings" data-i18n="appearance"></a>
+    </nav>
   <main>
-    <h1 data-i18n="options_title"></h1>
-    <p class="muted" data-i18n="standalone_description"></p>
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
     <p id="pending" class="notice" role="status" aria-live="polite" data-tone="warning" data-i18n="pending_changes" hidden></p>
-    <section class="panel">
+    <section class="panel settings-page" id="connection-settings" hidden>
       <h2 data-i18n="connection_title"></h2>
       <p id="connection-detail" role="status" aria-live="polite"></p>
       <p role="status" aria-live="polite"><span id="nrr-service-status"></span> <span id="nrr-service-checked-at"></span></p>
       <div id="nrr-capabilities" hidden>
         <p data-i18n="nrr_capabilities_title"></p>
         <dl>
-          <dt data-i18n="language_mode"></dt><dd id="nrr-capability-language"></dd>
-          <dt data-i18n="timezone"></dt><dd id="nrr-capability-timezone"></dd>
-          <dt data-i18n="webrtc"></dt><dd id="nrr-capability-webrtc"></dd>
+          <div id="nrr-capability-row-language"><dt data-i18n="language_mode"></dt><dd id="nrr-capability-language"></dd></div>
+          <div id="nrr-capability-row-timezone"><dt data-i18n="timezone"></dt><dd id="nrr-capability-timezone"></dd></div>
+          <div id="nrr-capability-row-webrtc"><dt data-i18n="webrtc"></dt><dd id="nrr-capability-webrtc"></dd></div>
         </dl>
       </div>
       <p class="help" data-i18n="connection_permission_help"></p>
       <div id="nrr-secondary-policy" hidden>
         <p data-i18n="nrr_secondary_policy"></p>
+        <p class="help" data-i18n="nrr_secondary_policy_help"></p>
         <p id="nrr-policy-language"></p>
         <p id="nrr-policy-timezone"></p>
         <p id="nrr-policy-country"></p>
+        <p id="nrr-regional-snapshot" class="muted" role="status" aria-live="polite"></p>
         <p id="nrr-site-exit-status" class="muted" role="status" data-i18n="nrr_site_exit_unknown"></p>
         <div id="nrr-region-comparison" hidden>
           <label for="nrr-manual-timezone" data-i18n="nrr_compare_manual_timezone"></label>
@@ -45,28 +54,58 @@
       </div>
       <div class="actions"><button id="connect-nrr" type="button" data-i18n="connection_connect"></button><button id="disconnect-nrr" type="button" data-i18n="connection_disconnect"></button></div>
     </section>
-    <div class="settings-grid">
-      <section class="panel">
+      <section class="panel settings-page" id="browser-defaults" hidden>
         <h2 data-i18n="global_profile"></h2>
         <p class="help" data-i18n="global_description"></p>
+        <p class="help" data-i18n="global_primary_pending"></p>
         <form id="global-form">
           <label for="global-mode" data-i18n="language_mode"></label>
           <select id="global-mode" name="languageMode">
             <option value="system" data-i18n="mode_system"></option>
             <option value="manual" data-i18n="mode_manual"></option>
-            <option value="route" disabled data-i18n="mode_route_unavailable"></option>
+            <option value="route" disabled hidden data-i18n="mode_route_unavailable"></option>
           </select>
-          <label for="global-language" data-i18n="language_tag"></label>
-          <input id="global-language" name="language" type="text" maxlength="35" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="global-help">
-          <p id="global-help" class="help" data-i18n="language_tag_help"></p>
+          <div class="language-field" data-language-field hidden>
+            <label for="global-language-choice" data-i18n="language_choice"></label>
+            <select id="global-language-choice" name="languageChoice">
+              <option value="" data-i18n="language_placeholder"></option>
+              <option value="custom" data-i18n="language_custom"></option>
+            </select>
+            <div class="language-field" data-custom-language hidden>
+              <label for="global-language" data-i18n="language_tag"></label>
+              <input id="global-language" name="language" type="text" maxlength="64" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="global-help">
+              <p id="global-help" class="help" data-i18n="language_tag_help"></p>
+            </div>
+          </div>
           <p class="scope" data-i18n="scope_global"></p>
-          <p class="help" data-i18n="language_partial"></p>
+          <details><summary data-i18n="language_coverage"></summary><p class="help" data-i18n="language_partial"></p></details>
           <button class="primary" type="submit" data-i18n="save_apply"></button>
         </form>
       </section>
-      <section class="panel">
-        <h2 data-i18n="site_profile"></h2>
-        <form id="profile-form">
+      <section class="settings-page" id="site-profiles">
+        <div class="section-heading">
+          <div><h1 data-i18n="sites_title"></h1><p class="muted" data-i18n="sites_intro"></p></div>
+          <button id="add-profile" class="primary" type="button" aria-controls="profile-form" aria-expanded="false" data-i18n="add_site_profile"></button>
+        </div>
+        <div class="panel site-list-panel">
+        <div class="site-toolbar">
+          <label for="profile-search" data-i18n="search_site_profiles"></label>
+          <input id="profile-search" type="search" maxlength="253" autocomplete="off">
+          <label for="profile-filter" data-i18n="sites_source"></label>
+          <select id="profile-filter">
+            <option value="all" data-i18n="all_sites"></option>
+            <option value="local" data-i18n="sites_local"></option>
+            <option value="primary" data-i18n="sites_primary"></option>
+            <option value="secondary" data-i18n="sites_secondary"></option>
+          </select>
+        </div>
+        <p id="site-assignments-status" class="help" role="status" data-i18n="sites_assignments_unavailable"></p>
+        <p id="empty-profiles" class="empty-state" data-i18n="sites_empty"></p>
+        <p id="no-profile-matches" class="muted" role="status" data-i18n="no_site_profile_matches" hidden></p>
+        <ul id="profile-list" class="profile-list"></ul>
+        </div>
+        <form id="profile-form" class="panel site-editor" hidden>
+          <h3 id="site-editor-title"></h3>
           <label for="site-host" data-i18n="hostname"></label>
           <input id="site-host" name="host" type="text" maxlength="253" required spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="host-help">
           <p id="host-help" class="help" data-i18n="hostname_help"></p>
@@ -78,21 +117,40 @@
             <option value="manual" data-i18n="mode_manual"></option>
             <option value="route" disabled data-i18n="mode_route_unavailable"></option>
           </select>
-          <label for="site-language" data-i18n="language_tag"></label>
-          <input id="site-language" name="language" type="text" maxlength="35" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="site-language-help">
-          <p id="site-language-help" class="help" data-i18n="language_tag_help"></p>
+          <div class="language-field" data-language-field hidden>
+            <label for="site-language-choice" data-i18n="language_choice"></label>
+            <select id="site-language-choice" name="languageChoice">
+              <option value="" data-i18n="language_placeholder"></option>
+              <option value="custom" data-i18n="language_custom"></option>
+            </select>
+            <div class="language-field" data-custom-language hidden>
+              <label for="site-language" data-i18n="language_tag"></label>
+              <input id="site-language" name="language" type="text" maxlength="64" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="site-language-help">
+              <p id="site-language-help" class="help" data-i18n="language_tag_help"></p>
+            </div>
+          </div>
           <p class="help" data-i18n="system_override_help"></p>
-          <div class="actions"><button class="primary" type="submit" data-i18n="save_apply"></button><button type="reset" data-i18n="clear_form"></button></div>
+          <div class="actions"><button class="primary" type="submit" data-i18n="save_apply"></button><button id="cancel-profile" type="button" data-i18n="cancel_site_profile"></button></div>
         </form>
+        <details id="site-timezone-panel" class="panel site-timezone-panel" hidden>
+          <summary data-i18n="site_timezone_title"></summary>
+          <p class="help" data-i18n="site_timezone_help"></p>
+          <form id="site-timezone-form">
+            <label for="timezone-host" data-i18n="hostname"></label>
+            <input id="timezone-host" name="host" type="text" maxlength="253" required spellcheck="false" autocomplete="off">
+            <label for="site-timezone-value" data-i18n="timezone"></label>
+            <input id="site-timezone-value" name="timezone" type="text" maxlength="127" placeholder="America/Toronto" spellcheck="false" autocomplete="off">
+            <p id="site-timezone-nrr" class="muted" role="status" hidden></p>
+            <div class="actions">
+              <button type="button" id="copy-nrr-timezone" data-i18n="site_timezone_from_nrr" hidden></button>
+              <button class="primary" type="submit" data-i18n="save_apply"></button>
+              <button type="button" id="restore-site-timezone" data-i18n="restore_inheritance"></button>
+            </div>
+          </form>
+          <p id="site-timezone-status" class="muted" role="status"></p>
+        </details>
       </section>
-    </div>
-    <section class="panel">
-      <h2 data-i18n="profiles_title"></h2>
-      <p class="help" data-i18n="profile_precedence"></p>
-      <p id="empty-profiles" class="muted" data-i18n="no_profiles"></p>
-      <ul id="profile-list" class="profile-list"></ul>
-    </section>
-    <div class="settings-grid">
+    <div class="settings-grid settings-page" id="browser-controls" hidden>
       <section class="panel">
         <h2 data-i18n="webrtc_title"></h2>
         <p id="webrtc-state"></p>
@@ -114,7 +172,7 @@
         <p class="help" data-i18n="explicit_only"></p>
       </section>
     </div>
-    <section class="panel">
+    <section class="panel settings-page" id="appearance-settings" hidden>
       <h2 data-i18n="appearance"></h2>
       <div class="settings-grid">
         <label for="theme"><span data-i18n="theme"></span><select id="theme"><option value="system" data-i18n="theme_system"></option><option value="light" data-i18n="theme_light"></option><option value="dark" data-i18n="theme_dark"></option><option value="high-contrast" data-i18n="theme_contrast"></option></select></label>
@@ -122,5 +180,6 @@
       </div>
     </section>
   </main>
+  </div>
 </body>
 </html>

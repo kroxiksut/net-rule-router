@@ -88,6 +88,11 @@
 
 .PARAMETER Force
     Replace an existing package folder.
+
+.NOTES
+    An export made with git archive carries its commit. For a custom source
+    archive, set NRR_BUILD_COMMIT (full SHA), NRR_BUILD_REF and NRR_BUILD_DIRTY
+    (true or false) to the values captured when the archive was made.
 #>
 param(
     [string]$OutputRoot = 'C:\temp\NetRuleRouter\dist',
@@ -183,28 +188,63 @@ function Resolve-ProductVersion {
     return $launcher.version
 }
 
-function Resolve-SourceRevision {
-    # A package built outside a checkout is legitimate (an exported tree), so a
-    # missing revision is recorded as unknown rather than failing the build.
+function Read-BinarySourceRevision([string]$ProductVersion) {
     $revision = [ordered]@{
         commit      = 'unknown'
         commit_date = 'unknown'
+        source_ref  = 'unknown'
         dirty       = $null
     }
-    $commit = Invoke-Native 'git' @('-C', $repoRoot, 'rev-parse', '--short', 'HEAD')
-    if (-not $commit) {
+    # Read the artifact itself. With -SkipBuild the checkout may have moved
+    # since these binaries were built.
+    if ($ProductVersion -cnotmatch ' \| ref=(?<ref>[A-Za-z0-9/%._-]+) \| sha=(?<sha>[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|unknown) \| dirty=(?<dirty>true|false|unknown)$') {
         return $revision
     }
-    $revision.commit = ($commit -join '').Trim()
-    $commitDate = Invoke-Native 'git' @('-C', $repoRoot, 'log', '-1', '--format=%cI')
-    if ($commitDate) {
-        $revision.commit_date = ($commitDate -join '').Trim()
+    $revision.commit = $Matches.sha
+    $revision.source_ref = [Uri]::UnescapeDataString($Matches.ref)
+    if ($Matches.dirty -ne 'unknown') {
+        $revision.dirty = $Matches.dirty -eq 'true'
     }
-    # Uncommitted work is the norm here, and a package built from it must say
-    # so: otherwise a bug report names a commit that never held this code.
-    $status = Invoke-Native 'git' @('-C', $repoRoot, 'status', '--porcelain')
-    $revision.dirty = [bool]$status
+    if ($revision.commit -ne 'unknown' -and (Test-Path -LiteralPath (Join-Path $repoRoot '.git'))) {
+        $commitDate = Invoke-Native 'git' @('-C', $repoRoot, 'show', '-s', '--format=%cI', $revision.commit)
+        if ($commitDate) {
+            $revision.commit_date = ($commitDate -join '').Trim()
+        }
+    } else {
+        $archiveRevision = @(Get-Content -LiteralPath (Join-Path $repoRoot 'packaging/source-revision.txt'))
+        if ($archiveRevision.Count -ge 2 -and $archiveRevision[0] -ceq $revision.commit) {
+            $revision.commit_date = $archiveRevision[1]
+        }
+    }
     return $revision
+}
+
+function Get-CheckoutSourceStamp {
+    if ($env:NRR_BUILD_COMMIT -or -not (Test-Path -LiteralPath (Join-Path $repoRoot '.git'))) {
+        return @{}
+    }
+    $commit = (Invoke-Native 'git' @('-C', $repoRoot, 'rev-parse', 'HEAD')) -join ''
+    if (-not $commit) {
+        return @{}
+    }
+    $sourceRef = if ($env:GITHUB_REF -and $env:GITHUB_SHA -eq $commit) { $env:GITHUB_REF } else {
+        (Invoke-Native 'git' @('-C', $repoRoot, 'symbolic-ref', '--quiet', 'HEAD')) -join ''
+    }
+    if (-not $sourceRef) {
+        $tag = (Invoke-Native 'git' @('-C', $repoRoot, 'describe', '--exact-match', '--tags', 'HEAD')) -join ''
+        $sourceRef = if ($tag) { "refs/tags/$tag" } else { 'detached' }
+    }
+    # Invoke-Native cannot distinguish a clean (empty) result from a failed
+    # command. Keep those two states distinct for the build stamp.
+    $savedPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $status = & git -C $repoRoot status --porcelain --untracked-files=normal 2>$null
+        $dirty = if ($LASTEXITCODE -eq 0) { ([bool]$status).ToString().ToLowerInvariant() } else { 'unknown' }
+    } finally {
+        $ErrorActionPreference = $savedPreference
+    }
+    return @{ NRR_BUILD_COMMIT = $commit; NRR_BUILD_REF = $sourceRef; NRR_BUILD_DIRTY = $dirty }
 }
 
 # The kit the Qt host was linked against, read from its CMake cache. Packaging
@@ -745,8 +785,7 @@ if ($archSpec.RustTarget) {
     $releaseDir = Join-Path $targetDir "$($archSpec.RustTarget)\release"
 }
 $productVersion = Resolve-ProductVersion -Metadata $metadata
-$revision = Resolve-SourceRevision
-Write-Step "version $productVersion, revision $($revision.commit)$(if ($revision.dirty) { ' (uncommitted changes)' })"
+Write-Step "version $productVersion"
 
 if (-not $SkipBuild) {
     if ($archSpec.RustTarget) {
@@ -775,12 +814,23 @@ if (-not $SkipBuild) {
     }
     & (Join-Path $PSScriptRoot 'clean-sync-duplicates.ps1')
     $targetNote = if ($archSpec.RustTarget) { " --target $($archSpec.RustTarget)" } else { '' }
-    if ($Headless) {
-        Write-Step "cargo build --release --locked$targetNote (service, console, terminal interface, browser host)"
-        & cargo build --release --locked @cargoTarget -p nrr-windows-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host
-    } else {
-        Write-Step "cargo build --release --locked$targetNote (launcher, service, console, terminal interface, browser host)"
-        & cargo build --release --locked @cargoTarget -p nrr-launcher -p nrr-windows-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host
+    $stamp = Get-CheckoutSourceStamp
+    $previousStamp = @{}
+    try {
+        foreach ($key in $stamp.Keys) {
+            $previousStamp[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $stamp[$key])
+        }
+        $packages = @('-p', 'nrr-windows-service', '-p', 'nrr-cli', '-p', 'nrr-tui', '-p', 'nrr-browser-native-host')
+        if (-not $Headless) {
+            $packages += @('-p', 'nrr-launcher')
+        }
+        Write-Step "cargo build --release --locked$targetNote $($packages -join ' ')"
+        & cargo build --release --locked @cargoTarget @packages
+    } finally {
+        foreach ($key in $previousStamp.Keys) {
+            [Environment]::SetEnvironmentVariable($key, $previousStamp[$key])
+        }
     }
     if ($LASTEXITCODE -ne 0) {
         throw 'Release build failed. A running service or open GUI holds its own binary - stop it and retry; or Cargo.lock is out of date (the build runs --locked) - update it in the checkout first.'
@@ -820,6 +870,11 @@ foreach ($binaryName in $executables) {
     $symbolFiles.Add($pdb)
 }
 Write-Step "copied $($executables.Count) executables"
+$serviceVersionInfo = (Get-Item -LiteralPath (Join-Path $binDir 'nrr-service.exe')).VersionInfo
+if ($serviceVersionInfo.FileVersion -cne $productVersion) {
+    throw "nrr-service.exe carries '$($serviceVersionInfo.FileVersion)', expected '$productVersion'. Rebuild without -SkipBuild."
+}
+$revision = Read-BinarySourceRevision $serviceVersionInfo.ProductVersion
 
 if (-not $Headless) {
     $nativeHost = Resolve-NativeHost -ReleaseDir $releaseDir
@@ -1038,6 +1093,7 @@ $buildInfo = [ordered]@{
     version        = $productVersion
     commit         = $revision.commit
     commit_date    = $revision.commit_date
+    source_ref     = $revision.source_ref
     # True means the package was built from a working tree with uncommitted
     # changes, so `commit` alone does not identify this code.
     uncommitted    = $revision.dirty
@@ -1335,7 +1391,7 @@ if ($buildExe -or $buildMsi) {
     # a second time. Windows Installer compares three fields, so there the
     # pre-release joins the third.
     $numericVersion = ($productVersion -split '[-+]')[0]
-    $fileVersion = (Get-Item -LiteralPath (Join-Path $binDir 'nrr-service.exe')).VersionInfo.FileVersionRaw
+    $fileVersion = $serviceVersionInfo.FileVersionRaw
     if ($null -eq $fileVersion -or "$($fileVersion.Major).$($fileVersion.Minor).$($fileVersion.Build)" -ne $numericVersion) {
         throw "nrr-service.exe carries version '$fileVersion', not the $numericVersion of '$productVersion'."
     }
@@ -1374,7 +1430,13 @@ if ($buildExe) {
         Remove-Item -LiteralPath $setupPath -Force
     }
     Write-Step "building the EXE installer with '$iscc'"
+    # Inno Setup truncates long ProductVersion strings. Keep the version,
+    # abbreviated commit and tree status visible in the installer properties.
+    $installerCommit = $revision.commit.Substring(0, [Math]::Min(12, $revision.commit.Length))
+    $installerTree = if ($null -eq $revision.dirty) { 'unknown' } elseif ($revision.dirty) { 'dirty' } else { 'clean' }
+    $installerProductText = "$productVersion $installerCommit $installerTree"
     & $iscc '/Q' "/DPackageDir=$packageRoot" "/DAppVersion=$productVersion" "/DVersionNumeric=$exeVersion" "/DArch=$Arch" `
+        "/DVersionProductText=$installerProductText" `
         "/DVariant=$(if ($Headless) { 'headless' } else { 'full' })" `
         "/DAgreementEn=$(Join-Path $resourceDir 'eula.en-US.exe.rtf')" `
         "/DAgreementRu=$(Join-Path $resourceDir 'eula.ru-RU.exe.rtf')" `

@@ -47,6 +47,7 @@ set(NRR_HOST_SOURCES
 # build.rs passes the cargo package version, and its four numbers with the
 # pre-release in the last.
 set(NRR_VERSION "0.0.0" CACHE STRING "Product version stamped into the executable")
+set(NRR_PRODUCT_VERSION "${NRR_VERSION}" CACHE STRING "Product version with source provenance")
 set(NRR_VERSION_COMMAS "" CACHE STRING "The four numbers of the version block")
 if(WIN32)
     set(APP_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../../../assets/icons/app/app.ico")

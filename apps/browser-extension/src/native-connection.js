@@ -21,8 +21,39 @@ export function readSecondaryPolicy(report) {
   if (!language || !timezone) return null;
   if (report.channel !== 'secondary') return { language, timezone };
   const country = field(report.country, 2);
-  return { language, timezone, channel: 'secondary', country:
-    country?.state === 'configured' && /^[A-Z]{2}$/u.test(country.value) ? country : { state: 'unknown' } };
+  const rawSnapshot = report.regionalSnapshot;
+  let regionalSnapshot;
+  if (rawSnapshot !== undefined && rawSnapshot !== null) {
+    if (!rawSnapshot || typeof rawSnapshot !== 'object'
+        || !['current', 'stale'].includes(rawSnapshot.state)
+        || typeof rawSnapshot.ip !== 'string' || rawSnapshot.ip.length > 45
+        || !/^[0-9A-Fa-f:.]+$/u.test(rawSnapshot.ip)
+        || ![4, 6].includes(rawSnapshot.family)
+        || typeof rawSnapshot.generation !== 'string'
+        || !/^[0-9a-f]{64}$/u.test(rawSnapshot.generation)
+        || typeof rawSnapshot.provider !== 'string' || rawSnapshot.provider.length > 64
+        || !/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u.test(rawSnapshot.provider)
+        || (rawSnapshot.country !== null && (typeof rawSnapshot.country !== 'string'
+          || !/^[A-Z]{2}$/u.test(rawSnapshot.country)))
+        || (rawSnapshot.timezone !== null && (typeof rawSnapshot.timezone !== 'string'
+          || rawSnapshot.timezone.length > 127 || !/^[A-Za-z0-9_+./-]+$/u.test(rawSnapshot.timezone)))
+        || !Number.isSafeInteger(rawSnapshot.observed_at) || rawSnapshot.observed_at < 0) return null;
+    regionalSnapshot = {
+      state: rawSnapshot.state,
+      ip: rawSnapshot.ip,
+      family: rawSnapshot.family,
+      generation: rawSnapshot.generation,
+      provider: rawSnapshot.provider,
+      country: rawSnapshot.country,
+      timezone: rawSnapshot.timezone,
+      observedAt: rawSnapshot.observed_at,
+    };
+  }
+  return {
+    language, timezone, channel: 'secondary',
+    country: country?.state === 'configured' && /^[A-Z]{2}$/u.test(country.value) ? country : { state: 'unknown' },
+    ...(regionalSnapshot ? { regionalSnapshot } : {}),
+  };
 }
 
 function readCapabilityStates(message, requestId) {

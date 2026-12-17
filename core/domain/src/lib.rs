@@ -28,6 +28,7 @@ pub mod block_notice;
 pub mod boot_timing;
 pub mod browser_policy;
 pub mod canonical;
+pub mod channel_diagnostics;
 // Co-activity companion affinity: learns which hostnames accompany a rule host
 // so the application can propose routing them the same way. Pure and lazy —
 // see the module docs for the "never on the data path" contract.
@@ -90,6 +91,15 @@ pub use nrr_shared::auto_rule::{AutoRuleReason, RuleOrigin};
 // Storage re-reads a stored protocol mask with the same question the wire asks.
 pub use nrr_shared::ipc_payloads::{is_valid_kill_switch_protocols, KILL_SWITCH_PROTOCOLS_ALL};
 pub use nrr_shared::{BindingSource, RouteBehaviorMode, RouteRole};
+
+/// Transport protocol of an observed connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportProtocol {
+    Tcp,
+    Udp,
+    /// Any other IP protocol number the backend reported.
+    Other(u8),
+}
 
 /// Stable identity reference for a network adapter.
 ///

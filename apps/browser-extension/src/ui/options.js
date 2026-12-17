@@ -1,10 +1,25 @@
-import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
+import { api, tr, localize, applyAppearance, request, reportError, setNotice, normalizedHost, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
 import { decideSiteRegion, rememberMismatch, savedMismatch } from '../site-region.js';
+import { languageName, setupLanguagePicker } from './language-picker.js';
+import { filterSites, siteRows } from './site-list.js';
 
 localize();
 const globalForm = document.getElementById('global-form');
 const profileForm = document.getElementById('profile-form');
 const webRtcForm = document.getElementById('webrtc-form');
+const addProfile = document.getElementById('add-profile');
+const profileSearch = document.getElementById('profile-search');
+const profileFilter = document.getElementById('profile-filter');
+const timezoneForm = document.getElementById('site-timezone-form');
+const copyTimezone = document.getElementById('copy-nrr-timezone');
+const timezoneStatus = document.getElementById('site-timezone-status');
+document.getElementById('site-timezone-panel').hidden =
+  !api.runtime.getManifest?.().permissions?.includes('userScripts');
+// The service currently supplies a regional profile, without a list of domain assignments.
+const assignments = null;
+let editorReturnFocus = null;
+setupLanguagePicker(globalForm);
+setupLanguagePicker(profileForm);
 let snapshot;
 let busy = false;
 let connectionIntent = 0;
@@ -34,7 +49,8 @@ function currentRegion(remembered) {
 async function renderRegion() {
   if (!exitStatus || !rememberButton) return;
   const sequence = ++regionSequence;
-  const decision = decideSiteRegion(currentRegion(await savedMismatch(api.storage.local)));
+  const current = currentRegion();
+  const decision = decideSiteRegion({ ...current, remembered: await savedMismatch(api.storage.local, current.host) });
   if (sequence !== regionSequence) return;
   if (regionComparison) regionComparison.hidden = currentPolicy?.channel !== 'secondary';
   const key = decision.status === 'conflict' ? 'nrr_site_exit_conflict'
@@ -61,66 +77,164 @@ function renderPolicy(reply) {
   if (!policyPanel || !useLanguage) return;
   const policy = reply.nrrSecondaryPolicy;
   currentPolicy = policy;
+  const routeAvailable = policy?.language?.state === 'configured'
+    && typeof policy.language.value === 'string' && policy.language.value.length > 0;
+  const siteRoute = profileForm.elements.languageMode.querySelector('option[value="route"]');
+  siteRoute.disabled = !routeAvailable;
+  siteRoute.textContent = tr(routeAvailable ? 'mode_route' : 'mode_route_unavailable');
   renderRegion().catch(reportError);
   nrrLanguage = policy?.language.state === 'configured' ? policy.language.value : null;
   policyPanel.hidden = !policy;
   useLanguage.hidden = !nrrLanguage;
   document.getElementById('nrr-policy-language').textContent =
     nrrLanguage ? tr('nrr_policy_language', nrrLanguage) : tr('nrr_policy_language_unresolved');
-  document.getElementById('nrr-policy-timezone').textContent = policy?.timezone.state === 'configured'
-    ? tr('nrr_policy_timezone_unavailable', policy.timezone.value) : '';
+  const timezone = policy?.timezone.state === 'configured' ? policy.timezone.value : null;
+  document.getElementById('nrr-policy-timezone').textContent =
+    timezone ? tr('nrr_policy_timezone_received', timezone) : '';
+  copyTimezone.hidden = !timezone;
+  const timezoneSource = document.getElementById('site-timezone-nrr');
+  timezoneSource.hidden = !timezone;
+  timezoneSource.textContent = timezone ? tr('nrr_policy_timezone_received', timezone) : '';
   const country = document.getElementById('nrr-policy-country');
   if (country) country.textContent = policy?.country?.state === 'configured'
     ? tr('nrr_policy_country_manual', policy.country.value) : '';
+  const snapshot = document.getElementById('nrr-regional-snapshot');
+  if (snapshot) {
+    const observed = policy?.regionalSnapshot;
+    snapshot.textContent = observed
+      ? tr(observed.state === 'current' ? 'nrr_regional_snapshot_current' : 'nrr_regional_snapshot_stale', [
+        observed.country || '—', observed.timezone || '—', observed.provider, observed.ip,
+      ])
+      : '';
+  }
 }
+
+copyTimezone.addEventListener('click', () => {
+  if (currentPolicy?.timezone.state === 'configured') {
+    timezoneForm.elements.timezone.value = currentPolicy.timezone.value;
+  }
+});
+
+async function changeTimezone(mode) {
+  if (busy || !snapshot) return;
+  setBusy(true);
+  timezoneStatus.textContent = '';
+  try {
+    const host = normalizedHost(timezoneForm.elements.host.value);
+    const timezone = timezoneForm.elements.timezone.value.trim();
+    if (mode === 'manual') {
+      if (!timezone) throw new Error('invalid_timezone');
+      if (!api.userScripts) throw new Error('timezone_permission_required');
+      if (!await api.permissions.request({ origins: originsFor({ host, includeSubdomains: false }) })) {
+        throw new Error('permission_denied');
+      }
+    }
+    await request({ type: 'setSiteTimezone', mode, host, timezone, confirmed: true, baseRevision: snapshot.revision });
+    if (mode === 'inherit') timezoneForm.elements.timezone.value = '';
+    timezoneStatus.textContent = tr(mode === 'inherit' ? 'site_timezone_restored' : 'site_timezone_saved');
+  } catch (error) {
+    const key = `error_${String(error?.message ?? '').replace(/[^a-zA-Z0-9_]/g, '')}`;
+    timezoneStatus.textContent = api.i18n.getMessage(key) || tr('error_generic');
+  } finally {
+    setBusy(false);
+  }
+}
+
+timezoneForm.addEventListener('submit', event => { event.preventDefault(); void changeTimezone('manual'); });
+document.getElementById('restore-site-timezone').addEventListener('click', () => changeTimezone('inherit'));
 
 useLanguage?.addEventListener('click', () => {
   if (!nrrLanguage || busy) return;
-  profileForm.elements.languageMode.value = 'manual';
-  profileForm.elements.language.value = nrrLanguage;
-  updateLanguageField(profileForm);
-  profileForm.elements.host.focus();
+  const language = nrrLanguage;
+  const copyToEditor = () => {
+    if (busy) return;
+    if (profileForm.hidden) openEditor(null, addProfile);
+    profileForm.elements.languageMode.value = 'manual';
+    profileForm.elements.language.value = language;
+    updateLanguageField(profileForm);
+    profileForm.elements[profileForm.elements.host.readOnly ? 'languageChoice' : 'host'].focus();
+  };
+  if (location.hash === '#site-profiles') copyToEditor();
+  else {
+    window.addEventListener('hashchange', () => requestAnimationFrame(copyToEditor), { once: true });
+    location.hash = 'site-profiles';
+  }
 });
 
 function setBusy(value) {
   busy = value;
   document.querySelector('main').setAttribute('aria-busy', String(value));
-  for (const button of document.querySelectorAll('form button, #profile-list button')) button.disabled = value;
+  for (const button of document.querySelectorAll('form button, #profile-list button, #add-profile')) button.disabled = value;
 }
 
 function renderProfiles() {
   const list = document.getElementById('profile-list');
   list.replaceChildren();
-  document.getElementById('empty-profiles').hidden = snapshot.profiles.length > 0;
-  for (const profile of snapshot.profiles) {
+  const rows = siteRows(snapshot.profiles, assignments);
+  const filter = profileFilter.value || 'all';
+  const unavailable = !assignments && ['primary', 'secondary'].includes(filter);
+  const matches = filterSites(rows, filter, profileSearch.value);
+  document.getElementById('empty-profiles').hidden = unavailable || rows.length > 0;
+  document.getElementById('no-profile-matches').hidden = unavailable || rows.length === 0 || matches.length > 0;
+  for (const row of matches) {
+    const { host: hostname, profile, channels } = row;
     const item = document.createElement('li');
     const description = document.createElement('div');
     const host = document.createElement('strong');
-    host.textContent = profile.host;
-    const scope = document.createElement('span');
-    scope.textContent = tr(profile.includeSubdomains ? 'list_subdomains' : 'list_exact');
+    host.textContent = hostname;
+    const sources = document.createElement('span');
+    sources.textContent = [
+      ...channels.map(channel => tr(`sites_${channel}`)),
+      ...(profile ? [tr('site_local_override'), tr(profile.includeSubdomains ? 'list_subdomains' : 'list_exact')] : []),
+    ].join(' · ');
     const mode = document.createElement('span');
-    mode.textContent = profile.languageMode === 'manual' ? tr('list_manual', profile.language) : tr(profile.languageMode === 'inherit' ? 'mode_global_inherit' : `mode_${profile.languageMode}`);
-    description.append(host, scope, mode);
+    mode.textContent = !profile ? tr('mode_global_inherit')
+      : profile.languageMode === 'manual' ? tr('list_manual', languageName(profile.language))
+      : tr(`mode_${profile.languageMode}`);
+    description.append(host, sources, mode);
     const edit = document.createElement('button');
     edit.type = 'button';
-    edit.textContent = tr('edit');
-    edit.setAttribute('aria-label', tr('edit_host', profile.host));
-    edit.addEventListener('click', () => {
-      writeProfile(profileForm, profile);
-      renderRegion().catch(reportError);
-      profileForm.elements.host.focus();
-      profileForm.scrollIntoView({ block: 'center' });
-    });
+    edit.disabled = busy;
+    edit.textContent = tr(profile ? 'edit' : 'add_site_override');
+    edit.setAttribute('aria-label', tr('edit_host', hostname));
+    edit.addEventListener('click', () => openEditor(profile, edit, hostname));
     const remove = document.createElement('button');
     remove.type = 'button';
+    remove.disabled = busy;
     remove.textContent = tr('restore_inheritance');
-    remove.setAttribute('aria-label', tr('inherit_host', profile.host));
-    remove.addEventListener('click', () => deleteProfile(profile.host));
+    remove.setAttribute('aria-label', tr('inherit_host', hostname));
+    remove.hidden = !profile;
+    remove.addEventListener('click', () => deleteProfile(hostname));
     item.append(description, edit, remove);
     list.append(item);
   }
 }
+
+function openEditor(profile, trigger, hostname = profile?.host ?? '') {
+  if (busy || !snapshot || !profileForm.hidden) return;
+  editorReturnFocus = trigger;
+  const host = profileForm.elements.host;
+  host.readOnly = Boolean(hostname);
+  writeProfile(profileForm, profile ?? { host: hostname, languageMode: 'manual', language: '', includeSubdomains: false });
+  document.getElementById('site-editor-title').textContent = tr(profile ? 'edit_host' : 'add_site_profile', profile?.host);
+  profileForm.hidden = false;
+  addProfile.setAttribute('aria-expanded', 'true');
+  renderRegion().catch(reportError);
+  (hostname ? profileForm.elements.languageMode : host).focus();
+}
+
+function closeEditor() {
+  profileForm.hidden = true;
+  profileForm.reset();
+  addProfile.setAttribute('aria-expanded', 'false');
+  (editorReturnFocus?.isConnected ? editorReturnFocus : addProfile).focus();
+  editorReturnFocus = null;
+}
+
+addProfile.addEventListener('click', () => openEditor(null, addProfile));
+document.getElementById('cancel-profile').addEventListener('click', closeEditor);
+profileSearch.addEventListener('input', () => { if (snapshot) renderProfiles(); });
+profileFilter.addEventListener('change', () => { if (snapshot) renderProfiles(); });
 
 async function refresh() {
   const sequence = connectionRequest;
@@ -132,6 +246,7 @@ async function refresh() {
   }
   else document.getElementById('pending').hidden = !snapshot.pending;
   globalForm.elements.languageMode.value = snapshot.global.languageMode;
+  globalForm.elements.languageMode.querySelector('option[value="route"]').hidden = snapshot.global.languageMode !== 'route';
   globalForm.elements.language.value = snapshot.global.language || '';
   updateLanguageField(globalForm);
   const webRtcSupported = reply.capabilities.webRtc;
@@ -232,12 +347,15 @@ profileForm.addEventListener('submit', async event => {
   setBusy(true);
   try {
     const profile = readProfile(profileForm);
+    if (!profileForm.elements.host.readOnly && snapshot.profiles.some(item => item.host === profile.host)) {
+      throw new Error('profile_exists');
+    }
     if (profile.languageMode === 'manual') {
       if (!await api.permissions.request({ origins: originsFor(profile) })) throw new Error('permission_denied');
     }
     const inherited = profile.languageMode === 'inherit';
     await finishMutation(inherited ? { type: 'deleteProfile', host: profile.host } : { type: 'saveProfile', profile }, inherited ? 'inherited_reload' : 'saved_reload');
-    profileForm.reset();
+    closeEditor();
   } catch (error) {
     reportError(error);
   } finally {

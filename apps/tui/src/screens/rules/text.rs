@@ -1164,7 +1164,7 @@ pub const GATEWAY_TITLE: Key = key(
 );
 pub const GATEWAY_NOTE: Key = key(
     "settings.routing.vpn-gateway.note",
-    "For a VPN that connects only from one network, such as a work VPN allowed only from abroad: its gateway gets a rule for the connection you choose, so it always goes out over that connection. If that connection is down, the VPN does not connect over the other one.",
+    "Choose a connection for the VPN gateway. The program helps find its address. The rule applies to traffic to that address from any program and does not switch connections if the chosen one is down.",
 );
 pub const GATEWAY_FINDING: Key = key(
     "settings.routing.vpn-gateway.finding",
@@ -1180,7 +1180,23 @@ pub const GATEWAY_OBSERVER_OFF: Key = key(
 );
 pub const GATEWAY_EMPTY: Key = key(
     "settings.routing.vpn-gateway.empty",
-    "{program} has not connected anywhere on the internet recently. Start the VPN and let it try to connect, then search again.",
+    "No recent public gateway addresses were found for {program}. Enter the gateway below if it is local or used by another process.",
+);
+pub const GATEWAY_RULES_IN_LIST: Key = key(
+    "settings.routing.vpn-gateway.rules-in-list",
+    "Gateway rules in your list",
+);
+pub const GATEWAY_NO_RULES: Key = key(
+    "settings.routing.vpn-gateway.no-rules",
+    "No gateway rules added here yet.",
+);
+pub const GATEWAY_MORE_RULES: Key = key(
+    "tui.rules.gateway.more-rules",
+    "Open the rules list to see the rest.",
+);
+pub const GATEWAY_CONFLICT: Key = key(
+    "settings.routing.vpn-gateway.conflict",
+    "Edit the existing rule on the Rules screen to change this gateway.",
 );
 pub const GATEWAY_CANDIDATE: Key = key(
     "settings.routing.vpn-gateway.candidate",
@@ -1209,7 +1225,7 @@ pub const GATEWAY_ALREADY: Key = key(
 );
 pub const GATEWAY_PROGRAM_QUESTION: Key = key(
     "tui.rules.gateway.program-question",
-    "Which VPN program? Pick a found one, or type the path to its file.",
+    "Which VPN program? Pick a listed one, or type the path to its file.",
 );
 pub const GATEWAY_PROGRAM_SCANNING: Key = key(
     "settings.routing.vpn-gateway.searching",
@@ -1963,6 +1979,10 @@ pub const ALL: &[Key] = &[
     GATEWAY_FAILED,
     GATEWAY_OBSERVER_OFF,
     GATEWAY_EMPTY,
+    GATEWAY_RULES_IN_LIST,
+    GATEWAY_NO_RULES,
+    GATEWAY_MORE_RULES,
+    GATEWAY_CONFLICT,
     GATEWAY_CANDIDATE,
     GATEWAY_BY_NAME,
     GATEWAY_OMITTED,

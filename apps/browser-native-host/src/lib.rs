@@ -1,4 +1,6 @@
-use nrr_platform_api::browser_service::{BrowserServiceProbe, BrowserServiceStatus};
+#[cfg(not(windows))]
+use nrr_platform_api::browser_service::BrowserServiceProbe;
+use nrr_platform_api::browser_service::BrowserServiceStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -8,6 +10,10 @@ const MAX_FRAME: usize = 16 * 1024;
 const MAX_MESSAGES: usize = 64;
 
 pub fn read_secondary_policy() -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse> {
+    #[cfg(windows)]
+    {
+        nrr_ipc_client::browser_probe::read_secondary_policy()
+    }
     #[cfg(target_os = "linux")]
     {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -18,18 +24,16 @@ pub fn read_secondary_policy() -> Option<nrr_shared::ipc_payloads::BrowserPolicy
             lease.is_alive()
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
+#[cfg(not(windows))]
 struct PlatformBrowserProbe;
 
+#[cfg(not(windows))]
 impl BrowserServiceProbe for PlatformBrowserProbe {
     fn negotiate(&self) -> BrowserServiceStatus {
-        #[cfg(windows)]
-        {
-            classify_probe(nrr_ipc_client::browser_probe::negotiate_service())
-        }
         #[cfg(target_os = "linux")]
         {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -250,7 +254,7 @@ fn serve_with_policy(
                 "type": "secondary-policy-get", "protocol": 1, "requestId": request.request_id,
                 "policy": report.map(|value| serde_json::json!({
                     "version": value.version, "language": value.language, "timezone": value.timezone,
-                    "channel": "secondary",
+                    "channel": "secondary", "regionalSnapshot": value.regional_snapshot,
                     "country": value.country
                 }))
             }))
@@ -266,7 +270,8 @@ fn serve_with_policy(
                 request_id: &request.request_id,
                 product: nrr_shared::product_identity::PRODUCT_NAME,
                 capabilities_version: (!is_probe).then_some(1),
-                policy_read_version: (!is_probe && cfg!(target_os = "linux")).then_some(1),
+                policy_read_version: (!is_probe && cfg!(any(windows, target_os = "linux")))
+                    .then_some(1),
                 service: match is_probe.then(&mut probe) {
                     Some(BrowserServiceStatus::Negotiated) => "negotiated",
                     Some(BrowserServiceStatus::Unavailable) => "unavailable",
@@ -308,11 +313,38 @@ fn with_deadline(
 pub fn run_stdio() -> io::Result<()> {
     with_deadline(
         || {
+            #[cfg(windows)]
+            let policy = std::cell::RefCell::new(None);
+            #[cfg(windows)]
+            let probe =
+                || match nrr_ipc_client::browser_probe::negotiate_and_read_secondary_policy() {
+                    Ok((negotiated, report)) => {
+                        *policy.borrow_mut() =
+                            report.map(|value| (std::time::Instant::now(), value));
+                        classify_probe(Ok(negotiated))
+                    }
+                    Err(error) => {
+                        policy.borrow_mut().take();
+                        classify_probe(Err(error))
+                    }
+                };
+            #[cfg(not(windows))]
+            let probe = || PlatformBrowserProbe.negotiate();
+            #[cfg(windows)]
+            let read_policy = || {
+                policy
+                    .borrow_mut()
+                    .take()
+                    .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+                    .map(|(_, value)| value)
+            };
+            #[cfg(not(windows))]
+            let read_policy = read_secondary_policy;
             serve_with_policy(
                 &mut io::stdin().lock(),
                 &mut io::stdout().lock(),
-                || PlatformBrowserProbe.negotiate(),
-                read_secondary_policy,
+                probe,
+                read_policy,
             )
         },
         Duration::from_secs(60),

@@ -124,10 +124,48 @@ pub type AutoCheckOptInFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// One user's currently usable additional link, `None` while there is none.
 pub type SecondaryLinkOfFn = Arc<dyn Fn(&str) -> Option<SecondaryLink> + Send + Sync>;
 
-/// Files an exit a probe observed where the interfaces screens read it, as the
-/// user's own check would. Called on the probe's thread, before the push that
-/// makes the clients re-read.
-pub type ObservedExitSinkFn = Arc<dyn Fn(&SecondaryLink, Ipv4Addr) + Send + Sync>;
+/// The result of filing an automatic external-address observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedExitCommitOutcome {
+    /// The observation was written to the interfaces cache.
+    Committed,
+    /// The link or the probe attempt has been replaced.
+    Stale,
+    /// The sink could not establish which live adapter should receive the observation.
+    Unknown,
+}
+
+/// Permission to file this probe's result. The sink resolves the live adapter
+/// before calling `commit`, which serializes the write with lifecycle changes.
+pub struct ObservedExitCommit<'a> {
+    link: &'a SecondaryLink,
+    write_if_current: &'a (dyn Fn(&mut dyn FnMut()) -> ObservedExitCommitOutcome + 'a),
+}
+
+impl<'a> ObservedExitCommit<'a> {
+    pub(crate) fn link(&self) -> &'a SecondaryLink {
+        self.link
+    }
+
+    pub(crate) fn commit(self, mut write: impl FnMut()) -> ObservedExitCommitOutcome {
+        (self.write_if_current)(&mut write)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(link: &'a SecondaryLink) -> Self {
+        Self {
+            link,
+            write_if_current: &|write| {
+                write();
+                ObservedExitCommitOutcome::Committed
+            },
+        }
+    }
+}
+
+/// Files an observed exit before the push that makes clients re-read.
+pub type ObservedExitSinkFn =
+    Arc<dyn Fn(ObservedExitCommit<'_>, Ipv4Addr) -> ObservedExitCommitOutcome + Send + Sync>;
 
 /// A source-bound probe is meaningful only if one live snapshot identifies a
 /// unique adapter, OS name and IPv4 source. This does not attest its route.
@@ -140,12 +178,21 @@ pub(crate) fn unambiguous_probe_adapter(
     }
     let mut by_index = adapters.iter().filter(|item| item.index == index);
     let adapter = by_index.next()?;
-    if by_index.next().is_some() || !adapter.oper_status.is_up() || adapter.adapter_name.is_empty() {
+    if by_index.next().is_some() || !adapter.oper_status.is_up() || adapter.adapter_name.is_empty()
+    {
         return None;
     }
     let source = adapter.ipv4_addresses.first()?;
-    if adapters.iter().filter(|item| item.adapter_name == adapter.adapter_name).count() != 1
-        || adapters.iter().filter(|item| item.ipv4_addresses.contains(source)).count() != 1
+    if adapters
+        .iter()
+        .filter(|item| item.adapter_name == adapter.adapter_name)
+        .count()
+        != 1
+        || adapters
+            .iter()
+            .filter(|item| item.ipv4_addresses.contains(source))
+            .count()
+            != 1
     {
         return None;
     }
@@ -176,7 +223,11 @@ impl SecondaryLink {
     /// display-only; the OS adapter id comes from the same adapter snapshot.
     /// Equal fields cannot prove that an unobserved recreate did not occur.
     fn identity(&self) -> (u32, Ipv4Addr, String) {
-        (self.interface_index, self.source_ipv4, self.os_adapter_id.clone())
+        (
+            self.interface_index,
+            self.source_ipv4,
+            self.os_adapter_id.clone(),
+        )
     }
 }
 
@@ -241,7 +292,11 @@ pub fn bound_secondary_link(
     bound_name: &str,
 ) -> Option<SecondaryLink> {
     let adapter = crate::catch_all_exemptions::bound_adapter(adapters, Some(bound_name))?;
-    if adapters.iter().filter(|item| item.friendly_name == bound_name || item.adapter_name == bound_name).count() != 1
+    if adapters
+        .iter()
+        .filter(|item| item.friendly_name == bound_name || item.adapter_name == bound_name)
+        .count()
+        != 1
     {
         return None;
     }
@@ -275,6 +330,8 @@ enum AnnounceOutcome {
     Unchanged,
     /// The user has no tracked link any more (unbound mid-probe).
     Stale,
+    /// The address could not be assigned to a live adapter.
+    Unknown,
 }
 
 // ── Announcer ────────────────────────────────────────────────────────────────
@@ -516,7 +573,10 @@ impl ExternalAddressAnnouncer {
         evict_overflow(&mut state);
         if let Some(bus) = self.events.as_ref() {
             for sid in &withdrawn {
-                bus.enqueue_for(sid.clone(), StatusUpdateEvent::SecondaryExternalAddressCleared { sid: sid.clone() });
+                bus.enqueue_for(
+                    sid.clone(),
+                    StatusUpdateEvent::SecondaryExternalAddressCleared { sid: sid.clone() },
+                );
             }
         }
         drop(state);
@@ -583,27 +643,67 @@ impl ExternalAddressAnnouncer {
             return AnnounceOutcome::NoAddress;
         };
         entry.accepted_result = Some(probe.id);
-        if std::mem::take(&mut entry.recheck) && entry.told_address == Some(address) {
-            drop(state);
-            self.file_observed(link, address);
-            return if self.result_is_current(probe) {
-                AnnounceOutcome::Unchanged
-            } else {
-                AnnounceOutcome::Stale
-            };
-        }
-
+        let unchanged = entry.recheck && entry.told_address == Some(address);
         let too_soon = entry
             .announced_at
             .is_some_and(|at| now.saturating_duration_since(at) < ANNOUNCE_MIN_INTERVAL);
+        drop(state);
+
+        match self.file_observed(probe, address) {
+            ObservedExitCommitOutcome::Committed => {}
+            rejection => {
+                if let Some(entry) = self
+                    .lock()
+                    .get_mut(&link.sid)
+                    .filter(|entry| entry.accepted_result == Some(probe.id))
+                {
+                    entry.accepted_result = None;
+                    entry.probed = false;
+                    entry.since = now;
+                }
+                return if rejection == ObservedExitCommitOutcome::Stale {
+                    AnnounceOutcome::Stale
+                } else {
+                    AnnounceOutcome::Unknown
+                };
+            }
+        }
+
+        let mut state = self.lock();
+        let Some(entry) = state
+            .get_mut(&link.sid)
+            .filter(|entry| entry.accepted_result == Some(probe.id))
+        else {
+            return AnnounceOutcome::Stale;
+        };
+        entry.recheck = false;
+        if unchanged {
+            return AnnounceOutcome::Unchanged;
+        }
+        entry.told = true;
+        entry.told_address = Some(address);
+        if !too_soon {
+            entry.announced_at = Some(now);
+        }
+        if let Some(bus) = self.events.as_ref() {
+            bus.enqueue_for(
+                link.sid.clone(),
+                StatusUpdateEvent::SecondaryExternalAddressObserved {
+                    sid: link.sid.clone(),
+                    adapter_name: link.adapter_name.clone(),
+                    external_address: address.to_string(),
+                    quiet: too_soon,
+                },
+            );
+        }
+        drop(state);
+        if let Some(bus) = self.events.as_ref() {
+            bus.wake_for(&link.sid);
+        }
+
         if too_soon {
-            drop(state);
-            self.file_observed(link, address);
             // The previous address was withdrawn when the link went down, so
             // the value is still owed; only the announcement is held back.
-            if !self.publish_observed_if_current(probe, address, true, now) {
-                return AnnounceOutcome::Stale;
-            }
             tracing::debug!(
                 target: "nrr::interfaces",
                 sid = %link.sid,
@@ -612,12 +712,6 @@ impl ExternalAddressAnnouncer {
             return AnnounceOutcome::SuppressedTooSoon;
         }
 
-        drop(state);
-        self.file_observed(link, address);
-
-        if !self.publish_observed_if_current(probe, address, false, now) {
-            return AnnounceOutcome::Stale;
-        }
         tracing::info!(
             target: "nrr::interfaces",
             msg_key = "secext-observed",
@@ -628,44 +722,30 @@ impl ExternalAddressAnnouncer {
         AnnounceOutcome::Announced
     }
 
-    /// Outside the state lock: the sink may enumerate adapters.
-    fn file_observed(&self, link: &SecondaryLink, address: Ipv4Addr) {
-        if let Some(sink) = self.observed_sink.as_ref() {
-            sink(link, address);
-        }
-    }
-
-    fn result_is_current(&self, probe: &PendingProbe) -> bool {
-        self.lock().get(&probe.link.sid).is_some_and(|entry| entry.accepted_result == Some(probe.id))
-    }
-
-    fn publish_observed_if_current(&self, probe: &PendingProbe, address: Ipv4Addr, quiet: bool, now: Instant) -> bool {
-        let link = &probe.link;
-        let mut state = self.lock();
-        let Some(entry) = state.get_mut(&link.sid).filter(|entry| entry.accepted_result == Some(probe.id)) else {
-            return false;
+    fn file_observed(&self, probe: &PendingProbe, address: Ipv4Addr) -> ObservedExitCommitOutcome {
+        let Some(sink) = self.observed_sink.as_ref() else {
+            return ObservedExitCommitOutcome::Unknown;
         };
-        entry.told = true;
-        entry.told_address = Some(address);
-        if !quiet {
-            entry.announced_at = Some(now);
-        }
-        if let Some(bus) = self.events.as_ref() {
-            bus.enqueue_for(
-                link.sid.clone(),
-                StatusUpdateEvent::SecondaryExternalAddressObserved {
-                    sid: link.sid.clone(),
-                    adapter_name: link.adapter_name.clone(),
-                    external_address: address.to_string(),
-                    quiet,
-                },
-            );
-        }
-        drop(state);
-        if let Some(bus) = self.events.as_ref() {
-            bus.wake_for(&link.sid);
-        }
-        true
+        // Adapter enumeration runs outside this lock. The write itself must
+        // stay serialized with disconnect, reconnect, wake and path changes.
+        let write_if_current = |write: &mut dyn FnMut()| {
+            let state = self.lock();
+            if state
+                .get(&probe.link.sid)
+                .is_none_or(|entry| entry.accepted_result != Some(probe.id))
+            {
+                return ObservedExitCommitOutcome::Stale;
+            }
+            write();
+            ObservedExitCommitOutcome::Committed
+        };
+        sink(
+            ObservedExitCommit {
+                link: &probe.link,
+                write_if_current: &write_if_current,
+            },
+            address,
+        )
     }
 
     /// Run one probe off the caller's thread and report back.
@@ -740,7 +820,12 @@ mod tests {
 
     /// Wakes other tests record into the process's ledger stay out of these.
     fn announcer() -> ExternalAddressAnnouncer {
-        ExternalAddressAnnouncer::without_events(Arc::new(|_| None)).with_sleeps(Arc::default())
+        test_announcer(ExternalAddressAnnouncer::without_events(Arc::new(|_| None)))
+    }
+
+    fn test_announcer(a: ExternalAddressAnnouncer) -> ExternalAddressAnnouncer {
+        a.with_sleeps(Arc::default())
+            .with_observed_sink(Arc::new(|commit, _| commit.commit(|| {})))
     }
 
     fn addr(last: u8) -> Ipv4Addr {
@@ -983,8 +1068,15 @@ mod tests {
         changed.gateways = vec![Ipv4Addr::new(10, 88, 1, 1)];
         let changed_at = t0 + LINK_SETTLE + Duration::from_secs(1);
         a.observe(std::slice::from_ref(&changed), changed_at);
-        assert_eq!(a.on_probe_result(&pending, Some(addr(10)), changed_at), AnnounceOutcome::Stale);
-        assert_eq!(a.observe(std::slice::from_ref(&changed), changed_at + LINK_SETTLE).len(), 1);
+        assert_eq!(
+            a.on_probe_result(&pending, Some(addr(10)), changed_at),
+            AnnounceOutcome::Stale
+        );
+        assert_eq!(
+            a.observe(std::slice::from_ref(&changed), changed_at + LINK_SETTLE)
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1000,8 +1092,15 @@ mod tests {
         };
         let changed_at = t0 + LINK_SETTLE + Duration::from_secs(1);
         a.observe(std::slice::from_ref(&replacement), changed_at);
-        assert_eq!(a.on_probe_result(&old_probe, Some(addr(10)), changed_at), AnnounceOutcome::Stale);
-        assert_eq!(a.observe(std::slice::from_ref(&replacement), changed_at + LINK_SETTLE).len(), 1);
+        assert_eq!(
+            a.on_probe_result(&old_probe, Some(addr(10)), changed_at),
+            AnnounceOutcome::Stale
+        );
+        assert_eq!(
+            a.observe(std::slice::from_ref(&replacement), changed_at + LINK_SETTLE)
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1069,8 +1168,10 @@ mod tests {
     fn announcer_on_bus() -> (ExternalAddressAnnouncer, Arc<EventBus>) {
         let bus = Arc::new(EventBus::new());
         (
-            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
-                .with_sleeps(Arc::default()),
+            test_announcer(ExternalAddressAnnouncer::new(
+                Arc::clone(&bus),
+                Arc::new(|_| None),
+            )),
             bus,
         )
     }
@@ -1250,23 +1351,36 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
-        let a = Arc::new(ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
-            .with_sleeps(Arc::default())
-            .with_observed_sink(Arc::new(move |_, _| {
-                entered_tx.send(()).expect("notify");
-                release_rx.lock().expect("lock").recv().expect("release");
-            })));
+        let a = Arc::new(
+            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+                .with_sleeps(Arc::default())
+                .with_observed_sink(Arc::new(move |commit, _| {
+                    entered_tx.send(()).expect("notify");
+                    release_rx.lock().expect("lock").recv().expect("release");
+                    commit.commit(|| {})
+                })),
+        );
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
         let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
         let worker_a = Arc::clone(&a);
-        let worker = std::thread::spawn(move || worker_a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE));
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("sink entered");
+        let worker = std::thread::spawn(move || {
+            worker_a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sink entered");
         a.observe(&[], t0 + LINK_SETTLE + Duration::from_secs(1));
         release_tx.send(()).expect("release sink");
         worker.join().expect("worker");
-        assert!(published(&bus).iter().all(|event| !matches!(event, StatusUpdateEvent::SecondaryExternalAddressObserved { .. })), "a disconnected probe must not publish the stale address");
+        assert!(
+            published(&bus).iter().all(|event| !matches!(
+                event,
+                StatusUpdateEvent::SecondaryExternalAddressObserved { .. }
+            )),
+            "a disconnected probe must not publish the stale address"
+        );
     }
 
     #[test]
@@ -1274,10 +1388,10 @@ mod tests {
         use crate::ipc_handlers::event_bus::PushWaker;
         use std::sync::atomic::{AtomicBool, Ordering};
         let bus = Arc::new(EventBus::new());
-        let a = Arc::new(
-            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
-                .with_sleeps(Arc::default()),
-        );
+        let a = Arc::new(test_announcer(ExternalAddressAnnouncer::new(
+            Arc::clone(&bus),
+            Arc::new(|_| None),
+        )));
         let observed_locked = Arc::new(AtomicBool::new(false));
         let weak = Arc::downgrade(&a);
         let seen = Arc::clone(&observed_locked);
@@ -1296,9 +1410,15 @@ mod tests {
         let current = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&current), now);
         let pending = start_probe(&a, &current, now + LINK_SETTLE);
-        assert_eq!(a.on_probe_result(&pending, Some(addr(11)), now + LINK_SETTLE), AnnounceOutcome::Announced);
+        assert_eq!(
+            a.on_probe_result(&pending, Some(addr(11)), now + LINK_SETTLE),
+            AnnounceOutcome::Announced
+        );
         a.observe(&[], now + LINK_SETTLE + Duration::from_secs(1));
-        assert!(!observed_locked.load(Ordering::SeqCst), "event waker must run outside the state mutex");
+        assert!(
+            !observed_locked.load(Ordering::SeqCst),
+            "event waker must run outside the state mutex"
+        );
     }
 
     #[test]
@@ -1310,31 +1430,80 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         let stored = Arc::new(Mutex::new(None));
         let sink_stored = Arc::clone(&stored);
-        let a = Arc::new(ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
-            .with_sleeps(Arc::default())
-            .with_observed_sink(Arc::new(move |_, address| {
-                if address == addr(10) {
-                    entered_tx.send(()).expect("notify");
-                    release_rx.lock().expect("lock").recv().expect("release");
-                }
-                *sink_stored.lock().expect("stored") = Some(address);
-            })));
+        let a = Arc::new(
+            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+                .with_sleeps(Arc::default())
+                .with_observed_sink(Arc::new(move |commit, address| {
+                    if address == addr(10) {
+                        entered_tx.send(()).expect("notify");
+                        release_rx.lock().expect("lock").recv().expect("release");
+                    }
+                    commit.commit(|| *sink_stored.lock().expect("stored") = Some(address))
+                })),
+        );
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         a.observe(std::slice::from_ref(&l), t0);
         let old = start_probe(&a, &l, t0 + LINK_SETTLE);
         let worker_a = Arc::clone(&a);
-        let worker = std::thread::spawn(move || worker_a.on_probe_result(&old, Some(addr(10)), t0 + LINK_SETTLE));
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("sink entered");
+        let worker = std::thread::spawn(move || {
+            worker_a.on_probe_result(&old, Some(addr(10)), t0 + LINK_SETTLE)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sink entered");
         let down = t0 + LINK_SETTLE + Duration::from_secs(1);
         a.observe(&[], down);
         a.observe(std::slice::from_ref(&l), down + Duration::from_secs(1));
         let next = start_probe(&a, &l, down + Duration::from_secs(1) + LINK_SETTLE);
-        assert_eq!(a.on_probe_result(&next, Some(addr(11)), down + Duration::from_secs(1) + LINK_SETTLE), AnnounceOutcome::Announced);
+        assert_eq!(
+            a.on_probe_result(
+                &next,
+                Some(addr(11)),
+                down + Duration::from_secs(1) + LINK_SETTLE
+            ),
+            AnnounceOutcome::Announced
+        );
         release_tx.send(()).expect("release sink");
         assert_eq!(worker.join().expect("worker"), AnnounceOutcome::Stale);
-        assert!(matches!(published(&bus).last(), Some(StatusUpdateEvent::SecondaryExternalAddressObserved { external_address, .. }) if external_address == "203.0.113.11"));
-        assert_eq!(*stored.lock().expect("stored"), Some(addr(11)), "a late sink must not overwrite the new stored address");
+        assert!(
+            matches!(published(&bus).last(), Some(StatusUpdateEvent::SecondaryExternalAddressObserved { external_address, .. }) if external_address == "203.0.113.11")
+        );
+        assert_eq!(
+            *stored.lock().expect("stored"),
+            Some(addr(11)),
+            "a late sink must not overwrite the new stored address"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_adapter_snapshot_cannot_publish_an_observed_exit() {
+        use crate::production_handlers_misc::MonitoredAdaptersSnapshotProvider;
+        use nrr_platform_api::windows_api::MockWindowsApi;
+        use nrr_platform_api::PlaceholderInterfaceRows;
+
+        let rows = MonitoredAdaptersSnapshotProvider::new(
+            Arc::new(MockWindowsApi::new()),
+            Arc::new(PlaceholderInterfaceRows),
+        );
+        let bus = Arc::new(EventBus::new());
+        let a = ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
+            .with_sleeps(Arc::default())
+            .with_observed_sink(Arc::new(move |commit, address| {
+                rows.remember_observed_external(commit, address)
+            }));
+        let t0 = Instant::now();
+        let l = link(7, [10, 88, 1, 41]);
+        a.observe(std::slice::from_ref(&l), t0);
+        let probe = start_probe(&a, &l, t0 + LINK_SETTLE);
+        assert_eq!(
+            a.on_probe_result(&probe, Some(addr(10)), t0 + LINK_SETTLE),
+            AnnounceOutcome::Unknown
+        );
+        assert!(
+            published(&bus).is_empty(),
+            "the sink could not identify the adapter"
+        );
     }
 
     #[test]
@@ -1346,12 +1515,14 @@ mod tests {
             .with_observed_sink({
                 let filed = Arc::clone(&filed);
                 let bus = Arc::clone(&bus);
-                Arc::new(move |link: &SecondaryLink, address| {
-                    filed.lock().expect("filed").push((
-                        link.interface_index,
-                        address,
-                        bus.buffer_len(),
-                    ));
+                Arc::new(move |commit, address| {
+                    let index = commit.link().interface_index;
+                    commit.commit(|| {
+                        filed
+                            .lock()
+                            .expect("filed")
+                            .push((index, address, bus.buffer_len()));
+                    })
                 })
             });
         let t0 = Instant::now();
@@ -1403,8 +1574,11 @@ mod tests {
     fn a_wake_checks_the_exit_again_and_tells_only_a_change() {
         let sleeps = Arc::new(SleepLedger::default());
         let bus = Arc::new(EventBus::new());
-        let a = ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| None))
-            .with_sleeps(Arc::clone(&sleeps));
+        let a = test_announcer(ExternalAddressAnnouncer::new(
+            Arc::clone(&bus),
+            Arc::new(|_| None),
+        ))
+        .with_sleeps(Arc::clone(&sleeps));
         let t0 = Instant::now();
         let l = link(7, [10, 88, 1, 41]);
         told(&a, &l, t0, addr(10));
@@ -1484,10 +1658,10 @@ mod tests {
         use std::sync::atomic::Ordering;
         let rig = opt_in_rig(true);
         let bus = Arc::new(EventBus::new());
-        let announcer = Arc::new(
-            ExternalAddressAnnouncer::new(Arc::clone(&bus), Arc::new(|_| Some(addr(10))))
-                .with_sleeps(Arc::default()),
-        );
+        let announcer = Arc::new(test_announcer(ExternalAddressAnnouncer::new(
+            Arc::clone(&bus),
+            Arc::new(|_| Some(addr(10))),
+        )));
         let opted_in = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let wiring = ExternalAddressWiring {
             announcer: Arc::clone(&announcer),
@@ -1529,13 +1703,12 @@ mod tests {
         let resolved = Arc::new(AtomicUsize::new(0));
         let connected = Arc::new(AtomicBool::new(true));
         let counter = Arc::clone(&probes);
-        let announcer = Arc::new(
-            ExternalAddressAnnouncer::without_events(Arc::new(move |_| {
+        let announcer = Arc::new(test_announcer(ExternalAddressAnnouncer::without_events(
+            Arc::new(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Some(addr(10))
-            }))
-            .with_sleeps(Arc::default()),
-        );
+            }),
+        )));
         let link_of: SecondaryLinkOfFn = {
             let resolved = Arc::clone(&resolved);
             let connected = Arc::clone(&connected);
@@ -1680,7 +1853,10 @@ mod tests {
             ..first.clone()
         };
         assert!(bound_secondary_link(SID, &[first.clone(), duplicate], "wg0").is_none());
-        let reused_name = AdapterInfo { index: 10, ..first.clone() };
+        let reused_name = AdapterInfo {
+            index: 10,
+            ..first.clone()
+        };
         assert!(bound_secondary_link(SID, &[first.clone(), reused_name], "wg0").is_none());
         let unknown_index = AdapterInfo { index: 0, ..first };
         assert!(bound_secondary_link(SID, &[unknown_index], "wg0").is_none());

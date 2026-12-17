@@ -119,7 +119,8 @@ fn classify_exe_basename(basename: &str) -> Option<IpcClientProfile> {
         Some(IpcClientProfile::Tui)
     } else if lower == nrr_shared::product_identity::BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME {
         // The name is not browser/extension authentication: a same-user
-        // process can copy it. The profile only permits contract negotiation.
+        // process can copy it. The profile permits negotiation and a narrow
+        // read-only browser policy query for the OS user.
         Some(IpcClientProfile::BrowserNative)
     } else {
         // Includes `BinaryRole::Service` — explicitly rejected.

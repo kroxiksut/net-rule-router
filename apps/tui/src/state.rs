@@ -148,6 +148,8 @@ pub struct AppState {
     /// The last snapshot the service gave; kept, and marked stale, while the
     /// service is away.
     pub snapshot: Option<SnapshotInitialResponse>,
+    /// Only a snapshot read on the current connection may drive fake-IP advice.
+    pub fake_ip_snapshot_fresh: bool,
     pub dns_compatibility: nrr_shared::ipc_payloads::DnsCompatibilityDto,
     pub dns_compatibility_error: Option<crate::screens::settings::Failure>,
     pub dns_connection_generation: u64,
@@ -254,6 +256,7 @@ impl AppState {
         Self {
             link: Link::Connecting,
             snapshot: None,
+            fake_ip_snapshot_fresh: false,
             dns_compatibility: Default::default(),
             dns_compatibility_error: None,
             dns_connection_generation: 0,
@@ -403,6 +406,7 @@ impl AppState {
             BackendEvent::Link(link) => {
                 let reconnected = link.is_connected() && !self.link.is_connected();
                 if !link.is_connected() {
+                    self.fake_ip_snapshot_fresh = false;
                     self.dns_connection_generation =
                         self.dns_connection_generation.saturating_add(1);
                     self.dns_compatibility = nrr_client_logic::dns_compatibility::merge(
@@ -459,6 +463,7 @@ impl AppState {
                 effects
             }
             BackendEvent::Snapshot(mut snapshot) => {
+                self.fake_ip_snapshot_fresh = self.link.is_connected();
                 self.dns_compatibility = nrr_client_logic::dns_compatibility::merge(
                     &self.dns_compatibility,
                     std::mem::take(&mut snapshot.dns_compatibility),
@@ -514,6 +519,7 @@ impl AppState {
                 effects
             }
             BackendEvent::FetchFailed(error) => {
+                self.fake_ip_snapshot_fresh = false;
                 self.fetch_error = Some(error);
                 Vec::new()
             }

@@ -55,6 +55,8 @@ const ALLOWED_TOP_LEVEL_DOMAINS: &[&str] = &[
     // Capabilities this OS lacks, resolved by the slugs the service reports
     // (`platform.missing.<slug>.*`).
     "platform",
+    // Per-user consent and availability of IP information sources.
+    "ip-insight",
     // Texts only the terminal interface (`nrr-tui`) shows; shared concepts
     // reuse the families above.
     "tui",

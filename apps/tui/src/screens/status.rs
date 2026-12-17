@@ -296,8 +296,32 @@ fn pause_left(app: &AppState, texts: &Texts) -> Option<String> {
         .map(|at| crate::screens::rules::overrides::left_text(Some(at), texts))
 }
 
+fn fake_ip_advice(app: &AppState) -> &'static str {
+    let Some(snapshot) = app
+        .snapshot
+        .as_ref()
+        .filter(|_| app.link.is_connected() && app.fake_ip_snapshot_fresh)
+    else {
+        return "none";
+    };
+    let datapath = snapshot.health.fake_ip_datapath.as_ref();
+    nrr_client_logic::routing_readiness::fake_ip_advice(
+        snapshot
+            .route_policy
+            .as_ref()
+            .is_some_and(|p| p.secondary.is_some()),
+        snapshot.active_secondary_rule_count,
+        Some(app.settings.supports.fake_ip),
+        datapath.map(|d| d.desired),
+        datapath.map(|d| d.running),
+    )
+}
+
 fn routing_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
     let state = app.routing_state();
+    let advice = fake_ip_advice(app);
+    let unconfirmed = state == RoutingState::Active && !app.fake_ip_snapshot_fresh;
+    let advise = state == RoutingState::Active && app.fake_ip_snapshot_fresh && advice != "none";
     let (word, tone, detail) = match state {
         RoutingState::Active => (
             keys::ROUTING_ACTIVE,
@@ -316,43 +340,72 @@ fn routing_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
         ),
         RoutingState::Disconnected => (keys::ROUTING_DISCONNECTED, StateTone::Bad, None),
     };
-    let mut first = vec![Segment::state(texts.get(word), tone)];
+    let mut first = vec![Segment::state(
+        if unconfirmed {
+            texts.dynamic(
+                "routing.fake-ip-advice.unconfirmed-status",
+                "Routing status not confirmed",
+            )
+        } else if advise {
+            texts.dynamic("routing.fake-ip-advice.status", "Check shared-IP routing")
+        } else {
+            texts.get(word)
+        },
+        if unconfirmed || advise {
+            StateTone::Caution
+        } else {
+            tone
+        },
+    )];
     if state == RoutingState::Paused {
         if let Some(left) = pause_left(app, texts) {
             first.push(Segment::plain(format!(" · {left}")));
         }
     }
     let mut lines = vec![ViewLine::new(first)];
-    match detail {
-        Some(detail) => lines.push(ViewLine::text(texts.get(detail))),
+    match (unconfirmed, advise, detail) {
+        (true, _, _) => lines.push(ViewLine::text(texts.dynamic(
+            "routing.fake-ip-advice.unconfirmed-detail",
+            "A current service reading has not confirmed routing status.",
+        ))),
+        (false, true, _) => lines.push(ViewLine::text(texts.dynamic(
+            "routing.fake-ip-advice.detail",
+            "Sites sharing an IP may not follow different rules; review Routing settings.",
+        ))),
+        (false, false, Some(detail)) => lines.push(ViewLine::text(texts.get(detail))),
         // Without the service the screen shows what it last knew and says so.
-        None if app.snapshot.is_some() => lines.push(ViewLine::text(texts.get(keys::STALE))),
-        None => lines.push(ViewLine::text(texts.get(keys::NO_DATA))),
+        (false, false, None) if app.snapshot.is_some() => {
+            lines.push(ViewLine::text(texts.get(keys::STALE)))
+        }
+        (false, false, None) => lines.push(ViewLine::text(texts.get(keys::NO_DATA))),
     }
     if let (Some(snapshot), Some(readiness)) = (
         app.snapshot.as_ref().filter(|_| app.link.is_connected()),
         app.routing_readiness(),
     ) {
-        lines.push(ViewLine::text(texts.get(
-            if readiness.service == "healthy" {
-                keys::ROUTING_SERVICE_HEALTHY
-            } else {
-                keys::ROUTING_SERVICE_UNHEALTHY
-            },
-        )));
-        if readiness.routing != "ready" {
-            lines.push(ViewLine::text(match readiness.affected_assignments {
-                Some(count) => texts.fill(
-                    keys::ROUTING_AFFECTED_ASSIGNMENTS,
-                    &[("count", count.to_string())],
-                ),
-                None => texts.get(keys::ROUTING_AFFECTED_UNKNOWN),
-            }));
+        if app.fake_ip_snapshot_fresh {
+            lines.push(ViewLine::text(texts.get(
+                if readiness.service == "healthy" {
+                    keys::ROUTING_SERVICE_HEALTHY
+                } else {
+                    keys::ROUTING_SERVICE_UNHEALTHY
+                },
+            )));
+            if readiness.routing != "ready" {
+                lines.push(ViewLine::text(match readiness.affected_assignments {
+                    Some(count) => texts.fill(
+                        keys::ROUTING_AFFECTED_ASSIGNMENTS,
+                        &[("count", count.to_string())],
+                    ),
+                    None => texts.get(keys::ROUTING_AFFECTED_UNKNOWN),
+                }));
+            }
         }
         if let Some(failure) = snapshot
             .health
             .fake_ip_datapath
             .as_ref()
+            .filter(|_| app.fake_ip_snapshot_fresh)
             .filter(|datapath| datapath.desired && !datapath.running)
             .and_then(|datapath| datapath.last_failure.as_ref())
         {
@@ -363,6 +416,21 @@ fn routing_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
                 ),
                 StateTone::Caution,
             )]));
+        }
+        let text = match advice {
+            "consider" => Some(texts.dynamic("routing.fake-ip-advice.consider", "At the last service check, virtual addresses were off. Sites that share an IP may not follow different rules. Consider enabling virtual addresses in Settings → Routing behavior if available; apps using their own DNS may bypass them.")),
+            "unsupported" => Some(texts.dynamic("routing.fake-ip-advice.unsupported", "Virtual addresses are not available on this system. Sites sharing an IP may use the same connection. Review shared-IP settings; routing an IP through the additional connection can include other sites.")),
+            "not-running" => Some(texts.dynamic("routing.fake-ip-advice.not-running", "At the last service check, virtual addresses were enabled but not running. Review Diagnostics and Routing settings; the effect on a particular connection is not confirmed.")),
+            "unknown" => Some(texts.dynamic("routing.fake-ip-advice.unknown", "There is not enough information for a virtual-address recommendation. Review Routing settings and Diagnostics; sites sharing an IP may use the same connection.")),
+            _ => None,
+        };
+        if app.fake_ip_snapshot_fresh {
+            if let Some(text) = text {
+                lines.push(ViewLine::new(vec![Segment::state(
+                    text,
+                    StateTone::Caution,
+                )]));
+            }
         }
     }
     if let Some(error) = &app.fetch_error {
@@ -784,6 +852,216 @@ fn rules_state(app: &AppState, reported_down: bool, texts: &Texts) -> Segment {
 mod tests {
     use super::*;
     use crate::testing::{app_at, texts_en, Fixture};
+
+    #[test]
+    fn a_routed_site_can_share_an_ip_while_virtual_addresses_are_off() {
+        use nrr_shared::ipc_payloads::FakeIpDatapathDto;
+
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = true;
+        let snapshot = app.snapshot.as_mut().expect("snapshot");
+        snapshot.active_secondary_rule_count = Some(1);
+        snapshot.health.fake_ip_datapath = Some(FakeIpDatapathDto {
+            desired: false,
+            running: false,
+            zombies: 0,
+            last_failure: None,
+        });
+        let text = routing_lines(&app, &texts_en())
+            .iter()
+            .map(ViewLine::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(text.contains("virtual addresses"), "{text}");
+        assert!(text.contains("settings"), "{text}");
+    }
+
+    #[test]
+    fn a_platform_without_fake_ip_explains_the_shared_address_limit() {
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = false;
+        let snapshot = app.snapshot.as_mut().expect("snapshot");
+        snapshot.active_secondary_rule_count = Some(1);
+        snapshot.health.fake_ip_datapath = None;
+        let text = routing_lines(&app, &texts_en())
+            .iter()
+            .map(ViewLine::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(text.contains("virtual addresses"), "{text}");
+        assert!(text.contains("not available"), "{text}");
+    }
+
+    #[test]
+    fn no_recommendation_is_invented_when_rules_or_live_service_are_missing() {
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = false;
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .active_secondary_rule_count = Some(0);
+        let lines = |app: &AppState| {
+            routing_lines(app, &texts_en())
+                .iter()
+                .map(ViewLine::plain_text)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        assert!(!lines(&app).contains("virtual addresses"));
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .active_secondary_rule_count = Some(1);
+        app.link = Link::Offline;
+        assert!(!lines(&app).contains("virtual addresses"));
+    }
+
+    #[test]
+    fn a_running_fake_ip_is_not_recommended_again() {
+        use nrr_shared::ipc_payloads::FakeIpDatapathDto;
+
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = true;
+        let snapshot = app.snapshot.as_mut().expect("snapshot");
+        snapshot.active_secondary_rule_count = Some(1);
+        snapshot.health.fake_ip_datapath = Some(FakeIpDatapathDto {
+            desired: true,
+            running: true,
+            zombies: 0,
+            last_failure: None,
+        });
+        let text = routing_lines(&app, &texts_en())
+            .iter()
+            .map(ViewLine::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(!text.contains("virtual addresses"), "{text}");
+    }
+
+    #[test]
+    fn reconnect_does_not_present_the_previous_fake_ip_reading_as_current() {
+        use crate::backend::BackendEvent;
+        use nrr_shared::ipc_payloads::{FakeIpDatapathDto, FakeIpFailureDto};
+        use std::time::Instant;
+
+        let texts = texts_en();
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = false;
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .active_secondary_rule_count = Some(1);
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .health
+            .fake_ip_datapath = Some(FakeIpDatapathDto {
+            desired: true,
+            running: false,
+            zombies: 0,
+            last_failure: Some(FakeIpFailureDto {
+                code: "old-test-failure".into(),
+                family: None,
+                network: None,
+                prefix_len: None,
+                interface_index: None,
+                next_hop: None,
+                metric: None,
+            }),
+        });
+        let shown = |app: &AppState| {
+            routing_lines(app, &texts)
+                .iter()
+                .map(ViewLine::plain_text)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        assert!(shown(&app).contains("virtual addresses"));
+        app.apply(BackendEvent::Link(Link::Offline), &texts, Instant::now());
+        app.apply(BackendEvent::Link(Link::Connected), &texts, Instant::now());
+        assert!(
+            !shown(&app).contains("virtual addresses"),
+            "old advice before refresh"
+        );
+        assert!(
+            !shown(&app).contains("rules are working"),
+            "unconfirmed routing must not look like a blanket success"
+        );
+        assert!(
+            !shown(&app).contains("name-based routing is unavailable"),
+            "old failure before refresh"
+        );
+        assert!(shown(&app).contains("routing status not confirmed"));
+        assert!(
+            !shown(&app).contains("service: healthy"),
+            "old health before refresh"
+        );
+        app.apply(
+            BackendEvent::FetchFailed("unavailable".into()),
+            &texts,
+            Instant::now(),
+        );
+        assert!(
+            !shown(&app).contains("virtual addresses"),
+            "old advice after failed refresh"
+        );
+        assert!(!shown(&app).contains("rules are working"));
+        let mut refreshed = Fixture::healthy().snapshot();
+        refreshed.active_secondary_rule_count = Some(1);
+        app.apply(
+            BackendEvent::Snapshot(Box::new(refreshed)),
+            &texts,
+            Instant::now(),
+        );
+        assert!(
+            shown(&app).contains("virtual addresses"),
+            "fresh advice must return"
+        );
+    }
+
+    #[test]
+    fn a_shared_ip_limitation_is_not_a_blanket_claim_that_rules_work() {
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.settings.supports.fake_ip = false;
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .active_secondary_rule_count = Some(1);
+        let text = routing_lines(&app, &texts_en())
+            .iter()
+            .map(ViewLine::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(text.contains("virtual addresses"), "{text}");
+        assert!(!text.contains("rules are working"), "{text}");
+    }
+
+    #[test]
+    fn a_pending_snapshot_does_not_claim_a_specific_shared_ip_problem() {
+        use crate::backend::BackendEvent;
+        use std::time::Instant;
+        let texts = texts_en();
+        let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+        app.snapshot
+            .as_mut()
+            .expect("snapshot")
+            .active_secondary_rule_count = Some(1);
+        app.apply(BackendEvent::Link(Link::Offline), &texts, Instant::now());
+        app.apply(BackendEvent::Link(Link::Connected), &texts, Instant::now());
+        let text = routing_lines(&app, &texts)
+            .iter()
+            .map(ViewLine::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        assert!(text.contains("routing status not confirmed"), "{text}");
+    }
 
     #[test]
     fn a_timed_pause_says_how_long_it_lasts() {

@@ -44,8 +44,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows::core::PCWSTR;
 use windows::Win32::NetworkManagement::Dns::{
-    DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_STANDARD, DNS_RECORDA, DNS_TYPE, DNS_TYPE_A,
-    DNS_TYPE_AAAA,
+    DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_OPTIONS, DNS_QUERY_STANDARD, DNS_RECORDA,
+    DNS_TYPE, DNS_TYPE_A, DNS_TYPE_AAAA,
 };
 
 use super::{
@@ -77,12 +77,28 @@ const ERROR_INVALID_NAME: u32 = 123;
 /// Stateless: every call opens a fresh `DnsQuery_W` and releases the
 /// returned record chain before returning. Safe to share via
 /// `Arc<dyn DnsResolverPort>` — no internal state, no locks.
-#[derive(Debug, Default)]
-pub struct WindowsDnsResolver;
+#[derive(Debug)]
+pub struct WindowsDnsResolver(DNS_QUERY_OPTIONS);
+
+impl Default for WindowsDnsResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl WindowsDnsResolver {
     pub const fn new() -> Self {
-        Self
+        Self(DNS_QUERY_STANDARD)
+    }
+
+    /// Ask Dnscache using its effective server policy, without caches, HOSTS,
+    /// multicast, or suffix search. No DNS server is specified by the caller.
+    pub const fn uncached_system_probe() -> Self {
+        // DNS_QUERY_BYPASS_CACHE, NO_HOSTS_FILE, NO_NETBT, NO_MULTICAST,
+        // TREAT_AS_FQDN are documented flags not exposed by windows-rs 0.58.
+        Self(DNS_QUERY_OPTIONS(
+            0x0008 | 0x0040 | 0x0080 | 0x0800 | 0x1000,
+        ))
     }
 }
 
@@ -115,7 +131,7 @@ impl DnsResolverPort for WindowsDnsResolver {
             DnsQuery_W(
                 PCWSTR(wide.as_ptr()),
                 query_type,
-                DNS_QUERY_STANDARD,
+                self.0,
                 None,
                 &mut records,
                 None,

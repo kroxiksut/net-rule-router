@@ -26,14 +26,23 @@ export function decideSiteRegion({ host, mode, choice = {}, profile, remembered 
   return { status: mode === 'manual' ? 'consistent' : 'ready', timezone: baseline };
 }
 
-export async function savedMismatch(storage) {
-  const { siteRegionMismatchV1: value } = await storage.get('siteRegionMismatchV1');
-  return typeof value === 'string' && value.length <= 4608 ? value : null;
+export async function savedMismatch(storage, host) {
+  if (typeof host !== 'string' || !host || host.length > 253) return null;
+  const key = `siteRegionMismatchV2:${host}`;
+  const values = await storage.get([key, 'siteRegionMismatchV1']);
+  const value = values[key] ?? values.siteRegionMismatchV1;
+  if (typeof value !== 'string' || value.length > 4608) return null;
+  try {
+    return JSON.parse(value)[0] === host ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function rememberMismatch(storage, current) {
   const decision = decideSiteRegion(current);
   if (decision.status !== 'conflict' || !decision.acknowledgement) return false;
-  await storage.set({ siteRegionMismatchV1: decision.acknowledgement });
+  if (typeof current.host !== 'string' || current.host.length > 253) return false;
+  await storage.set({ [`siteRegionMismatchV2:${current.host}`]: decision.acknowledgement });
   return true;
 }

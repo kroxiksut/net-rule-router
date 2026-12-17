@@ -940,6 +940,8 @@ ColumnLayout {
                     return
                 }
                 panel.fakeIpEnabled = v
+                if (typeof root.requestFakeIpAdviceRefresh === "function")
+                    root.requestFakeIpAdviceRefresh()
                 root.statusLine = v
                     ? root.tr("status.fake-ip-on",
                         "Virtual-address routing (fake-IP) is on.")
@@ -1776,7 +1778,7 @@ ColumnLayout {
                 linkColor: root.uiTheme.colorAccent
                 onLinkActivated: function(link) { Pure.openExternalUrl(link) }
                 text: root.tr("settings.routing-behavior.ip-routing-note",
-                    "Routing works by IP address. A website that checks and shows your IP (like <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) can still display your provider's address: its measurement endpoint often lives on a different IP than the page itself, or a single IP is shared by several sites. If you use a general-purpose VPN as the additional adapter, such a site can also keep showing your provider's IP and country when it is not one of your routed rules — that traffic goes over your primary link, while your routed sites still go through the VPN. This is a known limitation, not a routing failure. Per-site (per-hostname) steering on a shared IP is not supported yet.")
+                    "Routing works by IP address. An IP-check site (such as <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) may show your provider's address. When sites share an IP, the selected shared-IP policy can leave it on the primary connection even for a site in your rules. The IP shown by a check does not by itself confirm another site's route.")
             }
 
             // Treat a bare domain rule as also covering its
@@ -1818,7 +1820,7 @@ ColumnLayout {
                 wrapMode: Text.WordWrap
                 font.pixelSize: root.uiTheme.baseFontSizePx - 1
                 text: root.tr("settings.routing-behavior.include-subdomains.note",
-                    "On by default: a rule for a site also covers that site's subdomains, so images and scripts from “cdn.example.com” go over the same connection as “example.com”. Applies to all your domain rules at once. It only catches subdomains of the SAME site — an IP-check served from a different provider (a third-party domain) still won't be covered — and it sends more traffic through the additional adapter. Turn it off to match the exact domain only.")
+                    "On by default: a rule for a site also covers its subdomains, so “cdn.example.com” is included in the rule for “example.com”. Applies to all your domain rules at once. It only covers subdomains of the same site — an IP-check served from a different provider (a third-party domain) is not included by this rule — and may make more sites eligible for the additional connection. Turn it off to match the exact domain only.")
             }
 
             // Programs over sites: an application rule takes every address its
@@ -2708,7 +2710,7 @@ ColumnLayout {
                 wrapMode: Text.WordWrap
                 font.pixelSize: root.uiTheme.baseFontSizePx - 1
                 text: root.tr("settings.routing.fake-ip.note",
-                    "Each routed site is answered with its own virtual address, so routing stays per-site even when several sites share one real server address — and protection no longer races the first connection. Requires the local DNS resolver. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.")
+                    "Virtual addresses can help apply site rules when several sites share a real IP, including on a first connection. This requires the local DNS resolver. Apps using their own DNS or direct IP addresses may bypass this mechanism, and failures can prevent it from working. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.")
             }
             // Driver status line — hidden on builds that ship no driver binary
             // (Linux/macOS: kernel TUN is native) and until the probe answers.
@@ -4325,10 +4327,14 @@ ColumnLayout {
             }
 
             // ── Part A: automatic by default ──
-            DnsCompatibilityCard { root: panel.root }
+            DnsCompatibilityCard {
+                property string searchTargetId: "setting.settings.routing.dns-compatibility.title"
+                root: panel.root
+            }
             CheckBox {
                 id: dohAutoCheck
                 property string searchTargetId: "setting.settings.routing.doh-lockdown.auto-label"
+                readonly property string searchFallbackTargetId: panel.dohLockdownAuto ? dohEnableCheck.searchTargetId : ""
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 checked: panel.dohLockdownAuto

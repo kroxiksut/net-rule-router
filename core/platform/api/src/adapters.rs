@@ -391,6 +391,14 @@ pub trait AdapterEventSource: Send + Sync {
     fn enumerate_all(&self) -> Result<Vec<AdapterInfo>, PlatformError>;
 }
 
+/// Quality of traversing the observed rows of one platform source.
+/// Topology coherence, absent adapters and row fields need separate evidence.
+pub enum AdapterInventory {
+    Complete(Vec<AdapterInfo>),
+    Partial(Vec<AdapterInfo>),
+    Unavailable(PlatformError),
+}
+
 /// Configurable mock source for tests.
 pub struct MockAdapterEventSource {
     pub adapters: std::sync::Mutex<Vec<AdapterInfo>>,

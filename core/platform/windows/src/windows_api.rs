@@ -24,6 +24,8 @@ pub use nrr_platform_api::windows_api::{
     mock_luid_for_index, MockWindowsApi, WfpEnginePort, WindowsApiPort,
 };
 
+use nrr_platform_api::observation_clock::{ObservationClock, ObservationTime};
+
 use crate::{
     error::PlatformError,
     types::{RouteEntry, WfpEngineToken, WfpFilterId, WfpFilterRecord, WfpFilterSpec},
@@ -37,6 +39,30 @@ use crate::{
 /// `Err(PlatformError::NotSupported)` so that `cargo check --workspace`
 /// succeeds on Linux/macOS CI runners.
 pub struct ProductionWindowsApi;
+
+/// Reads uptime including sleep and hibernation.
+pub struct WindowsObservationClock;
+
+impl ObservationClock for WindowsObservationClock {
+    #[allow(unsafe_code)]
+    fn now(&self) -> Option<ObservationTime> {
+        #[cfg(windows)]
+        {
+            use std::time::Duration;
+            use windows::Win32::System::SystemInformation::GetTickCount64;
+
+            // SAFETY: the Win32 call returns a counter by value and takes no arguments.
+            let milliseconds = unsafe { GetTickCount64() };
+            Some(ObservationTime::from_elapsed(Duration::from_millis(
+                milliseconds,
+            )))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
 
 impl RouteTablePort for ProductionWindowsApi {
     fn get_ip_forward_table(&self) -> Result<Vec<RouteEntry>, PlatformError> {

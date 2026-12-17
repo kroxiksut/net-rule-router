@@ -10,6 +10,30 @@ pub const SECTIONS: Key = key("tui.settings.sections", "Settings sections");
 pub const NOTIFICATIONS: Key = key("settings.category.notifications", "Notifications");
 pub const ROUTING: Key = key("settings.group.routing-behavior", "Routing behavior");
 pub const BROWSER_EXTENSION: Key = key("settings.browser-extension.title", "Browser extension");
+pub const IP_INSIGHT_TITLE: Key = key("ip-insight.sources.title", "IP information sources");
+pub const IP_INSIGHT_DISCLOSURE: Key = key("ip-insight.sources.disclosure", "This choice applies only to your account. Allowing IP2Location.io permits sending the additional connection's public IP address to that provider to obtain country, language and time zone information.");
+pub const IP_INSIGHT_UNAVAILABLE: Key = key("ip-insight.sources.unavailable", "Lookups are unavailable. Saving this choice makes no network request and does not change browser settings.");
+pub const IP_INSIGHT_GRANT_UNAVAILABLE: Key = key(
+    "ip-insight.sources.grant-unavailable",
+    "Granting permission is unavailable until the service can verify your confirmation.",
+);
+pub const IP_INSIGHT_READ_FAILED: Key = key(
+    "ip-insight.sources.read-failed",
+    "Source choice is unavailable or unsupported by this service. Reload before changing it.",
+);
+pub const IP_INSIGHT_ALLOWED: Key = key(
+    "ip-insight.sources.allowed",
+    "IP2Location.io: allowed for your account; lookups unavailable.",
+);
+pub const IP_INSIGHT_DENIED: Key = key(
+    "ip-insight.sources.denied",
+    "IP2Location.io: not allowed for your account.",
+);
+pub const IP_INSIGHT_ALLOW: Key = key("ip-insight.sources.allow", "Allow IP2Location.io");
+pub const IP_INSIGHT_REVOKE: Key = key(
+    "ip-insight.sources.revoke",
+    "Revoke IP2Location.io permission",
+);
 pub const BROWSER_REGIONAL: Key = key(
     "settings.browser-extension.regional-title",
     "Default regional settings",
@@ -1358,11 +1382,11 @@ pub const MODE_PREFER_SECONDARY_NOTE: Key = key(
 /// Carries links in the window; the terminal shows it without the markup.
 pub const IP_ROUTING_NOTE: Key = key(
     "settings.routing-behavior.ip-routing-note",
-    "Routing works by IP address. A website that checks and shows your IP can still display your provider's address. This is a known limitation, not a routing failure.",
+    "Routing works by IP address. For a shared IP, the selected shared-IP policy can leave it on the primary connection even for a site in your rules. The IP shown by a check does not by itself confirm another site's route.",
 );
 pub const FAKE_IP_NOTE: Key = key(
     "settings.routing.fake-ip.note",
-    "Each routed site is answered with its own virtual address, so routing stays per-site even when several sites share one real server address — and protection no longer races the first connection. Requires the local DNS resolver. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.",
+    "Virtual addresses can help apply site rules when several sites share a real IP, including on a first connection. This requires the local DNS resolver. Apps using their own DNS or direct IP addresses may bypass this mechanism, and failures can prevent it from working. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.",
 );
 pub const FAKE_IP_DRIVER: Key = key(
     "settings.routing.fake-ip.driver-status",
@@ -1555,6 +1579,15 @@ pub fn all() -> Vec<Key> {
         BROWSER_FOLLOW,
         BROWSER_FOLLOW_UNAVAILABLE,
         BROWSER_LIST_UNKNOWN,
+        IP_INSIGHT_TITLE,
+        IP_INSIGHT_DISCLOSURE,
+        IP_INSIGHT_UNAVAILABLE,
+        IP_INSIGHT_GRANT_UNAVAILABLE,
+        IP_INSIGHT_READ_FAILED,
+        IP_INSIGHT_ALLOWED,
+        IP_INSIGHT_DENIED,
+        IP_INSIGHT_ALLOW,
+        IP_INSIGHT_REVOKE,
         FAILURE_POLICY,
         SERVICE,
         PRESETS,

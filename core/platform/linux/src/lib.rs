@@ -355,6 +355,8 @@ pub mod browser_history;
 /// ICMP echo with a chosen hop limit and source address, over a raw socket.
 pub mod icmp_echo;
 
+pub mod adapter_inventory;
+
 /// Linux adapter enumeration — the answer Windows gets from one
 /// `GetAdaptersAddresses` call, assembled from `/sys/class/net` (identity, link
 /// state), `/proc/net/route` (gateways) and `getifaddrs` (addresses). Parsers

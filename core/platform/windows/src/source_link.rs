@@ -2,12 +2,14 @@
 
 #![cfg(windows)]
 
+use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::os::windows::io::AsRawSocket;
 
 use nrr_platform_api::error::PlatformError;
 use nrr_platform_api::own_traffic::SocketHandle;
 use nrr_platform_api::source_link::InterfacePinner;
+use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
 use windows::Win32::Networking::WinSock::{
     setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF, SOCKET, SOCKET_ERROR,
 };
@@ -16,12 +18,35 @@ pub struct UnicastInterface;
 
 impl InterfacePinner for UnicastInterface {
     #[allow(unsafe_code)]
-    fn pin_ipv4(&self, socket: SocketHandle<'_>, index: NonZeroU32) -> Result<(), PlatformError> {
+    fn pin_ipv4(
+        &self,
+        socket: SocketHandle<'_>,
+        index: NonZeroU32,
+        destination: Ipv4Addr,
+    ) -> Result<(), PlatformError> {
         // Winsock distinguishes an index (0.x.x.x) from an IPv4 address.
         if index.get() > 0x00ff_ffff {
             return Err(PlatformError::Transient {
                 operation: "IP_UNICAST_IF",
                 detail: "IPv4 interface index exceeds 24 bits".to_owned(),
+            });
+        }
+        let mut routed_index = 0;
+        // SAFETY: the IP bytes are in network order and the output is a writable ULONG.
+        let code = unsafe {
+            GetBestInterface(u32::from_ne_bytes(destination.octets()), &mut routed_index)
+        };
+        if code != 0 {
+            return Err(PlatformError::Win32 {
+                operation: "GetBestInterface",
+                code,
+                message: std::io::Error::from_raw_os_error(code as i32).to_string(),
+            });
+        }
+        if routed_index != index.get() {
+            return Err(PlatformError::Transient {
+                operation: "validate IPv4 egress",
+                detail: format!("expected interface {index}, route uses {routed_index}"),
             });
         }
         let value = index.get().to_be_bytes();
@@ -47,7 +72,6 @@ mod tests {
     use super::*;
     use nrr_platform_api::own_traffic::AsSocketHandle;
     use windows::core::PSTR;
-    use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
     use windows::Win32::Networking::WinSock::getsockopt;
 
     /// A source-bound UDP socket can still use the default route until the
@@ -62,7 +86,7 @@ mod tests {
         assert_eq!(unsafe { GetBestInterface(loopback, &mut index) }, 0);
         let index = NonZeroU32::new(index).expect("loopback has an interface index");
         UnicastInterface
-            .pin_ipv4(socket.socket_handle(), index)
+            .pin_ipv4(socket.socket_handle(), index, Ipv4Addr::LOCALHOST)
             .expect("pin to the loopback adapter");
         let mut actual = [0u8; 4];
         let mut len = actual.len() as i32;
@@ -80,5 +104,34 @@ mod tests {
         assert_eq!(rc, 0, "IP_UNICAST_IF readback failed");
         assert_eq!(len, 4);
         assert_eq!(u32::from_ne_bytes(actual), index.get());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_route_to_another_interface_refuses_the_socket_before_sending() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        let mut index = 0;
+        // SAFETY: index is writable and the destination is in network order.
+        assert_eq!(
+            unsafe {
+                GetBestInterface(u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()), &mut index)
+            },
+            0
+        );
+        let other = if index == 1 { 2 } else { 1 };
+        let error = UnicastInterface
+            .pin_ipv4(
+                socket.socket_handle(),
+                NonZeroU32::new(other).expect("nonzero index"),
+                Ipv4Addr::LOCALHOST,
+            )
+            .expect_err("the observed route belongs to another interface");
+        assert!(matches!(
+            error,
+            PlatformError::Transient {
+                operation: "validate IPv4 egress",
+                ..
+            }
+        ));
     }
 }

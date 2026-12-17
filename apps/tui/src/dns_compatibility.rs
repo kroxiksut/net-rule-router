@@ -3,7 +3,7 @@ use nrr_shared::browser_dns_settings::{
 };
 use nrr_shared::display_text::display_text;
 use nrr_shared::ipc::IpcOperationName;
-use nrr_shared::ipc_payloads::{DnsCompatibilityDto, DnsCompatibilityStatus};
+use nrr_shared::ipc_payloads::{DnsCompatibilityDto, DnsCompatibilityStatus, SystemDnsPathStatus};
 use serde_json::json;
 
 use crate::backend::Reply;
@@ -53,6 +53,30 @@ pub const RESOLVER: Key = key(
     "settings.routing.dns-compatibility.resolver",
     "Our DNS listener: {listener}; system redirect: {redirect}; upstream DNS: {upstream}.",
 );
+pub(crate) fn system_path(status: SystemDnsPathStatus) -> Key {
+    match status {
+        SystemDnsPathStatus::Reachable => key(
+            "settings.routing.dns-compatibility.system-path.reachable",
+            "System DNS reached the local resolver and received its test reply.",
+        ),
+        SystemDnsPathStatus::RequestUnseen => key(
+            "settings.routing.dns-compatibility.system-path.request-unseen",
+            "The local resolver did not receive the system DNS test request before the timeout. The cause is unknown.",
+        ),
+        SystemDnsPathStatus::ReplyUnconfirmed => key(
+            "settings.routing.dns-compatibility.system-path.reply-unconfirmed",
+            "The local resolver received the system DNS test request, but the system did not confirm its reply.",
+        ),
+        SystemDnsPathStatus::FilterBlock => key(
+            "settings.routing.dns-compatibility.system-path.filter-block",
+            "Another network filter blocked DNS traffic to the local resolver. Check the DNS protection settings of your VPN or firewall.",
+        ),
+        SystemDnsPathStatus::Unchecked => key(
+            "settings.routing.dns-compatibility.system-path.unchecked",
+            "The system DNS path has not been verified.",
+        ),
+    }
+}
 pub const SECONDARY_STATE: Key = key("settings.routing.dns-compatibility.secondary-state", "Additional connection: {state}. This does not establish which connection a particular program requires.");
 pub const VERIFY_SITE: Key = key("settings.routing.dns-compatibility.verify-site", "Choose Check site and start a check for the affected host, then open or reload that host in the affected browser within a minute. A fresh browser connection through the additional route can confirm recovery. Direct or reused connections may remain unverified; the site-check report is separate.");
 pub const CHECKING: Key = key(
@@ -177,7 +201,7 @@ pub fn reason(value: &str) -> Key {
         ),
         "our-dns-block" => key(
             "settings.routing.dns-compatibility.reason.our-dns-block",
-            "Our filter blocked a connection to a known DNS endpoint",
+            "Our filter blocked a connection to a known DNS endpoint. This does not establish why a site failed",
         ),
         "strict-browser-dns" => key(
             "settings.routing.dns-compatibility.reason.strict-browser-dns",
@@ -285,6 +309,7 @@ pub fn messages(app: &AppState, texts: &Texts) -> Vec<String> {
             &[] as &[String],
         ));
     }
+    lines.push(texts.get(system_path(state.resolver.system_path)));
     lines.push(texts.fill(
         key(
             "settings.routing.dns-compatibility.resolver",
@@ -315,6 +340,7 @@ pub fn lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
 
 pub fn panel(app: &AppState, texts: &Texts) -> Option<Panel> {
     if app.dns_compatibility.issues.is_empty()
+        && app.dns_compatibility.resolver.system_path == SystemDnsPathStatus::Unchecked
         && !matches!(
             app.dns_compatibility.status,
             DnsCompatibilityStatus::Limited | DnsCompatibilityStatus::NeedsRecheck
@@ -409,6 +435,16 @@ pub fn keys() -> Vec<Key> {
         .map(reason),
     );
     keys.extend(["ready", "unavailable", "unchecked", "not-required"].map(readiness));
+    keys.extend(
+        [
+            SystemDnsPathStatus::Reachable,
+            SystemDnsPathStatus::RequestUnseen,
+            SystemDnsPathStatus::ReplyUnconfirmed,
+            SystemDnsPathStatus::FilterBlock,
+            SystemDnsPathStatus::Unchecked,
+        ]
+        .map(system_path),
+    );
     keys.extend(["confirmed", "suspected"].map(evidence));
     keys.extend(
         [

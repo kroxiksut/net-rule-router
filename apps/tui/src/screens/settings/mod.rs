@@ -7,6 +7,7 @@
 //! replacement writes start from a fresh read (`nrr-client-logic`).
 
 mod clock;
+mod ip_insight;
 mod items;
 mod jobs;
 pub mod prefs;
@@ -315,6 +316,7 @@ pub type ConsolePort = fn() -> Result<(Box<dyn PathRegistrationPort>, PathBuf), 
 /// What the service answered, per section.
 #[derive(Clone, Debug, Default)]
 pub struct Data {
+    pub ip_insight_consent: Loadable<nrr_shared::ipc_payloads::IpInsightConsentResponse>,
     pub browser_policy: Loadable<BrowserPolicyGetResponse>,
     /// The raw `route-policy` of the last snapshot, the base of every write.
     pub policy: Loadable<Map<String, Value>>,
@@ -450,6 +452,7 @@ pub enum RollbackOffer {
 
 #[derive(Debug)]
 pub struct SettingsState {
+    pub ip_insight_serial: u64,
     pub browser_policy_dirty: bool,
     pub browser_policy_saving: bool,
     pub browser_language_draft: Option<BrowserRegionalChoiceDto>,
@@ -532,6 +535,7 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
+            ip_insight_serial: 0,
             browser_policy_dirty: false,
             browser_policy_saving: false,
             browser_language_draft: None,
@@ -1123,7 +1127,9 @@ fn search_data_loading(app: &AppState, category: Category) -> bool {
         }
         Category::Traffic => loading(&data.traffic),
         Category::Updates => loading(&data.third_party),
-        Category::BrowserExtension => loading(&data.browser_policy),
+        Category::BrowserExtension => {
+            loading(&data.browser_policy) || loading(&data.ip_insight_consent)
+        }
         Category::Presets | Category::Terminal => false,
     }
 }
@@ -1643,6 +1649,9 @@ fn load(app: &mut AppState) {
             queue.push(jobs::load_third_party());
         }
         Category::BrowserExtension => {
+            s.ip_insight_serial = s.ip_insight_serial.saturating_add(1);
+            s.data.ip_insight_consent = Loadable::Loading;
+            queue.push(ip_insight::load(s.ip_insight_serial, connection_generation));
             if !s.browser_policy_dirty {
                 s.browser_policy_read_serial = s.browser_policy_read_serial.saturating_add(1);
                 s.data.browser_policy = Loadable::Loading;
@@ -1807,6 +1816,32 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         _ => false,
     };
     let job = match (item.id, input) {
+        (ItemId::IpInsightReload, Input::Run) => {
+            app.settings.ip_insight_serial = app.settings.ip_insight_serial.saturating_add(1);
+            app.settings.data.ip_insight_consent = Loadable::Loading;
+            Some(ip_insight::load(
+                app.settings.ip_insight_serial,
+                app.dns_connection_generation,
+            ))
+        }
+        (ItemId::IpInsightAllow | ItemId::IpInsightRevoke, Input::Run) => {
+            let Some(consent) = app.settings.data.ip_insight_consent.ready() else {
+                return;
+            };
+            let expected = consent.revision.clone();
+            let allowed = item.id == ItemId::IpInsightAllow;
+            if (allowed && !consent.grant_available) || (!allowed && !consent.allowed) {
+                return;
+            }
+            app.settings.ip_insight_serial = app.settings.ip_insight_serial.saturating_add(1);
+            app.settings.data.ip_insight_consent = Loadable::Loading;
+            Some(ip_insight::write(
+                expected,
+                allowed,
+                app.settings.ip_insight_serial,
+                app.dns_connection_generation,
+            ))
+        }
         (ItemId::BrowserLanguageMode, Input::Pick(mode)) => {
             app.settings.browser_language_draft =
                 browser_draft_for_mode(mode, app.settings.browser_language_draft.clone());

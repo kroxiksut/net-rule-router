@@ -27,7 +27,8 @@ RowLayout {
     // matching category may still be loading when the request arrives.
     function findSearchTarget(item, targetId) {
         if (!item) return null
-        if (item.searchTargetId === targetId && item.visible && item.enabled) return item
+        if ((item.searchTargetId === targetId || item.searchFallbackTargetId === targetId)
+                && item.visible && item.enabled) return item
         var children = item.children || []
         for (var i = 0; i < children.length; ++i) {
             var found = findSearchTarget(children[i], targetId)

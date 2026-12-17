@@ -936,7 +936,7 @@ fn secondary_external_address(
 ) -> nrr_service_runtime::secondary_external_address::ExternalAddressWiring {
     use nrr_service_runtime::secondary_external_address::{
         bound_secondary_link, stored_opt_in, ExternalAddressAnnouncer, ExternalAddressWiring,
-        SecondaryLink, SecondaryLinkOfFn,
+        SecondaryLinkOfFn,
     };
     let mut announcer = ExternalAddressAnnouncer::new(
         Arc::clone(event_bus),
@@ -948,11 +948,9 @@ fn secondary_external_address(
     );
     // The interfaces screens show what the check found, unasked.
     if let Some(rows) = interface_rows {
-        announcer = announcer.with_observed_sink(Arc::new(
-            move |link: &SecondaryLink, address: std::net::Ipv4Addr| {
-                rows.remember_observed_external_for_id(&link.sid, &link.os_adapter_id, link.source_ipv4, address)
-            },
-        ));
+        announcer = announcer.with_observed_sink(Arc::new(move |commit, address| {
+            rows.remember_observed_external(commit, address)
+        }));
     }
     let announcer = Arc::new(announcer);
     let link_of: SecondaryLinkOfFn = {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createNativeConnection } from '../src/native-connection.js';
+import { createNativeConnection, readSecondaryPolicy } from '../src/native-connection.js';
 
 function harness() {
   const listeners = {};
@@ -130,4 +130,40 @@ test('secondary policy ignores other scopes and preserves unsupported choices as
     language: { state: 'configured', value: 'fr-CA' }, timezone: { state: 'follow-route' },
   });
   assert.equal(readSecondaryPolicy({ version: 1, language: { ...language, source: 'global' }, timezone }), null);
+});
+
+test('an absent regional observation does not hide a configured language and time zone', () => {
+  const report = readSecondaryPolicy({
+    version: 1, channel: 'secondary', regionalSnapshot: null,
+    language: { state: 'configured', source: 'secondary', value: 'fr-CA' },
+    timezone: { state: 'configured', source: 'secondary', value: 'America/Toronto' },
+  });
+  assert.equal(report?.language.value, 'fr-CA');
+  assert.equal(report?.timezone.value, 'America/Toronto');
+});
+
+test('secondary policy accepts a bounded current or stale regional snapshot', async () => {
+  const { readSecondaryPolicy } = await import('../src/native-connection.js');
+  const policy = readSecondaryPolicy({
+    version: 1,
+    language: { state: 'follow-route', source: 'secondary' },
+    timezone: { state: 'follow-route', source: 'secondary' },
+    channel: 'secondary',
+    country: { state: 'unknown' },
+    regionalSnapshot: {
+      state: 'stale', ip: '192.0.2.1', family: 4,
+      generation: 'a'.repeat(64), provider: 'ip2location.io',
+      country: 'CY', timezone: 'Asia/Nicosia', observed_at: 123,
+    },
+  });
+  assert.equal(policy.regionalSnapshot.state, 'stale');
+  assert.equal(policy.regionalSnapshot.observedAt, 123);
+  assert.equal(policy.regionalSnapshot.timezone, 'Asia/Nicosia');
+  assert.equal(readSecondaryPolicy({
+    version: 1,
+    language: { state: 'follow-route', source: 'secondary' },
+    timezone: { state: 'follow-route', source: 'secondary' },
+    channel: 'secondary',
+    regionalSnapshot: { state: 'current', ip: 'not-an-ip' },
+  }), null);
 });

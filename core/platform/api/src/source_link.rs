@@ -53,7 +53,12 @@ pub fn pin_to_source_link(socket: &impl AsSocketHandle, source: Ipv4Addr) {
 /// adapter removed and replaced with the same index cannot be distinguished
 /// from the old one by this socket option alone.
 pub trait InterfacePinner: Send + Sync {
-    fn pin_ipv4(&self, socket: SocketHandle<'_>, index: NonZeroU32) -> Result<(), PlatformError>;
+    fn pin_ipv4(
+        &self,
+        socket: SocketHandle<'_>,
+        index: NonZeroU32,
+        destination: Ipv4Addr,
+    ) -> Result<(), PlatformError>;
 }
 
 static INTERFACE_PINNER: OnceLock<Box<dyn InterfacePinner>> = OnceLock::new();
@@ -67,13 +72,14 @@ pub fn install_interface_pinner(pinner: Box<dyn InterfacePinner>) -> bool {
 pub fn pin_ipv4_to_interface(
     socket: SocketHandle<'_>,
     index: NonZeroU32,
+    destination: Ipv4Addr,
 ) -> Result<(), PlatformError> {
     INTERFACE_PINNER
         .get()
         .ok_or(PlatformError::NotSupported {
             reason: "IPv4 socket interface binding is unavailable",
         })?
-        .pin_ipv4(socket, index)
+        .pin_ipv4(socket, index, destination)
 }
 
 #[cfg(test)]

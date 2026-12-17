@@ -9,6 +9,9 @@ export function localize() {
   for (const element of document.querySelectorAll('[data-i18n]')) {
     element.textContent = tr(element.dataset.i18n);
   }
+  for (const element of document.querySelectorAll('[data-i18n-label]')) {
+    element.setAttribute('aria-label', tr(element.dataset.i18nLabel));
+  }
   document.title = tr(document.body.dataset.title);
   applyAppearance();
 }
@@ -78,6 +81,7 @@ export function updateLanguageField(form) {
   form.elements.language.disabled = !manual;
   form.elements.language.required = manual;
   if (form.elements.includeSubdomains) form.elements.includeSubdomains.disabled = form.elements.languageMode.value === 'inherit';
+  form.dispatchEvent(new Event('nrr-language-update'));
 }
 
 export function setBusy(form, busy) {
@@ -107,11 +111,15 @@ export function renderConnection(reply) {
   const report = document.getElementById('nrr-capabilities');
   if (report) {
     const states = reply.nrrCapabilityStates;
-    report.hidden = !states;
+    let hasKnownState = false;
     for (const name of ['language', 'timezone', 'webrtc']) {
       const state = states?.[name];
-      document.getElementById(`nrr-capability-${name}`).textContent = state ? tr(`nrr_capability_${state}`) : '';
+      const known = Boolean(state && state !== 'unknown');
+      document.getElementById(`nrr-capability-row-${name}`).hidden = !known;
+      document.getElementById(`nrr-capability-${name}`).textContent = known ? tr(`nrr_capability_${state}`) : '';
+      hasKnownState ||= known;
     }
+    report.hidden = !hasKnownState;
   }
   document.getElementById('pending').hidden = !reply.state.pending;
 }

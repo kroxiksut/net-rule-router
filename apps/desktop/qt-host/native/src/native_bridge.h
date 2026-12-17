@@ -412,6 +412,9 @@ public:
 
     Q_INVOKABLE QString rpcRetentionSettingsGet();
     Q_INVOKABLE QString rpcBrowserPolicyGet(const QVariantMap &payload);
+    Q_INVOKABLE QString rpcIpInsightConsentGet(const QVariantMap &payload);
+    Q_INVOKABLE QString rpcIpInsightConsentPrepare(const QVariantMap &payload);
+    Q_INVOKABLE QString rpcIpInsightConsentSet(const QVariantMap &payload);
     Q_INVOKABLE QString rpcBrowserPolicySecondarySet(const QVariantMap &payload);
     Q_INVOKABLE QString rpcRetentionSettingsSet(const QVariantMap &payload);
 

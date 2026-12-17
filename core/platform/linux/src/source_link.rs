@@ -16,7 +16,12 @@ use crate::adapters_addr::unicast_addresses_by_interface;
 pub struct BindToSourceDevice;
 
 impl InterfacePinner for BindToSourceDevice {
-    fn pin_ipv4(&self, socket: SocketHandle<'_>, index: NonZeroU32) -> Result<(), PlatformError> {
+    fn pin_ipv4(
+        &self,
+        socket: SocketHandle<'_>,
+        index: NonZeroU32,
+        _destination: Ipv4Addr,
+    ) -> Result<(), PlatformError> {
         let socket = socket2::SockRef::from(&socket);
         match socket.bind_device_by_index_v4(Some(index)) {
             Ok(()) => {}

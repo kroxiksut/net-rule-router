@@ -157,11 +157,13 @@ impl SecondaryRouteCoordinator {
             crate::dns_egress::resolvers_via_tunnel(setting_on, names_hosts)
         });
         if !resolvers.is_empty() {
-            // One failed probe pulls the resolver routes: for the hysteresis
-            // window of the dead verdict these `/32`s would blackhole every
-            // direct dial to the public resolvers, a VPN client's own bootstrap
-            // DNS included — exactly what has to work for the tunnel to return.
-            if self.liveness.in_failing_run(secondary.interface_index) {
+            // Release the shared public resolvers during a failing probe run
+            // so the VPN can still bootstrap. Keep the dedicated rule-host
+            // resolver while the secondary is usable: protected lookups can
+            // still be in flight before the dead verdict.
+            if self.liveness.in_failing_run(secondary.interface_index)
+                && !resolvers.contains(&crate::dns_egress::RULE_HOST_RESOLVER)
+            {
                 tracing::debug!(
                     target: "nrr::route-coordinator",
                     sid = %sid,

@@ -49,8 +49,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use nrr_domain::decision_lookup::FreshnessThresholds;
-use nrr_storage::dto::CacheLookupRequest;
 use nrr_storage::repository::CacheRepository;
+use nrr_storage::resolution_source::StorageResolutionSource;
+
+/// A DNS placeholder is not evidence that the hostname owns this address.
+/// Keep address literals and independently observed traffic eligible.
+fn usable_cached_address(addr: IpAddr, source: &StorageResolutionSource) -> bool {
+    match (addr, source) {
+        (
+            IpAddr::V4(ip),
+            StorageResolutionSource::Dns
+            | StorageResolutionSource::ManualRefresh
+            | StorageResolutionSource::OsCacheSeed
+            | StorageResolutionSource::CacheRebuild
+            | StorageResolutionSource::BrowserHistorySeed
+            | StorageResolutionSource::ReverseConfirmed,
+        ) => !crate::dns_address_sanity::is_reserved_answer_address_v4(&ip),
+        _ => true,
+    }
+}
 
 /// How recently a cached address must have been CONFIRMED by a live resolution
 /// before enforcement is allowed to act on it.
@@ -422,30 +439,24 @@ impl SqliteFqdnCacheLookup {
                 return Vec::new();
             }
         };
-        let request = CacheLookupRequest {
-            hostname: Some(hostname.to_string()),
-            direction: nrr_domain::decision_lookup::LookupDirection::HostnameToIp,
-            active_revision_id: None,
-            requested_at: now,
-        };
         // Codegen/seeder path uses `all_resolved_ips` (every cached IP → its
         // own /32 permit), never `selected_ip`/`best_source`, so the
         // cache-priority strategy is irrelevant here — pass the default.
-        match guard.build_lookup_envelope(
-            &request,
+        match guard.get_by_hostname(
+            hostname,
             &self.thresholds,
             nrr_storage::resolution_source::CachePriorityStrategy::default(),
         ) {
-            Ok(env) => {
+            Ok(result) => {
                 // One subtraction, then one comparison per row — the entries
                 // and the vector are already being built, so the window costs
                 // no extra allocation and no extra query.
                 let cutoff = self.cutoff(now);
-                env.explain_data
-                    .extended
-                    .all_resolved_ips
+                result
+                    .resolved_ips
                     .iter()
                     .filter(|e| confirmed_since(e.resolved_at, cutoff))
+                    .filter(|e| usable_cached_address(e.addr, &e.source))
                     .map(|e| e.addr)
                     .collect()
             }
@@ -714,8 +725,10 @@ impl FqdnCacheSnapshot {
         let mut by_hostname: HashMap<String, Vec<IpAddr>> = HashMap::new();
         match guard.snapshot_resolutions() {
             Ok(rows) => {
-                for (host, addr, resolved_at) in rows {
-                    if !confirmed_since(Some(resolved_at), cutoff) {
+                for (host, addr, resolved_at, source) in rows {
+                    if !confirmed_since(Some(resolved_at), cutoff)
+                        || !usable_cached_address(addr, &source)
+                    {
                         continue;
                     }
                     by_hostname.entry(host).or_default().push(addr);
@@ -775,8 +788,8 @@ impl FqdnCacheSnapshot {
             }
         };
         let mut by_hostname: HashMap<String, Vec<IpAddr>> = HashMap::new();
-        for (host, addr, resolved_at) in rows.resolutions {
-            if confirmed_since(Some(resolved_at), cutoff) {
+        for (host, addr, resolved_at, source) in rows.resolutions {
+            if confirmed_since(Some(resolved_at), cutoff) && usable_cached_address(addr, &source) {
                 by_hostname.entry(host).or_default().push(addr);
             }
         }
@@ -1114,6 +1127,91 @@ mod tests {
         assert!(cache.ips_for_hostname("x.test").is_empty());
     }
 
+    #[test]
+    fn old_dns_placeholder_is_not_enforced_but_traffic_observation_remains_available() {
+        use nrr_storage::dto::ResolutionEntry;
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::resolution_source::StorageResolutionSource;
+        use nrr_storage::store::SqliteCacheStore;
+        use rusqlite::Connection;
+
+        let runner =
+            SqliteMigrationRunner::for_cache_db(Connection::open_in_memory().expect("open"));
+        runner.run_pending_migrations().expect("migrate");
+        let thresholds = FreshnessThresholds::default_production();
+        let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
+        let placeholder = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        for (host, source, addresses) in [
+            (
+                "dns.example",
+                StorageResolutionSource::Dns,
+                vec![placeholder, private],
+            ),
+            (
+                "seed.example",
+                StorageResolutionSource::OsCacheSeed,
+                vec![placeholder],
+            ),
+            (
+                "browser.example",
+                StorageResolutionSource::BrowserHistorySeed,
+                vec![placeholder],
+            ),
+            (
+                "manual.example",
+                StorageResolutionSource::ManualRefresh,
+                vec![placeholder],
+            ),
+            (
+                "rebuilt.example",
+                StorageResolutionSource::CacheRebuild,
+                vec![placeholder],
+            ),
+            (
+                "reverse.example",
+                StorageResolutionSource::ReverseConfirmed,
+                vec![placeholder],
+            ),
+            (
+                "traffic.example",
+                StorageResolutionSource::ObservedFromTraffic,
+                vec![placeholder],
+            ),
+        ] {
+            store
+                .upsert_resolution(ResolutionEntry {
+                    canonical_hostname: host.into(),
+                    raw_hostname_sample: None,
+                    resolved_ips: addresses,
+                    ttl_seconds: Some(300),
+                    source,
+                    resolved_at: SystemTime::now(),
+                    active_revision_id: None,
+                })
+                .expect("upsert");
+        }
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let adapter = SqliteFqdnCacheLookup::new(Arc::clone(&cache), thresholds);
+        let snapshot = FqdnCacheSnapshot::take(cache.as_ref(), None);
+        let scoped =
+            FqdnCacheSnapshot::take_for_addresses(cache.as_ref(), None, &[placeholder, private]);
+        for view in [
+            &adapter as &dyn FqdnCacheLookup,
+            &snapshot as &dyn FqdnCacheLookup,
+            &scoped as &dyn FqdnCacheLookup,
+        ] {
+            assert_eq!(view.ips_for_hostname("dns.example"), vec![private]);
+            assert!(view.ips_for_hostname("seed.example").is_empty());
+            assert!(view.ips_for_hostname("browser.example").is_empty());
+            assert!(view.ips_for_hostname("manual.example").is_empty());
+            assert!(view.ips_for_hostname("rebuilt.example").is_empty());
+            assert!(view.ips_for_hostname("reverse.example").is_empty());
+            assert_eq!(view.ips_for_hostname("traffic.example"), vec![placeholder]);
+        }
+    }
+
     /// SqliteFqdnCacheLookup round-trip — uses a real in-memory
     /// SQLite store to exercise the production path. The
     /// `list_hostnames_under_suffix` SQL is the
@@ -1136,8 +1234,8 @@ mod tests {
         // Seed two subdomains under example.com.
         let now = std::time::SystemTime::now();
         for (h, ip) in [
-            ("api.example.com", Ipv4Addr::new(203, 0, 113, 1)),
-            ("www.example.com", Ipv4Addr::new(203, 0, 113, 2)),
+            ("api.example.com", Ipv4Addr::new(10, 77, 0, 1)),
+            ("www.example.com", Ipv4Addr::new(10, 77, 0, 2)),
         ] {
             store
                 .upsert_resolution(ResolutionEntry {
@@ -1156,7 +1254,7 @@ mod tests {
 
         // Forward lookup returns the cached IP set.
         let ips = adapter.ips_for_hostname("api.example.com");
-        assert_eq!(ips, vec![Ipv4Addr::new(203, 0, 113, 1)]);
+        assert_eq!(ips, vec![Ipv4Addr::new(10, 77, 0, 1)]);
 
         // Suffix fan-out returns both subdomains, in ASC order.
         let subs = adapter.hostnames_under_suffix("example.com", 16);
@@ -1186,8 +1284,8 @@ mod tests {
         // `www` is the most recently seen of the two, by more than the hour
         // recency is compared to.
         for (h, ip, ago) in [
-            ("www.example.com", Ipv4Addr::new(203, 0, 113, 2), 10),
-            ("api.example.com", Ipv4Addr::new(203, 0, 113, 1), 7200),
+            ("www.example.com", Ipv4Addr::new(10, 77, 0, 2), 10),
+            ("api.example.com", Ipv4Addr::new(10, 77, 0, 1), 7200),
         ] {
             store
                 .upsert_resolution(ResolutionEntry {
@@ -1236,47 +1334,42 @@ mod tests {
         seed(
             &store,
             "example.com",
-            Ipv4Addr::new(203, 0, 113, 1),
+            Ipv4Addr::new(10, 77, 0, 1),
             fresh(10),
         );
         seed(
             &store,
             "www.example.com",
-            Ipv4Addr::new(203, 0, 113, 2),
+            Ipv4Addr::new(10, 77, 0, 2),
             fresh(20),
         );
         seed(
             &store,
             "www.example.com",
-            Ipv4Addr::new(203, 0, 113, 3),
+            Ipv4Addr::new(10, 77, 0, 3),
             fresh(5),
         );
         seed(
             &store,
             "api.example.com",
-            Ipv4Addr::new(203, 0, 113, 4),
+            Ipv4Addr::new(10, 77, 0, 4),
             fresh(30),
         );
         // Beyond the window: neither path may enforce it.
         seed(
             &store,
             "stale.example.com",
-            Ipv4Addr::new(203, 0, 113, 5),
+            Ipv4Addr::new(10, 77, 0, 5),
             now.checked_sub(ENFORCEMENT_CONFIRMATION_WINDOW + Duration::from_secs(60))
                 .expect("clock past the epoch"),
         );
         seed(
             &store,
             "Deep.Sub.Example.Com",
-            Ipv4Addr::new(203, 0, 113, 6),
+            Ipv4Addr::new(10, 77, 0, 6),
             fresh(40),
         );
-        seed(
-            &store,
-            "other.test",
-            Ipv4Addr::new(198, 51, 100, 9),
-            fresh(50),
-        );
+        seed(&store, "other.test", Ipv4Addr::new(10, 78, 0, 9), fresh(50));
 
         let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
         let live = SqliteFqdnCacheLookup::new(
@@ -1341,7 +1434,7 @@ mod tests {
             .upsert_resolution(ResolutionEntry {
                 canonical_hostname: "dual.example.com".into(),
                 raw_hostname_sample: None,
-                resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), v6],
+                resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1)), v6],
                 ttl_seconds: Some(300),
                 source: StorageResolutionSource::Dns,
                 resolved_at: SystemTime::now(),
@@ -1378,14 +1471,14 @@ mod tests {
         seed(
             &store,
             "aged.example.com",
-            Ipv4Addr::new(203, 0, 113, 77),
+            Ipv4Addr::new(10, 77, 0, 77),
             now.checked_sub(ENFORCEMENT_CONFIRMATION_WINDOW + Duration::from_secs(60))
                 .expect("clock past the epoch"),
         );
         seed(
             &store,
             "current.example.com",
-            Ipv4Addr::new(203, 0, 113, 78),
+            Ipv4Addr::new(10, 77, 0, 78),
             now,
         );
 
@@ -1396,7 +1489,7 @@ mod tests {
         assert!(snapshot.ips_for_hostname("aged.example.com").is_empty());
         assert_eq!(
             snapshot.ips_for_hostname("current.example.com"),
-            vec![Ipv4Addr::new(203, 0, 113, 78)]
+            vec![Ipv4Addr::new(10, 77, 0, 78)]
         );
         assert_eq!(
             snapshot.hostname_count(),
@@ -1418,7 +1511,7 @@ mod tests {
         seed(
             &concrete.lock().expect("store"),
             "mail.example",
-            Ipv4Addr::new(203, 0, 113, 21),
+            Ipv4Addr::new(10, 77, 0, 21),
             now,
         );
         let cache: Arc<Mutex<dyn CacheRepository + Send>> = concrete.clone();
@@ -1434,7 +1527,7 @@ mod tests {
         seed(
             &concrete.lock().expect("store"),
             "mail.example",
-            Ipv4Addr::new(203, 0, 113, 22),
+            Ipv4Addr::new(10, 77, 0, 22),
             now,
         );
         let after_news = lookup.snapshot_for_compute().expect("snapshot");
@@ -1489,8 +1582,8 @@ mod tests {
     fn a_rotated_out_address_is_withheld_while_the_confirmed_one_is_kept() {
         let store = confirmation_store();
         let now = SystemTime::now();
-        let rotated = Ipv4Addr::new(203, 0, 113, 165);
-        let current = Ipv4Addr::new(203, 0, 113, 147);
+        let rotated = Ipv4Addr::new(10, 77, 0, 165);
+        let current = Ipv4Addr::new(10, 77, 0, 147);
         let yesterday = now
             .checked_sub(Duration::from_secs(26 * 60 * 60))
             .expect("clock past the epoch");
@@ -1515,8 +1608,8 @@ mod tests {
         let store = confirmation_store();
         let now = SystemTime::now();
         let hour = Duration::from_secs(60 * 60);
-        let confirmed = Ipv4Addr::new(203, 0, 113, 21);
-        let stale = Ipv4Addr::new(203, 0, 113, 22);
+        let confirmed = Ipv4Addr::new(10, 77, 0, 21);
+        let stale = Ipv4Addr::new(10, 77, 0, 22);
         // Confirmed shortly before the lid closed; the other one was already
         // nearly seven hours old by then.
         seed(&store, "mail.example", confirmed, now - 11 * hour);
@@ -1546,7 +1639,7 @@ mod tests {
         seed(
             &store,
             "ahead.example",
-            Ipv4Addr::new(203, 0, 113, 77),
+            Ipv4Addr::new(10, 77, 0, 77),
             stamped_ahead,
         );
 
@@ -1568,8 +1661,8 @@ mod tests {
     fn confirmation_window_boundary_and_fully_stale_host() {
         let store = confirmation_store();
         let now = SystemTime::now();
-        let inside = Ipv4Addr::new(203, 0, 113, 10);
-        let outside = Ipv4Addr::new(203, 0, 113, 11);
+        let inside = Ipv4Addr::new(10, 77, 0, 10);
+        let outside = Ipv4Addr::new(10, 77, 0, 11);
         // A second either side of the window — `resolved_at` round-trips through
         // millisecond storage, so an exactly-on-the-edge timestamp would be a
         // sub-millisecond coin flip, not a behaviour assertion.
@@ -1590,7 +1683,7 @@ mod tests {
         seed(
             &store,
             "abandoned.example.com",
-            Ipv4Addr::new(203, 0, 113, 12),
+            Ipv4Addr::new(10, 77, 0, 12),
             now.checked_sub(ENFORCEMENT_CONFIRMATION_WINDOW + Duration::from_secs(60))
                 .expect("clock past the epoch"),
         );
@@ -1638,9 +1731,9 @@ mod tests {
         use nrr_storage::dto::ResolutionEntry;
         use nrr_storage::resolution_source::StorageResolutionSource;
         let store = confirmation_store();
-        let wanted = Ipv4Addr::new(203, 0, 113, 1);
-        let other = Ipv4Addr::new(203, 0, 113, 2);
-        let elsewhere = Ipv4Addr::new(198, 51, 100, 3);
+        let wanted = Ipv4Addr::new(10, 77, 0, 1);
+        let other = Ipv4Addr::new(10, 77, 0, 2);
+        let elsewhere = Ipv4Addr::new(10, 78, 0, 3);
         let now = SystemTime::now();
         for (host, ips) in [
             ("a.cdn.example", vec![wanted, other]),
@@ -1703,9 +1796,9 @@ mod tests {
         use nrr_storage::dto::ResolutionEntry;
         use nrr_storage::resolution_source::StorageResolutionSource;
         let store = confirmation_store();
-        let wanted = Ipv4Addr::new(203, 0, 113, 1);
-        let other = Ipv4Addr::new(203, 0, 113, 2);
-        let stale = Ipv4Addr::new(203, 0, 113, 9);
+        let wanted = Ipv4Addr::new(10, 77, 0, 1);
+        let other = Ipv4Addr::new(10, 77, 0, 2);
+        let stale = Ipv4Addr::new(10, 77, 0, 9);
         let v6: IpAddr = "2001:db8::7".parse().expect("v6");
         let now = SystemTime::now();
         let long_ago = now - Duration::from_secs(3_600);

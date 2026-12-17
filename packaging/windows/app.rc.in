@@ -25,7 +25,7 @@ BEGIN
             VALUE "OriginalFilename", "@NRR_ORIGINAL_FILENAME@"
             VALUE "ProductName", "NetRuleRouter"
             VALUE "FileVersion", "@NRR_VERSION@"
-            VALUE "ProductVersion", "@NRR_VERSION@"
+            VALUE "ProductVersion", "@NRR_PRODUCT_VERSION@"
             VALUE "LegalCopyright", "MPL-2.0"
         END
     END

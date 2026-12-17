@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { attachLanguageControls } from './options-dom.mjs';
 
 test('a lost host clears reported capabilities without overwriting an unsaved edit', async () => {
   const nodes = new Map();
@@ -14,10 +15,11 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   node('global-form').elements = { languageMode: node('global-mode'), language: node('global-language') };
   node('profile-form').elements = { host: node('site-host'), languageMode: node('site-mode'),
     language: node('site-language'), includeSubdomains: node('include-subdomains') };
+  for (const id of ['global-form', 'profile-form']) attachLanguageControls(node(id), node);
   node('webrtc-form').elements = { acknowledge: node('acknowledge') };
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } }, hidden: false,
-    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], addEventListener() {},
+    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], createElement: () => ({}), addEventListener() {},
   };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   let timer;
@@ -47,6 +49,17 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('nrr-capability-timezone').textContent, 'nrr_capability_unsupported');
     assert.equal(node('nrr-capability-webrtc').textContent, 'nrr_capability_applied');
     const { renderConnection } = await import('../src/ui/common.js');
+    renderConnection({ integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated',
+      nrrCapabilityStates: { language: 'unknown', timezone: 'unknown', webrtc: 'unknown' },
+      state: { pending: false } });
+    assert.equal(node('nrr-capabilities').hidden, true, 'unknown host diagnostics should not look like missing policy values');
+    renderConnection({ integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated',
+      nrrCapabilityStates: { language: 'unknown', timezone: 'unsupported', webrtc: 'unknown' },
+      state: { pending: false } });
+    assert.equal(node('nrr-capabilities').hidden, false);
+    assert.equal(node('nrr-capability-row-language').hidden, true);
+    assert.equal(node('nrr-capability-row-timezone').hidden, false);
+    assert.equal(node('nrr-capability-row-webrtc').hidden, true);
     renderConnection({ integration: 'host-responded-unverified', nrrServiceStatus: 'unavailable',
       nrrServiceCheckedAt: 1700000000000, state: { pending: false } });
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_unavailable');

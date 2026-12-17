@@ -233,18 +233,29 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                 );
             std::fs::write(case.join("tst_service_start_unknown.qml"), service_fixture)
                 .unwrap_or_else(|error| panic!("write service fixture: {error}"));
-            let mut dns_fixture = include_str!("qml/tst_dns_compatibility_card.qml").to_owned();
-            for directory in ["components", "theme"] {
-                dns_fixture = dns_fixture.replace(
-                    &format!("\"../../../qml/{directory}\""),
-                    &format!(
-                        "\"{}\"",
-                        file_url(&root.join("apps/desktop/qml").join(directory))
-                    ),
-                );
+            for (name, source) in [
+                (
+                    "tst_dns_compatibility_card.qml",
+                    include_str!("qml/tst_dns_compatibility_card.qml"),
+                ),
+                (
+                    "tst_vpn_gateway_helper.qml",
+                    include_str!("qml/tst_vpn_gateway_helper.qml"),
+                ),
+            ] {
+                let mut fixture = source.to_owned();
+                for directory in ["components", "theme"] {
+                    fixture = fixture.replace(
+                        &format!("\"../../../qml/{directory}\""),
+                        &format!(
+                            "\"{}\"",
+                            file_url(&root.join("apps/desktop/qml").join(directory))
+                        ),
+                    );
+                }
+                std::fs::write(case.join(name), fixture)
+                    .unwrap_or_else(|error| panic!("write {name}: {error}"));
             }
-            std::fs::write(case.join("tst_dns_compatibility_card.qml"), dns_fixture)
-                .unwrap_or_else(|error| panic!("write DNS compatibility fixture: {error}"));
             // QuickTest runs the files sequentially. Give each independent
             // suite its own deadline so their cumulative time cannot cut a
             // later suite short while it is still passing tests.
@@ -253,6 +264,7 @@ fn every_sidebar_submenu_keeps_a_hit_rectangle_and_accepts_mouse_and_space() {
                 "tst_navigation.qml",
                 "tst_search_window.qml",
                 "tst_service_start_unknown.qml",
+                "tst_vpn_gateway_helper.qml",
             ] {
                 run_qml_fixture(&runner, &case, fixture);
             }

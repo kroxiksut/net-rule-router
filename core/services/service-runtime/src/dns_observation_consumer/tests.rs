@@ -402,18 +402,67 @@ fn documentation_dns_answers_do_not_enter_cache_from_observation_or_os_cache() {
         active_sid("S-A"),
     )
     .with_dns_cache_read(Arc::clone(&reader) as Arc<dyn DnsCacheReadPort>);
-    for (index, address) in [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]].into_iter().enumerate() {
+    let usable = Ipv4Addr::new(10, 0, 0, 8);
+    for (index, address) in [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
+        .into_iter()
+        .enumerate()
+    {
         let observed = format!("observed{index}.example");
         let seeded = format!("seeded{index}.example");
-        c.consume(&[obs(&observed, address)], SystemTime::now());
-        reader.set_entries(vec![OsCachedResolution {
-            canonical_hostname: seeded.clone(),
-            addresses: vec![IpAddr::V4(Ipv4Addr::from(address))],
-        }]);
-        c.seed_from_os_cache(SystemTime::now());
-        assert!(lookup.ips_for_hostname(&observed).is_empty(), "observed {observed}");
-        assert!(lookup.ips_for_hostname(&seeded).is_empty(), "seeded {seeded}");
+        let observed_mixed = format!("observed-mixed{index}.example");
+        let seeded_mixed = format!("seeded-mixed{index}.example");
+        let now = SystemTime::now();
+        let mut mixed = obs(&observed_mixed, address);
+        mixed.ipv4s.push(usable);
+        c.consume(&[obs(&observed, address), mixed], now);
+        let reserved = IpAddr::V4(Ipv4Addr::from(address));
+        reader.set_entries(vec![
+            OsCachedResolution {
+                canonical_hostname: seeded.clone(),
+                addresses: vec![reserved],
+            },
+            OsCachedResolution {
+                canonical_hostname: seeded_mixed.clone(),
+                addresses: vec![reserved, IpAddr::V4(usable)],
+            },
+        ]);
+        c.seed_from_os_cache(now);
+        assert!(
+            lookup.ips_for_hostname(&observed).is_empty(),
+            "observed {observed}"
+        );
+        assert!(
+            lookup.ips_for_hostname(&seeded).is_empty(),
+            "seeded {seeded}"
+        );
+        for hostname in [&observed_mixed, &seeded_mixed] {
+            assert_eq!(
+                lookup.ips_for_hostname(hostname),
+                vec![IpAddr::V4(usable)],
+                "mixed answer for {hostname}"
+            );
+        }
     }
+}
+
+#[test]
+fn os_dns_cache_placeholder_is_not_enforced() {
+    use nrr_platform_api::dns::{MockDnsCacheRead, OsCachedResolution};
+    let (cache, lookup) = in_memory_cache();
+    let reader = Arc::new(MockDnsCacheRead::new());
+    reader.set_entries(vec![OsCachedResolution {
+        canonical_hostname: "os-placeholder.example".into(),
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
+    }]);
+    let c = consumer(
+        vec![zone_rule("r1", "example")],
+        cache,
+        Arc::clone(&lookup) as Arc<dyn FqdnCacheLookup>,
+        active_sid("S-A"),
+    )
+    .with_dns_cache_read(reader);
+    c.seed_from_os_cache(SystemTime::now());
+    assert!(lookup.ips_for_hostname("os-placeholder.example").is_empty());
 }
 
 #[test]
@@ -618,7 +667,7 @@ fn an_observed_ipv6_answer_of_a_rule_host_is_cached() {
             ),
             answer(
                 "dual.example.com",
-                vec![Ipv4Addr::new(198, 51, 100, 10)],
+                vec![Ipv4Addr::new(10, 0, 0, 10)],
                 vec![v6("2001:db8::11")],
             ),
             answer("elsewhere.test", vec![], vec![v6("2001:db8::12")]),
@@ -634,7 +683,7 @@ fn an_observed_ipv6_answer_of_a_rule_host_is_cached() {
     );
     let dual = lookup.ips_for_hostname("dual.example.com");
     assert!(dual.contains(&IpAddr::V6(v6("2001:db8::11"))), "{dual:?}");
-    assert!(dual.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
+    assert!(dual.contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))));
     assert!(lookup.ips_for_hostname("elsewhere.test").is_empty());
 }
 
@@ -1187,7 +1236,7 @@ fn loopback_and_unspecified_observations_are_not_cached_or_collateral() {
     let s4 = c.consume(
         &[DnsObservation {
             hostname: "mix.example.com".into(),
-            ipv4s: vec![Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(198, 51, 100, 4)],
+            ipv4s: vec![Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 4)],
             ipv6s: Vec::new(),
             owner: None,
         }],
@@ -1196,7 +1245,7 @@ fn loopback_and_unspecified_observations_are_not_cached_or_collateral() {
     assert_eq!(s4.matched, 1);
     assert_eq!(
         lookup.ips_for_hostname("mix.example.com"),
-        vec![Ipv4Addr::new(198, 51, 100, 4)]
+        vec![Ipv4Addr::new(10, 0, 0, 4)]
     );
 }
 
@@ -1310,9 +1359,9 @@ fn a_name_with_markup_never_reaches_the_cache() {
     );
     let summary = c.consume(
         &[
-            obs("a<b>.example", [203, 0, 113, 1]),
-            obs("x&y.example", [203, 0, 113, 2]),
-            obs("ok.example", [203, 0, 113, 3]),
+            obs("a<b>.example", [10, 0, 0, 1]),
+            obs("x&y.example", [10, 0, 0, 2]),
+            obs("ok.example", [10, 0, 0, 3]),
         ],
         // Now, not the epoch: the lookup below judges freshness by the clock.
         SystemTime::now(),
@@ -1368,9 +1417,9 @@ fn every_present_principal_gets_their_rule_hosts_cached() {
     }));
     let summary = consumer.consume(
         &[
-            obs("www.a.example", [198, 51, 100, 1]),
-            obs("www.b.example", [198, 51, 100, 2]),
-            obs("www.c.example", [198, 51, 100, 3]),
+            obs("www.a.example", [10, 0, 0, 1]),
+            obs("www.b.example", [10, 0, 0, 2]),
+            obs("www.c.example", [10, 0, 0, 3]),
         ],
         SystemTime::now(),
     );

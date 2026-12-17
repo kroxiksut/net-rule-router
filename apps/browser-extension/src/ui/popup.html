@@ -10,16 +10,14 @@
   <header class="brand-row">
     <img src="../icons/icon-32.png" width="28" height="28" alt="">
     <strong data-i18n="app_name"></strong>
-    <button id="open-options" type="button" data-i18n="settings"></button>
+    <button id="open-options" type="button" data-i18n="all_sites"></button>
   </header>
   <main>
     <p id="connection" class="badge" data-i18n="standalone"></p>
     <h1 id="current-host" data-i18n="current_site"></h1>
-    <p class="muted" data-i18n="standalone_description"></p>
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
     <p id="pending" class="notice" role="status" aria-live="polite" data-tone="warning" data-i18n="pending_changes" hidden></p>
-    <section class="panel">
-      <h2 data-i18n="site_profile"></h2>
+    <section id="site-panel" class="panel" hidden>
       <p id="inherited-profile" class="scope" hidden></p>
       <form id="site-form">
         <input name="host" type="hidden">
@@ -30,24 +28,35 @@
           <option value="manual" data-i18n="mode_manual"></option>
           <option value="route" disabled data-i18n="mode_route_unavailable"></option>
         </select>
-        <label for="language" data-i18n="language_tag"></label>
-        <input id="language" name="language" type="text" maxlength="35" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="language-help">
-        <p id="language-help" class="help" data-i18n="language_tag_help"></p>
+        <div class="language-field" data-language-field hidden>
+          <label for="language-choice" data-i18n="language_choice"></label>
+          <select id="language-choice" name="languageChoice">
+            <option value="" data-i18n="language_placeholder"></option>
+            <option value="custom" data-i18n="language_custom"></option>
+          </select>
+          <div class="language-field" data-custom-language hidden>
+            <label for="language" data-i18n="language_tag"></label>
+            <input id="language" name="language" type="text" maxlength="64" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="language-help">
+            <p id="language-help" class="help" data-i18n="language_tag_help"></p>
+          </div>
+        </div>
         <label class="check"><input name="includeSubdomains" type="checkbox"><span data-i18n="include_subdomains"></span></label>
         <p class="scope" id="scope"></p>
-        <p class="help" data-i18n="language_partial"></p>
         <div class="actions">
           <button class="primary" type="submit" data-i18n="save_apply"></button>
           <button id="inherit" type="button" data-i18n="restore_inheritance"></button>
         </div>
       </form>
     </section>
-    <dl class="facts">
-      <div><dt data-i18n="route"></dt><dd data-i18n="route_unavailable"></dd></div>
-      <div><dt data-i18n="timezone"></dt><dd data-i18n="timezone_unavailable"></dd></div>
-      <div><dt data-i18n="webrtc"></dt><dd id="webrtc-state"></dd></div>
-    </dl>
-    <p class="help" data-i18n="explicit_only"></p>
+    <details id="popup-capabilities">
+      <summary data-i18n="capabilities"></summary>
+      <dl class="facts">
+        <div><dt data-i18n="route"></dt><dd data-i18n="route_unavailable"></dd></div>
+        <div><dt data-i18n="timezone"></dt><dd data-i18n="timezone_unavailable"></dd></div>
+        <div><dt data-i18n="webrtc"></dt><dd id="webrtc-state"></dd></div>
+      </dl>
+      <p class="help" data-i18n="language_partial"></p>
+    </details>
   </main>
 </body>
 </html>

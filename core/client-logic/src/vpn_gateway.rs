@@ -3,7 +3,7 @@
 //! name is chosen or typed, commented with the program it is for.
 
 use crate::js;
-use crate::rules_table::{normalize_host_input, RuleType};
+use crate::rules_table::{normalize_host_input, RuleRow, RuleType, TargetRoute};
 use crate::Route;
 
 /// `{program}` in the comment template.
@@ -17,6 +17,59 @@ pub struct GatewayRuleDraft {
     pub value: String,
     pub route: Route,
     pub comment: String,
+}
+
+/// Whether the rules table can accept a new rule for this gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayRuleStatus {
+    /// There is no rule for the gateway.
+    Missing,
+    /// An enabled, fixed rule already routes it to the requested connection.
+    Present,
+    /// The existing destination needs to be edited explicitly.
+    Conflict,
+}
+
+/// Read the label left by either locale of the gateway wizard in existing rule lists.
+pub fn gateway_rule_program(row: &RuleRow) -> Option<&str> {
+    if !matches!(
+        row.rule_type.canonical_slug().as_ref(),
+        "exact-ip" | "domain" | "exact-fqdn"
+    ) || !matches!(
+        row.target_route,
+        TargetRoute::Primary | TargetRoute::Secondary
+    ) {
+        return None;
+    }
+    let program = row
+        .comment
+        .strip_prefix("VPN gateway: ")
+        .or_else(|| row.comment.strip_prefix("Шлюз VPN: "))?;
+    let program = program_file_name(program);
+    (!program.is_empty()).then_some(program)
+}
+
+/// Match existing destination rules regardless of the comment. A second rule
+/// for the same destination must never silently change which link wins.
+pub fn gateway_rule_status<'a>(
+    draft: &GatewayRuleDraft,
+    rows: impl IntoIterator<Item = &'a RuleRow>,
+) -> GatewayRuleStatus {
+    let kind = draft.rule_type.canonical_slug();
+    let value = js::key_lower(&draft.value);
+    let mut status = GatewayRuleStatus::Missing;
+    for row in rows {
+        let row_kind = row.rule_type.canonical_slug();
+        let same_kind = row_kind == kind || (kind == "domain" && row_kind == "exact-fqdn");
+        if !same_kind || js::key_lower(&row.match_value) != value {
+            continue;
+        }
+        if !row.enabled || row.verify || row.target_route.as_str() != draft.route.as_str() {
+            return GatewayRuleStatus::Conflict;
+        }
+        status = GatewayRuleStatus::Present;
+    }
+    status
 }
 
 /// The file name of a program typed or picked with its path.

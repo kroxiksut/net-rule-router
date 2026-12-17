@@ -64,19 +64,12 @@ corporate VPN that works only from abroad, while your main connection is a
 domestic one. That VPN then has to reach its gateway through your additional
 route — your own VPN abroad — and NetRuleRouter can make sure it always does.
 
-**With the helper.** Open **Settings → Routing behavior → Your VPN client** and
-find **Other VPNs (corporate)**:
+**With the helper.** Open **Settings → Routing behavior → Your VPN client** and find **Other VPNs (corporate)**.
 
-1. Name the VPN program: type its file name, or press **Scan for VPN apps**
-   and pick it from the programs found.
-2. Choose the route it has to connect through — usually the additional one.
-3. Start the VPN and let it try to connect, then press **Find gateway
-   addresses**. The addresses that program connected to recently are listed,
-   the most likely gateway first and already ticked. Where a host name is
-   shown you can tick it instead of the address, and you can type the
-   gateway's address or name yourself.
-4. Press **Add rules**. The rules join your rules list like any other; apply
-   the changes as usual.
+1. Pick a program from **VPN program**, or choose its executable file.
+2. Choose the connection that can reach the gateway. Use **Main** when the gateway must be reachable before the additional tunnel starts.
+3. Start the VPN and let it try to connect, then press **Find gateway addresses**. The helper lists recently observed public addresses of the selected program. If the gateway is local or a different process opens the connection, type the gateway's address or name from the VPN profile.
+4. Press **Add rules**, then **Apply…** to review and activate them. The helper lists existing gateway rules with their assigned connections. To change one already in the list, open it in **Rules**.
 
 In the terminal interface the same helper is the `v` key on the Rules screen.
 

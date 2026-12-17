@@ -26,6 +26,31 @@ pub struct BrowserPolicyGetResponse {
     pub language: BrowserPolicyField<String>,
     pub timezone: BrowserPolicyField<String>,
     pub webrtc: BrowserPolicyField<BrowserWebRtcPreferenceDto>,
+    /// The latest service-owned regional observation for the selected route.
+    /// This is informational only; it is not a browser setting and does not
+    /// attest to every request taking that route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_snapshot: Option<BrowserRegionalSnapshotDto>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserRegionalSnapshotState {
+    Current,
+    Stale,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRegionalSnapshotDto {
+    pub state: BrowserRegionalSnapshotState,
+    pub ip: String,
+    pub family: u8,
+    pub generation: String,
+    pub provider: String,
+    pub country: Option<String>,
+    pub timezone: Option<String>,
+    pub observed_at: i64,
 }
 
 /// A stored NRR preference. It cannot attest to browser capabilities or state.

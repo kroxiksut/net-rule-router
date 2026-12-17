@@ -1061,6 +1061,54 @@ Item {
             compare(app.searchHighlightTarget, target, "the found checkbox, not its surrounding group, is highlighted");
         }
 
+        function test_dns_search_reveals_the_target_from_a_cold_settings_page_data() {
+            return [
+                { tag: "compatibility", leaf: "dns-compatibility", key: "title",
+                  id: "setting.settings.routing.dns-compatibility.title",
+                  target: "setting.settings.routing.dns-compatibility.title" },
+                { tag: "blocking-automatic", leaf: "doh-lockdown", key: "label",
+                  id: "setting.settings.routing.doh-lockdown.label",
+                  target: "setting.settings.routing.doh-lockdown.auto-label" },
+                { tag: "blocking-manual", leaf: "doh-lockdown", key: "label",
+                  id: "setting.settings.routing.doh-lockdown.label",
+                  target: "setting.settings.routing.doh-lockdown.label", manual: true },
+            ];
+        }
+
+        function test_dns_search_reveals_the_target_from_a_cold_settings_page(data) {
+            if (data.manual) {
+                app.updatePrefs({ serviceBackedMirrorJson: JSON.stringify({
+                    "route-policy": { "doh-lockdown-auto": false }
+                }) });
+            }
+            var title = testSettings.locale.settings.routing[data.leaf][data.key];
+            var strings = {};
+            strings["settings.routing." + data.leaf + "." + data.key] = title;
+            app.localeCatalog = { ru: strings };
+            app.currentLanguage = "ru";
+            var sidebar = findItem(app.contentItem, function(item) {
+                return typeof item.searchMatches === "function";
+            });
+            verify(sidebar !== null);
+            var search = findItem(sidebar, function(item) { return typeof item.placeholderText === "string"; });
+            verify(search !== null);
+            search.text = title;
+            var match = sidebar.searchMatches().find(function(item) { return item.id === data.id; });
+            verify(match !== undefined, "the displayed title must find its exact catalog result");
+            sidebar.activateSearchResult(match);
+            tryVerify(function() {
+                return app.searchHighlightActive && app.searchHighlightTarget
+                    && app.searchHighlightTarget.searchTargetId === data.target;
+            }, 10000, "the target of the search must be highlighted");
+            var target = app.searchHighlightTarget;
+            var viewport = target.parent;
+            while (viewport && (viewport.flickableDirection === undefined || viewport.contentItem === undefined))
+                viewport = viewport.parent;
+            verify(viewport !== null, "the result belongs to a settings viewport");
+            var top = target.mapToItem(viewport, 0, 0).y;
+            verify(top >= 0 && top < viewport.height, "the start of the target is inside the viewport");
+        }
+
         function test_strict_search_accepts_words_without_punctuation() {
             app.localeCatalog = { ru: {
                 "settings.routing.kill-switch.shared-strict-label": testSettings.locale.settings.routing["kill-switch"]["shared-strict-label"],

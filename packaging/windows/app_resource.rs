@@ -6,6 +6,9 @@ use std::fs;
 use std::path::Path;
 
 include!("version_rank.rs");
+mod source_provenance {
+    include!("source_provenance.rs");
+}
 
 /// Fills the template for the binary `bin` and links the result into it alone.
 pub fn embed(repo_root: &Path, bin: &str, description: &str) {
@@ -16,8 +19,8 @@ pub fn embed(repo_root: &Path, bin: &str, description: &str) {
     for path in [&template_path, &icon_path, &helper_path, &rank_path] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-
     let var = |key: &str| env::var(key).unwrap_or_else(|error| panic!("{key}: {error}"));
+    let version = var("CARGO_PKG_VERSION");
     let template = fs::read_to_string(&template_path)
         .unwrap_or_else(|error| panic!("read {}: {error}", template_path.display()));
     // The installers order builds by this block; the fourth field is the
@@ -35,7 +38,11 @@ pub fn embed(repo_root: &Path, bin: &str, description: &str) {
     let script = template
         .replace("@APP_ICON_PATH@", &icon)
         .replace("@NRR_VERSION_COMMAS@", &version_commas)
-        .replace("@NRR_VERSION@", &var("CARGO_PKG_VERSION"))
+        .replace("@NRR_VERSION@", &version)
+        .replace(
+            "@NRR_PRODUCT_VERSION@",
+            &source_provenance::product_version(repo_root, &version),
+        )
         .replace("@NRR_FILE_DESCRIPTION@", description)
         .replace("@NRR_ORIGINAL_FILENAME@", &format!("{bin}.exe"));
 

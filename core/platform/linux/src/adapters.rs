@@ -22,11 +22,13 @@ use nrr_platform_api::adapters::IfOperStatus;
 
 // Only the assembling half below needs these; the parsers do not.
 #[cfg(target_os = "linux")]
-use nrr_platform_api::adapters::AdapterInfo;
+use nrr_platform_api::adapters::{AdapterInfo, AdapterInventory};
 #[cfg(target_os = "linux")]
 use nrr_platform_api::error::PlatformError;
 #[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{collections::HashSet, ffi::OsString, io};
 
 /// One row of `/proc/net/route` that names a default gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,25 +151,86 @@ impl nrr_platform_api::adapters::AdapterEventSource for LinuxAdapterSource {
 /// fixture directory.
 #[cfg(target_os = "linux")]
 fn collect_from(sysfs: &Path, proc_net_route: &Path) -> Result<Vec<AdapterInfo>, PlatformError> {
+    collect_from_with_quality(sysfs, proc_net_route).map(|read| read.rows)
+}
+
+/// Read adapter rows exposed by the mounted sysfs view.
+#[cfg(target_os = "linux")]
+pub fn collect_adapter_inventory() -> AdapterInventory {
+    collect_inventory_from(Path::new("/sys/class/net"), Path::new("/proc/net/route"))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_inventory_from(sysfs: &Path, proc_net_route: &Path) -> AdapterInventory {
+    classify_inventory(collect_from_with_quality(sysfs, proc_net_route))
+}
+
+#[cfg(target_os = "linux")]
+struct InventoryRead {
+    rows: Vec<AdapterInfo>,
+    complete: bool,
+    unusable: HashSet<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_inventory(result: Result<InventoryRead, PlatformError>) -> AdapterInventory {
+    match result {
+        Ok(read) if read.complete => AdapterInventory::Complete(read.rows),
+        Ok(mut read) => {
+            read.rows.retain(|row| !read.unusable.contains(&row.index));
+            AdapterInventory::Partial(read.rows)
+        }
+        Err(error) => AdapterInventory::Unavailable(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_from_with_quality(
+    sysfs: &Path,
+    proc_net_route: &Path,
+) -> Result<InventoryRead, PlatformError> {
+    collect_from_entries(sysfs, proc_net_route, || {
+        std::fs::read_dir(sysfs)
+            .map(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn collect_from_entries<I: Iterator<Item = io::Result<OsString>>>(
+    sysfs: &Path,
+    proc_net_route: &Path,
+    entries: impl FnOnce() -> io::Result<I>,
+) -> Result<InventoryRead, PlatformError> {
     let gateways = std::fs::read_to_string(proc_net_route)
         .map(|text| parse_default_gateways(&text))
         .unwrap_or_default();
     let addresses = crate::adapters_addr::unicast_addresses_by_interface();
 
-    let entries = std::fs::read_dir(sysfs).map_err(|e| PlatformError::Transient {
+    let entries = entries().map_err(|e| PlatformError::Transient {
         operation: "adapters.enumerate",
         detail: format!("{}: {e}", sysfs.display()),
     })?;
 
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let dir = sysfs.join(&name);
-        let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
-        // No ifindex means this is not an interface directory at all.
-        let Some(index) = read("ifindex").and_then(|v| v.trim().parse::<u32>().ok()) else {
+    let mut complete = true;
+    let mut unusable = HashSet::new();
+    for file_name in entries {
+        let Ok(file_name) = file_name else {
+            complete = false;
             continue;
         };
+        let valid_name = file_name.to_str().is_some();
+        let name = file_name.to_string_lossy().into_owned();
+        let dir = sysfs.join(&name);
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+        // A vanished or unreadable row leaves membership uncertain.
+        let Some(index) = read("ifindex").and_then(|v| v.trim().parse::<u32>().ok()) else {
+            complete = false;
+            continue;
+        };
+        if !valid_name || index == 0 {
+            unusable.insert(index);
+        }
         // What the device IS comes from the existing classifier, not a second
         // reading of the same files.
         let facts = crate::interface_traffic::read_sysfs_facts(sysfs, &name);
@@ -201,7 +264,16 @@ fn collect_from(sysfs: &Path, proc_net_route: &Path) -> Result<Vec<AdapterInfo>,
         });
     }
     out.sort_by_key(|a| a.index);
-    Ok(out)
+    for pair in out.windows(2) {
+        if pair[0].index == pair[1].index {
+            unusable.insert(pair[0].index);
+        }
+    }
+    Ok(InventoryRead {
+        rows: out,
+        complete: complete && unusable.is_empty(),
+        unusable,
+    })
 }
 
 /// Driver module behind an interface: `/sys/class/net/<n>/device/driver` is a
@@ -218,6 +290,98 @@ fn driver_module(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_records_an_iterator_error_and_keeps_later_valid_rows(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sysfs = tempfile::tempdir()?;
+        let valid = sysfs.path().join("valid");
+        std::fs::create_dir(&valid)?;
+        std::fs::write(valid.join("ifindex"), "9")?;
+        let read = collect_from_entries(sysfs.path(), &sysfs.path().join("routes"), || {
+            Ok([
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                Ok(OsString::from("valid")),
+            ]
+            .into_iter())
+        });
+        assert!(matches!(
+            classify_inventory(read),
+            AdapterInventory::Partial(rows) if rows.len() == 1 && rows[0].index == 9
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_excludes_unusable_rows_but_legacy_keeps_its_previous_list(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let sysfs = tempfile::tempdir()?;
+        let routes = sysfs.path().join("missing-routes");
+        for (name, index) in [
+            ("valid", Some("9")),
+            ("vanished", None),
+            ("zero", Some("0")),
+            ("duplicate-a", Some("7")),
+            ("duplicate-b", Some("7")),
+            ("lossy\u{fffd}", Some("8")),
+        ] {
+            let dir = sysfs.path().join(name);
+            std::fs::create_dir(&dir)?;
+            if let Some(index) = index {
+                std::fs::write(dir.join("ifindex"), index)?;
+            }
+        }
+        let invalid = OsString::from_vec(b"lossy\xff".to_vec());
+        std::fs::create_dir(sysfs.path().join(invalid))?;
+
+        let AdapterInventory::Partial(rows) = collect_inventory_from(sysfs.path(), &routes) else {
+            return Err("unusable rows must make the reading partial".into());
+        };
+        assert_eq!(rows.iter().map(|row| row.index).collect::<Vec<_>>(), [9]);
+        let legacy = collect_from(sysfs.path(), &routes)?;
+        assert_eq!(
+            legacy.iter().map(|row| row.index).collect::<Vec<_>>(),
+            [0, 7, 7, 8, 8, 9]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_distinguishes_skipped_rows_from_a_complete_or_unavailable_read(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sysfs = tempfile::tempdir()?;
+        let routes = sysfs.path().join("missing-routes");
+        let readable = sysfs.path().join("visible0");
+        let interrupted = sysfs.path().join("interrupted0");
+        std::fs::create_dir(&readable)?;
+        std::fs::create_dir(&interrupted)?;
+        std::fs::write(readable.join("ifindex"), "1\n")?;
+        std::fs::write(interrupted.join("ifindex"), "unreadable index\n")?;
+
+        assert!(matches!(
+            collect_inventory_from(sysfs.path(), &routes),
+            AdapterInventory::Partial(rows) if rows.len() == 1 && rows[0].index == 1
+        ));
+        let legacy = collect_from(sysfs.path(), &routes)?;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].index, 1);
+
+        std::fs::write(interrupted.join("ifindex"), "2\n")?;
+        assert!(matches!(
+            collect_inventory_from(sysfs.path(), &routes),
+            AdapterInventory::Complete(rows) if rows.len() == 2
+        ));
+        assert!(matches!(
+            collect_inventory_from(&sysfs.path().join("missing"), &routes),
+            AdapterInventory::Unavailable(_)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn default_gateways_are_read_back_from_host_byte_order() {

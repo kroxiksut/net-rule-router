@@ -10,6 +10,20 @@ mod rank {
 use rank::prerelease_rank;
 
 #[test]
+fn dated_development_builds_keep_the_development_installer_rank() {
+    assert_eq!(prerelease_rank("dev-161226-1"), prerelease_rank("dev"));
+    assert_eq!(prerelease_rank("dev-010127-12"), prerelease_rank("dev"));
+    for pre in [
+        "dev-161226-0",
+        "dev-321226-1",
+        "dev-161226",
+        "dev-161226-01",
+    ] {
+        assert!(prerelease_rank(pre).is_err(), "{pre}");
+    }
+}
+
+#[test]
 fn every_later_build_ranks_higher() {
     let order = [
         "dev", "alpha", "alpha.1", "alpha.2", "alpha.28", "beta", "beta.1", "beta.29", "rc",

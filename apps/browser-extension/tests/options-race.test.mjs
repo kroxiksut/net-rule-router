@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { attachLanguageControls } from './options-dom.mjs';
 
 test('disconnect while the native permission prompt is open cancels the pending connection', async () => {
   const nodes = new Map();
@@ -21,10 +22,11 @@ test('disconnect while the native permission prompt is open cancels the pending 
   const profileForm = node('profile-form');
   profileForm.elements = { host: node('site-host'), languageMode: node('site-mode'),
     language: node('site-language'), includeSubdomains: node('include-subdomains') };
+  for (const form of [globalForm, profileForm]) attachLanguageControls(form, node);
   node('webrtc-form').elements = { acknowledge: node('acknowledge') };
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } }, hidden: false,
-    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [],
+    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], createElement: () => ({}),
     addEventListener(type, callback) { listeners.set(`document:${type}`, callback); },
   };
   globalThis.localStorage = { getItem: () => null, setItem() {} };

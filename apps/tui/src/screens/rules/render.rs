@@ -68,7 +68,7 @@ pub fn view(app: &AppState, texts: &Texts) -> ScreenView {
         },
         Mode::Gateway(stage) => Panel {
             title: texts.get(text::GATEWAY_TITLE),
-            lines: gateway::lines(stage, texts),
+            lines: gateway::lines(stage, &rules.table, texts),
             feed: false,
         },
         Mode::Bulk(form) => Panel {

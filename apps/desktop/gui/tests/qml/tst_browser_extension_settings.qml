@@ -21,6 +21,10 @@ Item {
     QtObject {
         id: mockBridge
         property var lastUpdate: null
+        property var consentCalls: []
+        function rpcIpInsightConsentGet(payload) { consentCalls.push({ op: "get", payload: payload }); return "consent-get" }
+        function rpcIpInsightConsentPrepare(payload) { consentCalls.push({ op: "prepare", payload: payload }); return "consent-prepare" }
+        function rpcIpInsightConsentSet(payload) { consentCalls.push({ op: "set", payload: payload }); return "consent-set" }
         function rpcBrowserPolicyGet(payload) { return "get" }
         function rpcBrowserPolicySecondarySet(payload) { lastUpdate = payload; return "set" }
     }
@@ -34,6 +38,60 @@ Item {
     TestCase {
         name: "BrowserExtensionSettings"
         when: windowShown
+        function test_source_consent_requires_confirmation_and_preserves_cas() {
+            canvas.backendStatus = { kind: "connected" }
+            mockBridge.consentCalls = []
+            var container = createTemporaryObject(panelComponent, canvas)
+            var panel = findChild(container, "ipInsightSources")
+            verify(panel !== null)
+            var revision = "a".repeat(64)
+            mockRpc.callbacks["consent-get"](true, { revision: revision, allowed: false, grant_available: true, lookup_available: false })
+            for (var i = 0; i < mockBridge.consentCalls.length; ++i) compare(mockBridge.consentCalls[i].op, "get")
+            panel.save(true)
+            compare(panel.consent.allowed, false)
+            panel.confirming = true
+            panel.save(true)
+            var last = mockBridge.consentCalls[mockBridge.consentCalls.length - 1]
+            compare(last.op, "set")
+            compare(last.payload.expected_revision, revision)
+            compare(last.payload.allowed, true)
+            mockRpc.callbacks["consent-set"](false, null, "busy-conflict")
+            compare(panel.consent, null)
+            compare(panel.loading, false)
+        }
+
+        function test_unverified_source_cannot_be_granted_and_legacy_permission_can_be_revoked() {
+            canvas.backendStatus = { kind: "connected" }
+            mockBridge.consentCalls = []
+            var container = createTemporaryObject(panelComponent, canvas)
+            var panel = findChild(container, "ipInsightSources")
+            verify(panel !== null)
+            var revision = "a".repeat(64)
+            mockRpc.callbacks["consent-get"](true, { revision: revision, allowed: false, lookup_available: false })
+            var callsBeforeGrant = mockBridge.consentCalls.length
+            panel.confirming = true
+            panel.save(true)
+            compare(mockBridge.consentCalls.length, callsBeforeGrant)
+
+            panel.refresh()
+            mockRpc.callbacks["consent-get"](true, { revision: revision, allowed: true, grant_available: false, lookup_available: false })
+            panel.save(false)
+            var last = mockBridge.consentCalls[mockBridge.consentCalls.length - 1]
+            compare(last.op, "set")
+            compare(last.payload.expected_revision, revision)
+            compare(last.payload.allowed, false)
+        }
+
+        function test_source_consent_ignores_reply_after_disconnect() {
+            canvas.backendStatus = { kind: "connected" }
+            var container = createTemporaryObject(panelComponent, canvas)
+            var panel = findChild(container, "ipInsightSources")
+            var callback = mockRpc.callbacks["consent-get"]
+            canvas.backendStatus = { kind: "disconnected" }
+            callback(true, { revision: "a".repeat(64), allowed: true, lookup_available: false })
+            compare(panel.consent, null)
+            compare(panel.confirming, false)
+        }
         function test_draft_survives_disconnect_and_save_keeps_expected_snapshot() {
             canvas.backendStatus = { kind: "connected" }
             mockBridge.lastUpdate = null

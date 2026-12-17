@@ -341,6 +341,7 @@ impl Drop for RuleHostLanePermit<'_> {
 /// so split-horizon keeps working).
 pub struct DnsInterceptListener {
     oracle: Arc<dyn RuleHostOracle>,
+    system_dns_probe: Option<std::sync::Weak<crate::dns_compatibility::DnsCompatibilityCenter>>,
     /// Keeps a slow upstream from holding every worker — see [`RuleHostLane`].
     rule_host_lane: RuleHostLane,
     /// Latches the saturated state so entering and leaving it are each said
@@ -403,6 +404,7 @@ pub struct DnsInterceptListener {
     /// The default is `Off`, which handles every AAAA exactly as before IPv6
     /// could be routed.
     ipv6_disposition: Ipv6DispositionFn,
+    secondary_ipv4_ready: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Live choice of forwarding upstream — rotates itself when the server it
     /// points at stops answering.
     upstream_dns: Arc<crate::dns_upstream::UpstreamDnsPool>,
@@ -504,6 +506,7 @@ impl DnsInterceptListener {
             claimed_namespaces: None,
             short_name_suffix: None,
             resolver_port: 53,
+            system_dns_probe: None,
             fake_ip: Arc::new(NoopFakeIpAnswerer),
             collateral_fake: Arc::new(NoopDirectFakeIp),
             companion_candidates: Arc::new(NoopCompanionCandidates),
@@ -511,6 +514,7 @@ impl DnsInterceptListener {
             leak_guard: Arc::new(crate::dns_resolver::OpenLeakGuard),
             unresolved: Arc::new(NoopUnresolvedRuleHosts),
             ipv6_disposition: Arc::new(|| Some(crate::enforcement_planner::Ipv6Guard::Off)),
+            secondary_ipv4_ready: Arc::new(|_| false),
             enforced_view: Arc::new(crate::dns_resolver::NoEnforcement),
             upstream_dns: Arc::new(crate::dns_upstream::UpstreamDnsPool::fixed(upstream_dns)),
             deadline,
@@ -571,6 +575,14 @@ impl DnsInterceptListener {
     /// link does.
     pub fn with_ipv6_disposition(mut self, disposition: Ipv6DispositionFn) -> Self {
         self.ipv6_disposition = disposition;
+        self
+    }
+
+    pub(crate) fn with_secondary_ipv4_ready(
+        mut self,
+        ready: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.secondary_ipv4_ready = Arc::new(ready);
         self
     }
 
@@ -856,6 +868,12 @@ impl DnsInterceptListener {
                 // once per name — silence is what makes "the rule did not
                 // work" undiagnosable.
                 self.report_aaaa_outside_policy(qname);
+                // An IPv4-capable Secondary can still serve A. A temporary
+                // DNS failure for AAAA can make a client abandon that A too.
+                if !self.leak_guard.blocking_for_host(qname) && (self.secondary_ipv4_ready)(qname) {
+                    return build_negative_response(query, RCODE_NOERROR, UNPLANNED_AAAA_TTL_SECS)
+                        .map_or(ListenerAction::Drop, ListenerAction::Respond);
+                }
                 self.withheld(query)
             }
         }
@@ -1381,6 +1399,17 @@ impl DnsInterceptListener {
         let left = || QUERY_BUDGET.saturating_sub(started.elapsed());
         // Parsed once: the direct path below reads the question at every step.
         let question = parse_question(query);
+        if question.as_ref().is_some_and(|q| {
+            q.qtype == QTYPE_A
+                && q.qname.ends_with(".nrr-dns-check.test")
+                && self
+                    .system_dns_probe
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|center| center.receive_system_probe(&q.qname))
+        }) {
+            return build_a_response(query, &[crate::dns_compatibility::SYSTEM_PROBE_REPLY], 0);
+        }
         let action = match &question {
             Some(q) => self.answer_query_within(query, q, lane_wait, left()),
             None => ListenerAction::Forward, // unparseable → transparent proxy
@@ -1405,6 +1434,14 @@ impl DnsInterceptListener {
                 Some(self.answer_direct(query, q, resp, left()))
             }
         }
+    }
+
+    pub(crate) fn with_system_dns_probe(
+        mut self,
+        center: Option<std::sync::Weak<crate::dns_compatibility::DnsCompatibilityCenter>>,
+    ) -> Self {
+        self.system_dns_probe = center;
+        self
     }
 
     /// What a DIRECT host's client hears, given the upstream's reply to its

@@ -19,6 +19,7 @@
 //! Windows build never changes behaviour while the seam is carved.
 
 pub mod active_principals;
+pub mod adapter_inventory;
 pub mod adapters;
 // Which programs a rule by path covers: places, real paths, bounded listings
 // and folder watches.
@@ -94,6 +95,7 @@ pub mod interface_traffic;
 // LOCAL day; only the OS knows the machine's time zone.
 pub mod key_store;
 pub mod local_time;
+pub mod observation_clock;
 // The end-user agreement an installer's licence page recorded as accepted.
 pub mod installer_agreement;
 // Interactive sign-in port: policy is per-principal, so anything enforcing on a

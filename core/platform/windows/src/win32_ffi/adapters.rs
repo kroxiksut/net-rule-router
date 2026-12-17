@@ -32,14 +32,16 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use nrr_platform_api::adapters::AdapterInventory;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
-    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GET_ADAPTERS_ADDRESSES_FLAGS,
-    IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP, IP_ADAPTER_GATEWAY_ADDRESS_LH,
-    IP_ADAPTER_UNICAST_ADDRESS_LH,
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_INCLUDE_GATEWAYS,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP,
+    IP_ADAPTER_GATEWAY_ADDRESS_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
@@ -66,6 +68,10 @@ const OPERATION: &str = "GetAdaptersAddresses";
 const BASE_FLAGS: GET_ADAPTERS_ADDRESSES_FLAGS = GET_ADAPTERS_ADDRESSES_FLAGS(
     GAA_FLAG_INCLUDE_GATEWAYS.0 | GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0,
 );
+const ADAPTER_FLAGS: GET_ADAPTERS_ADDRESSES_FLAGS =
+    GET_ADAPTERS_ADDRESSES_FLAGS(BASE_FLAGS.0 | GAA_FLAG_SKIP_DNS_SERVER.0);
+const INVENTORY_FLAGS: GET_ADAPTERS_ADDRESSES_FLAGS =
+    GET_ADAPTERS_ADDRESSES_FLAGS(ADAPTER_FLAGS.0 | GAA_FLAG_INCLUDE_ALL_INTERFACES.0);
 
 /// What the adapter list on screen reads beyond [`AdapterInfo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,10 +99,7 @@ pub struct AdapterDetails {
 pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, PlatformError> {
     // DNS servers are skipped: this runs on every adapter tick and nothing
     // here reads them.
-    enumerate(
-        GET_ADAPTERS_ADDRESSES_FLAGS(BASE_FLAGS.0 | GAA_FLAG_SKIP_DNS_SERVER.0),
-        read_info,
-    )
+    enumerate(ADAPTER_FLAGS, read_info)
 }
 
 /// Enumerate every adapter with the fields the adapter list shows.
@@ -104,10 +107,61 @@ pub fn enumerate_adapter_details() -> Result<Vec<AdapterDetails>, PlatformError>
     enumerate(BASE_FLAGS, read_details)
 }
 
+/// Read adapter membership in the IP Helper source's NDIS scope.
+pub fn enumerate_adapter_inventory() -> AdapterInventory {
+    classify_inventory(enumerate_with_quality(INVENTORY_FLAGS, read_info))
+}
+
+fn classify_inventory(result: Result<(Vec<AdapterInfo>, bool), PlatformError>) -> AdapterInventory {
+    let (mut rows, terminal) = match result {
+        Ok(read) => read,
+        Err(error) => return AdapterInventory::Unavailable(error),
+    };
+    let count = rows.len();
+    let mut names = HashMap::new();
+    for row in &rows {
+        *names
+            .entry(row.adapter_name.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    rows.retain(|row| {
+        !row.adapter_name.is_empty()
+            && row.adapter_name.bytes().all(|byte| byte.is_ascii_graphic())
+            && names.get(&row.adapter_name.to_ascii_lowercase()) == Some(&1)
+    });
+    if terminal && count == rows.len() {
+        AdapterInventory::Complete(rows)
+    } else {
+        AdapterInventory::Partial(rows)
+    }
+}
+
 fn enumerate<T>(
     flags: GET_ADAPTERS_ADDRESSES_FLAGS,
     read: unsafe fn(&IP_ADAPTER_ADDRESSES_LH) -> T,
 ) -> Result<Vec<T>, PlatformError> {
+    enumerate_with_quality(flags, read).map(|(rows, _)| rows)
+}
+
+fn enumerate_with_quality<T>(
+    flags: GET_ADAPTERS_ADDRESSES_FLAGS,
+    read: unsafe fn(&IP_ADAPTER_ADDRESSES_LH) -> T,
+) -> Result<(Vec<T>, bool), PlatformError> {
+    // SAFETY: Win32 supplies a valid list on success. The callback receives
+    // a live buffer aligned and sized for GetAdaptersAddresses.
+    unsafe {
+        enumerate_with_call(flags, read, |flags, head, out_size| {
+            GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(head), out_size)
+        })
+    }
+}
+
+/// The callback must supply a valid Win32 list in the buffer on success.
+unsafe fn enumerate_with_call<T>(
+    flags: GET_ADAPTERS_ADDRESSES_FLAGS,
+    read: unsafe fn(&IP_ADAPTER_ADDRESSES_LH) -> T,
+    mut call: impl FnMut(GET_ADAPTERS_ADDRESSES_FLAGS, *mut IP_ADAPTER_ADDRESSES_LH, &mut u32) -> u32,
+) -> Result<(Vec<T>, bool), PlatformError> {
     let mut size = INITIAL_BUFFER_BYTES;
     for _ in 0..MAX_RETRIES {
         // Words, not bytes: the header holds pointers and `u64`s, so the
@@ -116,31 +170,16 @@ fn enumerate<T>(
         let head = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
         let mut out_size = size;
 
-        // SAFETY: `buf` holds at least `size` bytes and starts 8-aligned,
-        // which `IP_ADAPTER_ADDRESSES_LH` requires. `out_size` is
-        // initialised to `size`. Win32 contract: it writes within
-        // `out_size` bytes, and on overflow updates `out_size` with the
-        // required length. Lifetime of `buf` covers the call.
-        let code = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_UNSPEC.0),
-                flags,
-                None,
-                Some(head),
-                &mut out_size,
-            )
-        };
+        let code = call(flags, head, &mut out_size);
 
         if code == NO_ERROR.0 {
-            // SAFETY: Win32 produced a valid linked-list-of-`IP_ADAPTER_
-            // ADDRESSES_LH` that lives inside `buf`. `walk_chain` only
-            // reads through `Next`/inner pointers and dereferences while
-            // they remain non-null and within the buffer Win32 wrote.
+            // SAFETY: a successful call must supply a valid Win32 list in
+            // buf. The walker trusts Win32's pointers and layouts.
             let result = unsafe { walk_chain(head, read) };
             return Ok(result);
         }
         if code == ERROR_NO_DATA.0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         if code == ERROR_BUFFER_OVERFLOW.0 {
             // Grow to whatever Win32 asked for, doubling the previous
@@ -182,7 +221,7 @@ fn enumerate<T>(
 unsafe fn walk_chain<T>(
     head: *const IP_ADAPTER_ADDRESSES_LH,
     read: unsafe fn(&IP_ADAPTER_ADDRESSES_LH) -> T,
-) -> Vec<T> {
+) -> (Vec<T>, bool) {
     let mut out = Vec::new();
     let mut cur = head;
     let mut guard = 0u32;
@@ -194,7 +233,7 @@ unsafe fn walk_chain<T>(
         cur = entry.Next;
         guard += 1;
     }
-    out
+    (out, cur.is_null())
 }
 
 /// Defensive cap on linked-list traversal — Windows never returns
@@ -418,6 +457,160 @@ mod tests {
         ADDRESS_FAMILY, AF_IPX, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
     };
 
+    #[test]
+    fn diagnostic_membership_drops_invalid_names_and_all_ambiguous_names() {
+        let fixture = entry();
+        // SAFETY: all pointers in the fixture remain valid for this read.
+        let mut valid = unsafe { read_info(&fixture) };
+        valid.index = 0;
+        let mut invalid = valid.clone();
+        invalid.adapter_name = "bad identity\n".into();
+        let mut duplicate_a = valid.clone();
+        duplicate_a.adapter_name = "Same".into();
+        let mut duplicate_b = duplicate_a.clone();
+        duplicate_b.adapter_name = "same".into();
+        let result = classify_inventory(Ok((
+            vec![invalid, duplicate_a, duplicate_b, valid.clone()],
+            true,
+        )));
+        assert!(matches!(result, AdapterInventory::Partial(rows) if rows == [valid]));
+    }
+
+    #[test]
+    fn inventory_distinguishes_a_terminal_chain_from_a_traversal_limit() {
+        unsafe fn index_for_test(_: &IP_ADAPTER_ADDRESSES_LH) -> usize {
+            1
+        }
+
+        let terminal = IP_ADAPTER_ADDRESSES_LH::default();
+        // SAFETY: this fixture is a live one-element Win32 chain.
+        let (rows, complete) = unsafe { walk_chain(&terminal, index_for_test) };
+        assert_eq!(rows, [1]);
+        assert!(complete);
+
+        for extra in [0, 1] {
+            let mut chain: Vec<_> = std::iter::repeat_with(IP_ADAPTER_ADDRESSES_LH::default)
+                .take(MAX_ADAPTERS_GUARD as usize + extra)
+                .collect();
+            let mut next = std::ptr::null_mut();
+            for node in chain.iter_mut().rev() {
+                node.Next = next;
+                next = std::ptr::from_mut(node);
+            }
+            // SAFETY: all nodes remain live and the chain ends in null.
+            let (rows, complete) = unsafe { walk_chain(next, index_for_test) };
+            assert_eq!(rows.len(), MAX_ADAPTERS_GUARD as usize);
+            assert_eq!(complete, extra == 0);
+        }
+    }
+
+    #[test]
+    fn inventory_forwards_diagnostic_flags_and_preserves_no_data_after_retry() {
+        let mut calls = Vec::new();
+        // SAFETY: this mock only returns overflow or no data and provides no pointers.
+        let result = unsafe {
+            enumerate_with_call(INVENTORY_FLAGS, read_info, |flags, _, size| {
+                calls.push((flags.0, *size));
+                if calls.len() == 1 {
+                    *size += 1;
+                    ERROR_BUFFER_OVERFLOW.0
+                } else {
+                    ERROR_NO_DATA.0
+                }
+            })
+        };
+        assert_eq!(ADAPTER_FLAGS.0 & GAA_FLAG_INCLUDE_ALL_INTERFACES.0, 0);
+        assert_eq!(
+            INVENTORY_FLAGS.0,
+            ADAPTER_FLAGS.0 | GAA_FLAG_INCLUDE_ALL_INTERFACES.0
+        );
+        assert_eq!(
+            calls,
+            [
+                (INVENTORY_FLAGS.0, INITIAL_BUFFER_BYTES),
+                (INVENTORY_FLAGS.0, INITIAL_BUFFER_BYTES * 2)
+            ]
+        );
+        assert!(
+            matches!(classify_inventory(result), AdapterInventory::Partial(rows) if rows.is_empty())
+        );
+    }
+
+    #[test]
+    fn inventory_keeps_retry_exhaustion_and_api_errors_unavailable() {
+        let mut attempts = 0;
+        // SAFETY: this mock only returns overflow and provides no pointers.
+        let result = unsafe {
+            enumerate_with_call(INVENTORY_FLAGS, read_info, |_, _, size| {
+                attempts += 1;
+                *size += 1;
+                ERROR_BUFFER_OVERFLOW.0
+            })
+        };
+        assert_eq!(attempts, MAX_RETRIES);
+        assert!(matches!(
+            classify_inventory(result),
+            AdapterInventory::Unavailable(PlatformError::Transient { .. })
+        ));
+        let error = windows::Win32::Foundation::ERROR_INVALID_PARAMETER.0;
+        // SAFETY: this mock only returns an API error and provides no pointers.
+        let result = unsafe { enumerate_with_call(INVENTORY_FLAGS, read_info, |_, _, _| error) };
+        assert!(
+            matches!(classify_inventory(result), AdapterInventory::Unavailable(PlatformError::Win32 { code, .. }) if code == error)
+        );
+    }
+
+    #[test]
+    fn diagnostic_inventory_preserves_row_invariants_for_live_outcomes() {
+        match enumerate_adapter_inventory() {
+            AdapterInventory::Complete(rows) | AdapterInventory::Partial(rows) => {
+                let mut names = std::collections::HashSet::new();
+                for row in rows {
+                    assert!(!row.adapter_name.is_empty());
+                    assert!(row.adapter_name.bytes().all(|byte| byte.is_ascii_graphic()));
+                    assert!(names.insert(row.adapter_name.to_ascii_lowercase()));
+                }
+            }
+            AdapterInventory::Unavailable(error) => {
+                assert!(matches!(
+                    error,
+                    PlatformError::Transient { .. } | PlatformError::Win32 { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows test host with a readable, nonempty adapter inventory"]
+    fn diagnostic_inventory_is_complete_on_tuf() {
+        assert!(matches!(
+            enumerate_adapter_inventory(),
+            AdapterInventory::Complete(rows) if !rows.is_empty()
+        ));
+    }
+
+    #[test]
+    fn inventory_treats_no_data_as_unknown_and_api_failure_as_unavailable() {
+        assert!(matches!(
+            classify_inventory(Ok((Vec::new(), false))),
+            AdapterInventory::Partial(rows) if rows.is_empty()
+        ));
+        assert!(matches!(
+            classify_inventory(Err(PlatformError::NotSupported { reason: "fixture" })),
+            AdapterInventory::Unavailable(_)
+        ));
+        let fixture = entry();
+        // SAFETY: all pointers in the fixture remain valid for this read.
+        let row = unsafe { read_info(&fixture) };
+        assert!(matches!(
+            classify_inventory(Ok((vec![row.clone()], true))),
+            AdapterInventory::Complete(rows) if rows.len() == 1
+        ));
+        assert!(matches!(
+            classify_inventory(Ok((vec![row.clone(), row], true))),
+            AdapterInventory::Partial(rows) if rows.is_empty()
+        ));
+    }
     // The fixtures leak: each list must stay put while the entry points at it.
     fn v4(ip: [u8; 4]) -> SOCKET_ADDRESS {
         let sa = Box::into_raw(Box::new(SOCKADDR_IN {

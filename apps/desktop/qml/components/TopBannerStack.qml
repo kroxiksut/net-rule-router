@@ -20,7 +20,62 @@ Item {
         + rulesFolderSuggestionBanner.height + revisionIntegrityBanner.height
         + localNetworkOfferBanner.height + appGroupsOfferBanner.height
         + bindingDivergenceBanner.height + protectionVolumeBanner.height + dnsCompatibilityBanner.height
+        + fakeIpAdviceBanner.height
     height: totalHeight
+
+    // Remember each acknowledged reason for this window session.
+    property var dismissedFakeIpAdvice: ({})
+    Rectangle {
+        id: fakeIpAdviceBanner
+        objectName: "fakeIpAdviceBanner"
+        anchors.top: dnsCompatibilityBanner.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        readonly property string advice: String((root.routingState || {}).fakeIpAdvice || "none")
+        visible: root.fakeIpAdviceValid === true && root.fakeIpAdviceConnected === true
+            && advice !== "none"
+            && topBannerStack.dismissedFakeIpAdvice[advice] !== true
+        height: visible ? fakeIpAdviceRow.implicitHeight + 2 * root.uiTheme.spacingSm : 0
+        color: root.uiTheme.bannerNeutralFill
+        border.width: root.uiTheme.bannerBorderWidth
+        border.color: root.uiTheme.bannerBorder
+        RowLayout {
+            id: fakeIpAdviceRow
+            anchors.fill: parent
+            anchors.leftMargin: root.uiTheme.spacingLg
+            anchors.rightMargin: root.uiTheme.spacingLg
+            Label {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                wrapMode: Text.WordWrap
+                color: root.uiTheme.bannerText
+                text: {
+                    if (fakeIpAdviceBanner.advice === "consider")
+                        return root.tr("routing.fake-ip-advice.consider", "At the last service check, virtual addresses were off. Sites that share an IP may not follow different rules. Consider enabling virtual addresses in Settings → Routing behavior if available; apps using their own DNS may bypass them.")
+                    if (fakeIpAdviceBanner.advice === "unsupported")
+                        return root.tr("routing.fake-ip-advice.unsupported", "Virtual addresses are not available on this system. Sites sharing an IP may use the same connection. Review shared-IP settings; routing an IP through the additional connection can include other sites.")
+                    if (fakeIpAdviceBanner.advice === "not-running")
+                        return root.tr("routing.fake-ip-advice.not-running", "At the last service check, virtual addresses were enabled but not running. Review Diagnostics and Routing settings; the effect on a particular connection is not confirmed.")
+                    return root.tr("routing.fake-ip-advice.unknown", "There is not enough information for a virtual-address recommendation. Review Routing settings and Diagnostics; sites sharing an IP may use the same connection.")
+                }
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                text: root.tr("action.open-settings", "Open settings")
+                onClicked: root.openSettingsCategory("routing")
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                text: root.tr("action.dismiss", "Dismiss")
+                objectName: "fakeIpAdviceDismiss"
+                onClicked: {
+                    var dismissed = Object.assign({}, topBannerStack.dismissedFakeIpAdvice)
+                    dismissed[fakeIpAdviceBanner.advice] = true
+                    topBannerStack.dismissedFakeIpAdvice = dismissed
+                }
+            }
+        }
+    }
 
     DnsCompatibilityCard {
         id: dnsCompatibilityBanner

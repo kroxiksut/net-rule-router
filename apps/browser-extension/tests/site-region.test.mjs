@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { decideSiteRegion, rememberMismatch, savedMismatch } from '../src/site-region.js';
 
 const profile = {
@@ -40,10 +41,32 @@ test('only an explicit manual conflict can be remembered through storage', async
   const data = {};
   const storage = { get: async () => ({ ...data }), set: async value => Object.assign(data, value) };
   assert.equal(await rememberMismatch(storage, { ...input, mode: 'follow' }), false);
-  assert.equal(await savedMismatch(storage), null);
+  assert.equal(await savedMismatch(storage, input.host), null);
   assert.equal(await rememberMismatch(storage, { ...input, mode: 'manual' }), true);
-  const remembered = await savedMismatch(storage);
+  const remembered = await savedMismatch(storage, input.host);
   assert.equal(decideSiteRegion({ ...input, mode: 'manual', remembered }).status, 'acknowledged');
   assert.equal(decideSiteRegion({ ...input, mode: 'manual', remembered, profile: changed }).status, 'conflict');
   assert.equal(decideSiteRegion({ ...input, mode: 'inherit', remembered }).status, 'inherit');
+});
+
+test('remembering a second site does not forget the first site', async () => {
+  const data = {};
+  const storage = { get: async () => ({ ...data }), set: async value => Object.assign(data, value) };
+  const first = { ...input, mode: 'manual' };
+  const second = { ...first, host: 'c.example' };
+  await rememberMismatch(storage, first);
+  await rememberMismatch(storage, second);
+  assert.equal(decideSiteRegion({ ...first, remembered: await savedMismatch(storage, first.host) }).status, 'acknowledged');
+  assert.equal(decideSiteRegion({ ...second, remembered: await savedMismatch(storage, second.host) }).status, 'acknowledged');
+  assert.equal(decideSiteRegion({ ...first, mode: 'inherit', remembered: await savedMismatch(storage, first.host) }).status, 'inherit');
+  assert.equal(decideSiteRegion({ ...second, profile: null }).status, 'manual-unverified');
+  assert.equal(decideSiteRegion({ ...second, mode: 'inherit', remembered: await savedMismatch(storage, second.host) }).status, 'inherit');
+});
+
+test('configured policy is not described as an observed exit', async () => {
+  for (const locale of ['en', 'ru']) {
+    const path = new URL(`../src/_locales/${locale}/messages.json`, import.meta.url);
+    const messages = JSON.parse(await readFile(path, 'utf8'));
+    assert.doesNotMatch(messages.nrr_compare_manual_timezone.message, /observed exit|наблюдаемым выходом/iu);
+  }
 });

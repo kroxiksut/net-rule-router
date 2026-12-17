@@ -52,19 +52,20 @@ impl<'a> SourceConsentRepository<'a> {
         }
     }
 
-    /// Create only a denied choice; an existing choice is never modified.
+    /// Create only a denied choice. Return false when a choice already exists;
+    /// a stale editor must reload instead of adopting another client's revision.
     pub fn prepare(
         &self,
         principal: &UserPrincipal,
         provider: &str,
         revision: &str,
-    ) -> StorageResult<SourceConsent> {
+    ) -> StorageResult<bool> {
         let sid = validate(principal, provider)?;
         if !valid_revision(revision) {
             return Err(StorageError::Internal("invalid consent revision".into()));
         }
-        self.conn.execute("INSERT OR IGNORE INTO ip_insight_source_consents (sid, provider, revision, allowed) VALUES (?1, ?2, ?3, 0)", params![sid, provider, revision]).map_err(|_| StorageError::Internal("consent preparation failed".into()))?;
-        self.load(principal, provider)
+        let changed = self.conn.execute("INSERT OR IGNORE INTO ip_insight_source_consents (sid, provider, revision, allowed) VALUES (?1, ?2, ?3, 0)", params![sid, provider, revision]).map_err(|_| StorageError::Internal("consent preparation failed".into()))?;
+        Ok(changed == 1)
     }
 
     /// Atomic CAS. Revocations are retained as tombstones so old revisions

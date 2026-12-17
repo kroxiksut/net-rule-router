@@ -8,13 +8,24 @@ use nrr_shared::ipc::IpcClientProfile;
 use nrr_shared::ipc_payloads::{
     IpInsightConsentGetRequest, IpInsightConsentResponse, IpInsightConsentSetRequest,
 };
-use nrr_storage::ip_insight_consent::SourceConsentRepository;
+use nrr_storage::ip_insight_consent::{SourceConsent, SourceConsentRepository};
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex};
 
-pub(super) struct Get(pub Option<Arc<Mutex<Connection>>>);
-pub(super) struct Set(pub Option<Arc<Mutex<Connection>>>);
-pub(super) struct Prepare(pub Option<Arc<Mutex<Connection>>>);
+/// Verifies an explicit user choice bound to this peer, source and revision.
+/// A client profile or UID/SID alone cannot satisfy this check.
+pub type IpInsightConsentVerifier =
+    dyn Fn(&IpcRequestContext, &str, &str) -> bool + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct ConsentHandler {
+    pub db: Option<Arc<Mutex<Connection>>>,
+    pub verifier: Option<Arc<IpInsightConsentVerifier>>,
+}
+
+pub(super) struct Get(pub ConsentHandler);
+pub(super) struct Set(pub ConsentHandler);
+pub(super) struct Prepare(pub ConsentHandler);
 pub(super) struct Checked {
     principal: UserPrincipal,
     provider: String,
@@ -62,6 +73,18 @@ fn fresh_revision() -> Result<String, IpcError> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+impl ConsentHandler {
+    fn response(&self, choice: SourceConsent) -> HandlerOutcome {
+        serde_json::to_value(IpInsightConsentResponse {
+            revision: choice.revision,
+            allowed: choice.allowed,
+            grant_available: self.verifier.is_some(),
+            lookup_available: false,
+        })
+        .map_err(|_| unavailable())
+    }
+}
+
 impl IpcHandler for Get {
     fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
         let principal = principal(ctx)?;
@@ -70,6 +93,7 @@ impl IpcHandler for Get {
         source(&query.provider)?;
         let db = self
             .0
+            .db
             .as_ref()
             .ok_or_else(unavailable)?
             .lock()
@@ -77,12 +101,7 @@ impl IpcHandler for Get {
         let value = SourceConsentRepository::new(&db)
             .load(&principal, &query.provider)
             .map_err(|_| unavailable())?;
-        serde_json::to_value(IpInsightConsentResponse {
-            revision: value.revision,
-            allowed: value.allowed,
-            lookup_available: false,
-        })
-        .map_err(|_| unavailable())
+        self.0.response(value)
     }
 }
 
@@ -108,19 +127,36 @@ impl CheckedIpcHandler for Set {
                 "invalid consent revision",
             ));
         }
-        let db = self
-            .0
-            .as_ref()
-            .ok_or_else(unavailable)?
-            .lock()
-            .map_err(|_| unavailable())?;
-        let current = SourceConsentRepository::new(&db)
-            .load(&principal, &update.provider)
-            .map_err(|_| unavailable())?;
+        let current = {
+            let db = self
+                .0
+                .db
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .lock()
+                .map_err(|_| unavailable())?;
+            SourceConsentRepository::new(&db)
+                .load(&principal, &update.provider)
+                .map_err(|_| unavailable())?
+        };
         if current.revision.as_deref() != Some(update.expected_revision.as_str()) {
             return Err(error(
                 IpcErrorCode::BusyConflict,
                 "consent changed; reload settings",
+            ));
+        }
+        // A personal caller may withdraw consent even when interactive grants
+        // are unavailable. A grant needs affirmative evidence from the service.
+        if update.allowed
+            && !self
+                .0
+                .verifier
+                .as_ref()
+                .is_some_and(|verify| verify(ctx, &update.provider, &update.expected_revision))
+        {
+            return Err(error(
+                IpcErrorCode::Forbidden,
+                "verified interactive consent is required",
             ));
         }
         Ok(Checked {
@@ -139,6 +175,7 @@ impl CheckedIpcHandler for Set {
         let checked = checked.into_inner();
         let db = self
             .0
+            .db
             .as_ref()
             .ok_or_else(unavailable)?
             .lock()
@@ -159,9 +196,10 @@ impl CheckedIpcHandler for Set {
                 "consent changed; reload settings",
             ));
         }
-        Ok(
-            serde_json::json!({"revision": next, "allowed": checked.allowed, "lookup_available": false}),
-        )
+        self.0.response(SourceConsent {
+            revision: Some(next),
+            allowed: checked.allowed,
+        })
     }
 }
 
@@ -176,7 +214,7 @@ impl CheckedIpcHandler for Prepare {
         let query: IpInsightConsentGetRequest = serde_json::from_value(request.payload.clone())
             .map_err(|_| error(IpcErrorCode::MalformedRequest, "invalid consent query"))?;
         source(&query.provider)?;
-        if self.0.is_none() {
+        if self.0.db.is_none() {
             return Err(unavailable());
         }
         Ok(Prepared {
@@ -193,18 +231,24 @@ impl CheckedIpcHandler for Prepare {
         let checked = checked.into_inner();
         let db = self
             .0
+            .db
             .as_ref()
             .ok_or_else(unavailable)?
             .lock()
             .map_err(|_| unavailable())?;
-        let value = SourceConsentRepository::new(&db)
-            .prepare(&checked.principal, &checked.provider, &fresh_revision()?)
-            .map_err(|_| unavailable())?;
-        serde_json::to_value(IpInsightConsentResponse {
-            revision: value.revision,
-            allowed: value.allowed,
-            lookup_available: false,
+        let revision = fresh_revision()?;
+        if !SourceConsentRepository::new(&db)
+            .prepare(&checked.principal, &checked.provider, &revision)
+            .map_err(|_| unavailable())?
+        {
+            return Err(error(
+                IpcErrorCode::BusyConflict,
+                "consent changed; reload settings",
+            ));
+        }
+        self.0.response(SourceConsent {
+            revision: Some(revision),
+            allowed: false,
         })
-        .map_err(|_| unavailable())
     }
 }

@@ -508,6 +508,10 @@ pub fn render(findings: &[Finding]) -> String {
         count_of(failed, "problem")
     ));
     out.push_str(
+        "Passing installation, service state, and IPC checks do not verify VPN connectivity \
+         or that the user's routing policy is applied.\n",
+    );
+    out.push_str(
         "This report names paths and service states only - no rules, host names \
          or addresses - so it is safe to attach to a bug report.\n",
     );
@@ -784,6 +788,29 @@ mod tests {
             "unexpected findings: {findings:?}"
         );
         assert_eq!(exit_code(&findings, &facts.registration), exit::SUCCESS);
+    }
+
+    #[test]
+    fn passing_installation_and_ipc_checks_do_not_certify_the_network() {
+        let mut facts = facts(installed(
+            Some(installed_binary(BinaryRole::Service)),
+            "running",
+        ));
+        facts.service_answer = Some(ServiceAnswer::Answered {
+            service_version: facts.console_version.to_string(),
+        });
+        let findings = assess(&facts);
+        assert!(findings.iter().all(|finding| finding.level == Level::Pass));
+        assert_eq!(exit_code(&findings, &facts.registration), exit::SUCCESS);
+
+        let report = render(&findings);
+        assert!(
+            report.contains(
+                "Passing installation, service state, and IPC checks do not verify VPN connectivity \
+                 or that the user's routing policy is applied."
+            ),
+            "the successful report must explain its limits: {report}"
+        );
     }
 
     #[test]

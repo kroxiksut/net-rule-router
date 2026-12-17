@@ -161,6 +161,31 @@ test('the exact extension options page remains trusted when opened in a tab', as
   assert.equal((await h.controller.handle(getState, optionsSender)).ok, true);
 });
 
+test('opening the Sites section from the popup allows it to load profiles', async () => {
+  const h = harness();
+  const options = 'moz-extension://test-extension/ui/options.html';
+  assert.equal((await h.controller.handle(getState, { ...h.sender, url: `${options}#site-profiles` })).ok, true);
+  await assert.rejects(h.controller.handle(getState, { ...h.sender, url: `${options}.bak#site-profiles` }), /untrusted_sender/);
+});
+
+test('a site can be prepared before visiting it, edited and returned to inheritance', async () => {
+  const h = harness();
+  const sender = { ...h.sender, url: 'moz-extension://test-extension/ui/options.html#site-profiles' };
+  const first = saveProfile();
+  await h.controller.handle(first, sender);
+  assert.deepEqual((await h.controller.handle(getState, sender)).state.profiles, [first.profile]);
+
+  const edited = { ...first.profile, language: 'en-GB' };
+  await h.controller.handle({ ...first, baseRevision: 1, profile: edited }, sender);
+  assert.deepEqual((await h.controller.handle(getState, sender)).state.profiles, [edited]);
+  const updates = () => h.calls.filter(([name]) => name === 'rules.update').map(([, change]) => change.addRules);
+  assert.equal(updates().at(-1)[0].action.requestHeaders[0].value, 'en-GB');
+
+  await h.controller.handle({ type: 'deleteProfile', host: edited.host, baseRevision: 2, confirmed: true }, sender);
+  assert.deepEqual((await h.controller.handle(getState, sender)).state.profiles, []);
+  assert.deepEqual(updates().at(-1), []);
+});
+
 test('host normalization rejects URL syntax and non-host input', () => {
   assert.equal(normalizeHost('Example.COM.'), 'example.com');
   for (const value of ['https://example.com', 'user@example.com', 'a..b', '-bad.example', 'a/b']) {
@@ -177,6 +202,42 @@ test('manual language rules are scoped to the configured hostname', () => {
   assert.equal(rules.length, 1);
   assert.match(rules[0].condition.regexFilter, /\(\?:\[a-z0-9-\]\+\\\.\)\*example\\\.com/);
   assert.equal(rules[0].action.requestHeaders[0].value, 'fr');
+});
+
+test('route language rules use the connected NRR regional profile', () => {
+  const state = emptyState();
+  state.global = { languageMode: 'system', language: 'en' };
+  state.profiles = [{ host: 'example.com', includeSubdomains: false, languageMode: 'route', language: 'en' }];
+
+  const rules = buildLanguageRules(state, resolveMode, 'fr-CA');
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].action.requestHeaders[0].value, 'fr-CA');
+});
+
+test('route language remains unavailable without a connected regional profile', () => {
+  const state = emptyState();
+  state.global = { languageMode: 'system', language: 'en' };
+  state.profiles = [{ host: 'example.com', includeSubdomains: false, languageMode: 'route', language: 'en' }];
+
+  assert.throws(() => buildLanguageRules(state, resolveMode), /route_unavailable/);
+});
+
+test('saving a route site profile reads the language from the connected NRR policy', async () => {
+  const connection = {
+    status: () => 'host-responded-unverified',
+    secondaryPolicy: () => ({ language: { state: 'configured', value: 'de-DE' } }),
+  };
+  const h = harness(undefined, {}, connection);
+  const reply = await h.controller.handle({
+    type: 'saveProfile',
+    baseRevision: 0,
+    confirmed: true,
+    profile: { host: 'example.com', includeSubdomains: false, languageMode: 'route', language: '' },
+  }, h.sender);
+
+  assert.deepEqual(reply, { ok: true });
+  const update = h.calls.find(([name]) => name === 'rules.update');
+  assert.equal(update[1].addRules[0].action.requestHeaders[0].value, 'de-DE');
 });
 
 test('host matching accepts a trailing dot and explicit port without matching lookalikes', () => {

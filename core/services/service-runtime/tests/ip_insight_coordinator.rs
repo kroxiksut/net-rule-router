@@ -158,13 +158,17 @@ fn explicit_source_result_cannot_commit_after_disconnect() {
             "{field}"
         );
     }
-    let mut overflow = snapshot.clone();
-    overflow.source.retrieved_at = std::time::UNIX_EPOCH
+    // Windows SystemTime has a narrower range than i64 milliseconds. Exercise
+    // storage overflow only when this platform can construct that input.
+    if let Some(retrieved_at) = std::time::UNIX_EPOCH
         .checked_add(std::time::Duration::from_secs(i64::MAX as u64 / 1000 + 1))
-        .expect("platform represents a timestamp beyond i64 milliseconds");
-    assert!(coordinator
-        .commit_insight(&principal, &token, &overflow)
-        .is_err());
+    {
+        let mut overflow = snapshot.clone();
+        overflow.source.retrieved_at = retrieved_at;
+        assert!(coordinator
+            .commit_insight(&principal, &token, &overflow)
+            .is_err());
+    }
     let mut empty_country = snapshot.clone();
     empty_country.location.country = Some(ip_insight_rs::Country {
         code: Some(String::new()),

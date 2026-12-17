@@ -489,7 +489,7 @@ impl CacheRepository for SqliteCacheStore {
         Ok(removed as u32)
     }
 
-    fn snapshot_resolutions(&self) -> StorageResult<Vec<(String, IpAddr, SystemTime)>> {
+    fn snapshot_resolutions(&self) -> StorageResult<Vec<crate::dto::ResolutionSnapshotRow>> {
         let conn = self.conn.borrow();
         let now_ms = system_time_to_ms(SystemTime::now());
         // Same join, same per-hostname ordering as `get_by_hostname`; only the
@@ -498,7 +498,7 @@ impl CacheRepository for SqliteCacheStore {
         // apply its own confirmation window.
         let mut stmt = conn
             .prepare(
-                "SELECT h.canonical_host, a.canonical_ip, r.resolved_at
+                "SELECT h.canonical_host, a.canonical_ip, r.resolved_at, r.source
                  FROM hostname_ip_resolutions r
                  JOIN ip_addresses a ON a.id = r.ip_id
                  JOIN hostnames    h ON h.id = r.hostname_id
@@ -511,12 +511,13 @@ impl CacheRepository for SqliteCacheStore {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (host, ip, resolved_at_ms) = row.map_err(db_err)?;
+            let (host, ip, resolved_at_ms, source) = row.map_err(db_err)?;
             // A row whose address does not parse is a corrupt cell, not a
             // reason to fail the whole snapshot: skipping it degrades exactly
             // one address, the way the per-hostname path degrades a whole
@@ -524,7 +525,14 @@ impl CacheRepository for SqliteCacheStore {
             let Ok(addr) = ip.parse::<IpAddr>() else {
                 continue;
             };
-            out.push((host, addr, ms_to_system_time(resolved_at_ms.min(now_ms))));
+            let source = StorageResolutionSource::from_str(&source)
+                .unwrap_or(StorageResolutionSource::CacheRebuild);
+            out.push((
+                host,
+                addr,
+                ms_to_system_time(resolved_at_ms.min(now_ms)),
+                source,
+            ));
         }
         Ok(out)
     }
@@ -595,15 +603,22 @@ impl CacheRepository for SqliteCacheStore {
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
                             r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     },
                 )
                 .map_err(db_err)?;
             for row in rows {
-                let (host, resolved_at_ms, seen_ms) = row.map_err(db_err)?;
+                let (host, resolved_at_ms, seen_ms, source) = row.map_err(db_err)?;
                 seen.insert(host.clone(), seen_ms);
-                out.resolutions
-                    .push((host, ip, ms_to_system_time(resolved_at_ms.min(now_ms))));
+                let source = StorageResolutionSource::from_str(&source)
+                    .unwrap_or(StorageResolutionSource::CacheRebuild);
+                out.resolutions.push((
+                    host,
+                    ip,
+                    ms_to_system_time(resolved_at_ms.min(now_ms)),
+                    source,
+                ));
             }
         }
         out.resolutions
@@ -1564,7 +1579,7 @@ fn escape_like_literal(value: &str) -> String {
 /// The resolutions on one address with their host's clamped `last_seen_at`:
 /// the join of `snapshot_resolutions` entered by the address index.
 const ADDRESS_RESOLUTIONS_SQL: &str = "SELECT h.canonical_host, r.resolved_at,
-         MIN(h.last_seen_at, ?3)
+         MIN(h.last_seen_at, ?3), r.source
      FROM ip_addresses a
      JOIN hostname_ip_resolutions r ON r.ip_id = a.id
      JOIN hostnames h ON h.id = r.hostname_id

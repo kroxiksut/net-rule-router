@@ -30,18 +30,11 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+pub use nrr_domain::TransportProtocol;
+
 pub mod egress;
 pub mod live;
 mod tcp_identity;
-
-/// Transport protocol of an observed connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TransportProtocol {
-    Tcp,
-    Udp,
-    /// Any other IP protocol number the backend reported.
-    Other(u8),
-}
 
 /// The verdict a connection received, when the backend can report one.
 ///

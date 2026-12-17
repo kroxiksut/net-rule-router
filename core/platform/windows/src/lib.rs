@@ -37,6 +37,7 @@
 //! | `types`    | `RouteEntry`, `WfpFilterSpec`, `ApplyActionPlan`, … |
 //! | `interface_manager` | Adapter enumeration |
 
+pub mod adapter_inventory;
 pub mod adapters;
 /// The block a reboot leaves for a signed-in person until the first pass.
 pub mod boot_guard;

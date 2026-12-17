@@ -1,7 +1,8 @@
 //! Opt-in observation lifecycle. Does not select a provider or make requests.
 use nrr_domain::user_principal::UserPrincipal;
+use nrr_storage::ip_insight_consent::{SourceConsent, SourceConsentRepository};
 use nrr_storage::ip_insight_observation::{Generation, IpInsightRepository, Observation};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -28,6 +29,24 @@ struct Active {
     lookup: Option<LookupToken>,
     db_generation: Option<Generation>,
 }
+
+struct SourceGrant {
+    id: Generation,
+    revision: Option<String>,
+}
+
+impl SourceGrant {
+    fn is_current(
+        &self,
+        db: &Connection,
+        principal: &UserPrincipal,
+        provider: &str,
+    ) -> Result<bool, String> {
+        let consent = source_choice(db, principal, provider)?;
+        Ok(consent.revision == self.revision && (consent.allowed || consent.revision.is_none()))
+    }
+}
+
 const MAX_ACTIVE_CONNECTIONS: usize = 16;
 const MAX_SOURCE_GRANTS: usize = 128;
 
@@ -37,7 +56,7 @@ const MAX_SOURCE_GRANTS: usize = 128;
 pub struct IpInsightCoordinator {
     // Lock order: grants → state → db. Grants are process-local only and
     // cannot authorize network traffic without an authenticated service UI.
-    grants: Mutex<HashMap<(String, String), Generation>>,
+    grants: Mutex<HashMap<(String, String), SourceGrant>>,
     state: Mutex<HashMap<(String, bool), Active>>,
     db: Arc<Mutex<Connection>>,
 }
@@ -66,6 +85,16 @@ fn fresh_id() -> Result<Generation, String> {
     Ok(id)
 }
 
+fn source_choice(
+    db: &Connection,
+    principal: &UserPrincipal,
+    provider: &str,
+) -> Result<SourceConsent, String> {
+    SourceConsentRepository::new(db)
+        .load(principal, provider)
+        .map_err(|_| "source consent unavailable".into())
+}
+
 impl IpInsightCoordinator {
     pub fn new(db: Arc<Mutex<Connection>>) -> Self {
         Self {
@@ -77,6 +106,7 @@ impl IpInsightCoordinator {
 
     /// Record an explicit source choice for this process only. The caller must
     /// authenticate the personal principal and obtain informed user consent.
+    /// A process grant without a stored revision is only for offline fixtures.
     /// The prototype has a single fixture-backed adapter; this allowlist is
     /// not permission to send traffic or evidence of an available HTTPS path.
     pub fn grant_source(&self, principal: &UserPrincipal, provider: &str) -> Result<(), String> {
@@ -94,7 +124,21 @@ impl IpInsightCoordinator {
         if !grants.contains_key(&key) && grants.len() >= MAX_SOURCE_GRANTS {
             return Err("source grants capacity reached".into());
         }
-        grants.insert(key, fresh_id()?);
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| "observation database unavailable")?;
+        let consent = source_choice(&db, principal, provider)?;
+        if consent.revision.is_some() && !consent.allowed {
+            return Err("source not authorized".into());
+        }
+        grants.insert(
+            key,
+            SourceGrant {
+                id: fresh_id()?,
+                revision: consent.revision,
+            },
+        );
         Ok(())
     }
 
@@ -166,7 +210,7 @@ impl IpInsightCoordinator {
             .grants
             .lock()
             .map_err(|_| "source grants unavailable")?;
-        let consent = *grants
+        let grant = grants
             .get(&(principal.as_stored().to_string(), provider.to_string()))
             .ok_or("source not authorized")?;
         let mut state = self
@@ -180,11 +224,17 @@ impl IpInsightCoordinator {
         };
         // A failed replacement must not leave the old response authorized.
         active.lookup = None;
-        let db = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| "observation database unavailable")?;
-        let repo = IpInsightRepository::new(&db);
+        let transaction = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "observation database unavailable")?;
+        if !grant.is_current(&transaction, principal, provider)? {
+            return Err("source not authorized".into());
+        }
+        let repo = IpInsightRepository::new(&transaction);
         let previous = repo
             .predecessor(principal, connection.ip)
             .map_err(|_| "observation database unavailable")?;
@@ -198,7 +248,7 @@ impl IpInsightCoordinator {
             connection: connection.clone(),
             id: fresh_id()?,
             provider: provider.to_owned(),
-            consent,
+            consent: grant.id,
         };
         if !repo
             .begin_for_connection(principal, connection.ip, token.id, connection.id, previous)
@@ -206,6 +256,9 @@ impl IpInsightCoordinator {
         {
             return Err("observation state changed".into());
         }
+        transaction
+            .commit()
+            .map_err(|_| "observation database unavailable")?;
         active.lookup = Some(token.clone());
         active.db_generation = Some(token.id);
         Ok(Some(token))
@@ -352,11 +405,12 @@ impl IpInsightCoordinator {
             .grants
             .lock()
             .map_err(|_| "source grants unavailable")?;
-        if grants.get(&(principal.as_stored().to_string(), token.provider.clone()))
-            != Some(&token.consent)
-        {
+        let Some(grant) = grants
+            .get(&(principal.as_stored().to_string(), token.provider.clone()))
+            .filter(|grant| grant.id == token.consent)
+        else {
             return Ok(false);
-        }
+        };
         let state = self
             .state
             .lock()
@@ -370,13 +424,25 @@ impl IpInsightCoordinator {
         {
             return Ok(false);
         }
-        let db = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| "observation database unavailable")?;
-        IpInsightRepository::new(&db)
+        // A second SQLite connection can revoke or purge the same choice.
+        // Keep the consent check and result CAS in a single write transaction.
+        let transaction = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "observation database unavailable")?;
+        if !grant.is_current(&transaction, principal, &token.provider)? {
+            return Ok(false);
+        }
+        let stored = IpInsightRepository::new(&transaction)
             .commit(principal, token.id, result)
-            .map_err(|_| "observation database unavailable".into())
+            .map_err(|_| "observation database unavailable")?;
+        transaction
+            .commit()
+            .map_err(|_| "observation database unavailable")?;
+        Ok(stored)
     }
 
     /// Boolean means same live connection and IP, not freshness or TTL.

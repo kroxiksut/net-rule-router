@@ -5,8 +5,11 @@
 //! the list on screen; `s` applies it like any other edit.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use nrr_client_logic::rules_table::RuleRow;
-use nrr_client_logic::vpn_gateway::{gateway_rule_draft, program_file_name};
+use nrr_client_logic::rules_table::{RuleRow, TargetRoute};
+use nrr_client_logic::vpn_gateway::{
+    gateway_rule_draft, gateway_rule_program, gateway_rule_status, program_file_name,
+    GatewayRuleStatus,
+};
 use nrr_client_logic::Route;
 use nrr_ipc_client::{ipc_operation_timeout, IpcClient};
 use nrr_shared::display_text::display_text;
@@ -93,6 +96,11 @@ fn scan(app: &mut AppState) {
             }
         }
         Reply::new(move |app| {
+            for program in app.rules.table.rules().filter_map(gateway_rule_program) {
+                if !names.iter().any(|name| name.eq_ignore_ascii_case(program)) {
+                    names.push(program.to_owned());
+                }
+            }
             if let Mode::Gateway(stage) = &mut app.rules.mode {
                 if let Stage::Program { found, cursor, .. } = stage.as_mut() {
                     *cursor = 0;
@@ -125,7 +133,23 @@ fn program_chosen(app: &mut AppState, text: String, found: Option<Vec<String>>, 
             cursor,
         }
     } else {
-        Stage::Channel { program, cursor: 1 }
+        let mut routes = app
+            .rules
+            .table
+            .rules()
+            .filter(|row| {
+                row.enabled
+                    && gateway_rule_program(row)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&program))
+            })
+            .map(|row| &row.target_route)
+            .peekable();
+        let already_primary =
+            routes.peek().is_some() && routes.all(|route| *route == TargetRoute::Primary);
+        Stage::Channel {
+            program,
+            cursor: usize::from(!already_primary),
+        }
     }));
 }
 
@@ -235,6 +259,10 @@ fn add(app: &mut AppState, mut pick: Pick, typed: &str) {
         return;
     };
     let table = &mut app.rules.table;
+    if gateway_rule_status(&draft, table.rules()) == GatewayRuleStatus::Conflict {
+        app.rules.note = Some(Note::new(text::GATEWAY_CONFLICT));
+        return;
+    }
     let rule = RuleRow {
         id: table.next_free_id(),
         enabled: true,
@@ -443,8 +471,42 @@ fn candidate_text(c: &VpnGatewayCandidateDto, texts: &Texts) -> String {
     line
 }
 
-pub fn lines(stage: &Stage, texts: &Texts) -> Vec<ViewLine> {
+pub fn lines(stage: &Stage, table: &super::table::Table, texts: &Texts) -> Vec<ViewLine> {
     let mut lines = vec![ViewLine::text(texts.get(text::GATEWAY_NOTE))];
+    lines.push(ViewLine::new(vec![Segment::strong(
+        texts.get(text::GATEWAY_RULES_IN_LIST),
+    )]));
+    let gateways: Vec<_> = table
+        .rules()
+        .filter_map(|row| {
+            gateway_rule_program(row)
+                .zip(row.target_route.bucket())
+                .map(|(program, route)| (row, program, route))
+        })
+        .take(9)
+        .collect();
+    if gateways.is_empty() {
+        lines.push(ViewLine::text(texts.get(text::GATEWAY_NO_RULES)));
+    }
+    for (row, program, route) in gateways.iter().take(8) {
+        let disabled = if row.enabled {
+            String::new()
+        } else {
+            format!(" ({})", texts.get(text::DISABLED))
+        };
+        lines.push(ViewLine::text(format!(
+            "{} · {} → {}{disabled}",
+            display_text(program),
+            display_text(&row.match_value),
+            texts.get(channel_label(*route))
+        )));
+    }
+    if gateways.len() > 8 {
+        lines.push(ViewLine::text(texts.get(text::GATEWAY_MORE_RULES)));
+    }
+    if !gateways.is_empty() && table.is_dirty() {
+        lines.push(ViewLine::text(texts.get(text::GATEWAY_APPLY_HINT)));
+    }
     match stage {
         Stage::Program {
             text: typed,

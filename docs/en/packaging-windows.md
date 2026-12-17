@@ -60,11 +60,12 @@ Every package carries `build-info.json`:
 ```json
 {
   "product": "NetRuleRouter",
-  "version": "0.1.0-alpha.1",
-  "commit": "19670e8",
-  "commit_date": "2026-08-07T22:37:22+08:00",
+  "version": "0.1.1-dev-161226-1",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "commit_date": "2026-12-16T10:00:00+08:00",
+  "source_ref": "main",
   "uncommitted": true,
-  "built_at_utc": "2026-08-10T14:17:40Z",
+  "built_at_utc": "2026-12-16T02:15:00Z",
   "profile": "release",
   "platform": "windows-x64",
   "qt_version": "6.11.1",
@@ -72,7 +73,13 @@ Every package carries `build-info.json`:
 }
 ```
 
-`uncommitted` records whether the working tree had local changes when the package was built. When it is `true`, `commit` alone does not identify this code — say so in any report about that copy. The same version and revision are printed at the top of both README files. File names carry the version only, so two local builds of one version share names: `build-info.json` tells them apart.
+Open **Properties → Details → Product version** on `NetRuleRouter.exe` to see the version, Git ref, full commit SHA and working-tree status. The packager reads provenance from the service binary, including with `-SkipBuild`. If `uncommitted` is `true`, include that status with the SHA in a bug report.
+
+The EXE installer shows an abbreviated SHA and working-tree status in its own properties. The installed application and `build-info.json` carry the full SHA and Git ref.
+
+`git archive` records the exported commit and its date. To preserve provenance for a custom archive, capture the SHA, Git ref and dirty status when creating it, then set `NRR_BUILD_COMMIT`, `NRR_BUILD_REF` and `NRR_BUILD_DIRTY` during the build. Missing provenance appears as `unknown`; the JSON uses `null` for an unknown working-tree status.
+
+Before each development commit, update the `DDMMYY-N` suffix in the workspace version in `Cargo.toml` and refresh `Cargo.lock`. Start at 1 on a new day and increment for subsequent commits that day. Windows installers assign dated development builds of one product version the same numeric rank.
 
 ## Installers
 

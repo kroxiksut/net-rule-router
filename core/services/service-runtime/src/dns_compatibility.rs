@@ -6,14 +6,17 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use nrr_domain::dns_compatibility::{Ledger, Observation};
+use nrr_platform_api::dns::{AddressFamily, DnsResolverError, DnsResolverPort};
 use nrr_shared::ipc_payloads::{
     DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus, DnsResolverReadinessDto,
-    StatusUpdateEvent,
+    StatusUpdateEvent, SystemDnsPathStatus,
 };
 
 const MAX_PRINCIPALS: usize = 16;
 const MAX_PRINCIPAL_BYTES: usize = 256;
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
+const DNS_DROP_FRESH_MS: u64 = 60_000;
+pub(crate) const SYSTEM_PROBE_REPLY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 1);
 
 pub(crate) fn now_ms() -> u64 {
     u64::try_from(crate::timed_window::now_ms()).unwrap_or(0)
@@ -25,6 +28,7 @@ struct PrincipalState {
     ledger: Ledger,
     last_seen_ms: u64,
     last_checked_ms: Option<u64>,
+    check_started_ms: Option<u64>,
     verified_at: Option<u64>,
     verified_program: Option<String>,
     verified_route: Option<nrr_shared::RouteRole>,
@@ -33,6 +37,7 @@ struct PrincipalState {
     recovery_pending: bool,
     recheck_active: bool,
     resolver: DnsResolverReadinessDto,
+    foreign_dns_drop_at: Option<u64>,
     last_push_ms: Option<u64>,
     push_pending: bool,
     push_spawn_failed_at: Option<Instant>,
@@ -53,6 +58,8 @@ pub struct DnsCompatibilityCenter {
     sequence: AtomicU64,
     principals: Mutex<BTreeMap<String, PrincipalState>>,
     resolver: RwLock<Option<Weak<crate::dns_resolver_service::DnsResolverController>>>,
+    system_dns: std::sync::OnceLock<Arc<dyn DnsResolverPort>>,
+    system_probe: Mutex<Option<(String, bool)>>,
     events: RwLock<Option<Arc<crate::ipc_handlers::event_bus::EventBus>>>,
     last_recovery: Mutex<Option<Instant>>,
     browser_settings:
@@ -83,6 +90,8 @@ impl DnsCompatibilityCenter {
             for state in states.values_mut() {
                 state.network_invalidated = true;
                 state.resolver = DnsResolverReadinessDto::default();
+                state.foreign_dns_drop_at = None;
+                state.check_started_ms = None;
                 state.secondary_ready = None;
                 state.verified_at = None;
                 state.verified_program = None;
@@ -278,11 +287,18 @@ impl DnsCompatibilityCenter {
             .is_some_and(nrr_platform_api::types::is_service_account_sid)
             && record.verdict == nrr_platform_api::conn_observe::ConnectionVerdict::Block
             && record.blocked_by_nrr == Some(false)
+            && matches!(
+                record.protocol,
+                nrr_platform_api::conn_observe::TransportProtocol::Udp
+                    | nrr_platform_api::conn_observe::TransportProtocol::Tcp
+            )
             && record.local.ip().is_loopback()
-            && record.remote.ip().is_loopback()
-            && record.remote.port() == 53
+            && record.remote == std::net::SocketAddr::from(([127, 0, 0, 1], 53))
+            && record.local.port() != 53
         {
-            self.invalidate_system_dns_proofs(record.observed_unix_ms.unwrap_or(now_ms), now_ms);
+            if let Some(at) = record.observed_unix_ms {
+                self.observe_system_dns_drop(at, now_ms);
+            }
             return;
         }
         let Some(principal) = record
@@ -321,10 +337,15 @@ impl DnsCompatibilityCenter {
         }
     }
 
-    // A service-account event cannot be attributed to a particular user or even
-    // conclusively to Dnscache. Treat it as a reason to discard older proofs,
-    // not as a confirmed diagnosis or a program-specific incident.
-    fn invalidate_system_dns_proofs(&self, observed_ms: u64, received_ms: u64) {
+    // Machine-level evidence only. A WFP event names neither a DNS question
+    // nor the user on whose behalf Dnscache may be running.
+    fn observe_system_dns_drop(&self, observed_ms: u64, received_ms: u64) {
+        if received_ms
+            .checked_sub(observed_ms)
+            .is_none_or(|age| age > DNS_DROP_FRESH_MS)
+        {
+            return;
+        }
         let owners = {
             let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
             let mut owners = Vec::new();
@@ -332,23 +353,35 @@ impl DnsCompatibilityCenter {
                 let current_proof = state.verified_at.is_some_and(|at| observed_ms >= at);
                 let current_confirmation =
                     state.confirmation_started.is_some() && observed_ms >= state.last_seen_ms;
-                let current_recheck = state.recheck_active && observed_ms >= state.last_seen_ms;
-                if current_proof || current_confirmation || current_recheck {
-                    state.network_invalidated = true;
-                    state.resolver = DnsResolverReadinessDto::default();
+                let new_drop = state
+                    .check_started_ms
+                    .or(state.last_checked_ms)
+                    .is_some_and(|start| observed_ms >= start)
+                    && state.verified_at.is_none_or(|at| observed_ms >= at)
+                    && state
+                        .foreign_dns_drop_at
+                        .is_none_or(|previous| observed_ms > previous)
+                    && (state.recheck_active
+                        || (!state.network_invalidated && state.resolver.redirect == "ready"));
+                let new_episode = new_drop
+                    && state.foreign_dns_drop_at.is_none_or(|previous| {
+                        observed_ms.saturating_sub(previous) > DNS_DROP_FRESH_MS
+                    });
+                if new_drop {
+                    state.foreign_dns_drop_at = Some(observed_ms);
+                }
+                if current_proof || current_confirmation {
                     state.verified_at = None;
                     state.verified_program = None;
                     state.verified_route = None;
                     state.confirmation_started = None;
-                    state.recovery_pending = false;
                     state.ledger.invalidate_path_proofs();
+                }
+                if new_episode || current_proof || current_confirmation {
                     state.last_seen_ms = state.last_seen_ms.max(received_ms);
                     state.sequence = self.next_sequence();
                     owners.push(owner.clone());
                 }
-            }
-            if !owners.is_empty() {
-                self.network_generation.fetch_add(1, Ordering::Relaxed);
             }
             owners
         };
@@ -522,6 +555,59 @@ impl DnsCompatibilityCenter {
             Some(Arc::downgrade(&controller));
     }
 
+    pub fn attach_system_dns(&self, resolver: Arc<dyn DnsResolverPort>) {
+        let _ = self.system_dns.set(resolver);
+    }
+
+    /// Only the generated name of a running check receives a synthetic answer.
+    pub(crate) fn receive_system_probe(&self, name: &str) -> bool {
+        let mut pending = self.system_probe.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((expected, received)) = pending.as_mut() else {
+            return false;
+        };
+        if name != expected {
+            return false;
+        }
+        *received = true;
+        true
+    }
+
+    fn check_system_dns(&self) -> SystemDnsPathStatus {
+        let Some(resolver) = self.system_dns.get() else {
+            return SystemDnsPathStatus::Unchecked;
+        };
+        let mut nonce = [0_u8; 16];
+        if getrandom::fill(&mut nonce).is_err() {
+            return SystemDnsPathStatus::Unchecked;
+        }
+        let label = u128::from_be_bytes(nonce);
+        let name = format!("{label:032x}.nrr-dns-check.test");
+        {
+            let mut pending = self.system_probe.lock().unwrap_or_else(|p| p.into_inner());
+            if pending.is_some() {
+                return SystemDnsPathStatus::Unchecked;
+            }
+            *pending = Some((name.clone(), false));
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolver.resolve(&name, AddressFamily::Ipv4)
+        }));
+        let received = self
+            .system_probe
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some_and(|(_, received)| received);
+        match result {
+            Ok(Ok(reply)) if received && reply.addresses.contains(&SYSTEM_PROBE_REPLY.into()) => {
+                SystemDnsPathStatus::Reachable
+            }
+            Ok(_) if received => SystemDnsPathStatus::ReplyUnconfirmed,
+            Ok(Err(DnsResolverError::Timeout { .. })) => SystemDnsPathStatus::RequestUnseen,
+            _ => SystemDnsPathStatus::Unchecked,
+        }
+    }
+
     pub fn attach_browser_settings(
         &self,
         port: Arc<dyn nrr_platform_api::browser_dns_settings::BrowserDnsSettingsPort>,
@@ -590,6 +676,7 @@ impl DnsCompatibilityCenter {
             state.last_recheck = Some(Instant::now());
             state.recovery_pending = true;
             state.recheck_active = true;
+            state.check_started_ms = Some(now_ms());
             state.sequence = self.next_sequence();
         }
         self.publish(&principal, now_ms());
@@ -630,7 +717,23 @@ impl DnsCompatibilityCenter {
                                     }
                                 }
                             }
-                            controller.inspect_readiness_observed().into_dto()
+                            let before = controller.inspect_readiness_observed();
+                            let mut result = before.into_dto();
+                            // A foreign filter can deny both the direct listener
+                            // check and Dnscache. Verify the redirect before the
+                            // system probe, but do not require a direct reply.
+                            if center.system_dns.get().is_some() && result.redirect == "ready" {
+                                let path = center.check_system_dns();
+                                let after = controller.inspect_readiness_observed();
+                                result = after.into_dto();
+                                if before == after {
+                                    result.system_path = path;
+                                    if path == SystemDnsPathStatus::Reachable {
+                                        result.listener = "ready".to_owned();
+                                    }
+                                }
+                            }
+                            result
                         }
                         None => DnsResolverReadinessDto::default(),
                     };
@@ -707,11 +810,20 @@ impl DnsCompatibilityCenter {
                     } else if result.listener == "ready"
                         && result.redirect == "ready"
                         && result.upstream == "ready"
+                        && result.system_path == SystemDnsPathStatus::Reachable
                     {
                         state
                             .ledger
                             .observe(&program.program, Observation::SystemDnsReady, now_ms);
                     }
+                }
+                if result.system_path == SystemDnsPathStatus::Reachable
+                    && state
+                        .foreign_dns_drop_at
+                        .zip(state.check_started_ms)
+                        .is_some_and(|(drop_at, started)| drop_at < started)
+                {
+                    state.foreign_dns_drop_at = None;
                 }
                 state.resolver = result;
                 state.network_invalidated = !watched;
@@ -777,11 +889,35 @@ impl DnsCompatibilityCenter {
                 .checked_sub(at)
                 .is_none_or(|age| age > nrr_domain::dns_compatibility::RECHECK_AFTER_MS)
         });
+        let mut resolver = if stale_check || state.clock_invalidated || network_unchecked {
+            DnsResolverReadinessDto::default()
+        } else {
+            state.resolver.clone()
+        };
+        if resolver.redirect == "ready"
+            && resolver.system_path != SystemDnsPathStatus::ReplyUnconfirmed
+            && state.foreign_dns_drop_at.is_some_and(|at| {
+                now_ms
+                    .checked_sub(at)
+                    .is_some_and(|age| age <= DNS_DROP_FRESH_MS)
+            })
+        {
+            resolver.system_path = SystemDnsPathStatus::FilterBlock;
+            if resolver.listener == "unavailable" {
+                resolver.listener = "unchecked".to_owned();
+            }
+        }
         let status = if stale_check || state.clock_invalidated || network_unchecked {
             DnsCompatibilityStatus::NeedsRecheck
         } else if state.resolver.listener == "unavailable"
             || state.resolver.redirect == "unavailable"
             || state.resolver.upstream == "unavailable"
+            || matches!(
+                resolver.system_path,
+                SystemDnsPathStatus::RequestUnseen
+                    | SystemDnsPathStatus::ReplyUnconfirmed
+                    | SystemDnsPathStatus::FilterBlock
+            )
         {
             DnsCompatibilityStatus::Limited
         } else if issues.iter().any(|issue| issue.needs_recheck) {
@@ -806,11 +942,7 @@ impl DnsCompatibilityCenter {
                 .filter(|_| verified && !stale_check)
                 .cloned(),
             recovery_pending: state.recovery_pending,
-            resolver: if stale_check || state.clock_invalidated || network_unchecked {
-                DnsResolverReadinessDto::default()
-            } else {
-                state.resolver.clone()
-            },
+            resolver,
             browser_settings: state.browser_settings.clone(),
             secondary_readiness: match state
                 .secondary_ready
@@ -954,6 +1086,7 @@ mod tests {
             listener: "ready".to_owned(),
             redirect: "ready".to_owned(),
             upstream: "ready".to_owned(),
+            system_path: SystemDnsPathStatus::Unchecked,
         }
     }
 
@@ -1851,6 +1984,132 @@ mod tests {
     }
 
     #[test]
+    fn a_dns_answer_only_proves_the_system_path_if_the_listener_saw_the_request() {
+        use nrr_platform_api::dns::ResolvedRecord;
+
+        struct TestSystemDns {
+            center: Weak<DnsCompatibilityCenter>,
+            reaches_listener: bool,
+            gets_reply: bool,
+        }
+
+        impl DnsResolverPort for TestSystemDns {
+            fn resolve(
+                &self,
+                hostname: &str,
+                _: AddressFamily,
+            ) -> Result<ResolvedRecord, DnsResolverError> {
+                if self.reaches_listener {
+                    let center = self.center.upgrade().expect("center");
+                    assert!(!center.receive_system_probe("another.nrr-dns-check.test"));
+                    assert!(center.receive_system_probe(hostname));
+                }
+                if self.gets_reply {
+                    Ok(ResolvedRecord {
+                        canonical_hostname: hostname.to_owned(),
+                        addresses: vec![SYSTEM_PROBE_REPLY.into()],
+                        ttl_seconds: Some(0),
+                    })
+                } else {
+                    Err(DnsResolverError::Timeout {
+                        hostname: hostname.to_owned(),
+                    })
+                }
+            }
+        }
+
+        for (arrived, answered, expected) in [
+            (true, true, SystemDnsPathStatus::Reachable),
+            (false, true, SystemDnsPathStatus::Unchecked),
+            (true, false, SystemDnsPathStatus::ReplyUnconfirmed),
+            (false, false, SystemDnsPathStatus::RequestUnseen),
+        ] {
+            let center = Arc::new(DnsCompatibilityCenter::default());
+            center.attach_system_dns(Arc::new(TestSystemDns {
+                center: Arc::downgrade(&center),
+                reaches_listener: arrived,
+                gets_reply: answered,
+            }));
+            assert_eq!(center.check_system_dns(), expected);
+            assert!(center.system_probe.lock().expect("probe").is_none());
+        }
+    }
+
+    #[test]
+    fn a_foreign_dns_drop_is_visible_without_an_existing_browser_incident() {
+        use nrr_platform_api::conn_observe::{ConnectionVerdict, TransportProtocol};
+
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        center
+            .principals
+            .lock()
+            .expect("principals")
+            .entry("owner".to_owned())
+            .or_default();
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+
+        let mut drop = blocked_browser_row();
+        drop.user_sid = Some("S-1-5-20".to_owned());
+        drop.process_path = Some(r"C:\Windows\System32\svchost.exe".to_owned());
+        drop.protocol = TransportProtocol::Udp;
+        drop.local = "127.0.0.1:41000".parse().expect("local");
+        drop.remote = "127.0.0.1:53".parse().expect("resolver");
+        drop.verdict = ConnectionVerdict::Block;
+        drop.blocked_by_nrr = Some(false);
+        let at = now_ms().saturating_add(10);
+        drop.observed_unix_ms = Some(at);
+        center.observe_connection(&drop, at);
+
+        let result = center.snapshot(Some("owner"), at);
+        assert_eq!(
+            result.status,
+            DnsCompatibilityStatus::Limited,
+            "a live DNS filter conflict is visible even before a browser has reported an issue"
+        );
+        assert_eq!(
+            result.resolver.system_path,
+            SystemDnsPathStatus::FilterBlock
+        );
+        assert!(
+            result.issues.is_empty(),
+            "a machine DNS drop names no user process"
+        );
+        let mut direct_check_blocked = ready_dns();
+        direct_check_blocked.listener = "unavailable".to_owned();
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            direct_check_blocked,
+            Vec::new(),
+            Some(true),
+        );
+        let blocked = center.snapshot(Some("owner"), at);
+        assert_eq!(
+            blocked.resolver.system_path,
+            SystemDnsPathStatus::FilterBlock
+        );
+        assert_eq!(
+            blocked.resolver.listener, "unchecked",
+            "a blocked listener probe cannot diagnose a dead listener"
+        );
+        assert_ne!(
+            center
+                .snapshot(Some("owner"), at + DNS_DROP_FRESH_MS + 1)
+                .resolver
+                .system_path,
+            SystemDnsPathStatus::FilterBlock
+        );
+        assert!(center.snapshot(Some("other"), at).issues.is_empty());
+    }
+
+    #[test]
     fn an_old_system_dns_drop_does_not_erase_a_new_browser_proof() {
         use nrr_platform_api::conn_observe::{ConnectionVerdict, TransportProtocol};
         let center = Arc::new(DnsCompatibilityCenter::default());
@@ -2115,6 +2374,34 @@ mod tests {
     }
 
     #[test]
+    fn ready_components_without_a_system_reply_do_not_clear_a_resolver_outage() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::LocalResolverUnavailable),
+            now_ms(),
+        );
+        let generation = center.network_generation.load(Ordering::Relaxed);
+        center.finish_recheck("owner", generation, ready_dns(), Vec::new(), Some(true));
+        assert!(center
+            .snapshot(Some("owner"), now_ms())
+            .issues
+            .iter()
+            .any(|issue| { issue.reason == "local-resolver-unavailable" }));
+
+        let mut confirmed = ready_dns();
+        confirmed.system_path = SystemDnsPathStatus::Reachable;
+        center.finish_recheck("owner", generation, confirmed, Vec::new(), Some(true));
+        assert!(center.snapshot(Some("owner"), now_ms()).issues.is_empty());
+        assert_ne!(
+            center.snapshot(Some("owner"), now_ms()).status,
+            DnsCompatibilityStatus::Verified
+        );
+    }
+
+    #[test]
     fn successful_system_dns_and_a_saved_off_preference_do_not_certify_the_browser() {
         use nrr_shared::browser_dns_settings::{
             BrowserDnsBrowser, BrowserDnsMode, BrowserDnsSettingsDto,
@@ -2136,6 +2423,7 @@ mod tests {
                 listener: "ready".to_owned(),
                 redirect: "ready".to_owned(),
                 upstream: "ready".to_owned(),
+                system_path: SystemDnsPathStatus::Reachable,
             },
             vec![browser],
             Some(true),

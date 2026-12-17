@@ -487,6 +487,7 @@ fn build_dns_resolver_instance(
         Duration::from_millis(900),
         Duration::from_millis(2000),
     )
+    .with_system_dns_probe(inputs.dns_compatibility.clone())
     .with_upstream_pool(Arc::clone(upstream_pool))
     .with_direct_answer_steering(secondary_owned)
     // What the machine actually enforces, so the answer gate stops reading the
@@ -529,6 +530,26 @@ fn build_dns_resolver_instance(
             })
         })
     });
+    if let Some(coordinator) = inputs.route_coordinator.clone() {
+        let oracle = Arc::clone(&oracle);
+        listener = listener.with_secondary_ipv4_ready(move |hostname| {
+            let owners = oracle.owners_of(hostname);
+            !owners.is_empty()
+                && owners
+                    .iter()
+                    .all(|sid| coordinator.resolve_secondary_dns_source(sid).is_some())
+        });
+    } else if let Some(egress) = inputs.egress.clone() {
+        // Linux uses the stored binding policy instead of the route coordinator.
+        listener = listener.with_secondary_ipv4_ready(move |hostname| {
+            matches!(
+                egress.decide_for(hostname, 0),
+                crate::dns_egress::NamedDnsEgress::Secondary(egress)
+                    if egress.bind.is_some_and(|address| address.is_ipv4())
+                        && egress.interface_index.is_some()
+            )
+        });
+    }
     // Withhold a rule-host answer whose enforcement missed its deadline while
     // the guard blocks an unresolved link — handing it over is the leak.
     if let Some(armed_for) = inputs.fail_closed_armed_for.clone() {

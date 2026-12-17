@@ -75,6 +75,8 @@ pub struct DnsResolverReadinessDto {
     pub listener: String,
     pub redirect: String,
     pub upstream: String,
+    #[serde(default)]
+    pub system_path: SystemDnsPathStatus,
 }
 
 impl Default for DnsResolverReadinessDto {
@@ -83,8 +85,21 @@ impl Default for DnsResolverReadinessDto {
             listener: "unchecked".to_owned(),
             redirect: "unchecked".to_owned(),
             upstream: "unchecked".to_owned(),
+            system_path: SystemDnsPathStatus::Unchecked,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemDnsPathStatus {
+    Reachable,
+    RequestUnseen,
+    ReplyUnconfirmed,
+    FilterBlock,
+    #[default]
+    #[serde(other)]
+    Unchecked,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -177,6 +177,35 @@ ApplicationWindow {
     // a window that started on the mock fallback still becomes fully live once
     // the service answers — without this the session would park changes forever.
     property bool backendLiveServiceConfirmed: false
+    // Advice is valid only for the latest snapshot of the current connection.
+    property bool fakeIpAdviceValid: false
+    property int _fakeIpAdviceSerial: 0
+    readonly property bool fakeIpAdviceConnected: _routingBackendConnected()
+    onFakeIpAdviceConnectedChanged: {
+        if (!fakeIpAdviceConnected) {
+            fakeIpAdviceValid = false
+            _fakeIpAdviceSerial += 1
+        }
+    }
+    function beginFakeIpAdviceRead() {
+        fakeIpAdviceValid = false
+        _fakeIpAdviceSerial += 1
+        return _fakeIpAdviceSerial
+    }
+    function requestFakeIpAdviceRefresh() {
+        // A read already in flight predates the setting change. Invalidate it
+        // immediately; the debounced snapshot will read the service again.
+        beginFakeIpAdviceRead()
+        if (fakeIpAdviceConnected) _adaptersChangedSnapshotRefreshTimer.restart()
+    }
+    function acceptFakeIpAdviceRead(serial, secondaryBound, secondaryCount, supported, desired, running, failure) {
+        if (serial !== _fakeIpAdviceSerial || !fakeIpAdviceConnected) return
+        updateRoutingState({
+            fakeIpAdvice: Pure.fakeIpAdvice(secondaryBound, secondaryCount, supported, desired, running),
+            fakeIpFailure: desired === true && running === false && failure ? failure : null
+        })
+        fakeIpAdviceValid = true
+    }
     readonly property bool backendBannerVisible:
         !backendStatus || backendStatus.kind !== "connected"
     readonly property int backendBannerHeight: backendBannerVisible ? 36 : 0
@@ -2663,6 +2692,8 @@ ApplicationWindow {
         readinessActiveRuleCount: null,
         readinessSecondaryRuleCount: null,
         fakeIpFailure: null,
+        // A possible shared-IP limitation, derived only from a live snapshot.
+        fakeIpAdvice: "none",
         // What forwarded traffic gets while the tunnel is down ("" until answered).
         forwardedOutage: "",
         // Where the applied rules are enforced differently from how they
@@ -2726,6 +2757,7 @@ ApplicationWindow {
     }
 
     function fakeIpFailureText() {
+        if (!fakeIpAdviceValid || !fakeIpAdviceConnected) return ""
         var failure = routingState.fakeIpFailure
         if (!failure) return ""
         var code = String(failure.code || "transient")
@@ -2747,6 +2779,7 @@ ApplicationWindow {
             return
         }
         var dnsGeneration = dnsCompatibilityFlow.connectionGeneration
+        var fakeIpAdviceSerial = beginFakeIpAdviceRead()
         var corr = nrrNativeBridge.rpcSnapshotInitialGet()
         rpcTransport.registerRpcCallback(corr, function(ok, p, code, msg) {
             if (!ok || !p) return
@@ -2806,15 +2839,6 @@ ApplicationWindow {
                 protectionFiltersOnMachine:
                     Number(p["protection-filters-on-machine"]) || 0,
                 protectionFiltersHigh: p["protection-filters-high"] === true,
-                readinessServiceHealthy: String(health["worst-severity"] || "") === "ok",
-                readinessPrimaryBound: activeCount === 0 || !!rp.primary,
-                readinessSecondaryBound: !!rp.secondary,
-                readinessSecondaryRequired: secondaryCount !== null && secondaryCount > 0,
-                readinessActiveRuleCount: activeCount,
-                readinessSecondaryRuleCount: secondaryCount,
-                fakeIpFailure: fakeIpDatapath && fakeIpDatapath.desired === true
-                        && fakeIpDatapath.running !== true
-                    ? (fakeIpDatapath["last-failure"] || null) : null,
                 ruleConflicts: (p["rule-conflicts"] instanceof Array)
                     ? p["rule-conflicts"] : [],
                 ruleOverrides: (p["rule-overrides"] instanceof Array)
@@ -2835,15 +2859,33 @@ ApplicationWindow {
                 patch.autostartOverrideValue = String(au["overridden-value"] || "")
             }
             updateRoutingState(patch)
+            // Readiness and standing enforcement must belong to the same
+            // accepted snapshot as the fake-IP advice. A late older reply
+            // must not replace the status or announce an obsolete outage.
+            if (fakeIpAdviceSerial === _fakeIpAdviceSerial && fakeIpAdviceConnected) {
+                updateRoutingState({
+                    readinessServiceHealthy: String(health["worst-severity"] || "") === "ok",
+                    readinessPrimaryBound: activeCount === 0 || !!rp.primary,
+                    readinessSecondaryBound: !!rp.secondary,
+                    readinessSecondaryRequired: secondaryCount !== null && secondaryCount > 0,
+                    readinessActiveRuleCount: activeCount,
+                    readinessSecondaryRuleCount: secondaryCount
+                })
+                _applyStandingEnforcementStatus(p["enforcement-status"])
+                _refreshRoutingReadiness()
+            }
+            acceptFakeIpAdviceRead(fakeIpAdviceSerial, !!rp.secondary, secondaryCount,
+                platformProfile && platformProfile.supports
+                    && typeof platformProfile.supports.fakeIp === "boolean"
+                    ? platformProfile.supports.fakeIp : null,
+                fakeIpDatapath && typeof fakeIpDatapath.desired === "boolean"
+                    ? fakeIpDatapath.desired : null,
+                fakeIpDatapath && typeof fakeIpDatapath.running === "boolean"
+                    ? fakeIpDatapath.running : null,
+                fakeIpDatapath ? (fakeIpDatapath["last-failure"] || null) : null)
             _onForwardedReading()
             _recordLinkProvidersFrom(p)
             _resyncLinkProvidersFromPrefs(p)
-            // The push fires on change only; a window that connected later
-            // learns the standing state here. Nothing may record these
-            // statuses before this call: it skips a report equal to the one
-            // already held, so a premature write hid the notice and the chip.
-            _applyStandingEnforcementStatus(p["enforcement-status"])
-            _refreshRoutingReadiness()
             _applyStandingRoutesHeld(p["routes-held-by-another-user"])
             _applyStandingTrafficCarried(p["traffic-carried-by-another-user"])
             _onRulesBookReading(p["rules-book-unreadable"] === true)
@@ -6226,18 +6268,10 @@ ApplicationWindow {
     /// banner that reports the service has none of them: the drift dialog is
     /// the wrong first stop when there is nothing yet to compare against.
     function applyRulesToService() {
-        requestSectionChange("rules")
-        var trigger = function() {
-            var section = rulesSectionLoader.item
-            if (section && typeof section._triggerReviewFlow === "function") {
-                section._triggerReviewFlow()
-                return true
-            }
-            return false
-        }
-        // The section compiles asynchronously, so one retry after the section
-        // switch covers a first click that lands before it exists.
-        if (!trigger()) Qt.callLater(trigger)
+        requestSectionChange("rules", function() {
+            if (rulesSectionLoader.item) rulesSectionLoader.item._triggerReviewFlow()
+            else rulesSectionLoader.reviewOnLoad = true
+        })
     }
 
     /// Emitted after a connect-time replay finishes (whether or not anything
@@ -8659,11 +8693,17 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     property bool keepLoaded: false
+                    property bool reviewOnLoad: false
                     active: StackLayout.isCurrentItem || keepLoaded
                     onActiveChanged: if (active) keepLoaded = true
                     asynchronous: window.sectionLoadsAsync
                     visible: StackLayout.isCurrentItem
                     sourceComponent: Component { RulesSection { root: window } }
+                    onLoaded: {
+                        if (!reviewOnLoad) return
+                        reviewOnLoad = false
+                        if (window.section === "rules") item._triggerReviewFlow()
+                    }
                     // Pre-warm: compile RulesSection in
                     // the background shortly after startup (while the user is on
                     // the default interfaces-routes page) so the first switch to

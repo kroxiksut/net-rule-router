@@ -6,13 +6,17 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use nrr_shared::ipc_payloads::ContractNegotiateClientKind;
+use nrr_shared::ipc::IpcOperationName;
+use nrr_shared::ipc_payloads::{
+    BrowserPolicyGetRequest, BrowserPolicyGetResponse, BrowserPolicyQueryScope,
+    ContractNegotiateClientKind, BROWSER_POLICY_GET_VERSION,
+};
 use serde_json::Value;
 use windows::Win32::Foundation::HANDLE;
 
 use crate::protocol::{
-    build_contract_negotiate_as, interpret_negotiate_response, NegotiateParse,
-    CLIENT_PROTOCOL_VERSION,
+    build_contract_negotiate_as, build_request_envelope, interpret_negotiate_response,
+    NegotiateParse, CLIENT_PROTOCOL_VERSION,
 };
 use crate::transport::{self, PipeIo};
 use crate::wire::{read_frame, write_frame};
@@ -23,6 +27,30 @@ use crate::wire::{read_frame, write_frame};
 pub fn negotiate_service() -> io::Result<bool> {
     let handle = transport::connect().map_err(|code| io::Error::from_raw_os_error(code as i32))?;
     Ok(negotiate_connected(handle))
+}
+
+/// Read only the current OS user's additional-connection profile.
+pub fn read_secondary_policy() -> Option<BrowserPolicyGetResponse> {
+    negotiate_and_read_secondary_policy().ok()?.1
+}
+
+/// Keep negotiation and the policy read on the same verified connection.
+pub fn negotiate_and_read_secondary_policy() -> io::Result<(bool, Option<BrowserPolicyGetResponse>)>
+{
+    let handle = transport::connect().map_err(|code| io::Error::from_raw_os_error(code as i32))?;
+    let result = if transport::browser_impostor_reason(handle).is_none() {
+        deadline_pipe(handle).map_or((false, None), |mut io| {
+            if negotiate(&mut io) {
+                (true, read_policy(&mut io))
+            } else {
+                (false, None)
+            }
+        })
+    } else {
+        (false, None)
+    };
+    transport::close_pipe(handle);
+    Ok(result)
 }
 
 // Owns and closes `handle`. Check server identity before constructing any
@@ -38,25 +66,46 @@ fn negotiate_connected(handle: HANDLE) -> bool {
 }
 
 fn exchange(handle: HANDLE) -> bool {
-    let Ok(pipe) = PipeIo::new(handle) else {
-        return false;
-    };
-    let mut io = DeadlineIo {
-        inner: pipe,
+    deadline_pipe(handle).is_some_and(|mut io| negotiate(&mut io))
+}
+
+fn deadline_pipe(handle: HANDLE) -> Option<DeadlineIo<PipeIo>> {
+    Some(DeadlineIo {
+        inner: PipeIo::new(handle).ok()?,
         deadline: Instant::now() + Duration::from_secs(2),
-    };
+    })
+}
+
+fn negotiate(io: &mut (impl Read + Write)) -> bool {
     let request = build_contract_negotiate_as(
         CLIENT_PROTOCOL_VERSION,
         ContractNegotiateClientKind::BrowserNative,
     );
-    if write_frame(&mut io, &request).is_err() {
+    if write_frame(io, &request).is_err() {
         return false;
     }
-    let response: Value = match read_frame(&mut io) {
+    let response: Value = match read_frame(io) {
         Ok(response) => response,
         Err(_) => return false,
     };
     browser_response_ok(&response)
+}
+
+fn read_policy(io: &mut (impl Read + Write)) -> Option<BrowserPolicyGetResponse> {
+    let request_id = "browser-policy-1";
+    let payload = serde_json::to_value(BrowserPolicyGetRequest {
+        scope: BrowserPolicyQueryScope::Secondary,
+    })
+    .ok()?;
+    let request = build_request_envelope(IpcOperationName::BrowserPolicyGet, request_id, payload);
+    write_frame(io, &request).ok()?;
+    let response: Value = read_frame(io).ok()?;
+    if response["request-id"] != request_id || response["ok"] != true {
+        return None;
+    }
+    let policy: BrowserPolicyGetResponse =
+        serde_json::from_value(response.get("payload")?.clone()).ok()?;
+    (policy.version == BROWSER_POLICY_GET_VERSION).then_some(policy)
 }
 
 fn browser_response_ok(response: &Value) -> bool {
@@ -137,6 +186,61 @@ mod tests {
         let mut valid = response;
         valid["request-id"] = "handshake-1".into();
         assert!(browser_response_ok(&valid));
+    }
+
+    #[test]
+    fn policy_read_preserves_language_and_timezone_on_the_negotiated_connection() {
+        struct Transcript {
+            replies: io::Cursor<Vec<u8>>,
+            requests: Vec<u8>,
+        }
+        impl Read for Transcript {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for Transcript {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut replies = Vec::new();
+        write_frame(
+            &mut replies,
+            &serde_json::json!({"ok": true, "request-id": "handshake-1", "payload": {
+                "server-version": CLIENT_PROTOCOL_VERSION,
+                "negotiated-protocol": CLIENT_PROTOCOL_VERSION,
+                "session-id": "test"
+            }}),
+        )
+        .expect("negotiate response");
+        write_frame(
+            &mut replies,
+            &serde_json::json!({"ok": true, "request-id": "browser-policy-1", "payload": {
+                "version": BROWSER_POLICY_GET_VERSION,
+                "language": {"state": "configured", "source": "secondary", "value": "fr-CA"},
+                "timezone": {"state": "configured", "source": "secondary", "value": "America/Toronto"},
+                "webrtc": {"state": "unknown"}
+            }}),
+        )
+        .expect("policy response");
+        let mut io = Transcript {
+            replies: io::Cursor::new(replies),
+            requests: Vec::new(),
+        };
+        assert!(negotiate(&mut io));
+        let policy = read_policy(&mut io).expect("correlated policy");
+        let value = serde_json::to_value(policy).expect("serialized policy");
+        assert_eq!(value["language"]["value"], "fr-CA");
+        assert_eq!(value["timezone"]["value"], "America/Toronto");
+        let mut requests = io::Cursor::new(io.requests);
+        let _: Value = read_frame(&mut requests).expect("negotiate request");
+        let read: Value = read_frame(&mut requests).expect("policy request");
+        assert_eq!(read["request-id"], "browser-policy-1");
+        assert_eq!(read["payload"], serde_json::json!({"scope": "secondary"}));
     }
 
     #[test]

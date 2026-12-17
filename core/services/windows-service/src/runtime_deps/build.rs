@@ -363,6 +363,15 @@ pub(crate) fn build_supervised_runtime_deps(
         .attach_resolver(Arc::clone(&dns_resolver_controller));
     block_notice_center
         .dns_compatibility()
+        .attach_system_dns(Arc::new(
+            nrr_platform_api::dns_budget::BudgetedDnsResolver::new(Arc::new(
+                WindowsDnsResolver::uncached_system_probe(),
+            ))
+            .with_budget(std::time::Duration::from_secs(3))
+            .with_max_in_flight(1),
+        ));
+    block_notice_center
+        .dns_compatibility()
         .attach_browser_settings(Arc::new(
             nrr_platform_windows::browser_dns_settings::WindowsBrowserDnsSettings,
         ));
@@ -969,12 +978,9 @@ pub(crate) fn build_supervised_runtime_deps(
             // The interfaces screens show what the check found, unasked.
             if let Some(rows) = adapters_snapshot.as_ref() {
                 let rows = Arc::clone(rows);
-                announcer = announcer.with_observed_sink(Arc::new(
-                    move |link: &nrr_service_runtime::secondary_external_address::SecondaryLink,
-                          address: std::net::Ipv4Addr| {
-                        rows.remember_observed_external_for_id(&link.sid, &link.os_adapter_id, link.source_ipv4, address)
-                    },
-                ));
+                announcer = announcer.with_observed_sink(Arc::new(move |commit, address| {
+                    rows.remember_observed_external(commit, address)
+                }));
             }
             let announcer = Arc::new(announcer);
             let served: nrr_service_runtime::secondary_external_address::ServedSidsFn = {

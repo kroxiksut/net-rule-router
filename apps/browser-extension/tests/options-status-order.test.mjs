@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { attachLanguageControls } from './options-dom.mjs';
 
 test('a delayed older status cannot overwrite a newer unavailable state', async () => {
   const nodes = new Map();
@@ -14,10 +15,11 @@ test('a delayed older status cannot overwrite a newer unavailable state', async 
   node('global-form').elements = { languageMode: node('global-mode'), language: node('global-language') };
   node('profile-form').elements = { host: node('site-host'), languageMode: node('site-mode'),
     language: node('site-language'), includeSubdomains: node('include-subdomains') };
+  for (const id of ['global-form', 'profile-form']) attachLanguageControls(node(id), node);
   node('webrtc-form').elements = { acknowledge: node('acknowledge') };
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } }, hidden: false,
-    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], addEventListener() {},
+    getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], createElement: () => ({}), addEventListener() {},
   };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   let timer;

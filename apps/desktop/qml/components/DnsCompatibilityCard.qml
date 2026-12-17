@@ -52,9 +52,12 @@ Rectangle {
                 "DNS compatibility has not been verified.")
         }
         Repeater {
-            model: card.compact ? [] : card.issues.slice(0, card.detailsShown ? 384 : 4)
+            model: card.compact ? card.issues.filter(function(issue) {
+                return issue.reason === "our-dns-block" && issue.evidence === "confirmed"
+            }).slice(0, 1) : card.issues.slice(0, card.detailsShown ? 384 : 4)
             delegate: Label {
                 required property var modelData
+                objectName: "dns-compatibility-issue"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
                 color: root.textColor
@@ -86,6 +89,18 @@ Rectangle {
             textFormat: Text.PlainText
             text: root.tr("settings.routing.dns-compatibility.history-incomplete",
                 "Some earlier DNS evidence is no longer available. Full recovery has not been verified; check affected sites individually.")
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            readonly property string pathStatus: String((card.state.resolver || {})["system-path"] || "unchecked")
+            visible: !!card.state.resolver
+                && (!card.compact || (pathStatus !== "unchecked" && pathStatus !== "reachable"))
+            color: root.textColor
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.tr("settings.routing.dns-compatibility.system-path." + pathStatus,
+                "The system DNS path has not been verified.")
         }
         Label {
             Layout.fillWidth: true

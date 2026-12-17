@@ -85,6 +85,27 @@
   },
   {
     "owner": "60-routing-static",
+    "id": "setting.settings.routing.dns-compatibility.title",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "settings.routing.dns-compatibility.title",
+    "title_fallback": "DNS compatibility",
+    "path_key": "settings.group.routing-behavior",
+    "path_fallback": "Routing behavior",
+    "description_key": "",
+    "description_fallback": "",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "dns-compatibility-status",
+    "surfaces": [
+      "gui",
+      "tui"
+    ]
+  },
+  {
+    "owner": "60-routing-static",
     "id": "setting.settings.routing.doh-lockdown.auto-label",
     "kind": "setting",
     "requires": [],

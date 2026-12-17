@@ -1,4 +1,18 @@
 {
+  "ip-insight": {
+    "sources": {
+      "title": "IP information sources",
+      "disclosure": "This choice applies only to your account. Allowing IP2Location.io permits sending the additional connection's public IP address to that provider to obtain country, language and time zone information.",
+      "unavailable": "Lookups are unavailable. Saving this choice makes no network request and does not change browser settings.",
+      "grant-unavailable": "Granting permission is unavailable until the service can verify your confirmation.",
+      "read-failed": "Source choice is unavailable or unsupported by this service. Reload before changing it.",
+      "allowed": "IP2Location.io: allowed for your account; lookups unavailable.",
+      "denied": "IP2Location.io: not allowed for your account.",
+      "allow": "Allow IP2Location.io",
+      "revoke": "Revoke IP2Location.io permission",
+      "confirm": "Confirm permission for IP2Location.io"
+    }
+  },
   "metadata": {
     "language": "en",
     "label": "English",
@@ -444,7 +458,7 @@
         },
         "reason": {
           "resolver-contact": "Contact with a known DNS endpoint; encrypted DNS use is not established",
-          "our-dns-block": "Our filter blocked a connection to a known DNS endpoint",
+          "our-dns-block": "Our filter blocked a connection to a known DNS endpoint. This does not establish why a site failed",
           "strict-browser-dns": "The browser requires encrypted DNS without system DNS fallback",
           "local-resolver-unavailable": "Our DNS listener, redirect or upstream is unavailable",
           "secondary-unavailable": "The required additional connection is unavailable",
@@ -457,6 +471,13 @@
         },
         "issue": "{program}: {reason} ({evidence}). Attempts: {attempts}; first: {first}; last: {last}.",
         "resolver": "Our DNS listener: {listener}; system redirect: {redirect}; upstream DNS: {upstream}.",
+        "system-path": {
+          "unchecked": "The system DNS path has not been verified.",
+          "reachable": "System DNS reached the local resolver and received its test reply.",
+          "request-unseen": "The local resolver did not receive the system DNS test request before the timeout. The cause is unknown.",
+          "reply-unconfirmed": "The local resolver received the system DNS test request, but the system did not confirm its reply.",
+          "filter-block": "Another network filter blocked DNS traffic to the local resolver. Check the DNS protection settings of your VPN or firewall."
+        },
         "checked-at": "Last check: {time}",
         "browser-help": "Configure browser DNS",
         "check-secondary": "Check additional connection",
@@ -547,7 +568,7 @@
       },
       "fake-ip": {
         "label": "Route sites over virtual addresses (fake-IP)",
-        "note": "Each routed site is answered with its own virtual address, so routing stays per-site even when several sites share one real server address — and protection no longer races the first connection. Requires the local DNS resolver. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.",
+        "note": "Virtual addresses can help apply site rules when several sites share a real IP, including on a first connection. This requires the local DNS resolver. Apps using their own DNS or direct IP addresses may bypass this mechanism, and failures can prevent it from working. On Windows, turning this on loads the bundled Wintun virtual-adapter driver (signed by WireGuard LLC). On by default on a new install.",
         "driver-status": "Virtual-adapter driver (Wintun): "
       },
       "fake-ip-udp-relay": {
@@ -660,7 +681,7 @@
       },
       "vpn-gateway": {
         "title": "Other VPNs (corporate)",
-        "note": "For a VPN that connects only from one network, such as a work VPN allowed only from abroad: its gateway gets a rule for the connection you choose, so it always goes out over that connection. If that connection is down, the VPN does not connect over the other one.",
+        "note": "Choose a connection for the VPN gateway. The program helps find its address. The rule applies to traffic to that address from any program and does not switch connections if the chosen one is down.",
         "program": "VPN program",
         "detected": "Pick a VPN program",
         "channel": "Connect it through",
@@ -668,7 +689,11 @@
         "finding": "Looking at recent connections...",
         "failed": "Could not read the connections: ",
         "observer-off": "On this system NetRuleRouter cannot see where a program connects. Type the gateway address below.",
-        "empty": "{program} has not connected anywhere on the internet recently. Start the VPN and let it try to connect, then search again.",
+        "empty": "No recent public gateway addresses were found for {program}. Enter the gateway below if it is local or used by another process.",
+        "rules-in-list": "Gateway rules in your list",
+        "no-rules": "No gateway rules added here yet.",
+        "already": "Already in your rules.",
+        "conflict": "Edit the existing rule on the Rules screen to change this gateway.",
         "candidate": "{address} · ports {ports} · last seen {time}",
         "by-name": "By name: {host}",
         "omitted": "Addresses not shown: {count}.",
@@ -819,10 +844,10 @@
       }
     },
     "routing-behavior": {
-      "ip-routing-note": "Routing works by IP address. A website that checks and shows your IP (like <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) can still display your provider's address: its measurement endpoint often lives on a different IP than the page itself, or a single IP is shared by several sites. If you use a general-purpose VPN as the additional adapter, such a site can also keep showing your provider's IP and country when it is not one of your routed rules — that traffic goes over your primary link, while your routed sites still go through the VPN. This is a known limitation, not a routing failure. Per-site (per-hostname) steering on a shared IP is not supported yet.",
+      "ip-routing-note": "Routing works by IP address. An IP-check site (such as <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) may show your provider's address. When sites share an IP, the selected shared-IP policy can leave it on the primary connection even for a site in your rules. The IP shown by a check does not by itself confirm another site's route.",
       "include-subdomains": {
         "label": "Also cover subdomains for domain rules (treat “example.com” as “example.com” + “*.example.com”)",
-        "note": "On by default: a rule for a site also covers that site's subdomains, so images and scripts from “cdn.example.com” go over the same connection as “example.com”. Applies to all your domain rules at once. It only catches subdomains of the SAME site — an IP-check served from a different provider (a third-party domain) still won't be covered — and it sends more traffic through the additional adapter. Turn it off to match the exact domain only."
+        "note": "On by default: a rule for a site also covers its subdomains, so “cdn.example.com” is included in the rule for “example.com”. Applies to all your domain rules at once. It only covers subdomains of the same site — an IP-check served from a different provider (a third-party domain) is not included by this rule — and may make more sites eligible for the additional connection. Turn it off to match the exact domain only."
       },
       "app-rules-take-all": {
         "label": "Programs in your rules take all their traffic",
@@ -1238,6 +1263,16 @@
       "role-unknown": "unknown",
       "affected-assignments": "Active assignments affected: {count}",
       "affected-unknown": "Active assignments affected: unknown"
+    },
+    "fake-ip-advice": {
+      "status": "Check shared-IP routing",
+      "detail": "Sites sharing an IP may not follow different rules; review Routing settings.",
+      "unconfirmed-status": "Routing status not confirmed",
+      "unconfirmed-detail": "A current service reading has not confirmed routing status.",
+      "consider": "At the last service check, virtual addresses were off. Sites that share an IP may not follow different rules. Consider enabling virtual addresses in Settings → Routing behavior if available; apps using their own DNS may bypass them.",
+      "unsupported": "Virtual addresses are not available on this system. Sites sharing an IP may use the same connection. Review shared-IP settings; routing an IP through the additional connection can include other sites.",
+      "not-running": "At the last service check, virtual addresses were enabled but not running. Review Diagnostics and Routing settings; the effect on a particular connection is not confirmed.",
+      "unknown": "There is not enough information for a virtual-address recommendation. Review Routing settings and Diagnostics; sites sharing an IP may use the same connection."
     },
     "pause": {
       "until-restart": "until restart"
@@ -5855,7 +5890,8 @@
       "plain-review-prompt": "Type y and press Enter to apply these changes, or n to go back to editing; > and < scroll the list.",
       "plain-review-critical-prompt": "The risk is critical. Type c and press Enter to tick the box above, then y to apply; n goes back to editing.",
       "gateway": {
-        "program-question": "Which VPN program? Pick a found one, or type the path to its file.",
+        "program-question": "Which VPN program? Pick a listed one, or type the path to its file.",
+        "more-rules": "Open the rules list to see the rest.",
         "channel-question": "Which connection should it go out over?",
         "pick": "Type a number to add that address, or type the gateway address or name.",
         "pick-keys": "Up and Down choose, Enter adds the chosen address; typing an address or name adds that instead. Esc cancels.",
@@ -6073,12 +6109,12 @@
       "custom-block-route-done": "{name} now goes through connection “{secondary}”. You can undo it in Rules.",
       "custom-block-route-already": "{name} already goes through connection “{secondary}”; nothing was added.",
       "custom-block-route-failed": "Could not send {name} through connection “{secondary}”: {error}",
-      "custom-subdomains-note": "On by default: a rule for a site also covers that site's subdomains, so images and scripts from “cdn.example.com” go over the same connection as “example.com”. Applies to all your domain rules at once. It only catches subdomains of the SAME site — an IP-check served from a different provider (a third-party domain) still won't be covered — and it sends more traffic through connection “{secondary}”. Turn it off to match the exact domain only.",
+      "custom-subdomains-note": "On by default: a rule for a site also covers its subdomains, so “cdn.example.com” is included in the rule for “example.com”. Applies to all your domain rules at once. It only covers subdomains of the same site — an IP-check served from a different provider (a third-party domain) is not included by this rule — and may make more sites eligible for connection “{secondary}”. Turn it off to match the exact domain only.",
       "custom-shared-ip-note": "Some sites (e.g. behind Cloudflare) share one IP with unrelated sites, and IP routing can't tell them apart. ‘Balanced’ routes such an IP through connection “{secondary}” only when your sites are the majority on it; ‘Cautious’ only when that IP carries most of your rules; ‘Aggressive’ always routes it (the others on it come along too). Truly separating two sites on one IP by name is not implemented in the current version.",
       "custom-doh-note": "Blocks known encrypted-DNS endpoints. A browser using strict encrypted DNS may stop resolving sites instead of switching to system DNS. Configure that browser to use system DNS; keep the rule for connection “{secondary}” in place.",
       "custom-traffic-carried-unnamed": "Another user of this computer signed in before you and sends all their traffic through their own connection (for example a VPN). On this computer that applies to everyone, so whatever your rules do not send through your connection “{secondary}” goes through it too. To avoid this, sign in before that user, or ask them to send only chosen sites there.",
       "custom-unroutable-primary-effect": "The service will not route through it: traffic your rules do not route keeps going the way the system sends it. For connection “{primary}”, choose an adapter that reaches the internet.",
-      "custom-ip-routing-note": "Routing works by IP address. A website that checks and shows your IP (like <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) can still display your provider's address: its measurement endpoint often lives on a different IP than the page itself, or a single IP is shared by several sites. If you use a general-purpose VPN for connection “{secondary}”, such a site can also keep showing your provider's IP and country when it is not one of your routed rules — that traffic goes over connection “{primary}”, while your routed sites still go through the VPN. This is a known limitation, not a routing failure. Per-site (per-hostname) steering on a shared IP is not supported yet.",
+      "custom-ip-routing-note": "Routing works by IP address. An IP-check site (such as <a href=\"https://2ip.ru\">2ip.ru</a> or <a href=\"https://whatismyipaddress.com\">whatismyipaddress.com</a>) may show your provider's address. When sites share an IP, the selected shared-IP policy can affect whether it is routed through “{secondary}”; it may stay on “{primary}” even for a site in your rules. The IP shown by a check does not by itself confirm another site's route.",
       "custom-primary-file-label": "Connection “{primary}”:",
       "custom-secondary-file-label": "Connection “{secondary}”:",
       "custom-primary-probe": "Check connection “{primary}” for new suggestions automatically",

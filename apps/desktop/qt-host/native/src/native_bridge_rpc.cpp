@@ -256,6 +256,18 @@ QString NrrNativeBridge::rpcBrowserPolicyGet(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("browser.policy.get"), QJsonObject::fromVariantMap(payload));
 }
 
+QString NrrNativeBridge::rpcIpInsightConsentGet(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("ip-insight.consent.get"), QJsonObject::fromVariantMap(payload));
+}
+
+QString NrrNativeBridge::rpcIpInsightConsentPrepare(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("ip-insight.consent.prepare"), QJsonObject::fromVariantMap(payload));
+}
+
+QString NrrNativeBridge::rpcIpInsightConsentSet(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("ip-insight.consent.set"), QJsonObject::fromVariantMap(payload));
+}
+
 QString NrrNativeBridge::rpcBrowserPolicySecondarySet(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("browser.policy.secondary.set"), QJsonObject::fromVariantMap(payload));
 }

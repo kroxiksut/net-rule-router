@@ -873,17 +873,19 @@ function mergeDnsCompatibility(previous, incoming) {
     var freshIssues = next.issues || []
     var resolver = next.resolver || {}
     var checked = next["last-checked-ms"] !== null && next["last-checked-ms"] !== undefined
-    var resolverReady = checked && resolver.listener === "ready"
+    var systemDnsConfirmed = resolver["system-path"] === "reachable" && resolver.listener === "ready"
         && resolver.redirect === "ready" && resolver.upstream === "ready"
     var cached = (old.issues || []).filter(function(issue) {
-        if (sameInstance && issue["needs-recheck"] !== true && freshIssues.length > 0) return false
+        var resolverIssue = issue.reason === "local-resolver-unavailable"
+        if (sameInstance && !resolverIssue && issue["needs-recheck"] !== true && freshIssues.length > 0) return false
         var generic = issue.reason === "resolver-contact" || issue.reason === "our-dns-block" || issue.reason === "unknown"
         var superseded = freshIssues.some(function(fresh) {
             return fresh.program === issue.program && (fresh.reason === issue.reason
                 || (fresh.reason === "strict-browser-dns" && generic))
         })
         var connectionConfirmed = next["verified-program"] === issue.program && generic
-        var resolverConfirmed = resolverReady && issue.reason === "local-resolver-unavailable"
+        var resolverConfirmed = resolverIssue && systemDnsConfirmed && checked
+            && next["last-checked-ms"] >= issue["last-seen-ms"]
         var secondaryConfirmed = checked && next["secondary-readiness"] === "ready" && issue.reason === "secondary-unavailable"
         return !(superseded || connectionConfirmed || resolverConfirmed || secondaryConfirmed)
     }).map(function(issue) {
@@ -3254,6 +3256,22 @@ function firstRunFinishState(requiresSecondary, secondaryAssigned, secondaryAvai
     if (!requiresSecondary) return "ready"
     if (!secondaryAssigned) return "secondary-not-chosen"
     return secondaryAvailable ? "ready" : "secondary-unavailable"
+}
+
+// Twin of routing_readiness::fake_ip_advice. This warns about a possible
+// limitation; it never claims that any particular connection used a route.
+function fakeIpAdvice(secondaryBound, secondaryRuleCount, supported, desired, running) {
+    if (secondaryBound !== true) return "none"
+    if (typeof secondaryRuleCount !== "number" || !isFinite(secondaryRuleCount)
+            || secondaryRuleCount < 0 || secondaryRuleCount > 4294967295
+            || Math.floor(secondaryRuleCount) !== secondaryRuleCount) return "unknown"
+    if (secondaryRuleCount === 0) return "none"
+    if (supported === false) return "unsupported"
+    if (supported !== true || typeof desired !== "boolean") return "unknown"
+    if (desired === false) return "consider"
+    if (running === false) return "not-running"
+    if (running === true) return "none"
+    return "unknown"
 }
 
 // Service health and the calling user's routing readiness are separate facts.

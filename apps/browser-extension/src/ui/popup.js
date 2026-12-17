@@ -1,4 +1,5 @@
 import { api, tr, localize, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, setBusy, renderConnection, renderIntegration, renderWebRtc } from './common.js';
+import { languageName, setupLanguagePicker } from './language-picker.js';
 
 localize();
 let connectionRequest = 0;
@@ -11,6 +12,8 @@ setInterval(() => {
   }
 }, 3000);
 const form = document.getElementById('site-form');
+const sitePanel = document.getElementById('site-panel');
+setupLanguagePicker(form);
 let snapshot;
 let currentHost;
 let busy = false;
@@ -26,13 +29,21 @@ async function refresh() {
   const reply = await request({ type: 'getState' });
   snapshot = reply.state;
   renderConnection(reply);
+  const routeOption = form.elements.languageMode.querySelector('option[value="route"]');
+  if (routeOption) {
+    const available = reply.nrrSecondaryPolicy?.language?.state === 'configured'
+      && typeof reply.nrrSecondaryPolicy.language.value === 'string'
+      && reply.nrrSecondaryPolicy.language.value.length > 0;
+    routeOption.disabled = !available;
+    routeOption.textContent = tr(available ? 'mode_route' : 'mode_route_unavailable');
+  }
   const profiles = snapshot.profiles.filter(profile => profile.languageMode !== 'inherit');
   const exact = profiles.find(profile => profile.host === currentHost);
   const broader = profiles.filter(profile => profile.includeSubdomains && currentHost.endsWith(`.${profile.host}`)).sort((a, b) => b.host.length - a.host.length)[0];
   const inherited = document.getElementById('inherited-profile');
   inherited.hidden = Boolean(exact || !broader);
   if (!exact && broader) {
-    const value = broader.languageMode === 'manual' ? tr('list_manual', broader.language) : tr(`mode_${broader.languageMode}`);
+    const value = broader.languageMode === 'manual' ? tr('list_manual', languageName(broader.language)) : tr(`mode_${broader.languageMode}`);
     inherited.textContent = tr('broader_profile', [broader.host, value]);
   }
   writeProfile(form, exact || { host: currentHost, includeSubdomains: false, languageMode: 'inherit', language: '' });
@@ -41,7 +52,7 @@ async function refresh() {
 }
 
 document.getElementById('open-options').addEventListener('click', () => {
-  api.runtime.openOptionsPage().catch(reportError);
+  api.tabs.create({ url: api.runtime.getURL('ui/options.html#site-profiles') }).catch(reportError);
 });
 form.elements.languageMode.addEventListener('change', () => {
   updateLanguageField(form);
@@ -96,7 +107,6 @@ async function initialize() {
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
   const url = new URL(tab?.url || 'about:blank');
   if (!['http:', 'https:'].includes(url.protocol)) {
-    form.hidden = true;
     document.getElementById('current-host').textContent = tr('unsupported_page');
     setNotice('open_website');
     const reply = await request({ type: 'getState' });
@@ -107,9 +117,10 @@ async function initialize() {
   currentHost = url.hostname.replace(/\.$/u, '');
   document.getElementById('current-host').textContent = currentHost;
   await refresh();
+  sitePanel.hidden = false;
 }
 
 initialize().catch(error => {
-  form.hidden = true;
+  sitePanel.hidden = true;
   reportError(error);
 });

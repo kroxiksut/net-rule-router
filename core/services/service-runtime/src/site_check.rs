@@ -438,15 +438,20 @@ impl SiteChecker {
             "site check finished",
         );
         let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
-        latest.insert(
-            sid.to_owned(),
-            SiteCheckStatus {
-                state: SITE_CHECK_STATE_DONE.to_owned(),
-                host,
-                check_id: Some(check_id),
-                report: Some(report),
-            },
-        );
+        if latest.get(sid).is_some_and(|current| {
+            current.state == SITE_CHECK_STATE_RUNNING
+                && current.check_id.as_deref() == Some(check_id.as_str())
+        }) {
+            latest.insert(
+                sid.to_owned(),
+                SiteCheckStatus {
+                    state: SITE_CHECK_STATE_DONE.to_owned(),
+                    host,
+                    check_id: Some(check_id),
+                    report: Some(report),
+                },
+            );
+        }
         self.running.fetch_sub(1, Ordering::AcqRel);
     }
 

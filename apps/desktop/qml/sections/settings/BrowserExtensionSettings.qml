@@ -292,6 +292,7 @@ ColumnLayout {
             }
         }
     }
+    IpInsightSourcesSettings { root: panel.root; Layout.fillWidth: true }
     GroupBox {
         Layout.fillWidth: true
         title: panel.root.tr("settings.browser-extension.browsers", "Browsers")

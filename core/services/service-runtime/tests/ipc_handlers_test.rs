@@ -1980,12 +1980,19 @@ impl CountingAudit {
     }
 }
 
+fn with_fixture_ip_insight_verification(deps: IpcHandlerDeps) -> IpcHandlerDeps {
+    let subject = unprivileged_gui_ctx().caller_principal;
+    deps.with_ip_insight_consent_verifier(Arc::new(move |ctx, provider, revision| {
+        ctx.caller_principal == subject && provider == "ip2location.io" && revision.len() == 64
+    }))
+}
+
 #[test]
 fn geo_consent_survives_database_reopen_without_enabling_lookup() {
     use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("isolated-state.db");
-    let create_router = || {
+    let create_router = |verified: bool| {
         let conn = rusqlite::Connection::open(&db_path).expect("db");
         let runner = SqliteMigrationRunner::for_state_db(conn);
         runner.run_pending_migrations().expect("migrate");
@@ -1993,6 +2000,11 @@ fn geo_consent_survives_database_reopen_without_enabling_lookup() {
             .ok()
             .expect("unique deps")
             .with_browser_policy_state(Arc::new(Mutex::new(runner.into_connection())));
+        let deps = if verified {
+            with_fixture_ip_insight_verification(deps)
+        } else {
+            deps
+        };
         make_router(Arc::new(deps))
     };
     let prepare = IpcOperationName::from_slug("ip-insight.consent.prepare").expect("prepare");
@@ -2000,7 +2012,7 @@ fn geo_consent_survives_database_reopen_without_enabling_lookup() {
     let read = IpcOperationName::from_slug("ip-insight.consent.get").expect("get");
     let payload = || serde_json::json!({"provider":"ip2location.io"});
     let context = unprivileged_gui_ctx();
-    let router = create_router();
+    let router = create_router(true);
     let prepared = router.dispatch(read_envelope(prepare, payload()), context.clone());
     assert!(prepared.ok, "{:?}", prepared.error);
     let revision = prepared.payload.expect("payload")["revision"]
@@ -2010,15 +2022,68 @@ fn geo_consent_survives_database_reopen_without_enabling_lookup() {
     let saved = router.dispatch(read_envelope(write, serde_json::json!({"provider":"ip2location.io", "expected_revision":revision, "allowed":true})), context.clone());
     assert!(saved.ok, "{:?}", saved.error);
     drop(router);
-    let reopened = create_router().dispatch(read_envelope(read, payload()), context);
+    let reopened = create_router(false).dispatch(read_envelope(read, payload()), context);
     assert!(reopened.ok, "{:?}", reopened.error);
     let response = reopened.payload.expect("payload");
     assert_eq!(response["allowed"], true);
+    assert_eq!(response["grant_available"], false);
     assert_eq!(response["lookup_available"], false);
 }
 
 #[test]
-fn concurrent_consent_preparations_return_one_denied_revision() {
+fn a_stale_absent_consent_cannot_prepare_over_a_newer_revocation() {
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(Arc::new(Mutex::new(runner.into_connection())));
+    let router = make_router(Arc::new(with_fixture_ip_insight_verification(deps)));
+    let context = unprivileged_gui_ctx();
+    let query = || serde_json::json!({"provider":"ip2location.io"});
+    let read = || read_envelope(IpcOperationName::IpInsightConsentGet, query());
+    let prepare = || read_envelope(IpcOperationName::IpInsightConsentPrepare, query());
+    let missing = router.dispatch(read(), context.clone());
+    assert!(missing.ok, "{:?}", missing.error);
+    assert!(missing.payload.expect("missing choice")["revision"].is_null());
+
+    let prepared = router.dispatch(prepare(), context.clone());
+    assert!(prepared.ok, "{:?}", prepared.error);
+    let mut revision = prepared.payload.expect("prepared choice")["revision"].clone();
+    for allowed in [true, false] {
+        let changed = router.dispatch(
+            read_envelope(
+                IpcOperationName::IpInsightConsentSet,
+                serde_json::json!({"provider":"ip2location.io", "expected_revision":revision, "allowed":allowed}),
+            ),
+            context.clone(),
+        );
+        assert!(changed.ok, "{:?}", changed.error);
+        revision = changed.payload.expect("newer choice")["revision"].clone();
+    }
+
+    let stale = router.dispatch(prepare(), context.clone());
+    assert_eq!(
+        stale.error.map(|error| error.code),
+        Some(IpcErrorCode::BusyConflict),
+        "an editor that saw no choice must reload after another client revoked consent"
+    );
+    assert!(
+        stale.payload.is_none(),
+        "a conflict must not supply a revision for a stale set"
+    );
+    let current = router
+        .dispatch(read(), context)
+        .payload
+        .expect("current choice");
+    assert_eq!(current["revision"], revision);
+    assert_eq!(current["allowed"], false);
+}
+
+#[test]
+fn concurrent_consent_preparations_conflict_instead_of_sharing_a_revision() {
     use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
     let runner =
         SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
@@ -2047,15 +2112,31 @@ fn concurrent_consent_preparations_return_one_denied_revision() {
         .into_iter()
         .map(|worker| worker.join().expect("worker"))
         .collect();
-    assert!(
-        responses.iter().all(|response| response.ok),
+    assert_eq!(
+        responses.iter().filter(|response| response.ok).count(),
+        1,
         "{responses:?}"
     );
-    let first = responses[0].payload.as_ref().expect("first");
-    let second = responses[1].payload.as_ref().expect("second");
-    assert_eq!(first["allowed"], false);
-    assert_eq!(second["allowed"], false);
-    assert_eq!(first["revision"], second["revision"]);
+    let winner = responses
+        .iter()
+        .find(|response| response.ok)
+        .expect("one creator");
+    assert_eq!(
+        winner.payload.as_ref().expect("created choice")["allowed"],
+        false
+    );
+    let conflict = responses
+        .iter()
+        .find(|response| !response.ok)
+        .expect("one stale editor");
+    assert_eq!(
+        conflict.error.as_ref().map(|error| error.code),
+        Some(IpcErrorCode::BusyConflict)
+    );
+    assert!(
+        conflict.payload.is_none(),
+        "a stale editor must not receive the winner's revision"
+    );
 }
 
 #[test]
@@ -2090,6 +2171,149 @@ fn a_missing_revision_cannot_grant_a_source() {
 }
 
 #[test]
+fn geo_source_consent_cannot_be_granted_by_an_unverified_interactive_profile() {
+    use nrr_service_runtime::ipc::CallerProcess;
+    use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
+
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(Arc::new(Mutex::new(runner.into_connection())));
+    let router = make_router(Arc::new(deps));
+    let mut caller = unprivileged_gui_ctx();
+    caller.caller_pid = Some(CallerProcess {
+        pid: 42,
+        start_time: Some(100),
+    });
+    let payload = || serde_json::json!({"provider":"ip2location.io"});
+    let prepared = router.dispatch(
+        read_envelope(IpcOperationName::IpInsightConsentPrepare, payload()),
+        caller.clone(),
+    );
+    assert!(prepared.ok, "{:?}", prepared.error);
+    let revision = prepared.payload.expect("denied choice")["revision"].clone();
+
+    for profile in [IpcClientProfile::GuiInteractive, IpcClientProfile::Tui] {
+        caller.client_profile = profile;
+        let attempted = router.dispatch(
+            read_envelope(
+                IpcOperationName::IpInsightConsentSet,
+                serde_json::json!({
+                    "provider": "ip2location.io",
+                    "expected_revision": revision,
+                    "allowed": true
+                }),
+            ),
+            caller.clone(),
+        );
+        assert_eq!(
+            attempted.error.map(|error| error.code),
+            Some(IpcErrorCode::Forbidden),
+            "a personal principal, a process and an interactive profile do not prove consent"
+        );
+    }
+
+    let current = router
+        .dispatch(
+            read_envelope(IpcOperationName::IpInsightConsentGet, payload()),
+            caller,
+        )
+        .payload
+        .expect("current choice");
+    assert_eq!(current["revision"], revision);
+    assert_eq!(current["allowed"], false);
+    assert_eq!(current["grant_available"], false);
+    assert_eq!(current["lookup_available"], false);
+}
+
+#[cfg(feature = "ip-insight-prototype")]
+#[test]
+fn geo_source_consent_ipc_revocation_discards_an_in_flight_observation() {
+    use nrr_service_runtime::ip_insight_coordinator::IpInsightCoordinator;
+    use nrr_storage::{
+        ip_insight_consent::SourceConsentRepository, ip_insight_observation::Observation,
+        repository::MigrationRunner, SqliteMigrationRunner,
+    };
+
+    let dir = tempfile::tempdir().expect("test state directory");
+    let path = dir.path().join("ip-insight.db");
+    let runner = SqliteMigrationRunner::for_state_db(rusqlite::Connection::open(&path).expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let db = Arc::new(Mutex::new(runner.into_connection()));
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_browser_policy_state(Arc::clone(&db));
+    let router = make_router(Arc::new(deps));
+    let caller = unprivileged_gui_ctx();
+    let principal = caller.caller_principal.as_ref().expect("personal principal");
+    let provider = "ip2location.io";
+    let denied = "a".repeat(64);
+    let allowed = "b".repeat(64);
+    {
+        let conn = db.lock().expect("state lock");
+        let consent = SourceConsentRepository::new(&conn);
+        assert!(consent.prepare(principal, provider, &denied).expect("prepare"));
+        assert!(consent
+            .replace(principal, provider, &denied, &allowed, true)
+            .expect("fixture consent"));
+    }
+    let observation_db = rusqlite::Connection::open(&path).expect("separate observation connection");
+    let coordinator = IpInsightCoordinator::new(Arc::new(Mutex::new(observation_db)));
+    coordinator.grant_source(principal, provider).expect("fixture grant");
+    let ip = "203.0.113.11".parse().expect("fixture address");
+    let connection = coordinator
+        .connect(principal, ip)
+        .expect("connect")
+        .expect("new connection");
+    let lookup = coordinator
+        .start_lookup(principal, &connection, provider)
+        .expect("start")
+        .expect("started");
+    let revoked = router.dispatch(
+        read_envelope(
+            IpcOperationName::IpInsightConsentSet,
+            serde_json::json!({"provider":provider, "expected_revision":allowed, "allowed":false}),
+        ),
+        caller.clone(),
+    );
+    assert!(revoked.ok, "{:?}", revoked.error);
+    let revoked = revoked.payload.expect("revocation response");
+    assert_eq!(revoked["allowed"], false);
+    assert_eq!(revoked["grant_available"], false);
+    let result = Observation {
+        ip,
+        provider: provider.into(),
+        country: Some("NL".into()),
+        timezone: None,
+        observed_at: 1,
+    };
+    assert!(
+        !coordinator.commit(principal, &lookup, &result).expect("commit"),
+        "a provider reply that finishes after the owner revoked consent must be discarded"
+    );
+    assert!(coordinator.last(principal, ip).expect("observation").is_none());
+    {
+        let conn = db.lock().expect("state lock");
+        let consent = SourceConsentRepository::new(&conn);
+        assert!(consent
+            .replace(
+                principal,
+                provider,
+                revoked["revision"].as_str().expect("revoked revision"),
+                &"c".repeat(64),
+                true,
+            )
+            .expect("fixture regrant"));
+    }
+    assert!(!coordinator.commit(principal, &lookup, &result).expect("commit"));
+    assert!(coordinator.start_lookup(principal, &connection, provider).is_err());
+}
+
+#[test]
 fn geo_source_consent_is_owned_by_authenticated_user_and_rejects_stale_edits() {
     use nrr_storage::{repository::MigrationRunner, SqliteMigrationRunner};
     let runner =
@@ -2100,7 +2324,7 @@ fn geo_source_consent_is_owned_by_authenticated_user_and_rejects_stale_edits() {
         .ok()
         .expect("unique deps")
         .with_browser_policy_state(state.clone());
-    let router = make_router(Arc::new(deps));
+    let router = make_router(Arc::new(with_fixture_ip_insight_verification(deps)));
     let read =
         IpcOperationName::from_slug("ip-insight.consent.get").expect("consent read operation");
     let prepare = IpcOperationName::from_slug("ip-insight.consent.prepare")
@@ -2119,7 +2343,9 @@ fn geo_source_consent_is_owned_by_authenticated_user_and_rejects_stale_edits() {
     };
     let missing = router.dispatch(get(), alice.clone());
     assert!(missing.ok, "{:?}", missing.error);
-    assert_eq!(missing.payload.expect("payload")["allowed"], false);
+    let missing = missing.payload.expect("payload");
+    assert_eq!(missing["allowed"], false);
+    assert_eq!(missing["grant_available"], true);
     let initial = router
         .dispatch(prep(), alice.clone())
         .payload

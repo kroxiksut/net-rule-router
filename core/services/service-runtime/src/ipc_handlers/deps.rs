@@ -25,6 +25,7 @@ pub struct IpcHandlerDeps {
     pub route_policy: Arc<dyn RoutePolicyProvider>,
     pub route_policy_writer: Arc<dyn RoutePolicyWriter>,
     pub(super) browser_policy: Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    pub(super) ip_insight_consent_verifier: Option<Arc<IpInsightConsentVerifier>>,
     pub migration_status: Arc<dyn MigrationStatusProvider>,
     pub migration_completion: Arc<dyn MigrationCompletionWriter>,
     /// Settings backends. Production wiring assembles these from the
@@ -285,6 +286,7 @@ impl IpcHandlerDeps {
             route_policy,
             route_policy_writer,
             browser_policy: None,
+            ip_insight_consent_verifier: None,
             migration_status,
             migration_completion,
             retention,
@@ -535,6 +537,16 @@ impl IpcHandlerDeps {
         conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
     ) -> Self {
         self.browser_policy = Some(conn);
+        self
+    }
+
+    /// Install a service-owned interactive confirmation mechanism. Without one
+    /// the authenticated user can read or revoke a choice, but grants are refused.
+    pub fn with_ip_insight_consent_verifier(
+        mut self,
+        verifier: Arc<IpInsightConsentVerifier>,
+    ) -> Self {
+        self.ip_insight_consent_verifier = Some(verifier);
         self
     }
 

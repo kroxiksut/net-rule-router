@@ -2159,13 +2159,17 @@ fn loopback_index() -> std::num::NonZeroU32 {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn pin_test_interface(socket: SocketHandle<'_>, index: NonZeroU32) -> Result<(), PlatformError> {
+fn pin_test_interface(
+    socket: SocketHandle<'_>,
+    index: NonZeroU32,
+    destination: Ipv4Addr,
+) -> Result<(), PlatformError> {
     use nrr_platform_api::source_link::InterfacePinner;
     #[cfg(target_os = "linux")]
     let pinner = nrr_platform_linux::source_link::BindToSourceDevice;
     #[cfg(windows)]
     let pinner = nrr_platform_windows::source_link::UnicastInterface;
-    pinner.pin_ipv4(socket, index)
+    pinner.pin_ipv4(socket, index, destination)
 }
 
 #[cfg(target_os = "linux")]
@@ -2207,7 +2211,7 @@ fn rejected_secondary_binding_sends_no_udp_query_or_tcp_handshake() {
     };
     let mut resolver = DirectUdpUpstreamResolver::new(provider_addr, Duration::from_millis(50), 2)
         .with_egress(Arc::new(FixedTunnel(Some(egress))));
-    resolver.pin_interface = |_, _| {
+    resolver.pin_interface = |_, _, _| {
         Err(PlatformError::NotSupported {
             reason: "test binding refused",
         })
@@ -2409,5 +2413,170 @@ fn secondary_rule_host_never_uses_system_dns_when_background_dns_cannot_use_seco
     assert!(
         violations.is_empty(),
         "secondary rule names must never reach the system resolver: {violations:?}"
+    );
+}
+
+#[test]
+fn explicit_dns_observation_distinguishes_no_eligible_egress_without_a_second_query() {
+    struct NoEligible;
+    impl crate::dns_egress::DnsEgressPolicy for NoEligible {
+        fn decide(&self, _: u32) -> Option<crate::dns_egress::DnsEgress> {
+            None
+        }
+
+        fn decide_for(&self, _: &str, _: u32) -> crate::dns_egress::NamedDnsEgress {
+            crate::dns_egress::NamedDnsEgress::SecondaryUnavailable
+        }
+    }
+
+    let (listener, addr) = listening_dns();
+    let blocked = DirectUdpUpstreamResolver::new(addr, Duration::from_millis(100), 1)
+        .with_egress(Arc::new(NoEligible));
+    let (result, observation) = blocked.resolve_with_egress_observation(
+        "no-egress.example",
+        AddressFamily::Ipv4,
+        Duration::from_secs(1),
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert!(!heard_a_query(&listener), "egress refusal sent a query");
+    assert_eq!(observation, DnsEgressObservation::NoEligibleEgress);
+
+    let allowed = DirectUdpUpstreamResolver::new(addr, Duration::from_millis(100), 1);
+    let (result, observation) = allowed.resolve_with_egress_observation(
+        "zero-budget.example",
+        AddressFamily::Ipv4,
+        Duration::ZERO,
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert_eq!(observation, DnsEgressObservation::Unknown);
+    assert!(!heard_a_query(&listener), "zero budget sent a query");
+
+    let (result, observation) = allowed.resolve_with_egress_observation(
+        "timeout.example",
+        AddressFamily::Ipv4,
+        Duration::from_secs(1),
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert_eq!(observation, DnsEgressObservation::Unknown);
+    assert!(
+        heard_a_query(&listener),
+        "the single allowed attempt did not send"
+    );
+    assert!(!heard_a_query(&listener), "observation sent an extra query");
+}
+
+#[test]
+fn explicit_dns_observation_final_refusal_does_not_erase_a_prior_sent_retry() {
+    struct RefuseAfterFirst;
+    impl crate::dns_egress::DnsEgressPolicy for RefuseAfterFirst {
+        fn decide(&self, _: u32) -> Option<crate::dns_egress::DnsEgress> {
+            None
+        }
+
+        fn decide_for(&self, _: &str, attempt: u32) -> crate::dns_egress::NamedDnsEgress {
+            if attempt == 0 {
+                crate::dns_egress::NamedDnsEgress::CallerUpstream
+            } else {
+                crate::dns_egress::NamedDnsEgress::SecondaryUnavailable
+            }
+        }
+    }
+
+    let (listener, addr) = listening_dns();
+    let resolver = DirectUdpUpstreamResolver::new(addr, Duration::from_millis(100), 2)
+        .with_egress(Arc::new(RefuseAfterFirst));
+    let (result, observation) = resolver.resolve_with_egress_observation(
+        "retry.example",
+        AddressFamily::Ipv4,
+        Duration::from_secs(2),
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert_eq!(observation, DnsEgressObservation::NoEligibleEgress);
+    assert!(heard_a_query(&listener), "first attempt should have sent");
+    assert!(
+        !heard_a_query(&listener),
+        "refused retry sent another query"
+    );
+}
+
+#[test]
+fn explicit_dns_observation_concurrent_calls_do_not_exchange_decisions() {
+    use std::sync::Condvar;
+
+    struct Rendezvous {
+        barrier: Arc<(Mutex<u8>, Condvar)>,
+        refuse: bool,
+    }
+    impl crate::dns_egress::DnsEgressPolicy for Rendezvous {
+        fn decide(&self, _: u32) -> Option<crate::dns_egress::DnsEgress> {
+            None
+        }
+
+        fn decide_for(&self, _: &str, _: u32) -> crate::dns_egress::NamedDnsEgress {
+            let (lock, changed) = &*self.barrier;
+            let mut arrived = lock.lock().expect("test barrier");
+            *arrived += 1;
+            changed.notify_all();
+            let (arrived, _) = changed
+                .wait_timeout_while(arrived, Duration::from_secs(5), |count| *count < 2)
+                .expect("test barrier wait");
+            assert_eq!(*arrived, 2, "both DNS calls must overlap");
+            if self.refuse {
+                crate::dns_egress::NamedDnsEgress::SecondaryUnavailable
+            } else {
+                crate::dns_egress::NamedDnsEgress::CallerUpstream
+            }
+        }
+    }
+
+    let (listener, addr) = listening_dns();
+    let barrier = Arc::new((Mutex::new(0), Condvar::new()));
+    let make = |refuse| {
+        DirectUdpUpstreamResolver::new(addr, Duration::from_millis(100), 1).with_egress(Arc::new(
+            Rendezvous {
+                barrier: Arc::clone(&barrier),
+                refuse,
+            },
+        ))
+    };
+    let blocked = make(true);
+    let allowed = make(false);
+    let (blocked_result, allowed_result) = std::thread::scope(|scope| {
+        let blocked = scope.spawn(|| {
+            blocked.resolve_with_egress_observation(
+                "shared.example",
+                AddressFamily::Ipv4,
+                Duration::from_secs(6),
+            )
+        });
+        let allowed = scope.spawn(|| {
+            allowed.resolve_with_egress_observation(
+                "shared.example",
+                AddressFamily::Ipv4,
+                Duration::from_secs(6),
+            )
+        });
+        (
+            blocked.join().expect("blocked call"),
+            allowed.join().expect("allowed call"),
+        )
+    });
+    assert!(matches!(
+        blocked_result.0,
+        Err(ResolveError::Unavailable(_))
+    ));
+    assert!(matches!(
+        allowed_result.0,
+        Err(ResolveError::Unavailable(_))
+    ));
+    assert_eq!(blocked_result.1, DnsEgressObservation::NoEligibleEgress);
+    assert_eq!(allowed_result.1, DnsEgressObservation::Unknown);
+    assert!(
+        heard_a_query(&listener),
+        "allowed call should have sent once"
+    );
+    assert!(
+        !heard_a_query(&listener),
+        "concurrent calls sent an extra query"
     );
 }

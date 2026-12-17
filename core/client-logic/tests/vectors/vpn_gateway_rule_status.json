@@ -1,0 +1,13 @@
+{
+  "description": "Existing gateway rules remain visible across locale changes and prevent conflicting duplicates",
+  "cases": [
+    { "name": "local address with no existing rule", "input": { "address": "192.168.56.21", "rows": [] }, "expected": { "status": "missing", "programs": [] } },
+    { "name": "saved Russian comment and IPv4 alias", "input": { "address": "192.168.56.21", "rows": [{ "ruleType": "exact-ipv4", "matchValue": "192.168.56.21", "targetRoute": "primary", "enabled": true, "comment": "Шлюз VPN: corpvpn.exe" }] }, "expected": { "status": "present", "programs": ["corpvpn.exe"] } },
+    { "name": "same hostname with different case and route", "input": { "address": "gw.example.net", "rows": [{ "ruleType": "exact-fqdn", "matchValue": "GW.EXAMPLE.NET", "targetRoute": "secondary", "enabled": true, "comment": "VPN gateway: corpvpn.exe" }] }, "expected": { "status": "conflict", "programs": ["corpvpn.exe"] } },
+    { "name": "disabled rule needs explicit editing", "input": { "address": "192.168.56.21", "rows": [{ "ruleType": "exact-ip", "matchValue": "192.168.56.21", "targetRoute": "primary", "enabled": false }] }, "expected": { "status": "conflict", "programs": [""] } },
+    { "name": "ordinary block stays in force", "input": { "address": "192.168.56.21", "rows": [{ "ruleType": "exact-ip", "matchValue": "192.168.56.21", "targetRoute": "block", "enabled": true, "comment": "VPN gateway: corpvpn.exe" }] }, "expected": { "status": "conflict", "programs": [""] } },
+    { "name": "second channel is a conflict even when an identical rule already exists", "input": { "address": "192.168.56.21", "rows": [{ "ruleType": "exact-ip", "matchValue": "192.168.56.21", "targetRoute": "primary", "enabled": true }, { "ruleType": "exact-ip", "matchValue": "192.168.56.21", "targetRoute": "secondary", "enabled": true }] }, "expected": { "status": "conflict", "programs": ["", ""] } },
+    { "name": "a rule that may switch connections is not a fixed gateway rule", "input": { "address": "gw.example.net", "rows": [{ "ruleType": "domain", "matchValue": "gw.example.net", "targetRoute": "primary", "enabled": true, "verify": true }] }, "expected": { "status": "conflict", "programs": [""] } },
+    { "name": "a wider network remains separate from an exact gateway rule", "input": { "address": "192.168.56.21", "rows": [{ "ruleType": "cidr", "matchValue": "192.168.56.0/24", "targetRoute": "primary", "enabled": true }] }, "expected": { "status": "missing", "programs": [""] } }
+  ]
+}

@@ -1,4 +1,7 @@
 use super::*;
+use crate::secondary_external_address::{
+    ObservedExitCommit, ObservedExitCommitOutcome, SecondaryLink,
+};
 use nrr_platform_api::adapters::{IfOperStatus, InterfaceType};
 use nrr_platform_api::route_table::RouteTablePort;
 use nrr_platform_api::windows_api::MockWindowsApi;
@@ -157,22 +160,71 @@ fn automatic_probe_records_the_matching_os_adapter_for_the_caller() {
     rows[0].adapter_name = "matching-os-adapter".to_owned();
     let id = rows[0].persistent_id.clone();
     let recorder = Arc::new(FakeAddressRecorder::new());
+    let alice = "S-1-5-21-1-2-3-1001";
+    let link = automatic_link(alice, &rows[0].adapter_name);
+    let api = api_for_link(&link);
     let provider = MonitoredAdaptersSnapshotProvider::new(
-        Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
-        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
-            as Arc<dyn InterfaceRowsPort>,
+        Arc::clone(&api) as Arc<dyn RouteTablePort>,
+        Arc::new(MockInterfaceRows::new(
+            InterfacesDataSource::LinuxLive,
+            rows,
+        )) as Arc<dyn InterfaceRowsPort>,
     )
     .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
-    let alice = "S-1-5-21-1-2-3-1001";
-    provider.remember_observed_external_for_id(
-        alice,
-        "matching-os-adapter",
-        Ipv4Addr::new(10, 88, 1, 41),
-        Ipv4Addr::new(198, 51, 100, 9),
+    let address = Ipv4Addr::new(198, 51, 100, 9);
+    let wrong_index = SecondaryLink {
+        interface_index: 8,
+        ..link.clone()
+    };
+    assert_eq!(
+        provider.remember_observed_external(ObservedExitCommit::for_test(&wrong_index), address),
+        ObservedExitCommitOutcome::Unknown
+    );
+    assert!(recorder.calls.lock().expect("lock").is_empty());
+    assert_eq!(
+        provider.remember_observed_external(ObservedExitCommit::for_test(&link), address),
+        ObservedExitCommitOutcome::Committed
     );
     assert_eq!(recorder.calls.lock().expect("lock").len(), 1);
-    assert_eq!(external_of(&provider.adapters_snapshot_for(false, alice), &id), Some("198.51.100.9"));
-    assert_eq!(external_of(&provider.adapters_snapshot_for(false, "S-1-5-21-1-2-3-1002"), &id), None);
+    assert_eq!(
+        external_of(&provider.adapters_snapshot_for(false, alice), &id),
+        Some("198.51.100.9")
+    );
+    assert_eq!(
+        external_of(
+            &provider.adapters_snapshot_for(false, "S-1-5-21-1-2-3-1002"),
+            &id
+        ),
+        None
+    );
+}
+
+fn automatic_link(sid: &str, adapter_id: &str) -> SecondaryLink {
+    SecondaryLink {
+        sid: sid.to_owned(),
+        interface_index: 7,
+        source_ipv4: Ipv4Addr::new(10, 88, 1, 41),
+        adapter_name: adapter_id.to_owned(),
+        os_adapter_id: adapter_id.to_owned(),
+        gateways: Vec::new(),
+    }
+}
+
+fn api_for_link(link: &SecondaryLink) -> Arc<MockWindowsApi> {
+    let api = Arc::new(MockWindowsApi::new());
+    api.set_adapter_infos(vec![nrr_platform_api::adapters::AdapterInfo {
+        index: link.interface_index,
+        adapter_name: link.os_adapter_id.clone(),
+        description: link.adapter_name.clone(),
+        friendly_name: link.adapter_name.clone(),
+        mac: None,
+        interface_type: InterfaceType::Tunnel,
+        oper_status: IfOperStatus::Up,
+        ipv4_addresses: vec![link.source_ipv4],
+        ipv6_addresses: Vec::new(),
+        gateways: Vec::new(),
+    }]);
+    api
 }
 
 #[test]
@@ -183,17 +235,24 @@ fn automatic_probe_does_not_assign_a_reused_ip_to_another_os_adapter() {
     let recorder = Arc::new(FakeAddressRecorder::new());
     let provider = MonitoredAdaptersSnapshotProvider::new(
         Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
-        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
-            as Arc<dyn InterfaceRowsPort>,
+        Arc::new(MockInterfaceRows::new(
+            InterfacesDataSource::LinuxLive,
+            rows,
+        )) as Arc<dyn InterfaceRowsPort>,
     )
     .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
-    provider.remember_observed_external_for_id(
-        "S-1-5-21-1-2-3-1001",
-        "old-os-adapter",
-        Ipv4Addr::new(10, 88, 1, 41),
-        Ipv4Addr::new(198, 51, 100, 9),
+    let link = automatic_link("S-1-5-21-1-2-3-1001", "old-os-adapter");
+    assert_eq!(
+        provider.remember_observed_external(
+            ObservedExitCommit::for_test(&link),
+            Ipv4Addr::new(198, 51, 100, 9),
+        ),
+        ObservedExitCommitOutcome::Stale
     );
-    assert!(recorder.calls.lock().expect("lock").is_empty(), "the replacement must not receive the old adapter's result");
+    assert!(
+        recorder.calls.lock().expect("lock").is_empty(),
+        "the replacement must not receive the old adapter's result"
+    );
 }
 
 #[test]
@@ -205,19 +264,33 @@ fn automatic_probe_does_not_assign_a_shared_source_ip_to_an_arbitrary_adapter() 
     let recorder = Arc::new(FakeAddressRecorder::new());
     let provider = MonitoredAdaptersSnapshotProvider::new(
         Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
-        Arc::new(MockInterfaceRows::new(InterfacesDataSource::LinuxLive, rows))
-            as Arc<dyn InterfaceRowsPort>,
+        Arc::new(MockInterfaceRows::new(
+            InterfacesDataSource::LinuxLive,
+            rows,
+        )) as Arc<dyn InterfaceRowsPort>,
     )
     .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
-    provider.remember_observed_external_for_id(
-        "S-1-5-21-1-2-3-1001",
-        &adapter_id,
-        Ipv4Addr::new(10, 88, 1, 41),
-        Ipv4Addr::new(198, 51, 100, 9),
+    let link = automatic_link("S-1-5-21-1-2-3-1001", &adapter_id);
+    assert_eq!(
+        provider.remember_observed_external(
+            ObservedExitCommit::for_test(&link),
+            Ipv4Addr::new(198, 51, 100, 9),
+        ),
+        ObservedExitCommitOutcome::Unknown
     );
-    assert!(recorder.calls.lock().expect("lock").is_empty(), "an ambiguous source must not be assigned to any adapter");
+    assert!(
+        recorder.calls.lock().expect("lock").is_empty(),
+        "an ambiguous source must not be assigned to any adapter"
+    );
     for principal in ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] {
-        assert!(provider.adapters_snapshot_for(false, principal).rows.iter().all(|row| row.observed_facts.external_ip.is_none()), "no caller should see an ambiguously assigned address");
+        assert!(
+            provider
+                .adapters_snapshot_for(false, principal)
+                .rows
+                .iter()
+                .all(|row| row.observed_facts.external_ip.is_none()),
+            "no caller should see an ambiguously assigned address"
+        );
     }
 }
 
@@ -230,14 +303,15 @@ fn an_exit_the_automatic_check_observed_shows_on_the_interfaces_screen() {
     const ALICE: &str = "S-1-5-21-1-2-3-1001";
     const BOB: &str = "S-1-5-21-1-2-3-1002";
     let mut rows = nrr_platform_api::fallback_rows();
-    for row in &mut rows {
-        if row.persistent_id == PREVIEW_VPN_PERSISTENT_ID {
-            row.local_ip = "10.88.1.41".to_owned();
-        }
-    }
+    let row = rows
+        .iter_mut()
+        .find(|row| row.persistent_id == PREVIEW_VPN_PERSISTENT_ID)
+        .expect("VPN row");
+    row.local_ip = "10.88.1.41".to_owned();
+    let link = automatic_link(ALICE, &row.adapter_name);
     let recorder = Arc::new(FakeAddressRecorder::new());
     let provider = MonitoredAdaptersSnapshotProvider::new(
-        Arc::new(MockWindowsApi::new()) as Arc<dyn RouteTablePort>,
+        api_for_link(&link) as Arc<dyn RouteTablePort>,
         Arc::new(MockInterfaceRows::new(
             InterfacesDataSource::LinuxLive,
             rows,
@@ -245,10 +319,12 @@ fn an_exit_the_automatic_check_observed_shows_on_the_interfaces_screen() {
     )
     .with_address_recorder(Arc::clone(&recorder) as Arc<dyn AdapterAddressRecorder>);
 
-    provider.remember_observed_external(
-        ALICE,
-        Ipv4Addr::new(10, 88, 1, 41),
-        Ipv4Addr::new(198, 51, 100, 9),
+    assert_eq!(
+        provider.remember_observed_external(
+            ObservedExitCommit::for_test(&link),
+            Ipv4Addr::new(198, 51, 100, 9),
+        ),
+        ObservedExitCommitOutcome::Committed
     );
 
     assert_eq!(
@@ -274,10 +350,16 @@ fn an_exit_the_automatic_check_observed_shows_on_the_interfaces_screen() {
     drop(calls);
 
     // An address no adapter holds any more files nothing.
-    provider.remember_observed_external(
-        ALICE,
-        Ipv4Addr::new(10, 99, 0, 1),
-        Ipv4Addr::new(198, 51, 100, 10),
+    let stale = SecondaryLink {
+        source_ipv4: Ipv4Addr::new(10, 99, 0, 1),
+        ..link
+    };
+    assert_eq!(
+        provider.remember_observed_external(
+            ObservedExitCommit::for_test(&stale),
+            Ipv4Addr::new(198, 51, 100, 10),
+        ),
+        ObservedExitCommitOutcome::Unknown
     );
     assert_eq!(recorder.calls.lock().expect("lock").len(), 1);
 }

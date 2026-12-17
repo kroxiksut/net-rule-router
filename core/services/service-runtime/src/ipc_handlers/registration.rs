@@ -11,17 +11,20 @@ use super::*;
 /// implementations without changing this entrypoint's signature.
 pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc<IpcHandlerDeps>) {
     attach_own_resolver_offers(&deps);
+    let consent = ip_insight_consent::ConsentHandler {
+        db: deps.browser_policy.clone(),
+        verifier: deps.ip_insight_consent_verifier.clone(),
+    };
     for op in IpcOperationName::ALL {
         match op {
             IpcOperationName::IpInsightConsentGet => {
-                registry.register(op, ip_insight_consent::Get(deps.browser_policy.clone()));
+                registry.register(op, ip_insight_consent::Get(consent.clone()));
             }
             IpcOperationName::IpInsightConsentSet => {
-                registry.register_checked(op, ip_insight_consent::Set(deps.browser_policy.clone()));
+                registry.register_checked(op, ip_insight_consent::Set(consent.clone()));
             }
             IpcOperationName::IpInsightConsentPrepare => {
-                registry
-                    .register_checked(op, ip_insight_consent::Prepare(deps.browser_policy.clone()));
+                registry.register_checked(op, ip_insight_consent::Prepare(consent.clone()));
             }
             IpcOperationName::DnsCompatibilityRecheck => {
                 let center = deps

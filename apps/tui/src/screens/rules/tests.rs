@@ -2976,6 +2976,32 @@ mod gateway {
     }
 
     #[test]
+    fn a_saved_gateway_is_visible_and_cannot_be_added_to_a_second_channel() {
+        let fake = with_candidates(
+            vec![rule("1", "exact-ip", "203.0.113.5", "secondary")],
+            two_candidates(),
+        );
+        let mut app = on_rules(&fake);
+        app.rules.table.rows[0].rule.comment = "Шлюз VPN: corpvpn.exe".to_owned();
+
+        answer(&mut app, &["v"]);
+        drain(&mut app, &fake);
+        let shown = screen_text(&app, ScreenId::Rules);
+        assert!(shown.contains("corpvpn.exe · 203.0.113.5"), "{shown}");
+
+        answer(&mut app, &["corpvpn.exe", "1"]);
+        drain(&mut app, &fake);
+        answer(&mut app, &["203.0.113.5"]);
+        assert_eq!(app.rules.table.rows.len(), 1);
+        assert!(
+            note(&app).contains("Edit the existing rule"),
+            "{}",
+            note(&app)
+        );
+        assert!(fake.sent(IpcOperationName::MutationSubmit).is_empty());
+    }
+
+    #[test]
     fn the_keys_walk_the_same_questions() {
         let fake = with_candidates(Vec::new(), two_candidates());
         let mut app = on_rules(&fake);

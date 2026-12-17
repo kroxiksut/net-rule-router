@@ -20,6 +20,19 @@ pub struct Observation {
     pub observed_at: i64,
 }
 
+/// The latest persisted result, together with the connection incarnation it
+/// belongs to. `current` is true only while the same IP and connection
+/// generation are still live; a stale result remains useful for display but
+/// must not drive automatic browser settings.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ObservationSnapshot {
+    pub observation: Observation,
+    pub current_ip: Option<IpAddr>,
+    pub connection_generation: Generation,
+    pub result_generation: Generation,
+    pub current: bool,
+}
+
 impl std::fmt::Debug for Observation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Observation")
@@ -30,6 +43,18 @@ impl std::fmt::Debug for Observation {
 
 pub struct IpInsightRepository<'a> {
     conn: &'a Connection,
+}
+
+struct StoredObservation {
+    result_ip: String,
+    result_generation: Vec<u8>,
+    provider: String,
+    country: Option<String>,
+    timezone: Option<String>,
+    observed_at: i64,
+    current_ip: Option<String>,
+    connection_generation: Vec<u8>,
+    result_connection_generation: Vec<u8>,
 }
 
 fn personal(principal: &UserPrincipal) -> StorageResult<&str> {
@@ -174,19 +199,29 @@ impl<'a> IpInsightRepository<'a> {
         ip: IpAddr,
         live: Option<Generation>,
     ) -> StorageResult<Option<(Observation, bool)>> {
-        let row: Option<(String, Vec<u8>, String, Option<String>, Option<String>, i64, Option<String>, Vec<u8>, Vec<u8>)> = self.conn.query_row("SELECT result_ip, result_generation, provider, country, timezone, observed_at, current_ip, connection_generation, result_connection_generation FROM ip_insight_observations WHERE sid = ?1 AND family = ?2 AND result_ip IS NOT NULL", params![personal(principal)?, family(ip)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).optional().map_err(|e| StorageError::Internal(format!("read IP observation: {e}")))?;
+        let row: Option<StoredObservation> = self.conn.query_row("SELECT result_ip, result_generation, provider, country, timezone, observed_at, current_ip, connection_generation, result_connection_generation FROM ip_insight_observations WHERE sid = ?1 AND family = ?2 AND result_ip IS NOT NULL", params![personal(principal)?, family(ip)], |r| Ok(StoredObservation {
+            result_ip: r.get(0)?,
+            result_generation: r.get(1)?,
+            provider: r.get(2)?,
+            country: r.get(3)?,
+            timezone: r.get(4)?,
+            observed_at: r.get(5)?,
+            current_ip: r.get(6)?,
+            connection_generation: r.get(7)?,
+            result_connection_generation: r.get(8)?,
+        })).optional().map_err(|e| StorageError::Internal(format!("read IP observation: {e}")))?;
         row.map(
-            |(
-                result_ip,
-                result_generation,
-                provider,
-                country,
-                timezone,
-                observed_at,
-                current_ip,
-                generation,
-                result_connection,
-            )| {
+            |StoredObservation {
+                 result_ip,
+                 result_generation,
+                 provider,
+                 country,
+                 timezone,
+                 observed_at,
+                 current_ip,
+                 connection_generation: generation,
+                 result_connection_generation: result_connection,
+             }| {
                 let parsed: IpAddr = result_ip
                     .parse()
                     .map_err(|_| StorageError::Internal("invalid stored IP".into()))?;
@@ -219,6 +254,90 @@ impl<'a> IpInsightRepository<'a> {
                 Ok((observation, current))
             },
         )
+        .transpose()
+    }
+
+    /// Return the most recently observed family without selecting a provider
+    /// or treating stale data as current. IPv4 and IPv6 remain separate rows;
+    /// ordering by observation time only chooses which row is displayed by a
+    /// caller that needs one summary.
+    pub fn latest(&self, principal: &UserPrincipal) -> StorageResult<Option<ObservationSnapshot>> {
+        let row: Option<StoredObservation> = self
+            .conn
+            .query_row(
+                "SELECT result_ip, result_generation, provider, country, timezone, observed_at,
+                        current_ip, connection_generation, result_connection_generation
+                 FROM ip_insight_observations
+                 WHERE sid = ?1 AND result_ip IS NOT NULL
+                 ORDER BY observed_at DESC
+                 LIMIT 1",
+                params![personal(principal)?],
+                |r| {
+                    Ok(StoredObservation {
+                        result_ip: r.get(0)?,
+                        result_generation: r.get(1)?,
+                        provider: r.get(2)?,
+                        country: r.get(3)?,
+                        timezone: r.get(4)?,
+                        observed_at: r.get(5)?,
+                        current_ip: r.get(6)?,
+                        connection_generation: r.get(7)?,
+                        result_connection_generation: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| StorageError::Internal(format!("read latest IP observation: {e}")))?;
+        row.map(|stored| {
+            let result_ip: IpAddr = stored
+                .result_ip
+                .parse()
+                .map_err(|_| StorageError::Internal("invalid stored IP".into()))?;
+            let current_ip = stored
+                .current_ip
+                .map(|value| {
+                    value
+                        .parse::<IpAddr>()
+                        .map_err(|_| StorageError::Internal("invalid current stored IP".into()))
+                })
+                .transpose()?;
+            let result_generation: Generation = stored
+                .result_generation
+                .try_into()
+                .map_err(|_| StorageError::Internal("invalid result generation".into()))?;
+            let connection_generation: Generation = stored
+                .connection_generation
+                .try_into()
+                .map_err(|_| StorageError::Internal("invalid connection generation".into()))?;
+            let result_connection_generation: Generation = stored
+                .result_connection_generation
+                .try_into()
+                .map_err(|_| {
+                    StorageError::Internal("invalid result connection generation".into())
+                })?;
+            let observation = Observation {
+                ip: result_ip,
+                provider: stored.provider,
+                country: stored.country,
+                timezone: stored.timezone,
+                observed_at: stored.observed_at,
+            };
+            if !valid(&observation) || current_ip.is_some_and(|ip| family(ip) != family(result_ip))
+            {
+                return Err(StorageError::Internal(
+                    "invalid stored IP observation".into(),
+                ));
+            }
+            let current = current_ip == Some(result_ip)
+                && result_connection_generation == connection_generation;
+            Ok(ObservationSnapshot {
+                observation,
+                current_ip,
+                connection_generation,
+                result_generation,
+                current,
+            })
+        })
         .transpose()
     }
 }

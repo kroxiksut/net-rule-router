@@ -1047,6 +1047,36 @@ function vpnGatewayRuleDraft(input, program, route, commentTemplate) {
     return _vpnIsHostName(host) ? make("domain", host) : null
 }
 
+// Labels written by earlier versions are still recognised after a locale switch.
+function vpnGatewayRuleProgram(row) {
+    var type = canonicalRuleTypeSlug(row.ruleType)
+    if ((type !== "exact-ip" && type !== "domain" && type !== "exact-fqdn")
+            || (row.targetRoute !== "primary" && row.targetRoute !== "secondary")) return ""
+    var comment = String(row.comment || "")
+    var prefixes = ["VPN gateway: ", "Шлюз VPN: "]
+    for (var i = 0; i < prefixes.length; i += 1) {
+        if (comment.indexOf(prefixes[i]) === 0)
+            return vpnProgramFileName(comment.substring(prefixes[i].length))
+    }
+    return ""
+}
+
+// Twin of nrr_client_logic::vpn_gateway::gateway_rule_status.
+function vpnGatewayRuleStatus(draft, rows) {
+    var type = canonicalRuleTypeSlug(draft["rule-type"])
+    var value = keyLower(draft.value)
+    var status = "missing"
+    for (var i = 0; i < _rowCount(rows); i += 1) {
+        var row = _rowAt(rows, i)
+        var rowType = canonicalRuleTypeSlug(row.ruleType)
+        var sameType = rowType === type || (type === "domain" && rowType === "exact-fqdn")
+        if (!sameType || keyLower(row.matchValue) !== value) continue
+        if (!row.enabled || row.verify || row.targetRoute !== draft.route) return "conflict"
+        status = "present"
+    }
+    return status
+}
+
 // ---- the add/edit rule form ----
 //
 // The main window and the tray's add-rule window host the same dialog; what

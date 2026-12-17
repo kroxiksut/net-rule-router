@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use nrr_shared::ipc_payloads::{
-    DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus,
+    DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus, SystemDnsPathStatus,
 };
 
 const MAX_CACHED_PROGRAMS: usize = 64;
@@ -59,13 +59,14 @@ pub fn merge(
     {
         return previous.clone();
     }
-    let resolver_ready = incoming.last_checked_ms.is_some()
+    let system_dns_confirmed = incoming.resolver.system_path == SystemDnsPathStatus::Reachable
         && incoming.resolver.listener == "ready"
         && incoming.resolver.redirect == "ready"
         && incoming.resolver.upstream == "ready";
     let mut cached = Vec::new();
     for issue in &previous.issues {
-        if same_instance && !issue.needs_recheck && !incoming.issues.is_empty() {
+        let resolver_issue = issue.reason == "local-resolver-unavailable";
+        if same_instance && !resolver_issue && !issue.needs_recheck && !incoming.issues.is_empty() {
             continue;
         }
         let superseded = incoming.issues.iter().any(|fresh| {
@@ -83,7 +84,11 @@ pub fn merge(
                 issue.reason.as_str(),
                 "resolver-contact" | "our-dns-block" | "unknown"
             );
-        let resolver_confirmed = resolver_ready && issue.reason == "local-resolver-unavailable";
+        let resolver_confirmed = resolver_issue
+            && system_dns_confirmed
+            && incoming
+                .last_checked_ms
+                .is_some_and(|checked| checked >= issue.last_seen_ms);
         let secondary_confirmed = incoming.last_checked_ms.is_some()
             && incoming.secondary_readiness == "ready"
             && issue.reason == "secondary-unavailable";

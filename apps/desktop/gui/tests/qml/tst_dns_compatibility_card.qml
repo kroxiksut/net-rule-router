@@ -18,7 +18,9 @@ Item {
     readonly property color mutedTextColor: tokens.colorTextMuted
     property alias dnsCompatibilityController: controller
 
-    function tr(key, fallback) { return key; }
+    function tr(key, fallback) {
+        return key === "settings.routing.dns-compatibility.issue" ? fallback : key;
+    }
     function supports(capability) { return capability === "openChromeSettings" && chromeSettingsSupported; }
     function _routingBackendConnected() { return true; }
     function openSettingsCategory(category) { openedCategory = category; }
@@ -70,6 +72,11 @@ Item {
         function init() {
             card.compact = false;
             card.helpShown = false;
+            controller.state = {
+                status: "limited",
+                "available-actions": ["browser-instructions"],
+                "browser-settings": [{ browser: "chrome", url: "file:///unexpected.exe" }]
+            };
             fixture.copiedText = "";
             fixture.copyCount = 0;
             fixture.chromeSettingsCount = 0;
@@ -127,6 +134,26 @@ Item {
             mouseClick(settings);
             compare(fixture.openedCategory, "routing");
             compare(fixture.copyCount, 0);
+        }
+
+        function test_compact_banner_links_the_block_to_the_affected_browser() {
+            card.compact = true;
+            controller.state = {
+                status: "limited",
+                issues: [
+                    { program: "first.exe", reason: "resolver-contact", evidence: "suspected" },
+                    { program: "blocked.exe", reason: "our-dns-block", evidence: "confirmed",
+                      attempts: 1, "first-seen-ms": 1, "last-seen-ms": 1 }
+                ],
+                resolver: { listener: "ready", redirect: "ready", upstream: "ready",
+                            "system-path": "reachable" }
+            };
+            const evidence = findChild(card, "dns-compatibility-issue");
+            verify(evidence !== null && evidence.visible);
+            verify(evidence.text.includes("blocked.exe"));
+            verify(evidence.text.includes("reason.our-dns-block"));
+            verify(!evidence.text.includes("first.exe"));
+            compare(findVisibleByText(card, "settings.routing.dns-compatibility.status.verified"), null);
         }
     }
 }

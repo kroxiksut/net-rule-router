@@ -2484,9 +2484,33 @@ fn secondary_rule_host_never_forwards_raw_aaaa_without_an_ipv6_plan() {
         matches!(
             &outcome,
             ListenerAction::Respond(bytes)
-                if matches!(bytes[3] & 0x0f, RCODE_NOERROR | RCODE_SERVFAIL)
+                if bytes[3] & 0x0f == RCODE_SERVFAIL
                     && bytes[6..8] == [0, 0]
         ),
         "the rule still applies to the DNS name while IPv6 routing is off: {outcome:?}"
     );
+}
+
+#[test]
+fn ipv4_only_secondary_answers_aaaa_locally_without_a_client_visible_failure() {
+    for (ready, blocking, expected_rcode) in [
+        (true, false, RCODE_NOERROR),
+        (false, false, RCODE_SERVFAIL),
+        (true, true, RCODE_SERVFAIL),
+    ] {
+        let listener = listener(
+            &["routed.example"],
+            Ok(resolved(&[Ipv4Addr::new(100, 64, 1, 4)])),
+        )
+        .with_ipv6_disposition(carried(crate::enforcement_planner::Ipv6Guard::Off))
+        .with_secondary_ipv4_ready(move |name| ready && name == "routed.example")
+        .with_leak_guard_posture(Arc::new(move || blocking));
+
+        let outcome = listener.answer_query(&query("routed.example", QTYPE_AAAA));
+        assert!(
+            matches!(&outcome, ListenerAction::Respond(bytes)
+                if bytes[3] & 0x0f == expected_rcode && bytes[6..8] == [0, 0]),
+            "ready={ready}, blocking={blocking}: {outcome:?}"
+        );
+    }
 }

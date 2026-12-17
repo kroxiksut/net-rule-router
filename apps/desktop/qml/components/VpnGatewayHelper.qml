@@ -27,14 +27,39 @@ ColumnLayout {
     property var _selected: ({})
     property var _detected: []
     property bool _detecting: false
-    property int _added: 0
+    property int _ruleBookRevision: 0
+    Connections {
+        target: helper.root
+        function onRulesModelEdited() { helper._ruleBookRevision += 1 }
+    }
+    // The rules table is the source of truth, including rules loaded before
+    // this panel existed and drafts added by another screen.
+    readonly property var _gatewayRows: {
+        var revision = helper._ruleBookRevision
+        var model = root.rulesModel
+        var rows = []
+        for (var i = 0; i < model.count; i += 1) {
+            var row = model.get(i)
+            var program = Rules.vpnGatewayRuleProgram(row)
+            if (program !== "") rows.push({
+                program: program, value: row.matchValue, route: row.targetRoute,
+                enabled: row.enabled
+            })
+        }
+        return rows
+    }
     /// The program the gateways are looked up for, as a file name.
     property string _program: ""
     // Found programs, the chosen one even when it was not found, then the two
     // actions. Sentinels cannot clash with a file name: no file is named so.
     readonly property var _programChoices: {
         var list = helper._detected.slice()
-        if (helper._program !== "" && list.indexOf(helper._program) < 0) list.push(helper._program)
+        function include(name) {
+            if (name !== "" && !list.some(function(item) { return Rules.keyLower(item) === Rules.keyLower(name) }))
+                list.push(name)
+        }
+        helper._gatewayRows.forEach(function(row) { include(row.program) })
+        include(helper._program)
         return list.concat([":pick", ":refresh"])
     }
     Component.onCompleted: helper.detect()
@@ -44,6 +69,13 @@ ColumnLayout {
         if (file === "" || file === helper._program) return
         helper._program = file
         helper._reset()
+        manualField.text = ""
+        var routes = helper._gatewayRows.filter(function(row) {
+            return row.enabled && Rules.keyLower(row.program) === Rules.keyLower(file)
+        }).map(function(row) { return row.route })
+        routeCombo.currentIndex = routes.length > 0 && routes.every(function(route) {
+            return route === "primary"
+        }) ? 0 : 1
     }
     function _programLabel(item) {
         if (item === ":pick")
@@ -90,6 +122,15 @@ ColumnLayout {
         if (manualField.text.trim() !== "") push(manualField.text)
         return out
     }
+    readonly property var _draftStatuses: {
+        var revision = helper._ruleBookRevision
+        return helper._drafts().map(function(draft) {
+            return { draft: draft, status: Rules.vpnGatewayRuleStatus(draft, root.rulesModel) }
+        })
+    }
+    readonly property var _newDrafts: _draftStatuses.filter(function(item) {
+        return item.status === "missing"
+    }).map(function(item) { return item.draft })
     function _reset() {
         helper._findSeq += 1
         helper._loading = false
@@ -98,7 +139,6 @@ ColumnLayout {
         helper._ran = false
         helper._failure = ""
         helper._omitted = 0
-        helper._added = 0
     }
 
     function find() {
@@ -154,12 +194,8 @@ ColumnLayout {
     }
 
     function addRules() {
-        var drafts = helper._drafts()
-        if (drafts.length === 0 || typeof root.addRuleDrafts !== "function") return
-        var added = root.addRuleDrafts(drafts)
-        // Cleared first: editing the field hides the hint.
-        if (added > 0) manualField.text = ""
-        helper._added = added
+        if (root.ruleEditsLocked || helper._newDrafts.length === 0) return
+        root.addRuleDrafts(helper._newDrafts)
     }
 
     function _candidateText(c) {
@@ -189,10 +225,36 @@ ColumnLayout {
         font.pixelSize: root.uiTheme.baseFontSizePx - 1
         text: root.uiRevision >= 0
             ? root.tr("settings.routing.vpn-gateway.note",
-                "For a VPN that connects only from one network, such as a work VPN allowed only from abroad: its gateway gets a rule for the connection you choose, so it always goes out over that connection. If that connection is down, the VPN does not connect over the other one.")
+                "Choose a connection for the VPN gateway. The program helps find its address. The rule applies to traffic to that address from any program and does not switch connections if the chosen one is down.")
             : ""
     }
 
+    Label {
+        Layout.fillWidth: true
+        color: root.textColor
+        font.bold: true
+        text: root.tr("settings.routing.vpn-gateway.rules-in-list", "Gateway rules in your list")
+    }
+    Label {
+        Layout.fillWidth: true
+        visible: helper._gatewayRows.length === 0
+        color: root.mutedTextColor
+        text: root.tr("settings.routing.vpn-gateway.no-rules", "No gateway rules added here yet.")
+    }
+    Repeater {
+        model: helper._gatewayRows.slice(0, 8)
+        delegate: Label {
+            required property var modelData
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            color: root.textColor
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: Pure.displayText(modelData.program) + " · " + Pure.displayText(modelData.value)
+                + " → " + root.routeLabel(modelData.route)
+                + (modelData.enabled ? "" : " (" + root.tr("label.disabled", "disabled") + ")")
+        }
+    }
     RowLayout {
         Layout.fillWidth: true
         spacing: root.uiTheme.spacingSm
@@ -289,7 +351,7 @@ ColumnLayout {
                     "On this system NetRuleRouter cannot see where a program connects. Type the gateway address below.")
             if (helper._candidates.length === 0)
                 return root.tr("settings.routing.vpn-gateway.empty",
-                    "{program} has not connected anywhere on the internet recently. Start the VPN and let it try to connect, then search again.")
+                    "No recent public gateway addresses were found for {program}. Enter the gateway below if it is local or used by another process.")
                     .replace("{program}", Pure.displayText(helper._program))
             return ""
         }
@@ -363,12 +425,11 @@ ColumnLayout {
                 ? root.tr("settings.routing.vpn-gateway.manual-placeholder",
                     "Or type the gateway address or name") : ""
             Accessible.name: placeholderText
-            onTextChanged: helper._added = 0
             onAccepted: helper.addRules()
         }
         ThemedButton {
             theme: root.uiTheme
-            enabled: helper._drafts().length > 0
+            enabled: !root.ruleEditsLocked && helper._newDrafts.length > 0
             text: root.uiRevision >= 0 ? root.tr("settings.routing.vpn-gateway.add", "Add rules") : ""
             onClicked: helper.addRules()
         }
@@ -385,15 +446,45 @@ ColumnLayout {
             ? root.tr("settings.routing.vpn-gateway.manual-invalid",
                 "This is neither an address nor a host name.") : ""
     }
-    Label {
+    Repeater {
+        model: helper._draftStatuses.filter(function(item) { return item.status !== "missing" })
+        delegate: Label {
+            required property var modelData
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            color: modelData.status === "conflict" ? root.uiTheme.colorDanger : root.mutedTextColor
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: Pure.displayText(modelData.draft.value) + " · "
+                + (modelData.status === "conflict"
+                    ? root.tr("settings.routing.vpn-gateway.conflict", "Edit the existing rule on the Rules screen to change this gateway.")
+                    : root.tr("settings.routing.vpn-gateway.already", "Already in your rules."))
+        }
+    }
+    ThemedButton {
+        visible: helper._gatewayRows.length > 8 || helper._draftStatuses.some(function(item) {
+            return item.status === "conflict"
+        })
+        theme: root.uiTheme
+        text: root.tr("action.open-rules", "Open rules")
+        onClicked: root.requestSectionChange("rules")
+    }
+    RowLayout {
         Layout.fillWidth: true
-        Layout.preferredWidth: 0
-        visible: helper._added > 0
-        color: root.mutedTextColor
-        wrapMode: Text.WordWrap
-        text: root.uiRevision >= 0
-            ? root.tr("settings.routing.vpn-gateway.apply-hint",
+        visible: helper._gatewayRows.length > 0 && root.rulesNotAppliedToService
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            color: root.mutedTextColor
+            wrapMode: Text.WordWrap
+            text: root.tr("settings.routing.vpn-gateway.apply-hint",
                 "The rules are in your list now. Apply the changes to put them into effect.")
-            : ""
+        }
+        ThemedButton {
+            theme: root.uiTheme
+            enabled: !root.ruleEditsLocked
+            text: root.tr("rules.action.save-and-review", "Apply…")
+            onClicked: root.applyRulesToService()
+        }
     }
 }

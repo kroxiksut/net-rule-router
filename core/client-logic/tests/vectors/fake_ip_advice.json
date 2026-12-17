@@ -1,0 +1,16 @@
+{
+  "cases": [
+    { "name": "Linux cannot offer an unsupported adapter", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": false, "desired": null, "running": null }, "expected": "unsupported" },
+    { "name": "Windows can consider a disabled feature", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": true, "desired": false, "running": false }, "expected": "consider" },
+    { "name": "enabled but not running is not success", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": true, "desired": true, "running": false }, "expected": "not-running" },
+    { "name": "running feature does not need an enable suggestion", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": true, "desired": true, "running": true }, "expected": "none" },
+    { "name": "old service leaves its state unknown", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": true, "desired": null, "running": null }, "expected": "unknown" },
+    { "name": "unknown platform capability is not support", "input": { "secondaryBound": true, "secondaryRuleCount": 1, "supported": null, "desired": false, "running": false }, "expected": "unknown" },
+    { "name": "no rules means no shared-IP recommendation", "input": { "secondaryBound": true, "secondaryRuleCount": 0, "supported": false, "desired": null, "running": null }, "expected": "none" },
+    { "name": "unknown rule count is not an invented success", "input": { "secondaryBound": true, "secondaryRuleCount": null, "supported": false, "desired": null, "running": null }, "expected": "unknown" },
+    { "name": "negative rule count is unknown", "input": { "secondaryBound": true, "secondaryRuleCount": -1, "supported": true, "desired": true, "running": true }, "expected": "unknown" },
+    { "name": "fractional rule count is unknown", "input": { "secondaryBound": true, "secondaryRuleCount": 1.5, "supported": true, "desired": true, "running": true }, "expected": "unknown" },
+    { "name": "oversized rule count is unknown", "input": { "secondaryBound": true, "secondaryRuleCount": 4294967296, "supported": true, "desired": true, "running": true }, "expected": "unknown" },
+    { "name": "no selected additional connection", "input": { "secondaryBound": false, "secondaryRuleCount": 3, "supported": true, "desired": false, "running": false }, "expected": "none" }
+  ]
+}

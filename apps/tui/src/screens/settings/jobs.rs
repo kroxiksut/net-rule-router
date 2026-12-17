@@ -680,6 +680,7 @@ fn write_policy_then(changes: Map<String, Value>, seed: bool) -> Job {
 /// The stability row is replaced whole too: the live row, with this change.
 pub fn write_stability(partial: Map<String, Value>) -> Job {
     job(move |client| {
+        let changes_fake_ip = partial.contains_key("fake-ip-enabled");
         let result = (|| {
             let live = object(call(client, Op::ServiceStabilityConfigGet, json!({}))?);
             // A Set that changes nothing would still ask for an administrator.
@@ -697,9 +698,13 @@ pub fn write_stability(partial: Map<String, Value>) -> Job {
                 _ => config,
             })
         })();
-        written(result, Words::Key(text::SAVED), |app, config| {
+        written(result, Words::Key(text::SAVED), move |app, config| {
             crate::screens::rules::adopt_edit_permission(app, &config);
             app.settings.data.stability = Loadable::Ready(config);
+            if changes_fake_ip {
+                app.fake_ip_snapshot_fresh = false;
+                app.snapshot_refresh_due = true;
+            }
         })
     })
 }

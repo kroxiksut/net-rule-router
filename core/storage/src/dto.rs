@@ -309,15 +309,18 @@ pub struct AddressNames {
     pub total: u32,
 }
 
+/// A cached hostname, address, confirmation time and origin for enforcement snapshots.
+pub type ResolutionSnapshotRow = (String, IpAddr, SystemTime, StorageResolutionSource);
+
 /// The cache as a plan about a few addresses needs it, as
 /// [`CacheRepository::snapshot_for_addresses`] returns it.
 ///
 /// [`CacheRepository::snapshot_for_addresses`]: crate::repository::CacheRepository::snapshot_for_addresses
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddressSnapshot {
-    /// `(canonical_host, ip, resolved_at)` on the addresses, in the order of
+    /// `(canonical_host, ip, resolved_at, source)` on the addresses, in the order of
     /// `snapshot_resolutions`.
-    pub resolutions: Vec<(String, IpAddr, SystemTime)>,
+    pub resolutions: Vec<ResolutionSnapshotRow>,
     /// The hosts of `resolutions`, in the order of `snapshot_hostnames`.
     pub hostnames: Vec<(String, i64)>,
     /// The census on the addresses, as `shared_ip_direct_host_counts`.

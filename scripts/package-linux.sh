@@ -184,7 +184,7 @@ case "$version" in
   *[!A-Za-z0-9.+-]*) die "version '$version' has characters a package version cannot carry" ;;
 esac
 package_version="$(nrr_package_version "$version")" ||
-  die "version '$version': dpkg and rpm cannot order its pre-release; use dev, alpha[.N], beta[.N] or rc[.N]"
+  die "version '$version': dpkg and rpm cannot order its pre-release; use dev[-DDMMYY-N], alpha[.N], beta[.N] or rc[.N]"
 deb_version="$package_version-$release"
 
 commit="unknown"

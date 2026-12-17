@@ -127,7 +127,10 @@ fn controls(source: &str) -> Vec<Control> {
                 is_setting_control(&ts[n].text)
                     || matches!(
                         ts[n].text.as_str(),
-                        "GroupBox" | "ThemedButton" | "LogWindowDurationCombo"
+                        "GroupBox"
+                            | "ThemedButton"
+                            | "LogWindowDurationCombo"
+                            | "DnsCompatibilityCard"
                     )
             });
             stack.push(start);
@@ -147,6 +150,9 @@ fn controls(source: &str) -> Vec<Control> {
                 }
                 if depth == 1
                     && t.text == "searchTargetId"
+                    && !body
+                        .get(j.wrapping_sub(1))
+                        .is_some_and(|previous| previous.text == ".")
                     && body.get(j + 1).is_some_and(|v| v.text == ":")
                 {
                     target = body
@@ -170,7 +176,7 @@ fn controls(source: &str) -> Vec<Control> {
             }
             if matches!(
                 ts[start].text.as_str(),
-                "GroupBox" | "ThemedButton" | "LogWindowDurationCombo"
+                "GroupBox" | "ThemedButton" | "LogWindowDurationCombo" | "DnsCompatibilityCard"
             ) && target.is_none()
             {
                 continue;

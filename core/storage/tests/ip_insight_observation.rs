@@ -160,3 +160,32 @@ fn a_restart_keeps_the_last_value_but_requires_live_confirmation() {
     assert_eq!(observed, result);
     assert!(!current, "a saved value without a live token is historical");
 }
+
+#[test]
+fn latest_snapshot_marks_disconnect_as_stale_without_erasing_the_result() {
+    let runner = SqliteMigrationRunner::for_state_db(Connection::open_in_memory().expect("db"));
+    runner.run_pending_migrations().expect("migrate");
+    let db = runner.into_connection();
+    let repo = IpInsightRepository::new(&db);
+    let alice = UserPrincipal::from_windows_sid("alice").expect("principal");
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let result = Observation {
+        ip,
+        provider: "ip2location.io".into(),
+        country: Some("CY".into()),
+        timezone: Some("Asia/Nicosia".into()),
+        observed_at: 123,
+    };
+
+    assert!(repo.begin(&alice, ip, [7; 32], None).expect("begin"));
+    assert!(repo.commit(&alice, [7; 32], &result).expect("commit"));
+    let current = repo.latest(&alice).expect("latest").expect("snapshot");
+    assert!(current.current);
+    assert_eq!(current.observation, result);
+    assert_eq!(current.connection_generation, [7; 32]);
+
+    assert!(repo.invalidate(&alice, ip, [7; 32]).expect("disconnect"));
+    let stale = repo.latest(&alice).expect("latest").expect("snapshot");
+    assert!(!stale.current);
+    assert_eq!(stale.observation, result);
+}

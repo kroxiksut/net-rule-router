@@ -90,6 +90,9 @@ AppVerName=NetRuleRouter {#AppVersion}
 AppPublisher=NetRuleRouter
 AppContact=fmalkov91@gmail.com
 VersionInfoVersion={#VersionNumeric}
+#ifdef VersionProductText
+VersionInfoProductTextVersion={#VersionProductText}
+#endif
 VersionInfoProductName=NetRuleRouter
 ; The folder is offered only inside Program Files (FolderAllowed); an upgrade
 ; keeps the earlier one.

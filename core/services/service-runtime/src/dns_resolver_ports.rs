@@ -589,7 +589,17 @@ pub struct DirectUdpUpstreamResolver {
     pool: Option<Arc<crate::dns_upstream::UpstreamDnsPool>>,
 }
 
-type PinInterface = fn(SocketHandle<'_>, NonZeroU32) -> Result<(), PlatformError>;
+/// A fact about the terminal egress decision of one explicit DNS call.
+/// A refusal does not establish why selection failed or whether an earlier
+/// retry sent traffic. The ordinary resolver calls do not retain this fact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DnsEgressObservation {
+    #[default]
+    Unknown,
+    NoEligibleEgress,
+}
+
+type PinInterface = fn(SocketHandle<'_>, NonZeroU32, Ipv4Addr) -> Result<(), PlatformError>;
 
 /// A fresh, unguessable id for each query.
 ///
@@ -749,11 +759,7 @@ impl DirectUdpUpstreamResolver {
                 .map_err(|e| ResolveError::Unavailable(format!("bind: {e}")))?,
         };
         if egress.via_secondary {
-            let index = egress.interface_index.ok_or_else(|| {
-                ResolveError::Unavailable("secondary interface unavailable".into())
-            })?;
-            (self.pin_interface)(sock.socket_handle(), index)
-                .map_err(|e| ResolveError::Unavailable(format!("pin secondary interface: {e}")))?;
+            self.pin_secondary(sock.socket_handle(), egress)?;
         }
         nrr_platform_api::own_traffic::mark_own_socket(&sock);
         // Connected, so the kernel drops every datagram that did not come from
@@ -763,6 +769,23 @@ impl DirectUdpUpstreamResolver {
         sock.connect(egress.server)
             .map_err(|e| ResolveError::Unavailable(format!("connect {}: {e}", egress.server)))?;
         Ok(sock)
+    }
+
+    fn pin_secondary(
+        &self,
+        socket: SocketHandle<'_>,
+        egress: &crate::dns_egress::DnsEgress,
+    ) -> Result<(), ResolveError> {
+        let index = egress
+            .interface_index
+            .ok_or_else(|| ResolveError::Unavailable("secondary interface unavailable".into()))?;
+        let std::net::SocketAddr::V4(destination) = egress.server else {
+            return Err(ResolveError::Unavailable(
+                "secondary DNS egress is IPv4-only".into(),
+            ));
+        };
+        (self.pin_interface)(socket, index, *destination.ip())
+            .map_err(|e| ResolveError::Unavailable(format!("pin secondary interface: {e}")))
     }
 
     /// One send + receive window, `window` long. Loops on non-matching
@@ -923,12 +946,7 @@ impl DirectUdpUpstreamResolver {
                     .map_err(|e| unavailable("socket", e))?;
                 nrr_platform_api::own_traffic::mark_own_socket(&socket);
                 if egress.via_secondary {
-                    let index = egress.interface_index.ok_or_else(|| {
-                        ResolveError::Unavailable("secondary interface unavailable".into())
-                    })?;
-                    (self.pin_interface)(socket.socket_handle(), index).map_err(|e| {
-                        ResolveError::Unavailable(format!("pin secondary interface: {e}"))
-                    })?;
+                    self.pin_secondary(socket.socket_handle(), egress)?;
                 }
                 socket
                     .bind(&std::net::SocketAddr::from((src, 0)).into())
@@ -1053,7 +1071,7 @@ impl UpstreamResolver for DirectUdpUpstreamResolver {
         family: AddressFamily,
         budget: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
-        self.resolve_via(hostname, family, budget, false)
+        self.resolve_via(hostname, family, budget, false, None)
     }
 
     fn resolve_tunnel_only_within(
@@ -1062,11 +1080,28 @@ impl UpstreamResolver for DirectUdpUpstreamResolver {
         family: AddressFamily,
         budget: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
-        self.resolve_via(hostname, family, budget, true)
+        self.resolve_via(hostname, family, budget, true, None)
     }
 }
 
 impl DirectUdpUpstreamResolver {
+    /// Resolve once through the normal path and retain only this call's
+    /// terminal egress decision; never start another query for diagnostics.
+    #[allow(dead_code)] // A later consumer will opt in after ownership checks.
+    pub(crate) fn resolve_with_egress_observation(
+        &self,
+        hostname: &str,
+        family: AddressFamily,
+        budget: Duration,
+    ) -> (
+        Result<ResolvedAddresses, ResolveError>,
+        DnsEgressObservation,
+    ) {
+        let mut observation = DnsEgressObservation::Unknown;
+        let result = self.resolve_via(hostname, family, budget, false, Some(&mut observation));
+        (result, observation)
+    }
+
     /// The query loop. With `tunnel_only`, an attempt the egress policy would
     /// send over the main link is not made at all: the name must not get there.
     fn resolve_via(
@@ -1075,6 +1110,7 @@ impl DirectUdpUpstreamResolver {
         family: AddressFamily,
         budget: Duration,
         tunnel_only: bool,
+        mut observation: Option<&mut DnsEgressObservation>,
     ) -> Result<ResolvedAddresses, ResolveError> {
         use crate::dns_wire::{build_address_query, QTYPE_A, QTYPE_AAAA};
         let qtype = match family {
@@ -1098,6 +1134,9 @@ impl DirectUdpUpstreamResolver {
             }
             let epoch = self.pool.as_ref().map(|pool| pool.readiness_epoch());
             let Some(egress) = self.egress_for_name(hostname, attempt) else {
+                if let Some(observation) = observation.as_deref_mut() {
+                    *observation = DnsEgressObservation::NoEligibleEgress;
+                }
                 return Err(ResolveError::Unavailable(
                     "secondary interface unavailable for this name".into(),
                 ));

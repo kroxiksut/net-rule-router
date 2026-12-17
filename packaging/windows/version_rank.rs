@@ -12,6 +12,22 @@ pub fn prerelease_rank(pre: &str) -> Result<u16, String> {
     if pre.is_empty() {
         return Ok(99);
     }
+    if let Some(stamp) = pre.strip_prefix("dev-") {
+        if let Some((date, number)) = stamp.split_once('-') {
+            if date.len() == 6
+                && date.bytes().all(|byte| byte.is_ascii_digit())
+                && ("01"..="31").contains(&&date[..2])
+                && ("01"..="12").contains(&&date[2..4])
+                && !number.starts_with('0')
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && number.parse::<u32>().is_ok()
+            {
+                // Every dated dev build uses the same slot below alpha.
+                return Ok(0);
+            }
+        }
+        return Err(format!("invalid dated development pre-release '{pre}'"));
+    }
     let (stage, number) = match pre.split_once('.') {
         Some((stage, number)) => (stage, Some(number)),
         None => (pre, None),

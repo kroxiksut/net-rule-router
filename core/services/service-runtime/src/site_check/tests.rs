@@ -994,6 +994,118 @@ fn a_check_runs_once_per_caller_at_a_time_and_its_result_is_the_callers() {
 }
 
 #[test]
+fn a_late_check_cannot_replace_the_callers_new_running_check() {
+    let checker = Fixture::new().checker(routes(&[]));
+    let active = SiteCheckStatus {
+        state: SITE_CHECK_STATE_RUNNING.to_owned(),
+        host: "new.example".to_owned(),
+        check_id: Some("new-check".to_owned()),
+        report: None,
+    };
+    checker
+        .latest
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ALICE.to_owned(), active.clone());
+    checker.running.store(2, Ordering::Release);
+    checker.finish(
+        ALICE,
+        "old.example".to_owned(),
+        "old-check".to_owned(),
+        SiteCheckReport::default(),
+    );
+    assert_eq!(
+        checker.status(ALICE),
+        active,
+        "an old worker must not overwrite the new check"
+    );
+    assert_eq!(
+        checker.running.load(Ordering::Acquire),
+        1,
+        "the current worker must retain its running slot"
+    );
+}
+
+#[test]
+fn a_late_check_cannot_recreate_a_removed_callers_slot() {
+    let checker = Fixture::new().checker(routes(&[]));
+    checker.running.store(1, Ordering::Release);
+    checker.finish(
+        ALICE,
+        "old.example".to_owned(),
+        "old-check".to_owned(),
+        SiteCheckReport::default(),
+    );
+    assert_eq!(
+        checker.status(ALICE).state,
+        SITE_CHECK_STATE_IDLE,
+        "an old worker must not recreate removed state"
+    );
+    assert_eq!(
+        checker.running.load(Ordering::Acquire),
+        0,
+        "the worker still releases its running slot"
+    );
+}
+
+#[test]
+fn a_late_check_cannot_replace_an_already_completed_check_with_the_same_id() {
+    let checker = Fixture::new().checker(routes(&[]));
+    let completed = SiteCheckStatus {
+        state: SITE_CHECK_STATE_DONE.to_owned(),
+        host: "completed.example".to_owned(),
+        check_id: Some("same-check".to_owned()),
+        report: Some(SiteCheckReport::default()),
+    };
+    checker
+        .latest
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ALICE.to_owned(), completed.clone());
+    checker.running.store(1, Ordering::Release);
+    checker.finish(
+        ALICE,
+        "late.example".to_owned(),
+        "same-check".to_owned(),
+        SiteCheckReport::default(),
+    );
+    assert_eq!(
+        checker.status(ALICE),
+        completed,
+        "a completed check must not be overwritten"
+    );
+    assert_eq!(checker.running.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn the_current_check_can_publish_its_result() {
+    let checker = Fixture::new().checker(routes(&[]));
+    let active = SiteCheckStatus {
+        state: SITE_CHECK_STATE_RUNNING.to_owned(),
+        host: "site.example".to_owned(),
+        check_id: Some("active-check".to_owned()),
+        report: None,
+    };
+    checker
+        .latest
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ALICE.to_owned(), active);
+    checker.running.store(1, Ordering::Release);
+    checker.finish(
+        ALICE,
+        "site.example".to_owned(),
+        "active-check".to_owned(),
+        SiteCheckReport::default(),
+    );
+    let result = checker.status(ALICE);
+    assert_eq!(result.state, SITE_CHECK_STATE_DONE);
+    assert_eq!(result.check_id.as_deref(), Some("active-check"));
+    assert!(result.report.is_some());
+    assert_eq!(checker.running.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn a_second_start_while_running_is_refused() {
     let f = Fixture::new();
     let checker = Arc::new(f.checker(routes(&[])));

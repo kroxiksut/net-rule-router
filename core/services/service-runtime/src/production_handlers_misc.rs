@@ -1543,36 +1543,56 @@ impl MonitoredAdaptersSnapshotProvider {
     /// File an automatic observation only when the OS adapter id captured by
     /// the probe still selects the same unique source in the live rows.
     /// This does not prove that the interface was not recreated with the same id.
-    pub fn remember_observed_external_for_id(
+    pub fn remember_observed_external(
         &self,
-        sid: &str,
-        os_adapter_id: &str,
-        local_ip: std::net::Ipv4Addr,
+        commit: crate::secondary_external_address::ObservedExitCommit<'_>,
         external_ip: std::net::Ipv4Addr,
-    ) {
-        if os_adapter_id.is_empty() {
-            return;
-        }
+    ) -> crate::secondary_external_address::ObservedExitCommitOutcome {
+        use crate::secondary_external_address::{
+            unambiguous_probe_adapter, ObservedExitCommitOutcome,
+        };
+
+        let link = commit.link();
         let (source, rows) = self.interface_rows.collect_rows(false);
         if !source.is_live() {
-            return;
+            return ObservedExitCommitOutcome::Unknown;
         }
         let mut sources = rows.iter().filter(|row| {
-            row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(local_ip)
+            row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(link.source_ipv4)
         });
         let Some(row) = sources.next() else {
-            return;
+            return ObservedExitCommitOutcome::Unknown;
         };
-        if sources.next().is_some() || row.adapter_name != os_adapter_id {
-            return;
+        if sources.next().is_some()
+            || rows
+                .iter()
+                .filter(|item| item.adapter_name == row.adapter_name)
+                .count()
+                != 1
+        {
+            return ObservedExitCommitOutcome::Unknown;
         }
-        if rows.iter().filter(|item| item.adapter_name == os_adapter_id).count() != 1 {
-            return;
+        if row.adapter_name != link.os_adapter_id {
+            return ObservedExitCommitOutcome::Stale;
+        }
+        // The richer interface rows have no index, so confirm the full
+        // identity against the platform's adapter facts after collecting them.
+        let Ok(adapters) = self.api.get_adapter_infos() else {
+            return ObservedExitCommitOutcome::Unknown;
+        };
+        let Some(adapter) = unambiguous_probe_adapter(&adapters, link.interface_index) else {
+            return ObservedExitCommitOutcome::Unknown;
+        };
+        if adapter.adapter_name != link.os_adapter_id
+            || adapter.ipv4_addresses.first() != Some(&link.source_ipv4)
+        {
+            return ObservedExitCommitOutcome::Stale;
         }
         let Ok(mut cache) = self.last_external.lock() else {
-            return;
+            return ObservedExitCommitOutcome::Unknown;
         };
-        self.file_fresh_external(&mut cache, row, &external_ip.to_string(), sid);
+        let external_ip = external_ip.to_string();
+        commit.commit(|| self.file_fresh_external(&mut cache, row, &external_ip, &link.sid))
     }
     pub fn new(
         api: Arc<dyn nrr_platform_api::route_table::RouteTablePort>,
@@ -1625,33 +1645,6 @@ impl MonitoredAdaptersSnapshotProvider {
     pub fn with_address_recorder(mut self, recorder: Arc<dyn AdapterAddressRecorder>) -> Self {
         self.address_recorder = Some(recorder);
         self
-    }
-
-    /// Compatibility helper for older tests: resolve a unique test row, then
-    /// exercise the same identity-checked path as the production sink.
-    #[cfg(test)]
-    fn remember_observed_external(
-        &self,
-        sid: &str,
-        local_ip: std::net::Ipv4Addr,
-        external_ip: std::net::Ipv4Addr,
-    ) {
-        let (source, rows) = self.interface_rows.collect_rows(false);
-        if !source.is_live() {
-            return;
-        }
-        let mut matches = rows
-            .iter()
-            .filter(|row| row.local_ip.trim().parse::<std::net::Ipv4Addr>().ok() == Some(local_ip));
-        let Some(row) = matches.next() else {
-            return;
-        };
-        // A shared source address does not identify which adapter was probed.
-        // Refuse the observation until the platform can establish identity.
-        if matches.next().is_some() {
-            return;
-        }
-        self.remember_observed_external_for_id(sid, &row.adapter_name, local_ip, external_ip);
     }
 
     /// Remember a fresh result for `row` under whoever obtained it, and keep
