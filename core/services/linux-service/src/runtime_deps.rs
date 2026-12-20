@@ -53,6 +53,7 @@ use nrr_service_runtime::{HealthAggregator, IpcServer};
 use crate::unix_socket_server::UnixDomainSocketServer;
 
 mod drop_observation;
+mod system_dns_diagnostics;
 
 use nrr_platform_api::enforcement::{EgressBindingSource, PolicyEnforcer};
 use nrr_platform_linux::logind::LogindActivePrincipals;
@@ -282,6 +283,9 @@ pub(crate) fn build_runtime_deps(
                     .collect::<Vec<_>>()
             }) as nrr_service_runtime::dns_resolver_ports::ResolverPrincipalsFn
         });
+    if let (Some(center), Some(served)) = (dns_compatibility.as_ref(), served_principals.as_ref()) {
+        system_dns_diagnostics::attach(center, Arc::clone(served));
+    }
     // Made before the resolver's threads exist, so each can hold a lease on it.
     let task_liveness = Arc::new(
         nrr_service_runtime::task_liveness::TaskLiveness::new(Arc::clone(&health))
@@ -393,7 +397,11 @@ pub(crate) fn build_runtime_deps(
         // The pass just published the foreign tunnels the upstream must avoid.
         let follow_tunnels =
             crate::dns_stack::upstream_follower(&dns_capture, Arc::clone(&controller));
+        let dns_compatibility = dns_compatibility.clone();
         cycle.set_presence_listener(Arc::new(move || {
+            if let Some(center) = dns_compatibility.as_ref() {
+                center.refresh_system_dns_isolation();
+            }
             controller.try_tick_observed().log_arming("presence-pass");
             if let Some(follow) = follow_tunnels.as_ref() {
                 follow();

@@ -86,7 +86,9 @@ fn ip_insight_unverified_service_offers_legacy_revocation_only() {
             drain(&mut app, &fake);
             assert_eq!(
                 fake.sent(IpcOperationName::IpInsightConsentSet),
-                vec![json!({"provider": "ip2location.io", "expected_revision": revision, "allowed": false})]
+                vec![
+                    json!({"provider": "ip2location.io", "expected_revision": revision, "allowed": false})
+                ]
             );
         }
     }

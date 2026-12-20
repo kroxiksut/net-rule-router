@@ -22,6 +22,7 @@ members = [
   "core/client-logic",
   "shared/contracts",
   "apps/cli",
+  "apps/ctl",
   "apps/tui",
   "apps/browser-native-host",
   "apps/desktop/qt-host",
@@ -41,7 +42,7 @@ exclude = ["fuzz", "third_party/tappers", "third_party/nrr-zbus"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1-dev-171226-1"
+version = "0.1.1-dev-201226-1"
 edition = "2021"
 rust-version = "1.94.1"
 license = "MPL-2.0"

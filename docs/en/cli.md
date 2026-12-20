@@ -112,3 +112,31 @@ These are decisions, not gaps:
 - No non-interactive privilege: no tokens or keys as a substitute for the operating system's own elevation prompt.
 
 Automation of routing policy is out of scope for this console by design. Keeping a single machine alive — including recovering it — is not, and never will be.
+
+## Structured local diagnostics with `nrr-ctl` (development)
+
+The separate `nrr-ctl` client provides a versioned JSON interface for a matching development build of the service. Run it under the current user account. Its currently implemented operations are:
+
+| Command | Result |
+|---|---|
+| `nrr-ctl status` | Service registration and run state reported by the service manager. |
+| `nrr-ctl build-info` | Client version; commit and dirty status may be `null` when unavailable. |
+| `nrr-ctl connections list` | Observed adapter states, assigned roles and reported Fail-Closed state. |
+| `nrr-ctl rules list` | The current user's visible rules and revision. Application paths and comments are omitted. |
+| `nrr-ctl dns check` | A fresh DNS diagnostic for the current user, with a bounded wait of up to 30 seconds. |
+| `nrr-ctl events list [--cursor <cursor>]` | A bounded page of fixed DNS and network diagnostic summaries. Use the returned `next-cursor` for the next page; a page can contain no matching summaries. |
+| `nrr-ctl connections preview <primary\|secondary> <adapter-id> [--expect-fingerprint <fingerprint>]` | Read-only preview of an adapter assignment against the current user's stored policy and cached live adapter snapshot. |
+| `nrr-ctl connections propose <primary\|secondary> <adapter-id> --expect-fingerprint <fingerprint>` | Prepare an assignment against the previewed policy fingerprint. |
+| `nrr-ctl connections unbind-propose <primary\|secondary> [--expect-fingerprint <fingerprint>]` | Prepare removal of one saved role assignment. |
+| `nrr-ctl connections confirm` | Confirm a prepared connection change using the token on standard input. |
+| `nrr-ctl rules preview <primary\|secondary> domain <domain> (--base-revision <revision>\|--no-rules)` | Preview adding a domain rule. |
+| `nrr-ctl rules preview <primary\|secondary> delete <rule-id> --base-revision <revision>` | Preview deleting one rule from the given revision. |
+| `nrr-ctl rules confirm` | Confirm a prepared rule change using the token on standard input. |
+
+Each response contains `schema_version`, `command`, `ok` and either `result` or `error.code`. Exit code `0` indicates a successful operation, `1` a failed or invalidated observation, `2` invalid arguments, `3` denied access, `5` an unavailable service or observation, and `6` an unsupported operation. For DNS checks, `result.status: "complete"` indicates that the observation finished. Inspect the readiness fields for the actual outcome. The diagnostic does not change resolver settings; it does not certify the routing path or absence of leaks. The existing operating system permissions and service authentication apply throughout.
+
+A snapshot beyond 4096 rows, or a JSON result beyond 4 MiB, returns `snapshot-too-large` instead of a partial list. A busy DNS check returns `observation-busy`; allow the existing check to finish before making another request. A valid commit and dirty status supplied at build time can be embedded in the client's response. Missing or invalid provenance is reported as `null`.
+
+Event summaries contain only a timestamp and a fixed event kind; each page examines at most 50 source entries using the caller's diagnostic audience, even for an elevated client. Connection previews report the selected adapter, current binding, and a fingerprint of the observed stored policy. Supply that fingerprint to detect a changed policy on a later preview. The fingerprint is not an approval or a durable compare-and-swap revision. All previews require review and leave the policy unchanged.
+
+Review the returned proposal before confirming it. Confirmation reads its token from standard input until EOF, not from a command-line argument. Tokens are bound to the caller and reviewed operation, are single-use, and can be rejected when the underlying state changes. A successful confirmation records the policy change; it does not by itself prove the operating system routed traffic through the selected connection.

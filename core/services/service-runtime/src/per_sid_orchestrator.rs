@@ -144,6 +144,7 @@ mod builder;
 mod deny_only;
 mod findings;
 mod plan;
+mod readback_hosts;
 mod service_accounts;
 use service_accounts::OwnerGuard;
 #[cfg(test)]

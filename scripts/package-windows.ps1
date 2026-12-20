@@ -821,7 +821,7 @@ if (-not $SkipBuild) {
             $previousStamp[$key] = [Environment]::GetEnvironmentVariable($key)
             [Environment]::SetEnvironmentVariable($key, $stamp[$key])
         }
-        $packages = @('-p', 'nrr-windows-service', '-p', 'nrr-cli', '-p', 'nrr-tui', '-p', 'nrr-browser-native-host')
+        $packages = @('-p', 'nrr-windows-service', '-p', 'nrr-cli', '-p', 'nrr-tui', '-p', 'nrr-ctl', '-p', 'nrr-browser-native-host')
         if (-not $Headless) {
             $packages += @('-p', 'nrr-launcher')
         }
@@ -846,7 +846,7 @@ New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 # folder this script recognises as its own, so -Force can clean it up.
 Set-Content -Path (Join-Path $packageRoot $markerName) -Value 'Produced by scripts/package-windows.ps1' -Encoding ASCII
 
-$executables = @('nrr-service.exe', 'nrr-cli.exe', 'nrr-tui.exe', 'nrr-browser-native-host.exe')
+$executables = @('nrr-service.exe', 'nrr-cli.exe', 'nrr-tui.exe', 'nrr-ctl.exe', 'nrr-browser-native-host.exe')
 if (-not $Headless) {
     $executables = @('NetRuleRouter.exe', 'NetRuleRouterTray.exe') + $executables
 }

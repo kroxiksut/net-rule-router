@@ -138,6 +138,76 @@ fn an_explicit_uncached_name_can_be_confirmed_without_automatic_probe_consent() 
     assert!(engine.candidates(BOB).is_empty());
 }
 
+fn manual_site_during_shared_update(answer: Option<Ipv4Addr>) -> (Fixture, SiteCheckReport) {
+    use crate::dns_resolver::{ResolveError, ResolvedAddresses, UpstreamResolver};
+
+    struct DuringLookup {
+        shared: Arc<MockFqdnCacheLookup>,
+        answer: Option<Ipv4Addr>,
+    }
+
+    impl UpstreamResolver for DuringLookup {
+        fn resolve_within(
+            &self,
+            host: &str,
+            _: nrr_platform_api::dns::AddressFamily,
+            _: Duration,
+        ) -> Result<ResolvedAddresses, ResolveError> {
+            // Bob's lookup populates the machine cache after Alice's miss,
+            // before her own resolver finishes. No timing dependence.
+            self.shared.set_ips(host, vec![ip(42)]);
+            let address = self
+                .answer
+                .ok_or_else(|| ResolveError::Unavailable("timeout".to_owned()))?;
+            Ok(ResolvedAddresses {
+                addresses: vec![IpAddr::V4(address)],
+                ttl_seconds: 30,
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    let checker = f.checker(covering(&[]));
+    let shared = Arc::clone(&f.cache);
+    checker.attach_manual(ManualSiteCheckWiring {
+        limits: Arc::new(|_| crate::path_probe::ProbeLimits::default()),
+        rules: Arc::new(ManualRules::default()),
+        primary_default: Arc::new(|_| true),
+        os_cache: Arc::new(nrr_platform_api::dns::NoopDnsCacheRead),
+        resolver_for: Arc::new(move |sid| {
+            assert_eq!(sid, ALICE);
+            Some(Arc::new(DuringLookup {
+                shared: Arc::clone(&shared),
+                answer,
+            }))
+        }),
+    });
+    let report = checker.check_in_mode(ALICE, "shared.example", SiteCheckMode::DiagnosticOnly);
+    (f, report)
+}
+
+#[test]
+fn manual_site_does_not_probe_another_users_address_after_its_own_dns_answer() {
+    let (f, report) = manual_site_during_shared_update(Some(ip(31)));
+    let asked = f.probe.asked.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(
+        &*asked,
+        &[(ip(31), "shared.example".to_owned(), Some(MAIN))]
+    );
+    assert_eq!(report.names[0].address, ip(31).to_string());
+    assert_eq!(report.names[0].real_addresses, vec![ip(31).to_string()]);
+}
+
+#[test]
+fn manual_site_does_not_fall_back_to_another_users_address_after_dns_failure() {
+    let (f, report) = manual_site_during_shared_update(None);
+    let asked = f.probe.asked.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(asked.is_empty(), "unexpected connection: {asked:?}");
+    assert_eq!(report.names[0].answer, "no-address");
+    assert!(report.names[0].real_addresses.is_empty());
+    assert!(report.request_sender.is_none());
+}
+
 #[test]
 fn reading_a_typed_os_cached_name_does_not_resolve_guessed_sign_in_names() {
     use nrr_platform_api::dns::{MockDnsCacheRead, OsCachedResolution};

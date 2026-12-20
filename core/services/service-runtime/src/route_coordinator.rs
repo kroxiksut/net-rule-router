@@ -41,6 +41,7 @@ use crate::route_reconciler::{
 use crate::secondary_liveness::SecondaryLivenessTracker;
 
 mod binding_resolver;
+mod dns_source_diagnostics;
 mod exemptions;
 mod notice_latches;
 
@@ -311,6 +312,8 @@ pub struct SecondaryRouteCoordinator {
     /// exemptions and probe paths, so without the latch each of them re-warns.
     /// Cleared whenever the binding resolves to a target again.
     no_next_hop_logged: Mutex<std::collections::HashSet<String>>,
+    /// Bounded transition state for DNS source diagnostics.
+    dns_source_diagnostics: dns_source_diagnostics::Diagnostics,
     /// SIDs already logged as having no route policy in the current spell.
     /// Until the first-run wizard writes one, every resolve finds none — at
     /// reconcile cadence that was a line every second or two.

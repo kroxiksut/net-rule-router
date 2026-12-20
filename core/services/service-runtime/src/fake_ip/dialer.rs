@@ -133,6 +133,11 @@ pub trait RelayNameResolver: Send + Sync {
     /// Addresses for `hostname`, best first. Empty means "could not find out",
     /// which fails the dial.
     fn resolve(&self, hostname: &str) -> Vec<IpAddr>;
+
+    /// Resolve for the flow's owner and selected route, when known.
+    fn resolve_for(&self, hostname: &str, _owner: Option<&str>, _route: RouteRole) -> Vec<IpAddr> {
+        self.resolve(hostname)
+    }
 }
 
 /// Failure to establish or use an upstream connection.
@@ -328,15 +333,15 @@ pub struct SystemRelayDialer {
     failed: Arc<FailedAddresses>,
 }
 
-/// Addresses that recently did not answer, per route: an address dead over the
-/// primary link may well answer over the secondary.
+/// Addresses that recently did not answer, per owner and route. Different
+/// principals can use different links for the same route role.
 #[derive(Default)]
 struct FailedAddresses {
-    at: Mutex<HashMap<(RouteRole, IpAddr), Instant>>,
+    at: Mutex<HashMap<(Option<String>, RouteRole, IpAddr), Instant>>,
 }
 
 impl FailedAddresses {
-    fn remember(&self, route: RouteRole, ip: IpAddr, now: Instant) {
+    fn remember(&self, owner: Option<&str>, route: RouteRole, ip: IpAddr, now: Instant) {
         let mut at = self.at.lock().unwrap_or_else(|p| p.into_inner());
         if at.len() >= FAILED_ADDRESS_CAP {
             at.retain(|_, failed| now.saturating_duration_since(*failed) < FAILED_ADDRESS_MEMORY);
@@ -345,31 +350,39 @@ impl FailedAddresses {
             if let Some(oldest) = at
                 .iter()
                 .min_by_key(|(_, failed)| **failed)
-                .map(|(k, _)| *k)
+                .map(|(k, _)| k.clone())
             {
                 at.remove(&oldest);
             }
         }
-        at.insert((route, ip), now);
+        at.insert((owner.map(str::to_owned), route, ip), now);
     }
 
-    fn forget(&self, route: RouteRole, ip: IpAddr) {
-        self.at
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(route, ip));
+    fn forget(&self, owner: Option<&str>, route: RouteRole, ip: IpAddr) {
+        self.at.lock().unwrap_or_else(|p| p.into_inner()).remove(&(
+            owner.map(str::to_owned),
+            route,
+            ip,
+        ));
     }
 
     /// Recently failed addresses move to the back; the order is kept otherwise.
-    fn order(&self, route: RouteRole, candidates: &mut [SocketAddr], now: Instant) {
+    fn order(
+        &self,
+        owner: Option<&str>,
+        route: RouteRole,
+        candidates: &mut [SocketAddr],
+        now: Instant,
+    ) {
         let at = self.at.lock().unwrap_or_else(|p| p.into_inner());
         if at.is_empty() {
             return;
         }
         candidates.sort_by_key(|address| {
-            at.get(&(route, address.ip())).is_some_and(|failed| {
-                now.saturating_duration_since(*failed) < FAILED_ADDRESS_MEMORY
-            })
+            at.get(&(owner.map(str::to_owned), route, address.ip()))
+                .is_some_and(|failed| {
+                    now.saturating_duration_since(*failed) < FAILED_ADDRESS_MEMORY
+                })
         });
     }
 }
@@ -481,7 +494,7 @@ impl SystemRelayDialer {
         };
         let started = Instant::now();
         let addresses: Vec<SocketAddr> = names
-            .resolve(&target.hostname)
+            .resolve_for(&target.hostname, target.owner.as_deref(), target.route)
             .into_iter()
             .take(MAX_DIAL_ADDRESSES)
             .map(|ip| SocketAddr::new(ip, target.port))
@@ -656,7 +669,12 @@ impl RelayDialer for SystemRelayDialer {
         let started = Instant::now();
         let several = candidates.len() > 1;
         if several {
-            self.failed.order(target.route, &mut candidates, started);
+            self.failed.order(
+                target.owner.as_deref(),
+                target.route,
+                &mut candidates,
+                started,
+            );
         }
         let mut failures: Vec<(SocketAddr, RelayError)> = Vec::new();
         let mut connected = None;
@@ -676,8 +694,12 @@ impl RelayDialer for SystemRelayDialer {
                 Err(refused @ RelayError::SourcePolicyRefused { .. }) => return Err(refused),
                 Err(error) => {
                     if several {
-                        self.failed
-                            .remember(target.route, address.ip(), Instant::now());
+                        self.failed.remember(
+                            target.owner.as_deref(),
+                            target.route,
+                            address.ip(),
+                            Instant::now(),
+                        );
                     }
                     failures.push((address, error));
                 }
@@ -691,7 +713,8 @@ impl RelayDialer for SystemRelayDialer {
             ));
         };
         if several {
-            self.failed.forget(target.route, address.ip());
+            self.failed
+                .forget(target.owner.as_deref(), target.route, address.ip());
         }
         if let Some((failed, _)) = failures.first() {
             tracing::info!(
@@ -1498,22 +1521,49 @@ mod tests {
         let a: SocketAddr = "192.0.2.1:443".parse().expect("a");
         let b: SocketAddr = "192.0.2.2:443".parse().expect("b");
         let then = Instant::now();
-        failed.remember(RouteRole::Primary, a.ip(), then);
+        failed.remember(None, RouteRole::Primary, a.ip(), then);
 
         let mut order = vec![a, b];
-        failed.order(RouteRole::Secondary, &mut order, then);
+        failed.order(None, RouteRole::Secondary, &mut order, then);
         assert_eq!(
             order,
             vec![a, b],
             "dead over the primary says nothing of the secondary"
         );
 
-        failed.order(RouteRole::Primary, &mut order, then);
+        failed.order(None, RouteRole::Primary, &mut order, then);
         assert_eq!(order, vec![b, a]);
 
         let mut order = vec![a, b];
-        failed.order(RouteRole::Primary, &mut order, then + FAILED_ADDRESS_MEMORY);
+        failed.order(
+            None,
+            RouteRole::Primary,
+            &mut order,
+            then + FAILED_ADDRESS_MEMORY,
+        );
         assert_eq!(order, vec![a, b], "the memory expires");
+    }
+
+    #[test]
+    fn one_users_failed_address_does_not_reorder_another_users_dial() {
+        let failed = FailedAddresses::default();
+        let a: SocketAddr = "192.0.2.1:443".parse().expect("a");
+        let b: SocketAddr = "192.0.2.2:443".parse().expect("b");
+        let now = Instant::now();
+        // Alice's Secondary failed. Bob's Secondary may be a different link.
+        failed.remember(Some("alice"), RouteRole::Secondary, a.ip(), now);
+        let mut bobs_candidates = vec![a, b];
+        failed.order(Some("bob"), RouteRole::Secondary, &mut bobs_candidates, now);
+        assert_eq!(bobs_candidates, vec![a, b]);
+        failed.forget(Some("bob"), RouteRole::Secondary, a.ip());
+        let mut alices_candidates = vec![a, b];
+        failed.order(
+            Some("alice"),
+            RouteRole::Secondary,
+            &mut alices_candidates,
+            now,
+        );
+        assert_eq!(alices_candidates, vec![b, a]);
     }
 
     #[test]
@@ -1521,7 +1571,7 @@ mod tests {
         let failed = FailedAddresses::default();
         let now = Instant::now();
         for n in 0..u32::try_from(FAILED_ADDRESS_CAP + 50).expect("small") {
-            failed.remember(RouteRole::Primary, IpAddr::from(n.to_be_bytes()), now);
+            failed.remember(None, RouteRole::Primary, IpAddr::from(n.to_be_bytes()), now);
         }
         let held = failed.at.lock().expect("lock").len();
         assert_eq!(held, FAILED_ADDRESS_CAP);

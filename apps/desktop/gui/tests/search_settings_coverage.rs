@@ -150,9 +150,9 @@ fn controls(source: &str) -> Vec<Control> {
                 }
                 if depth == 1
                     && t.text == "searchTargetId"
-                    && !body
+                    && body
                         .get(j.wrapping_sub(1))
-                        .is_some_and(|previous| previous.text == ".")
+                        .is_none_or(|previous| previous.text != ".")
                     && body.get(j + 1).is_some_and(|v| v.text == ":")
                 {
                     target = body

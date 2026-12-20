@@ -52,7 +52,8 @@ mod dns_compatibility;
 pub use dns_compatibility::{
     dns_compatibility_actions, DnsCompatibilityAction, DnsCompatibilityDto,
     DnsCompatibilityIssueDto, DnsCompatibilityRecheckRequest, DnsCompatibilityStatus,
-    DnsResolverReadinessDto, SystemDnsPathStatus,
+    DnsObservationGetResponse, DnsObservationStartRequest, DnsObservationStatus,
+    DnsObservationTicket, DnsResolverReadinessDto, SystemDnsIsolationStatus, SystemDnsPathStatus,
 };
 
 use crate::auto_rule::RuleOrigin;
@@ -81,6 +82,12 @@ pub enum ContractNegotiateClientKind {
     Tui,
     /// The narrow browser Native Messaging adapter.
     BrowserNative,
+    /// Dedicated read-only automation client.
+    Ctl,
+    /// Automation caller confirming its own reviewed rules edit.
+    CtlRulesWriter,
+    /// Automation caller confirming its own reviewed connection assignment.
+    CtlConnectionWriter,
 }
 
 impl ContractNegotiateClientKind {
@@ -98,6 +105,9 @@ impl ContractNegotiateClientKind {
             Self::Console => crate::ipc::IpcClientProfile::AdminConsole,
             Self::Tui => crate::ipc::IpcClientProfile::Tui,
             Self::BrowserNative => crate::ipc::IpcClientProfile::BrowserNative,
+            Self::Ctl => crate::ipc::IpcClientProfile::CtlReadOnly,
+            Self::CtlRulesWriter => crate::ipc::IpcClientProfile::CtlRulesWriter,
+            Self::CtlConnectionWriter => crate::ipc::IpcClientProfile::CtlConnectionWriter,
         }
     }
 }
@@ -270,6 +280,35 @@ pub struct SnapshotInterfacesResponse {
     pub rows: Vec<InterfaceRowDto>,
 }
 
+/// Saved connection bindings for the identified automation caller. This is
+/// read independently from the live adapter snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum CtlSavedBindings {
+    Present {
+        primary: Option<CtlSavedBinding>,
+        secondary: Option<CtlSavedBinding>,
+    },
+    Absent,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlSavedBinding {
+    pub stable_id: String,
+    pub known_stable_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlSnapshotInterfacesResponse {
+    #[serde(flatten)]
+    pub snapshot: SnapshotInterfacesResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_bindings: Option<CtlSavedBindings>,
+}
+
 /// Wire mirror of the enriched adapter row the GUI list
 /// renders. Slug strings match the GUI cold-start `interface_rows_json`
 /// shape one-to-one, so a live-refresh row renders identically to a
@@ -434,6 +473,118 @@ pub struct LogsListRequest {
 }
 
 pub type LogsListResponse = PageResult<LogEntryDto>;
+
+/// A bounded page of fixed diagnostic summaries for the automation client.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlDiagnosticEventsRequest {
+    #[serde(default)]
+    pub cursor: Option<crate::pagination::PageCursor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CtlDiagnosticEventKind {
+    NetworkChanged,
+    DnsNetworkInvalidated,
+    DnsClockInvalidated,
+    DnsAutomaticRecheckStarted,
+    DnsRecheckNetworkChanged,
+    DnsNetworkWatchUnavailable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlDiagnosticEvent {
+    pub created_at: i64,
+    pub kind: CtlDiagnosticEventKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlDiagnosticEventsResponse {
+    pub items: Vec<CtlDiagnosticEvent>,
+    pub next_cursor: Option<crate::pagination::PageCursor>,
+    pub stale: bool,
+}
+
+/// A read-only proposal about one role. It carries no authority to apply it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlConnectionPreviewRequest {
+    pub role: crate::RouteRole,
+    pub adapter_id: String,
+    #[serde(default)]
+    pub expected_policy_fingerprint: Option<String>,
+}
+
+/// A request to review an assignment against a previously read policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlConnectionProposeRequest {
+    pub role: crate::RouteRole,
+    pub adapter_id: String,
+    pub expected_policy_fingerprint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbind: bool,
+}
+
+/// A bounded review and its one-use confirmation token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlConnectionProposeResponse {
+    pub role: crate::RouteRole,
+    pub adapter_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbind: bool,
+    pub current_adapter_id: Option<String>,
+    pub policy_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_policy: Option<FirstPolicyDto>,
+    pub confirmation_token: String,
+    pub requires_review: bool,
+}
+
+/// A request to review a bounded edit to the caller's own rule set.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlRulesPreviewRequest {
+    pub route: crate::RouteRole,
+    pub rule_type: CtlRuleType,
+    pub value: String,
+    pub base_revision: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CtlRuleType {
+    Domain,
+    Delete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlRulesPreviewResponse {
+    pub route: crate::RouteRole,
+    pub rule_type: CtlRuleType,
+    pub value: String,
+    pub base_revision: String,
+    pub confirmation_token: String,
+    pub review_risk_level: ReviewRiskLevel,
+    pub requires_review: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CtlConnectionPreviewResponse {
+    pub role: crate::RouteRole,
+    pub adapter_id: String,
+    pub current_adapter_id: Option<String>,
+    pub policy_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_policy: Option<FirstPolicyDto>,
+    pub requires_review: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

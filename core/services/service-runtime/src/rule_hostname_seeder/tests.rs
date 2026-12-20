@@ -237,7 +237,7 @@ fn suffix_rule_apex_is_seeded() {
     let resolver = Arc::new(MockDnsResolver::new());
     resolver.set_response(
         "example.com",
-        record("example.com", &[Ipv4Addr::new(203, 0, 113, 5)]),
+        record("example.com", &[Ipv4Addr::new(10, 77, 0, 5)]),
     );
     let (cache, lookup) = in_memory_cache();
     let suffix = CanonicalRule {
@@ -263,7 +263,7 @@ fn suffix_rule_apex_is_seeded() {
     assert_eq!(sum.resolved, 1);
     assert_eq!(
         lookup.ips_for_hostname("example.com"),
-        vec![Ipv4Addr::new(203, 0, 113, 5)]
+        vec![Ipv4Addr::new(10, 77, 0, 5)]
     );
 }
 
@@ -633,7 +633,7 @@ fn a_resolvable_apex_is_never_parked() {
     let resolver = Arc::new(MockDnsResolver::new());
     resolver.set_response(
         "live.example.com",
-        record("live.example.com", &[Ipv4Addr::new(203, 0, 113, 7)]),
+        record("live.example.com", &[Ipv4Addr::new(10, 77, 0, 7)]),
     );
     let (cache, lookup) = in_memory_cache();
     let rules = Arc::new(FakeRules::new(
@@ -662,7 +662,7 @@ fn a_resolvable_apex_is_never_parked() {
     assert!(s.apex_absent("dead.example.com"));
     assert_eq!(
         lookup.ips_for_hostname("live.example.com"),
-        vec![Ipv4Addr::new(203, 0, 113, 7)]
+        vec![Ipv4Addr::new(10, 77, 0, 7)]
     );
     assert_eq!(last.already_cached, 1, "the live apex stays warm in cache");
     assert_eq!(last.apex_absent, 1);
@@ -698,14 +698,14 @@ fn an_apex_that_starts_answering_forgets_its_negatives() {
     // The zone starts publishing an address before the threshold is met.
     resolver.set_response(
         "waking.example.com",
-        record("waking.example.com", &[Ipv4Addr::new(198, 51, 100, 9)]),
+        record("waking.example.com", &[Ipv4Addr::new(10, 77, 0, 9)]),
     );
     let sum = s.seed_for_principal("S-A", SystemTime::now());
     assert_eq!(sum.resolved, 1);
     assert!(!s.apex_absent("waking.example.com"));
     assert_eq!(
         lookup.ips_for_hostname("waking.example.com"),
-        vec![Ipv4Addr::new(198, 51, 100, 9)]
+        vec![Ipv4Addr::new(10, 77, 0, 9)]
     );
 }
 

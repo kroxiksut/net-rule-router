@@ -1062,6 +1062,11 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
                 Arc::clone(ts) as Arc<dyn nrr_service_runtime::TrafficStatsWriter>,
             );
         }
+        if let Some(state_conn) = settings_conn.as_ref() {
+            deps = deps.with_ctl_rules_source(Arc::new(ProductionRulesProvider::new(Arc::clone(
+                state_conn,
+            ))));
+        }
         // Expected-route inputs for the conn-trace viewer: rules +
         // FQDN cache + routing-active SID. Each row then carries where policy
         // EXPECTS it to egress, so the GUI can flag a secondary-expected flow

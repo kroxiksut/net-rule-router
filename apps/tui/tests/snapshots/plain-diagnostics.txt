@@ -13,9 +13,10 @@ Screens:
 Screen: Status
 Service: OK
 Rules status:
-  Rules are working
-  Your rules are working.
+  Check shared-IP routing
+  Sites sharing an IP may not follow different rules; review Routing settings.
   Service: healthy
+  There is not enough information for a virtual-address recommendation. Review Routing settings and Diagnostics; sites sharing an IP may use the same connection.
 Connections:
   Main connection: Ethernet — Example Network Adapter — Available — Rules applied
   Additional connection (e.g. VPN): Example Tunnel — Example Network Adapter — Available — Rules applied

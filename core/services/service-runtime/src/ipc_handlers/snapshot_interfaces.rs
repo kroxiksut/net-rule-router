@@ -8,7 +8,9 @@ use crate::ipc::{
     HandlerOutcome, IpcError, IpcErrorCode, IpcHandler, IpcRequestContext, IpcRequestEnvelope,
 };
 use crate::ipc_handlers::payloads::SnapshotInterfacesRequest;
-use crate::ipc_handlers::providers::{AdaptersSnapshotProvider, FailClosedStateProbe};
+use crate::ipc_handlers::providers::{
+    AdaptersSnapshotProvider, FailClosedStateProbe, RoutePolicyProvider,
+};
 
 pub struct SnapshotInterfacesHandler {
     adapters: Arc<dyn AdaptersSnapshotProvider>,
@@ -18,6 +20,7 @@ pub struct SnapshotInterfacesHandler {
     /// GUI banner gets a fresh value on every snapshot read. `None`
     /// keeps the banner hidden.
     fail_closed_probe: Option<Arc<dyn FailClosedStateProbe>>,
+    route_policy: Option<Arc<dyn RoutePolicyProvider>>,
 }
 
 impl SnapshotInterfacesHandler {
@@ -25,6 +28,7 @@ impl SnapshotInterfacesHandler {
         Self {
             adapters,
             fail_closed_probe: None,
+            route_policy: None,
         }
     }
 
@@ -33,6 +37,11 @@ impl SnapshotInterfacesHandler {
     /// doesn't care about the banner can omit this entirely.
     pub fn with_fail_closed_probe(mut self, probe: Arc<dyn FailClosedStateProbe>) -> Self {
         self.fail_closed_probe = Some(probe);
+        self
+    }
+
+    pub fn with_route_policy(mut self, policy: Arc<dyn RoutePolicyProvider>) -> Self {
+        self.route_policy = Some(policy);
         self
     }
 }
@@ -49,13 +58,62 @@ impl IpcHandler for SnapshotInterfacesHandler {
             })?
         };
 
+        if matches!(
+            ctx.client_profile,
+            nrr_shared::ipc::IpcClientProfile::CtlReadOnly
+                | nrr_shared::ipc::IpcClientProfile::CtlRulesWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlConnectionWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlAutomation
+        ) && (ctx.caller_stored().is_empty() || req.force_refresh)
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "automation requires an identified caller and a cached interface snapshot"
+                    .to_owned(),
+                diagnostics_id: None,
+            });
+        }
+
         let mut resp = self
             .adapters
             .adapters_snapshot_for(req.force_refresh, ctx.caller_stored());
         if let Some(probe) = &self.fail_closed_probe {
             resp.secondary = probe.probe(ctx.caller_stored(), &resp.adapters);
         }
-        serde_json::to_value(resp).map_err(|e| IpcError {
+        let is_ctl = matches!(
+            ctx.client_profile,
+            nrr_shared::ipc::IpcClientProfile::CtlReadOnly
+                | nrr_shared::ipc::IpcClientProfile::CtlRulesWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlConnectionWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlAutomation
+        );
+        let saved_bindings = if is_ctl {
+            use nrr_shared::ipc_payloads::{CtlSavedBinding, CtlSavedBindings};
+            let binding = |value: nrr_shared::ipc_payloads::RouteBindingDto| CtlSavedBinding {
+                stable_id: value.stable_id,
+                known_stable_ids: value.known_stable_ids,
+            };
+            Some(match self.route_policy.as_ref() {
+                Some(policy) => match policy.get_for_sid(ctx.caller_stored()) {
+                    Some(value) => CtlSavedBindings::Present {
+                        primary: value.primary.map(binding),
+                        secondary: value.secondary.map(binding),
+                    },
+                    None if policy.policy_absent_for_sid(ctx.caller_stored()) == Some(true) => {
+                        CtlSavedBindings::Absent
+                    }
+                    None => CtlSavedBindings::Unavailable,
+                },
+                None => CtlSavedBindings::Unavailable,
+            })
+        } else {
+            None
+        };
+        serde_json::to_value(nrr_shared::ipc_payloads::CtlSnapshotInterfacesResponse {
+            snapshot: resp,
+            saved_bindings,
+        })
+        .map_err(|e| IpcError {
             code: IpcErrorCode::Internal,
             message: format!("snapshot.interfaces.get response serialisation failed: {e}"),
             diagnostics_id: None,
@@ -94,6 +152,36 @@ mod tests {
     }
 
     #[test]
+    fn automation_binding_projection_is_scoped_and_hidden_from_gui() {
+        use crate::ipc_handlers::providers::RoutePolicyProvider;
+        use nrr_shared::ipc_payloads::RoutePolicyDto;
+        struct AbsentPolicy;
+        impl RoutePolicyProvider for AbsentPolicy {
+            fn get_for_sid(&self, sid: &str) -> Option<RoutePolicyDto> {
+                assert_eq!(sid, "S-1-5-21-1-2-3-1000");
+                None
+            }
+            fn policy_absent_for_sid(&self, sid: &str) -> Option<bool> {
+                assert_eq!(sid, "S-1-5-21-1-2-3-1000");
+                Some(true)
+            }
+        }
+        let handler = SnapshotInterfacesHandler::new(Arc::new(FakeAdapters::empty()))
+            .with_route_policy(Arc::new(AbsentPolicy));
+        let gui = handler
+            .handle(&req(serde_json::json!({})), &ctx())
+            .expect("gui snapshot");
+        assert!(gui.get("saved-bindings").is_none());
+        let mut caller = ctx();
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        caller.caller_principal =
+            crate::UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1000").ok();
+        let ctl = handler
+            .handle(&req(serde_json::json!({})), &caller)
+            .expect("ctl snapshot");
+        assert_eq!(ctl["saved-bindings"]["status"], "absent");
+    }
+    #[test]
     fn returns_adapters_from_provider() {
         let provider = Arc::new(FakeAdapters::with_one(AdapterEntry {
             persistent_id: "pid-1".into(),
@@ -112,6 +200,23 @@ mod tests {
         assert_eq!(parsed.data_source, "windows-live");
         assert_eq!(parsed.adapters.len(), 1);
         assert_eq!(parsed.adapters[0].persistent_id, "pid-1");
+    }
+
+    #[test]
+    fn automation_cannot_refresh_interfaces_or_read_without_an_owner() {
+        let provider = Arc::new(FakeAdapters::empty());
+        let h = SnapshotInterfacesHandler::new(provider.clone());
+        let mut caller = IpcRequestContext {
+            client_profile: IpcClientProfile::CtlReadOnly,
+            ..ctx()
+        };
+        assert!(h.handle(&req(serde_json::json!({})), &caller).is_err());
+        caller.caller_principal = Some(crate::UserPrincipal::from_linux_uid(1000));
+        assert!(h
+            .handle(&req(serde_json::json!({ "force-refresh": true })), &caller)
+            .is_err());
+        assert!(!provider.last_force_refresh.load(Ordering::Relaxed));
+        assert!(h.handle(&req(serde_json::json!({})), &caller).is_ok());
     }
 
     #[test]

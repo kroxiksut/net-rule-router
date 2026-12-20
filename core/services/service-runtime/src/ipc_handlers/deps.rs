@@ -212,6 +212,9 @@ pub struct IpcHandlerDeps {
     /// absent (degraded boot / tests) → rows carry an empty `expected_route`.
     /// Wired via `with_conn_trace_expectation(...)`.
     pub conn_trace_expectation: Option<diagnostics_handlers::ConnTraceExpectation>,
+    /// Full stored rules for reviewed ctl edits. Unavailable in degraded boot
+    /// or fixtures unless explicitly supplied.
+    pub ctl_rules_source: Option<Arc<dyn crate::per_sid_orchestrator::RulesProvider>>,
     /// Read-only view of the live hostname → fake-address (fake-IP) map
     /// (from the shared `FakeIpAssembly`), so the cache viewer and synthetic
     /// explain probe can surface the virtual address a host resolves to.
@@ -338,6 +341,7 @@ impl IpcHandlerDeps {
             unix_sys_uid_max: None,
             third_party_integrity: None,
             conn_trace_expectation: None,
+            ctl_rules_source: None,
             // No fake-IP view by default (field stays empty). Production
             // shares the assembly's view via `with_fake_ip_bindings`.
             fake_ip_bindings: None,
@@ -736,6 +740,15 @@ impl IpcHandlerDeps {
         active_sid: crate::dns_observation_consumer::ActiveSidFn,
     ) -> Self {
         self.conn_trace_expectation = Some((rules, fqdn, active_sid));
+        self
+    }
+
+    /// Attach the per-principal stored-book reader for reviewed ctl edits.
+    pub fn with_ctl_rules_source(
+        mut self,
+        rules: Arc<dyn crate::per_sid_orchestrator::RulesProvider>,
+    ) -> Self {
+        self.ctl_rules_source = Some(rules);
         self
     }
 

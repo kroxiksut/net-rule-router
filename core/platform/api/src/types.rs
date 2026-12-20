@@ -463,6 +463,30 @@ fn set_has(set: &[(IpAddr, u8)], ip: IpAddr) -> bool {
 }
 
 impl WfpFilterSpec {
+    /// The narrow, address-independent shape emitted for an app kill-switch
+    /// permit or block. This alone does not establish that its peer exists.
+    #[must_use]
+    pub fn is_app_guard_candidate(&self) -> bool {
+        self.layer.supports_ale_scoping()
+            && self.user_sid.as_deref().is_some_and(|sid| !sid.is_empty())
+            && self
+                .app_pattern
+                .as_deref()
+                .is_some_and(|app| !app.is_empty())
+            && self.remote_ip.is_none()
+            && self.remote_ip_set.is_empty()
+            && self.remote_ip_set_v6.is_empty()
+            && self.remote_port.is_none()
+            && self.remote_subnet.is_none()
+            && self.remote_subnet_v6.is_none()
+            && self.remote_subnet_set.is_empty()
+            && self.ip_protocol.is_none()
+            && match self.action {
+                WfpAction::Permit => self.local_interface_luid.is_some_and(|luid| luid != 0),
+                WfpAction::Block => self.local_interface_luid.is_none(),
+            }
+    }
+
     /// Who this filter applies to.
     #[must_use]
     pub fn principal(&self) -> WfpPrincipal<'_> {
@@ -568,6 +592,37 @@ impl WfpFilterSpec {
         }
         Ok(())
     }
+}
+
+/// Maximum number of filters inspected by the diagnostic app-guard readback.
+pub const MAX_APP_GUARD_READBACK_FILTERS: usize = 256;
+
+/// Require a distinct permit and block for both ALE families for every app
+/// and principal. A partial set cannot confirm an app guard.
+pub fn app_guard_pairs_complete(specs: &[WfpFilterSpec]) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    let mut pairs = std::collections::HashMap::<(&str, &str), u8>::new();
+    for spec in specs {
+        if !spec.is_app_guard_candidate() || !ids.insert(spec.id.raw) {
+            return false;
+        }
+        let (Some(sid), Some(app)) = (spec.user_sid.as_deref(), spec.app_pattern.as_deref()) else {
+            return false;
+        };
+        let bit = match (spec.layer, spec.action) {
+            (WfpLayerKey::AleAuthConnectV4, WfpAction::Permit) => 1,
+            (WfpLayerKey::AleAuthConnectV4, WfpAction::Block) => 2,
+            (WfpLayerKey::AleAuthConnectV6, WfpAction::Permit) => 4,
+            (WfpLayerKey::AleAuthConnectV6, WfpAction::Block) => 8,
+            _ => return false,
+        };
+        let found = pairs.entry((sid, app)).or_default();
+        if *found & bit != 0 {
+            return false;
+        }
+        *found |= bit;
+    }
+    !pairs.is_empty() && pairs.values().all(|bits| *bits == 15)
 }
 
 /// A WFP filter as returned by enumeration (existing filter in the system).

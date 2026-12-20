@@ -122,6 +122,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     const service = connection?.serviceCheck?.();
     return {
       integration: connection?.status() || 'disconnected',
+      nrrConnectionFailure: connection?.failureReason?.() ?? null,
       nrrCapabilityStates: connection?.capabilityStates?.() ?? null,
       nrrBrowserSettings: connection?.browserSettings?.() ?? null,
       nrrSecondaryPolicy: connection?.secondaryPolicy?.() ?? null,

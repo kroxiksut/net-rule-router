@@ -573,6 +573,17 @@ impl WfpSession {
         self.api.wfp_enumerate_our_filters(self.token()?)
     }
 
+    /// Require every layer to answer. Use the partial enumeration above for
+    /// best-effort cleanup.
+    pub fn enumerate_our_filters_complete(&self) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+        self.api.wfp_enumerate_our_filters_complete(self.token()?)
+    }
+
+    /// Compare installed app guard pairs without changing the filter set.
+    pub fn verify_app_guard_pairs(&self, specs: &[WfpFilterSpec]) -> Result<bool, PlatformError> {
+        self.api.wfp_verify_app_guard_pairs(self.token()?, specs)
+    }
+
     fn token(&self) -> Result<&WfpEngineToken, PlatformError> {
         self.token.get().ok_or_else(|| PlatformError::Transient {
             operation: "wfp session",

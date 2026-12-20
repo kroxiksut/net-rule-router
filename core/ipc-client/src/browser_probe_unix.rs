@@ -13,14 +13,14 @@ use crate::protocol::{
 };
 use crate::wire::{read_frame, write_frame};
 
-struct DeadlineStream<F> {
-    stream: UnixStream,
-    deadline: Instant,
-    peer_alive: F,
+pub(crate) struct DeadlineStream<F> {
+    pub(crate) stream: UnixStream,
+    pub(crate) deadline: Instant,
+    pub(crate) peer_alive: F,
 }
 
 impl<F> DeadlineStream<F> {
-    fn remaining(&self) -> io::Result<std::time::Duration> {
+    pub(crate) fn remaining(&self) -> io::Result<std::time::Duration> {
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|value| !value.is_zero())

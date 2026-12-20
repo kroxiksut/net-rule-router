@@ -246,8 +246,12 @@ fn agreement_flaw(en: &str, ru: &str, version: &str) -> Option<String> {
             en.3, ru.3
         ));
     }
-    // `alpha.2` is of stage `alpha`.
-    let stage = pre.split('.').next().unwrap_or(pre);
+    // Dated development builds use the current alpha agreement.
+    let stage = if dated_development_build(pre) {
+        "alpha"
+    } else {
+        pre.split('.').next().unwrap_or(pre)
+    };
     let Some((_, en_word, ru_word)) = STAGES.iter().find(|(suffix, _, _)| *suffix == stage) else {
         return Some(format!(
             "no agreement stage known for version suffix `{pre}`"
@@ -263,6 +267,28 @@ fn agreement_flaw(en: &str, ru: &str, version: &str) -> Option<String> {
 
 /// Version suffix and the stage word each agreement names, in release order.
 const STAGES: [(&str, &str, &str); 2] = [("alpha", "alpha", "альфа"), ("beta", "beta", "бета")];
+
+fn dated_development_build(pre: &str) -> bool {
+    let Some(rest) = pre.strip_prefix("dev-") else {
+        return false;
+    };
+    let Some((date, number)) = rest.split_once('-') else {
+        return false;
+    };
+    date.len() == 6
+        && date.bytes().all(|c| c.is_ascii_digit())
+        && !number.starts_with('0')
+        && !number.is_empty()
+        && number.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[test]
+fn only_dated_development_builds_use_the_alpha_agreement() {
+    assert!(dated_development_build("dev-171226-1"));
+    for unknown in ["dev", "dev-nightly", "dev-171226-0", "dev-171226-1-extra"] {
+        assert!(!dated_development_build(unknown), "{unknown}");
+    }
+}
 
 #[test]
 fn a_linux_package_is_checked_against_its_list_as_it_is_built() {
@@ -294,6 +320,23 @@ fn no_windows_package_carries_debug_symbols_and_each_executable_has_them_aside()
         ),
         None
     );
+}
+
+#[test]
+fn automation_client_is_in_both_package_variants_without_new_windows_path_entry() {
+    let windows = manifest(&repo_file("packaging/windows/package-contents.txt"));
+    assert!(windows.contains(&("all".to_owned(), "nrr-ctl.exe".to_owned())));
+    assert!(windows.contains(&("symbols".to_owned(), "nrr_ctl.pdb".to_owned())));
+    let build = repo_file("scripts/package-windows.ps1");
+    assert!(build.contains("'-p', 'nrr-ctl'"));
+    assert!(build.contains("'nrr-ctl.exe'"));
+    let setup = repo_file("packaging/windows/setup-actions.ps1");
+    let console_images = setup
+        .lines()
+        .find(|line| line.starts_with("$NrrConsoleImages ="))
+        .expect("PATH commands");
+    assert!(!console_images.contains("nrr-ctl.exe"));
+    assert!(repo_file("scripts/package-linux.sh").contains("-p nrr-ctl"));
 }
 
 #[test]

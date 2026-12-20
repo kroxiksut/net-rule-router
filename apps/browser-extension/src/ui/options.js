@@ -13,8 +13,42 @@ const profileFilter = document.getElementById('profile-filter');
 const timezoneForm = document.getElementById('site-timezone-form');
 const copyTimezone = document.getElementById('copy-nrr-timezone');
 const timezoneStatus = document.getElementById('site-timezone-status');
-document.getElementById('site-timezone-panel').hidden =
-  !api.runtime.getManifest?.().permissions?.includes('userScripts');
+const timezonePanel = document.getElementById('site-timezone-panel');
+const timezonePermission = document.getElementById('site-timezone-permission');
+const timezonePermissionHelp = document.getElementById('site-timezone-permission-help');
+const timezonePermissionUrl = document.getElementById('timezone-permissions-url');
+const timezoneExperiment = Boolean(api.runtime.getManifest?.().permissions?.includes('userScripts'));
+timezonePanel.hidden = !timezoneExperiment;
+let permissionCheck = 0;
+
+async function refreshTimezonePermission() {
+  if (!timezoneExperiment) return;
+  const sequence = ++permissionCheck;
+  let allowed = false;
+  try {
+    await api.userScripts.getScripts();
+    allowed = true;
+  } catch {
+    // Chrome can revoke the permission while the options page is open.
+  }
+  if (sequence !== permissionCheck) return;
+  const statusKey = allowed ? 'site_timezone_permission_on' : 'site_timezone_permission_off';
+  timezonePermission.textContent = tr(statusKey);
+  timezonePermissionHelp.hidden = allowed;
+  document.getElementById('timezone-capability').textContent = tr(statusKey);
+  return allowed;
+}
+
+document.getElementById('open-timezone-permissions').addEventListener('click', async () => {
+  const url = `chrome://extensions/?id=${api.runtime.id}`;
+  try {
+    await api.tabs.create({ url });
+  } catch {
+    timezonePermissionUrl.hidden = false;
+    timezonePermissionUrl.value = url;
+    timezonePermissionUrl.select();
+  }
+});
 // The service currently supplies a regional profile, without a list of domain assignments.
 const assignments = null;
 let editorReturnFocus = null;
@@ -312,10 +346,16 @@ document.getElementById('disconnect-nrr').addEventListener('click', async () => 
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && snapshot) refreshConnection().catch(() => {});
+  if (!document.hidden) {
+    void refreshTimezonePermission();
+    if (snapshot) refreshConnection().catch(() => {});
+  }
 });
 setInterval(() => {
-  if (!document.hidden && snapshot) return refreshConnection().catch(() => {});
+  if (!document.hidden) {
+    void refreshTimezonePermission();
+    if (snapshot) return refreshConnection().catch(() => {});
+  }
 }, 3000);
 
 globalForm.elements.languageMode.addEventListener('change', () => updateLanguageField(globalForm));
@@ -417,6 +457,7 @@ for (const id of ['theme', 'font']) {
 }
 
 updateLanguageField(profileForm);
+void refreshTimezonePermission();
 refresh().catch(error => {
   reportError(error);
   setBusy(true);

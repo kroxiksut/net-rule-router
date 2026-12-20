@@ -235,6 +235,11 @@ pub fn review_risk_level(summary: &ReviewSummaryResponse) -> ReviewRiskLevel {
 pub trait RoutePolicyProvider: Send + Sync {
     fn get_for_sid(&self, sid: &str) -> Option<RoutePolicyDto>;
 
+    /// Confirms whether the policy is absent. `None` means it could not be read.
+    fn policy_absent_for_sid(&self, _sid: &str) -> Option<bool> {
+        None
+    }
+
     /// What a first save starts from, for a caller with no policy; `None`
     /// when it cannot be read.
     fn first_policy(&self) -> Option<FirstPolicyDto> {
@@ -249,6 +254,16 @@ pub trait RoutePolicyProvider: Send + Sync {
 /// `RoutePolicyChanged { sid }` event. Returns the full new policy
 /// snapshot or a typed error.
 pub trait RoutePolicyWriter: Send + Sync {
+    fn unbind_reviewed_connection(
+        &self,
+        _sid: &str,
+        _role: nrr_shared::RouteRole,
+        _expected_fingerprint: &str,
+    ) -> Result<bool, RoutePolicyWriteError> {
+        Err(RoutePolicyWriteError::Storage(
+            "connection unbinding unavailable".into(),
+        ))
+    }
     fn update_for_sid(
         &self,
         sid: &str,
@@ -259,6 +274,21 @@ pub trait RoutePolicyWriter: Send + Sync {
     /// and the request then writes whole.
     fn stored_for_sid(&self, _sid: &str) -> Option<RoutePolicyDto> {
         None
+    }
+
+    /// Assign one reviewed adapter only if the stored policy still matches the
+    /// fingerprint the caller reviewed. Implementations must compare and write
+    /// under the same storage lock. `false` means that the review is stale.
+    fn assign_reviewed_connection(
+        &self,
+        _sid: &str,
+        _role: nrr_shared::RouteRole,
+        _binding: &nrr_shared::ipc_payloads::RouteBindingDto,
+        _expected_fingerprint: &str,
+    ) -> Result<bool, RoutePolicyWriteError> {
+        Err(RoutePolicyWriteError::Storage(
+            "reviewed connection assignment unavailable".into(),
+        ))
     }
 }
 

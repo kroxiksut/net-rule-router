@@ -98,6 +98,13 @@ export function renderIntegration(integration) {
 
 export function renderConnection(reply) {
   renderIntegration(reply.integration);
+  const failure = document.getElementById('nrr-connection-failure');
+  if (failure) {
+    const reason = reply.nrrConnectionFailure;
+    const known = ['not-found', 'permission', 'launch', 'exited', 'protocol', 'timeout', 'disconnected', 'ended'].includes(reason);
+    failure.hidden = !known;
+    failure.textContent = known ? tr(`nrr_connection_failure_${reason.replaceAll('-', '_')}`) : '';
+  }
   const service = document.getElementById('nrr-service-status');
   if (service) {
     const status = ['negotiated', 'unavailable', 'unknown'].includes(reply.nrrServiceStatus)

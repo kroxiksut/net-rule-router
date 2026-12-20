@@ -640,12 +640,13 @@ impl DnsInterceptListener {
     /// completed the way the OS would have completed it. Crate-private: the
     /// resolver service hands its own snapshot down, so no factory can wire
     /// one and forget the other.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_claimed_namespaces(
         mut self,
         namespaces: crate::dns_resolver_service::ClaimsSnapshot,
     ) -> Self {
-        self.claimed_namespaces = Some(namespaces);
+        self.set_claimed_namespaces(namespaces);
         self
     }
 
@@ -901,7 +902,7 @@ impl DnsInterceptListener {
                         target: "nrr::dns-resolver",
                         msg_key = "dns-listener-modeb-resolve-slots-saturated",
                         concurrent = MAX_CONCURRENT_RULE_HOST_RESOLVES,
-                        "Mode B: every rule-host resolve slot is taken by an upstream that is not answering — serving rule hosts from the cache so the rest of the machine's DNS keeps working",
+                        "All rule-host DNS slots are busy. Cached answers require a single served user and permission from the leak guard.",
                     );
                 }
                 None
@@ -909,18 +910,15 @@ impl DnsInterceptListener {
         }
     }
 
-    /// Answer a rule host without going upstream. The addresses the cache holds
-    /// are the ones enforcement was built from, so handing them back is the
-    /// same answer the slow path would most likely produce — and the
-    /// kill-switch still decides what may leave. Nothing cached: SERVFAIL, so
-    /// the client re-asks in a moment rather than waiting out its own timeout.
+    /// A shared cache entry cannot identify the requesting user. Saturation
+    /// must preserve the same single-user requirement as secondary DNS egress.
     fn rule_host_answer_without_upstream(&self, query: &[u8], qname: &str) -> ListenerAction {
-        // While the guard holds, an address the census spared would carry the
-        // connection over the main link: withhold, as the slow path does.
-        let cached = if self.leak_guard.blocking_for_host(qname) {
-            Vec::new()
-        } else {
+        let cached = if self.oracle.served_principal_count() == Some(1)
+            && !self.leak_guard.blocking_for_host(qname)
+        {
             self.sink.cached_routable_ips(qname)
+        } else {
+            Vec::new()
         };
         if cached.is_empty() {
             self.unresolved.note_unresolved(qname);
@@ -1050,10 +1048,7 @@ impl DnsInterceptListener {
             // never receives a secondary-pinned address (shared-CDN collateral).
             return ListenerAction::ForwardFiltered;
         }
-        // Admission control before the only unbudgeted wait in this listener:
-        // a rule host that cannot get a slot is answered from what we already
-        // know, so a resolver that stopped answering cannot take name
-        // resolution down for every other name on the machine.
+        // A stalled upstream must leave capacity for unrelated names.
         let waited_from = Instant::now();
         let Some(_lane) = self.enter_rule_host_lane(lane_wait) else {
             return self.rule_host_answer_without_upstream(query, &q.qname);
@@ -1378,6 +1373,35 @@ impl DnsInterceptListener {
     /// `None` only where silence is the deliberate answer.
     fn answer_bytes(&self, query: &[u8], transport: Transport) -> Option<Vec<u8>> {
         self.answer_bytes_within(query, transport, RULE_HOST_LANE_WAIT)
+    }
+
+    pub(crate) fn set_claimed_namespaces(
+        &mut self,
+        namespaces: crate::dns_resolver_service::ClaimsSnapshot,
+    ) {
+        self.claimed_namespaces = Some(namespaces);
+    }
+
+    /// A loopback HTTPS ingress has no UDP size limit. Keep the
+    /// complete-message policy, parsing and response gate used by DNS/TCP.
+    pub(crate) fn answer_https_wire(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let question = parse_question(query)?;
+        // The prototype is restricted to public fixture names and A queries.
+        // It must not act as a second general-purpose system DNS listener.
+        let name = question.qname.as_str();
+        if question.qtype != QTYPE_A
+            || !(matches!(name, "example.com" | "example.net" | "example.org")
+                || (name.starts_with("nrr-") && name.ends_with(".example.net")))
+        {
+            return None;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.answer_bytes(query, Transport::Tcp)
+        }))
+        .unwrap_or_else(|_| {
+            self.note_handler_panic(query.len());
+            build_error_response(query, RCODE_SERVFAIL)
+        })
     }
 
     fn answer_bytes_within(

@@ -1,24 +1,24 @@
 Service: OK
-╭> Screens────────────────╮╭Rules status───────────────────────────────────────╮
+╭> Screens────────────────╮╭Rules status — +3 more rows────────────────────────╮
 │> 1 Status               ││Some rules not working                             │
 │  2 First run            ││Some rules are not being applied right now. The    │
 │  3 Connections          ││notices say why.                                   │
 │  4 Rules                ││Service: healthy                                   │
-│  5 Overlaps             ││                                                   │
-│  6 Suggested addresses  │╰───────────────────────────────────────────────────╯
-│  7 Connection trace     │╭Connections────────────────────────────────────────╮
-│  8 Cache                ││Main connection: Ethernet — Example Network Adapter│
-│  9 Diagnostics and logs ││— Available — Rules applied                        │
-│  0 Settings             ││Additional connection (e.g. VPN): Example Tunnel — │
+│  5 Overlaps             ││There is not enough information for a              │
+│  6 Suggested addresses  ││virtual-address recommendation. Review Routing     │
+│  7 Connection trace     ││settings and Diagnostics; sites sharing an IP may  │
+│  8 Cache                │╰───────────────────────────────────────────────────╯
+│  9 Diagnostics and logs │╭Connections — +1 more rows─────────────────────────╮
+│  0 Settings             ││Main connection: Ethernet — Example Network Adapter│
+│                         ││— Available — Rules applied                        │
+│                         ││Additional connection (e.g. VPN): Example Tunnel — │
 │                         ││Example Network Adapter — Available — Rules not    │
 │                         ││applied                                            │
 │                         ││  The additional connection is not up              │
 │                         ││                                                   │
-│                         ││                                                   │
 │                         │╰───────────────────────────────────────────────────╯
 │                         │╭Notifications──────────────────────────────────────╮
 │                         ││1. Warning: The additional connection is not up    │
-│                         ││Sites your rules send there go over the main       │
 ╰─────────────────────────╯╰───────────────────────────────────────────────────╯
 Warning: The additional connection is not up
 F1: help   q: quit

@@ -32,9 +32,10 @@ Commands on this screen:
   For a site that does not open in notification N: c N: check whether the network or the site is at fault
 Type a screen number, h for help or q to quit, then press Enter.
 Service: OK
-Rules status: Rules are working
-Rules status: Your rules are working.
+Rules status: Check shared-IP routing
+Rules status: Sites sharing an IP may not follow different rules; review Routing settings.
 Rules status: Service: healthy
+Rules status: There is not enough information for a virtual-address recommendation. Review Routing settings and Diagnostics; sites sharing an IP may use the same connection.
 Connections: Main connection: Ethernet — Example Network Adapter — Available — Rules applied
 Connections: Additional connection (e.g. VPN): Example Tunnel — Example Network Adapter — Available — Rules applied
 1. Warning: The additional connection is not up — Sites your rules send there go over the main connection until it comes back: leak protection is off. Start the connection, or turn leak protection on to hold them instead.

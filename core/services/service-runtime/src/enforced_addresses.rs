@@ -1,4 +1,4 @@
-//! Destination addresses the machine is ENFORCING right now, per principal.
+//! Per-principal IPv4 permit membership from the last complete WFP readback.
 //!
 //! ## Why this exists separately from the FQDN cache
 //!
@@ -17,26 +17,44 @@
 //! per-app destination lists have a cap that evicts, and a CDN hands out new
 //! addresses for a name whose old ones are still cached.
 //!
-//! So the apply publishes what it actually installed, and the resolver reads
-//! that. The register is a mirror of the last successful apply — never a
-//! prediction, never a plan.
+//! The apply publishes permits found in a complete readback of its replacement
+//! set. The resolver uses this snapshot to avoid repeating unnecessary
+//! reconciliation. A permit alone cannot establish the selected route or
+//! first-packet protection.
 //!
 //! ## Bounds and staleness
 //!
-//! In-memory, per service run, one address set per principal. It is replaced
-//! wholesale by each successful apply, so it cannot grow without bound and
-//! cannot hold an address the policy has stopped enforcing. An empty answer
-//! ("nothing published yet") is honest: before the first apply nothing IS
-//! enforced, and the resolver must not pretend otherwise.
+//! In-memory, per service run, one address set per principal. Replacing or
+//! removing filters clears the old set. Skipped filters or an unavailable
+//! readback leave the set empty. External changes after a readback are outside
+//! this snapshot.
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// What the last successful apply installed enforcement for, keyed by SID.
+/// What the last complete WFP readback confirmed as a permit, keyed by SID.
 #[derive(Default)]
 pub struct EnforcedAddressRegister {
-    per_sid: Mutex<HashMap<String, Arc<HashSet<Ipv4Addr>>>>,
+    state: Mutex<RegisterState>,
+}
+
+#[derive(Default)]
+struct RegisterState {
+    per_sid: HashMap<String, Arc<HashSet<Ipv4Addr>>>,
+    pending: HashMap<String, Arc<()>>,
+}
+
+/// Identifies one readback. A withdrawal or newer readback invalidates it.
+pub(crate) struct ReadbackTicket {
+    sid: String,
+    marker: Arc<()>,
+}
+
+impl ReadbackTicket {
+    pub(crate) fn sid(&self) -> &str {
+        &self.sid
+    }
 }
 
 impl EnforcedAddressRegister {
@@ -44,39 +62,74 @@ impl EnforcedAddressRegister {
         Self::default()
     }
 
-    /// Replace `sid`'s set with what the apply just installed. Wholesale, not
-    /// additive: an address the apply stopped covering must stop reading as
-    /// enforced, or the resolver would keep handing out an address whose pin
-    /// and route are gone.
-    pub fn publish<I: IntoIterator<Item = Ipv4Addr>>(&self, sid: &str, addresses: I) {
+    /// Begin a readback and withdraw old evidence until it completes.
+    pub(crate) fn begin_readback(&self, sid: &str) -> ReadbackTicket {
+        let marker = Arc::new(());
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.per_sid.remove(sid);
+        state.pending.insert(sid.to_string(), Arc::clone(&marker));
+        ReadbackTicket {
+            sid: sid.to_string(),
+            marker,
+        }
+    }
+
+    /// Publish only if this readback has not been superseded or withdrawn.
+    pub(crate) fn complete_readback<I: IntoIterator<Item = Ipv4Addr>>(
+        &self,
+        ticket: ReadbackTicket,
+        addresses: I,
+    ) -> bool {
         let set: HashSet<Ipv4Addr> = addresses.into_iter().collect();
-        self.per_sid
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(sid.to_string(), Arc::new(set));
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state
+            .pending
+            .get(&ticket.sid)
+            .is_some_and(|marker| Arc::ptr_eq(marker, &ticket.marker))
+        {
+            return false;
+        }
+        state.pending.remove(&ticket.sid);
+        state.per_sid.insert(ticket.sid, Arc::new(set));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish<I: IntoIterator<Item = Ipv4Addr>>(&self, sid: &str, addresses: I) {
+        let ticket = self.begin_readback(sid);
+        self.complete_readback(ticket, addresses);
     }
 
     /// Drop `sid` entirely — the principal's filters were removed, so nothing
     /// of theirs is enforced any more.
     pub fn forget(&self, sid: &str) {
-        self.per_sid
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(sid);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.per_sid.remove(sid);
+        state.pending.remove(sid);
     }
 
     /// `sid`'s enforced set. Empty when the principal has never applied — which
     /// is the truth, not a missing answer.
     pub fn snapshot(&self, sid: &str) -> Arc<HashSet<Ipv4Addr>> {
-        self.per_sid
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .per_sid
             .get(sid)
             .map(Arc::clone)
             .unwrap_or_default()
     }
 
-    /// Whether a connection to `ip` is carried by `sid`'s installed policy.
+    /// Capture the requested principals under one lock so a DNS answer cannot
+    /// combine sets from different register states. Published sets are immutable.
+    pub fn snapshots(&self, sids: &[String]) -> Vec<Arc<HashSet<Ipv4Addr>>> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        sids.iter()
+            .map(|sid| state.per_sid.get(sid).map(Arc::clone).unwrap_or_default())
+            .collect()
+    }
+
+    /// Whether the last complete readback showed a permit for `sid` and `ip`.
     pub fn is_enforced(&self, sid: &str, ip: Ipv4Addr) -> bool {
         self.snapshot(sid).contains(&ip)
     }
@@ -136,5 +189,43 @@ mod tests {
         reg.publish("S-1-5-21-A", [ip(50)]);
         reg.forget("S-1-5-21-A");
         assert!(!reg.is_enforced("S-1-5-21-A", ip(50)));
+    }
+
+    #[test]
+    fn a_readback_finishing_after_withdrawal_must_not_restore_old_addresses() {
+        let reg = EnforcedAddressRegister::new();
+        // A readback started before withdrawal finishes after the policy was removed.
+        let readback = reg.begin_readback("A");
+        reg.forget("A");
+        assert!(!reg.complete_readback(readback, [ip(50)]));
+        assert!(!reg.is_enforced("A", ip(50)));
+    }
+
+    #[test]
+    fn older_readback_cannot_overwrite_a_newer_one_or_another_principal() {
+        let reg = EnforcedAddressRegister::new();
+        let old = reg.begin_readback("A");
+        let other = reg.begin_readback("B");
+        let new = reg.begin_readback("A");
+        assert!(reg.complete_readback(new, [ip(51)]));
+        assert!(reg.complete_readback(other, [ip(52)]));
+        assert!(!reg.complete_readback(old, [ip(50)]));
+        assert!(reg.is_enforced("A", ip(51)));
+        assert!(reg.is_enforced("B", ip(52)));
+        assert!(!reg.is_enforced("A", ip(50)));
+    }
+
+    #[test]
+    fn answer_snapshots_survive_replacement_and_removal() {
+        let reg = EnforcedAddressRegister::new();
+        reg.publish("A", [ip(50)]);
+        reg.publish("B", [ip(51)]);
+        let snapshots = reg.snapshots(&["A".to_owned(), "B".to_owned()]);
+        reg.publish("A", [ip(52)]);
+        reg.forget("B");
+        assert!(snapshots[0].contains(&ip(50)));
+        assert!(snapshots[1].contains(&ip(51)));
+        assert!(!reg.is_enforced("A", ip(50)));
+        assert!(!reg.is_enforced("B", ip(51)));
     }
 }

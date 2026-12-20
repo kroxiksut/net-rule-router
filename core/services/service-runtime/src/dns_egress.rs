@@ -169,6 +169,14 @@ pub enum NamedDnsEgress {
     SecondaryUnavailable,
 }
 
+/// A decision and the service principal used to select its secondary source.
+/// This is not an attribution of the original system DNS request.
+#[derive(Clone, Debug)]
+pub struct BoundDnsDecision {
+    pub decision: NamedDnsEgress,
+    pub owner: Option<String>,
+}
+
 /// Live decision source, consulted per query so a tunnel that comes up or
 /// drops mid-session is picked up on the next name — a snapshot taken at
 /// resolver-build time would go stale exactly when it matters.
@@ -185,6 +193,25 @@ pub trait DnsEgressPolicy: Send + Sync {
     /// `attempt` is the zero-based retry counter of ONE query.
     fn decide(&self, attempt: u32) -> Option<DnsEgress>;
 
+    fn decide_bound(&self, hostname: Option<&str>, attempt: u32) -> BoundDnsDecision {
+        BoundDnsDecision {
+            decision: match hostname {
+                Some(hostname) => self.decide_for(hostname, attempt),
+                None => self.decide_unnamed(attempt),
+            },
+            owner: None,
+        }
+    }
+
+    /// An unnamed query can still be explicitly refused. Callers must not
+    /// interpret that refusal as permission to use their primary upstream.
+    fn decide_unnamed(&self, attempt: u32) -> NamedDnsEgress {
+        match self.decide(attempt) {
+            Some(egress) => NamedDnsEgress::Secondary(egress),
+            None => NamedDnsEgress::CallerUpstream,
+        }
+    }
+
     /// [`Self::decide`] for a query about `hostname`, for a policy that tells
     /// names apart. The default does not.
     fn decide_for(&self, hostname: &str, attempt: u32) -> NamedDnsEgress {
@@ -198,6 +225,16 @@ pub trait DnsEgressPolicy: Send + Sync {
     /// Whether a name is assigned to the additional link even while it is down.
     fn requires_secondary(&self, _hostname: &str) -> bool {
         false
+    }
+
+    /// Recheck the selected binding without rotating upstreams or changing
+    /// failure counters. Unknown secondary bindings must not be used.
+    fn binding_is_current(&self, egress: &DnsEgress) -> bool {
+        !egress.via_secondary
+    }
+
+    fn bound_binding_is_current(&self, egress: &DnsEgress, _owner: Option<&str>) -> bool {
+        self.binding_is_current(egress)
     }
 
     /// Report how an attempt this policy chose actually went.
@@ -240,6 +277,39 @@ impl SecondarySource {
 /// non-Windows composition roots can supply their own resolver.
 pub trait SecondarySourceAddr: Send + Sync {
     fn current(&self) -> Option<SecondarySource>;
+
+    fn current_for(&self, _sid: &str) -> Option<SecondarySource> {
+        self.current()
+    }
+}
+
+/// Resolves the selected principal directly, while checking the routing user
+/// still agrees. The source and interface come from the same lookup.
+pub struct PrincipalSecondarySource {
+    active: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    resolve: Arc<dyn Fn(&str) -> Option<SecondarySource> + Send + Sync>,
+}
+
+impl PrincipalSecondarySource {
+    pub fn new(
+        active: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        resolve: Arc<dyn Fn(&str) -> Option<SecondarySource> + Send + Sync>,
+    ) -> Self {
+        Self { active, resolve }
+    }
+}
+
+impl SecondarySourceAddr for PrincipalSecondarySource {
+    fn current(&self) -> Option<SecondarySource> {
+        (self.resolve)(&(self.active)()?)
+    }
+
+    fn current_for(&self, sid: &str) -> Option<SecondarySource> {
+        if !(self.active)()?.eq_ignore_ascii_case(sid) {
+            return None;
+        }
+        (self.resolve)(sid)
+    }
 }
 
 impl<F> SecondarySourceAddr for F
@@ -277,6 +347,8 @@ pub struct SecondaryPreferredEgress {
     /// every name the caller's way while the setting is off.
     rule_hosts: Option<Arc<dyn crate::dns_resolver::RuleHostOracle>>,
     rule_host_server: SocketAddr,
+    /// Rate limit the shared-listener attribution warning across all names.
+    last_attribution_warning: Mutex<Option<Instant>>,
 }
 
 impl SecondaryPreferredEgress {
@@ -291,6 +363,7 @@ impl SecondaryPreferredEgress {
             cooldown: SECONDARY_COOLDOWN,
             rule_hosts: None,
             rule_host_server: SocketAddr::from((RULE_HOST_RESOLVER, DNS_PORT)),
+            last_attribution_warning: Mutex::new(None),
         }
     }
 
@@ -324,6 +397,31 @@ impl SecondaryPreferredEgress {
 }
 
 impl SecondaryPreferredEgress {
+    fn shared_owner_is_ambiguous(&self) -> bool {
+        let count = self
+            .rule_hosts
+            .as_ref()
+            .and_then(|oracle| oracle.served_principal_count());
+        if count == Some(1) {
+            return false;
+        }
+        let mut last = self
+            .last_attribution_warning
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
+            tracing::warn!(
+                target: "nrr::dns-resolver",
+                served_count = ?count,
+                reason = if count.is_some() { "multiple_served_principals" } else { "served_principals_unavailable" },
+                "shared DNS cannot identify the requesting user; withholding the secondary decision"
+            );
+            *last = Some(now);
+        }
+        true
+    }
+
     /// Is the tunnel currently being skipped? Clears the latch once the
     /// cooldown is up, which is what lets the next query act as the trial.
     fn skipping_tunnel(&self) -> bool {
@@ -347,22 +445,42 @@ impl SecondaryPreferredEgress {
 
     /// [`query_egress`] for a query about `hostname` (`None`: about no name).
     fn route(&self, hostname: Option<&str>) -> NamedDnsEgress {
+        self.route_bound(hostname).decision
+    }
+
+    fn route_bound(&self, hostname: Option<&str>) -> BoundDnsDecision {
+        let unbound = |decision| BoundDnsDecision {
+            decision,
+            owner: None,
+        };
         let setting_on = self.enabled.load(Ordering::Relaxed) && !self.servers.is_empty();
         let rule_host = hostname.is_some_and(|name| self.requires_secondary(name));
         // Nothing would ride the tunnel, so neither the latch nor the link is read.
         if !setting_on && !rule_host {
-            return NamedDnsEgress::CallerUpstream;
+            return unbound(NamedDnsEgress::CallerUpstream);
         }
+        // A system DNS request does not identify its original user. Never
+        // borrow the active user's source when more than one user is served.
+        let Some(owner) = self
+            .rule_hosts
+            .as_ref()
+            .and_then(|oracle| oracle.sole_served_principal())
+        else {
+            self.shared_owner_is_ambiguous();
+            return unbound(NamedDnsEgress::SecondaryUnavailable);
+        };
         // Tunnel down / no address — the query would leave over the primary
         // link anyway (defeating the point) or fail to bind.
         let src = if self.skipping_tunnel() {
             None
         } else {
-            self.source.current()
+            self.source.current_for(&owner)
         };
         let server = match query_egress(rule_host, setting_on, src.is_some()) {
-            QueryEgress::CallerUpstream => return NamedDnsEgress::CallerUpstream,
-            QueryEgress::SecondaryUnavailable => return NamedDnsEgress::SecondaryUnavailable,
+            QueryEgress::CallerUpstream => return unbound(NamedDnsEgress::CallerUpstream),
+            QueryEgress::SecondaryUnavailable => {
+                return unbound(NamedDnsEgress::SecondaryUnavailable)
+            }
             QueryEgress::PublicResolvers => {
                 let slot = self.rotation.fetch_add(1, Ordering::Relaxed);
                 SocketAddr::from((self.servers[(slot as usize) % self.servers.len()], DNS_PORT))
@@ -370,18 +488,46 @@ impl SecondaryPreferredEgress {
             QueryEgress::RuleHostResolver => self.rule_host_server,
         };
         let Some(source) = src else {
-            return NamedDnsEgress::SecondaryUnavailable;
+            return unbound(NamedDnsEgress::SecondaryUnavailable);
         };
-        NamedDnsEgress::Secondary(DnsEgress {
-            server,
-            bind: Some(IpAddr::V4(source.address)),
-            interface_index: Some(source.interface_index),
-            via_secondary: true,
-        })
+        BoundDnsDecision {
+            decision: NamedDnsEgress::Secondary(DnsEgress {
+                server,
+                bind: Some(IpAddr::V4(source.address)),
+                interface_index: Some(source.interface_index),
+                via_secondary: true,
+            }),
+            owner: Some(owner),
+        }
     }
 }
 
 impl DnsEgressPolicy for SecondaryPreferredEgress {
+    fn decide_bound(&self, hostname: Option<&str>, _attempt: u32) -> BoundDnsDecision {
+        self.route_bound(hostname)
+    }
+
+    fn bound_binding_is_current(&self, egress: &DnsEgress, owner: Option<&str>) -> bool {
+        if !egress.via_secondary {
+            return true;
+        }
+        let Some(owner) = owner else {
+            return false;
+        };
+        self.rule_hosts
+            .as_ref()
+            .and_then(|oracle| oracle.sole_served_principal())
+            .is_some_and(|current| current.eq_ignore_ascii_case(owner))
+            && self.source.current_for(owner).is_some_and(|source| {
+                egress.bind == Some(IpAddr::V4(source.address))
+                    && egress.interface_index == Some(source.interface_index)
+            })
+    }
+
+    fn decide_unnamed(&self, _attempt: u32) -> NamedDnsEgress {
+        self.route(None)
+    }
+
     fn decide(&self, _attempt: u32) -> Option<DnsEgress> {
         match self.route(None) {
             NamedDnsEgress::Secondary(egress) => Some(egress),
@@ -456,6 +602,7 @@ mod tests {
             Arc::new(AtomicBool::new(enabled)),
             Arc::new(move || src.map(source)),
         )
+        .with_rule_hosts(Arc::new(RuleHosts(&[])))
     }
 
     fn fail(p: &SecondaryPreferredEgress, times: u32) {
@@ -598,6 +745,12 @@ mod tests {
         fn is_rule_host(&self, hostname: &str) -> bool {
             self.0.contains(&hostname)
         }
+        fn served_principal_count(&self) -> Option<usize> {
+            Some(1)
+        }
+        fn sole_served_principal(&self) -> Option<String> {
+            Some("test-principal".into())
+        }
     }
 
     fn rule_host_policy(enabled: bool, src: Option<Ipv4Addr>) -> SecondaryPreferredEgress {
@@ -679,7 +832,8 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let src = Ipv4Addr::new(10, 0, 0, 2);
         let p =
-            SecondaryPreferredEgress::new(Arc::clone(&flag), Arc::new(move || Some(source(src))));
+            SecondaryPreferredEgress::new(Arc::clone(&flag), Arc::new(move || Some(source(src))))
+                .with_rule_hosts(Arc::new(RuleHosts(&[])));
         assert_eq!(p.decide(0), None);
         flag.store(true, Ordering::Relaxed);
         assert!(p.decide(0).is_some_and(|d| d.via_secondary));

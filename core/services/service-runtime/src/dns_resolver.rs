@@ -64,6 +64,19 @@ pub(crate) fn is_doh_canary(hostname: &str) -> bool {
 pub trait RuleHostOracle: Send + Sync {
     fn is_rule_host(&self, hostname: &str) -> bool;
 
+    /// Number of distinct served principals, including paused ones. `None`
+    /// means the complete list is unavailable, so an unowned query cannot be
+    /// attributed to a single user's secondary link.
+    fn served_principal_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// The sole served principal, from a current complete list. This describes
+    /// service state, not the owner of the DNS request.
+    fn sole_served_principal(&self) -> Option<String> {
+        None
+    }
+
     /// Whether every rule naming `hostname` is a public top-level zone, so its
     /// private addresses stay out of the tunnel (`nrr_domain::public_zone`).
     fn held_only_by_public_zone(&self, _hostname: &str) -> bool {

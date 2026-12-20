@@ -801,6 +801,21 @@ impl RulesProvider for ProductionRulesProvider {
         self.read_rules(principal, false)
     }
 
+    fn stored_book_for_review(&self, principal: &str) -> Result<(Option<String>, String), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "state DB mutex poisoned".to_owned())?;
+        let book = book_in_force_for(&guard, principal)?;
+        let base = base_revision_of(book.as_ref());
+        if let Some(book) = book.as_ref() {
+            read_stored_rules(&book.rules_json, book.origin())
+                .map_err(|error| error.to_string())?;
+        }
+        let stored = book.map(|book| book.rules_json);
+        Ok((stored, base))
+    }
+
     fn rules_are_baseline_for(&self, principal: &str) -> bool {
         if principal == BASELINE_PRINCIPAL {
             return true;
@@ -910,6 +925,43 @@ mod tests {
         let runner = SqliteMigrationRunner::for_state_db(conn);
         runner.run_pending_migrations().expect("migrate");
         Arc::new(Mutex::new(runner.into_connection()))
+    }
+
+    #[test]
+    fn review_read_refuses_corrupt_rules_instead_of_reporting_an_empty_book() {
+        let conn = make_state_conn();
+        insert_active_revision(&conn, "not valid rules json");
+        let provider = ProductionRulesProvider::new(conn);
+
+        assert!(provider.stored_book_for_review("S-1-5-21-test").is_err());
+    }
+
+    #[test]
+    fn review_read_distinguishes_an_absent_book_from_a_stored_book() {
+        let conn = make_state_conn();
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        let (book, base) = provider.stored_book_for_review("S-1-5-21-test").unwrap();
+        assert!(book.is_none());
+        assert!(base.is_empty());
+
+        insert_active_revision(&conn, &single_rule_json("203.0.113.7"));
+        let (book, base) = provider.stored_book_for_review("S-1-5-21-test").unwrap();
+        assert!(book.is_some());
+        assert!(!base.is_empty());
+    }
+
+    #[test]
+    fn review_read_preserves_fields_from_a_newer_writer() {
+        let conn = make_state_conn();
+        let mut book: serde_json::Value =
+            serde_json::from_str(&single_rule_json("203.0.113.8")).unwrap();
+        book["primary"][0]["future-display-data"] = serde_json::json!({"value": "kept"});
+        let raw = serde_json::to_string(&book).unwrap();
+        insert_active_revision(&conn, &raw);
+
+        let provider = ProductionRulesProvider::new(conn);
+        let (stored, _) = provider.stored_book_for_review("S-1-5-21-test").unwrap();
+        assert_eq!(stored.as_deref(), Some(raw.as_str()));
     }
 
     #[test]

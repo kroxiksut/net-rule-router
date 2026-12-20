@@ -420,6 +420,30 @@ pub struct LinuxApi;
 
 impl RouteTablePort for LinuxApi {
     #[cfg(target_os = "linux")]
+    fn observe_principal_egress(
+        &self,
+        destination: std::net::IpAddr,
+        principal: &nrr_platform_api::enforcement::UserPrincipal,
+    ) -> Result<std::num::NonZeroU64, PlatformError> {
+        use nrr_platform_api::enforcement::UserPrincipal;
+        let uid = principal
+            .as_unix_uid()
+            .filter(|uid| principal == &UserPrincipal::from_linux_uid(*uid))
+            .ok_or(PlatformError::NotSupported {
+                reason: "route observation requires a Linux UID principal",
+            })?;
+        crate::route_table::observe_principal_egress(destination, uid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_unbound_egress(
+        &self,
+        destination: std::net::IpAddr,
+    ) -> Result<std::num::NonZeroU64, PlatformError> {
+        crate::route_table::observe_unbound_egress(destination)
+    }
+
+    #[cfg(target_os = "linux")]
     fn matches_persistent_id(&self, adapter: &AdapterInfo, id: &str) -> bool {
         crate::interface_rows::matches_persistent_id(adapter, id)
     }

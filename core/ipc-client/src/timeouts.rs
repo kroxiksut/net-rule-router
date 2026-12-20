@@ -26,7 +26,10 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         IpcOperationName::SnapshotInitialGet => Duration::from_secs(3),
         IpcOperationName::SnapshotInterfacesGet => Duration::from_secs(5),
         IpcOperationName::SnapshotDiagnosticsGet => Duration::from_secs(2),
-        IpcOperationName::DnsCompatibilityRecheck => Duration::from_secs(2),
+        IpcOperationName::DnsCompatibilityRecheck
+        | IpcOperationName::DnsObservationStart
+        | IpcOperationName::DnsObservationGet => Duration::from_secs(2),
+        IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionPropose | IpcOperationName::CtlConnectionConfirm => Duration::from_secs(5),
         IpcOperationName::LogsList | IpcOperationName::AuditList => Duration::from_secs(5),
         IpcOperationName::SecurityAlertsList => Duration::from_secs(1),
         // `rules.list` shares the state-DB connection mutex with the mutation

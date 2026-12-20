@@ -554,6 +554,7 @@ pub fn healthy_deps() -> Arc<crate::ipc_handlers::IpcHandlerDeps> {
         // No expected-route inputs in test deps; trace rows would
         // carry an empty `expected_route`.
         conn_trace_expectation: None,
+        ctl_rules_source: None,
         // No fake-IP view in test deps; cache/explain rows carry an
         // empty `fake_ip`.
         fake_ip_bindings: None,
@@ -582,6 +583,10 @@ pub struct FakeRoutePolicy {
 impl RoutePolicyProvider for FakeRoutePolicy {
     fn get_for_sid(&self, _sid: &str) -> Option<RoutePolicyDto> {
         self.stored.lock().unwrap().clone()
+    }
+
+    fn policy_absent_for_sid(&self, _sid: &str) -> Option<bool> {
+        Some(self.stored.lock().ok()?.is_none())
     }
 
     fn first_policy(&self) -> Option<crate::ipc_handlers::payloads::FirstPolicyDto> {

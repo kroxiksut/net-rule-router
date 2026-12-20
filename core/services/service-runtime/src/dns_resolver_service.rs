@@ -383,11 +383,13 @@ impl ShortNameUpkeep {
 /// drives their combined lifecycle in one blocking call.
 pub struct DnsResolverService {
     readiness: Arc<Mutex<ResolverPulse>>,
-    listener: DnsInterceptListener,
+    listener: Arc<DnsInterceptListener>,
     redirect: Arc<dyn SystemDnsRedirectPort>,
     listen_addr: SocketAddr,
     guard_interval: Duration,
     lift_after_dark: Duration,
+    protected_dns: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    local_https_principal: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     claims: NamespaceClaims,
     short_names: ShortNameUpkeep,
     /// Where the serve loop and its guard report their liveness.
@@ -411,11 +413,13 @@ impl DnsResolverService {
     ) -> Self {
         Self {
             readiness: Arc::new(Mutex::new(ResolverPulse::default())),
-            listener,
+            listener: Arc::new(listener),
             redirect,
             listen_addr,
             guard_interval: REDIRECT_GUARD_INTERVAL,
             lift_after_dark: LIFT_AFTER_DARK,
+            protected_dns: None,
+            local_https_principal: None,
             claims: NamespaceClaims::default(),
             short_names: ShortNameUpkeep::default(),
             liveness: None,
@@ -426,6 +430,17 @@ impl DnsResolverService {
     #[must_use]
     pub fn with_liveness(mut self, liveness: Option<Arc<TaskLiveness>>) -> Self {
         self.liveness = liveness;
+        self
+    }
+
+    /// The OS DNS client does not identify the originating user to HTTP.sys.
+    /// Only a stable, single served policy may participate in this lab ingress.
+    #[must_use]
+    pub(crate) fn with_local_https_principal(
+        mut self,
+        principal: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
+        self.local_https_principal = Some(principal);
         self
     }
 
@@ -446,9 +461,10 @@ impl DnsResolverService {
     /// would have completed it with.
     #[must_use]
     pub fn with_namespace_exemptions(mut self, source: DnsNamespaceExemptionsFn) -> Self {
-        self.listener = self
-            .listener
-            .with_claimed_namespaces(self.claims.published.clone());
+        // The resolver owns the listener exclusively until its run begins.
+        Arc::get_mut(&mut self.listener)
+            .unwrap_or_else(|| panic!("resolver listener shared before configuration"))
+            .set_claimed_namespaces(self.claims.published.clone());
         self.claims.source = Some(source);
         self
     }
@@ -520,6 +536,14 @@ impl DnsResolverService {
         self
     }
 
+    /// Keep a live intercept while policy requires it, including when the
+    /// ordinary upstream pool stops answering.
+    #[must_use]
+    pub fn with_protected_dns(mut self, required: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.protected_dns = Some(required);
+        self
+    }
+
     /// Sleep `interval` in `slice` steps. `true` when the feed was raised,
     /// which cuts the wait short: the namespaces a new link may claim are the
     /// whole reason the guard exists.
@@ -545,9 +569,8 @@ impl DnsResolverService {
 
     /// Re-installs the redirect whenever `inspect` finds it missing or the
     /// table damaged, until `stop`. Runs beside the serve loop. While no
-    /// upstream answers at all it lifts the redirect instead: a listener that
-    /// can forward nowhere is worse than the system's own resolver, and it is
-    /// put back the moment a server answers a probe.
+    /// upstream answers, an unprotected redirect may be lifted. Protected
+    /// DNS keeps the intercept so the OS cannot send those names around it.
     #[allow(clippy::too_many_arguments)]
     fn guard(
         redirect: Arc<dyn SystemDnsRedirectPort>,
@@ -601,13 +624,14 @@ impl DnsResolverService {
             } else {
                 claims.published.current()
             };
-            // Lifted: nothing is written to the table until an upstream
-            // answers; then the redirect comes back with everything beside it.
+            // A lifted redirect comes back when upstream answers or policy
+            // starts requiring protection again, whichever happens first.
             if lifted {
                 let Some(pool) = links.pool.as_ref() else {
                     continue;
                 };
-                if pool.reprobe().is_none() {
+                let protected_dns = links.protected_dns_required();
+                if !protected_dns && pool.reprobe().is_none() {
                     links.say_upstream(pool.upstream_dark_cause());
                     continue;
                 }
@@ -630,11 +654,18 @@ impl DnsResolverService {
                             Arc::clone(&links.latch),
                             generation,
                         );
-                        tracing::info!(
-                            target: "nrr::dns-resolver",
-                            msg_key = "dns-resolver-redirect-back-upstream-answers",
-                            "Mode B: an upstream DNS server answers again — system DNS redirected to the resolver",
-                        );
+                        if protected_dns {
+                            tracing::info!(
+                                target: "nrr::dns-resolver",
+                                "Mode B: protected DNS is active — system DNS redirected to the resolver",
+                            );
+                        } else {
+                            tracing::info!(
+                                target: "nrr::dns-resolver",
+                                msg_key = "dns-resolver-redirect-back-upstream-answers",
+                                "Mode B: an upstream DNS server answers again — system DNS redirected to the resolver",
+                            );
+                        }
                     }
                     Err(error) => tracing::warn!(
                         target: "nrr::dns-resolver",
@@ -684,9 +715,8 @@ impl DnsResolverService {
             if due || short_names.failing() {
                 short_names.keep(&redirect, &current);
             }
-            // Nothing answers, a fresh probe included, for the whole hold: lift,
-            // under the latch, so it cannot undo the restore at stop. An idle
-            // machine has no query to clear the flag when its network returns.
+            // An unprotected redirect may be lifted after the whole hold.
+            // Take the latch so it cannot undo the restore at stop.
             if let Some(pool) = links.pool.as_ref() {
                 let dark = pool.upstream_dark() && pool.reprobe().is_none();
                 let held_for = if dark {
@@ -695,7 +725,7 @@ impl DnsResolverService {
                     dark_since = None;
                     Duration::ZERO
                 };
-                if dark && held_for >= links.lift_after_dark {
+                if dark && held_for >= links.lift_after_dark && !links.protected_dns_required() {
                     dark_since = None;
                     links.say_upstream(pool.upstream_dark_cause());
                     let _held = links.latch.hold();
@@ -1030,6 +1060,7 @@ impl DnsResolverService {
                     pool: Some(Arc::clone(self.listener.upstream_pool())),
                     liveness: self.liveness.clone(),
                     lift_after_dark: self.lift_after_dark,
+                    protected_dns: self.protected_dns.clone(),
                 };
                 move || {
                     Self::guard(
@@ -1065,6 +1096,25 @@ impl DnsResolverService {
         let on_stop = || {
             let _ = restore.restore_now();
         };
+        let _https_lease = self.local_https_principal.as_ref().and_then(|principal| {
+            let expected = principal()?;
+            let principal = Arc::clone(principal);
+            let listener = Arc::clone(&self.listener);
+            let answer: nrr_platform_api::dns_redirect::DnsWireAnswer = Arc::new(move |query| {
+                if principal().as_deref() != Some(expected.as_str()) {
+                    return None;
+                }
+                let reply = listener.answer_https_wire(query)?;
+                (principal().as_deref() == Some(expected.as_str())).then_some(reply)
+            });
+            match self.redirect.attach_local_https(answer) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    tracing::warn!(target: "nrr::dns-resolver", %error, "Local HTTPS DNS ingress did not start");
+                    None
+                }
+            }
+        });
         let (end, serve_result) =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.listener
@@ -1230,9 +1280,16 @@ struct GuardLinks {
     liveness: Option<Arc<TaskLiveness>>,
     /// [`LIFT_AFTER_DARK`]; zero lifts at the first dark check.
     lift_after_dark: Duration,
+    protected_dns: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl GuardLinks {
+    fn protected_dns_required(&self) -> bool {
+        self.protected_dns
+            .as_ref()
+            .is_some_and(|required| required())
+    }
+
     /// Health says so when the only answering resolver is another VPN's;
     /// every other cause (offline, say) is not a standing fault.
     fn say_upstream(&self, cause: Option<crate::dns_upstream::UpstreamDarkCause>) {
@@ -1307,6 +1364,8 @@ pub enum ArmRefusal {
     /// Nobody is signed in. The sign-in event arms it; retrying earlier only
     /// repeats the refusal.
     AwaitingSignIn,
+    /// No upstream answered. The OS DNS configuration remains untouched.
+    NoUpstream,
     /// Something the arm needs is missing: no upstream answered, or the
     /// listener could not be prepared. Worth retrying with backoff.
     Unavailable,
@@ -2111,10 +2170,19 @@ impl DnsResolverController {
         tracing::warn!(
             target: "nrr::dns-resolver",
             msg_key = "dns-resolver-watchdog-rearm",
-            "Mode B: resolver is enabled but its serve thread has exited — re-arming (watchdog)",
+            "Mode B: resolver is enabled but not running — attempting to start (watchdog)",
         );
         inner.restart_cooldown = RESOLVER_RESTART_BACKOFF_TICKS;
-        self.start_locked(inner)
+        let action = self.start_locked(inner);
+        if matches!(
+            action,
+            DnsWatchdogAction::Arming(DnsArmOutcome::Refused(ArmRefusal::NoUpstream))
+        ) {
+            // A missing upstream can recover without an adapter change. Probe
+            // again on the next pass; the upstream pool limits repeated sweeps.
+            inner.restart_cooldown = 0;
+        }
+        action
     }
 
     fn start_locked(&self, inner: &mut ControllerInner) -> DnsWatchdogAction {
@@ -2144,6 +2212,14 @@ impl DnsResolverController {
                 return DnsWatchdogAction::Arming(DnsArmOutcome::Refused(
                     ArmRefusal::AwaitingSignIn,
                 ));
+            }
+            Err(ArmRefusal::NoUpstream) => {
+                tracing::warn!(
+                    target: "nrr::dns-resolver",
+                    msg_key = "dns-stack-modeb-no-upstream-answered",
+                    "Mode B requested but no upstream DNS server answered a probe; staying reactive"
+                );
+                return DnsWatchdogAction::Arming(DnsArmOutcome::Refused(ArmRefusal::NoUpstream));
             }
             Err(ArmRefusal::Unavailable) => {
                 tracing::warn!(
@@ -2514,6 +2590,46 @@ mod tests {
         assert_eq!(running.action, DnsWatchdogAction::AlreadyRunning);
         assert!(running.snapshot.expect("captured state").serve_thread_live);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_recovered_upstream_is_retried_on_the_next_pass_without_a_network_change() {
+        let controller = DnsResolverController::new();
+        let available = Arc::new(AtomicBool::new(false));
+        let redirect = Arc::new(RecordingRedirect::default());
+        controller.set_factory(Arc::new({
+            let available = Arc::clone(&available);
+            let redirect = Arc::clone(&redirect);
+            move || {
+                if !available.load(Ordering::SeqCst) {
+                    return Err(ArmRefusal::NoUpstream);
+                }
+                Ok(DnsResolverService::new(
+                    listener(),
+                    redirect.clone(),
+                    "127.0.0.1:0".parse().expect("loopback"),
+                ))
+            }
+        }));
+        controller.lock().desired = true;
+        let initial = controller.tick_observed().action;
+        let redirected_while_unavailable = redirect.bound.lock().unwrap().is_some();
+        available.store(true, Ordering::SeqCst);
+        let recovered = controller.tick_observed().action;
+        controller.shutdown();
+        assert_eq!(
+            initial,
+            DnsWatchdogAction::Arming(DnsArmOutcome::Refused(ArmRefusal::NoUpstream))
+        );
+        assert!(
+            !redirected_while_unavailable,
+            "system DNS must remain untouched"
+        );
+        assert_eq!(
+            recovered,
+            DnsWatchdogAction::Arming(DnsArmOutcome::ThreadSpawned),
+            "an upstream that returned without an adapter change must be retried on the next pass"
+        );
     }
 
     #[test]
@@ -4357,6 +4473,57 @@ mod tests {
             .iter()
             .filter(|c| **c == name)
             .count()
+    }
+
+    #[test]
+    fn a_dark_upstream_keeps_or_rearms_the_intercept_for_protected_dns() {
+        let pool = Arc::new(crate::dns_upstream::UpstreamDnsPool::new(
+            Arc::new(nrr_platform_api::dns::StaticDnsServers::new(vec![
+                "192.0.2.53".parse().expect("ip"),
+            ])),
+            Arc::new(SwitchProbe(Mutex::new(false))),
+        ));
+        assert_eq!(pool.refresh(), None);
+        assert!(pool.upstream_dark());
+        let protected = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let redirect = Arc::new(RecordingRedirect::default());
+        let service = DnsResolverService::new(
+            listener().with_upstream_pool(pool),
+            redirect.clone(),
+            "127.0.0.1:0".parse().expect("listener"),
+        )
+        .with_guard_interval(Duration::from_millis(20))
+        .with_lift_after_dark(Duration::ZERO)
+        .with_protected_dns({
+            let protected = Arc::clone(&protected);
+            Arc::new(move || protected.load(Ordering::SeqCst))
+        });
+        let run = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || service.run(&stop)
+        });
+        wait_for("the guard's decision while dark", || {
+            count_of(&redirect, "inspect") > 0 || count_of(&redirect, "restore") > 0
+        });
+        let restores_while_protected = count_of(&redirect, "restore");
+        if restores_while_protected == 0 {
+            protected.store(false, Ordering::SeqCst);
+            wait_for("the unprotected redirect to be lifted", || {
+                count_of(&redirect, "restore") == 1
+            });
+            protected.store(true, Ordering::SeqCst);
+            wait_for("the protected redirect to return while still dark", || {
+                count_of(&redirect, "redirect_to") == 2
+            });
+        }
+        stop.store(true, Ordering::SeqCst);
+        run.join().expect("run");
+        assert_eq!(
+            restores_while_protected, 0,
+            "dark upstream opened a path around protected DNS"
+        );
+        assert_eq!(count_of(&redirect, "restore"), 2, "one lift and one stop");
     }
 
     /// A router that drops out for a moment and comes back: lifting the

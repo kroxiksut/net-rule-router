@@ -1327,7 +1327,12 @@ fn dns_compatibility_rows(app: &AppState) -> Vec<Item> {
             Kind::Info,
         ),
     ];
-    rows.push(info(Words::Key(dns::system_path(state.resolver.system_path))));
+    if let Some(notice) = dns::system_dns_isolation(state.system_dns_isolation) {
+        rows.push(info(Words::Key(notice)));
+    }
+    rows.push(info(Words::Key(dns::system_path(
+        state.resolver.system_path,
+    ))));
     if state.history_incomplete {
         rows.push(info(Words::Key(dns::HISTORY_INCOMPLETE)));
     }

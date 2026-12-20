@@ -313,7 +313,7 @@ function Remove-UserEntries {
 # The program's own processes, by image name and folder: a portable copy run
 # from elsewhere is not ours to end. Unelevated, other accounts' processes show
 # no path and are left alone.
-$NrrAppImages = @('nrr_qt_native_host.exe', 'NetRuleRouter.exe', 'NetRuleRouterTray.exe', 'nrr-tui.exe', 'nrr-cli.exe')
+$NrrAppImages = @('nrr_qt_native_host.exe', 'NetRuleRouter.exe', 'NetRuleRouterTray.exe', 'nrr-tui.exe', 'nrr-cli.exe', 'nrr-ctl.exe')
 
 function Get-NrrAppProcess {
     param([string] $Root, [string[]] $Names)

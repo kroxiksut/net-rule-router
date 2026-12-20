@@ -69,6 +69,7 @@ pub struct MutationSubmitHandler {
     token_store: Arc<MutationTokenStore>,
     operation_store: Arc<OperationStatusStore>,
     token_ttl: Duration,
+    token_operation: IpcOperationName,
     /// When wired, the handler refuses any
     /// non-alert mutation while an unacknowledged DB tamper / key-reset
     /// alert is active. `None` in early bring-up / tests leaves the
@@ -82,6 +83,248 @@ pub struct MutationSubmitHandler {
     other_principals_hold_revisions: Option<OtherPrincipalsHoldRevisionsFn>,
 }
 
+/// A ctl preview can only add one domain rule to the caller's own book.
+pub struct CtlRulesPreviewHandler {
+    pub submit: MutationSubmitHandler,
+    pub source: Arc<dyn crate::per_sid_orchestrator::RulesProvider>,
+    pub diagnostics: Arc<dyn nrr_diagnostics::facade::service::DiagnosticsFacade>,
+}
+
+/// A ctl confirmation consumes only a token issued for its own rules preview.
+pub struct CtlRulesConfirmHandler {
+    pub submit: MutationSubmitHandler,
+    pub diagnostics: Arc<dyn nrr_diagnostics::facade::service::DiagnosticsFacade>,
+}
+
+impl CheckedIpcHandler for CtlRulesConfirmHandler {
+    type Checked = CheckedSubmit;
+
+    fn precheck(
+        &self,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<Self::Checked, IpcError> {
+        if ctx.client_profile != nrr_shared::ipc::IpcClientProfile::CtlRulesWriter
+            || ctx.caller_stored().is_empty()
+            || request.payload != serde_json::json!({})
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "identified automation caller and empty confirmation required".into(),
+                diagnostics_id: None,
+            });
+        }
+        let audience = nrr_shared::diagnostics_dto::DiagnosticsAudience::Principal(
+            ctx.caller_stored().to_owned(),
+        );
+        let security = self.diagnostics.get_status(&audience).security_status;
+        if !security.alerts_readable || !security.audit_chain_ok || security.active_alert_count != 0
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "security status requires review".into(),
+                diagnostics_id: None,
+            });
+        }
+        let mut inner = request.clone();
+        inner.payload =
+            serde_json::json!({"mutation-kind":"rules-update", "payload":{}, "dry-run":false});
+        self.submit.precheck(&inner, ctx)
+    }
+
+    fn execute(
+        &self,
+        checked: Prechecked<Self::Checked>,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> HandlerOutcome {
+        let audience = nrr_shared::diagnostics_dto::DiagnosticsAudience::Principal(
+            ctx.caller_stored().to_owned(),
+        );
+        let security = self.diagnostics.get_status(&audience).security_status;
+        if !security.alerts_readable || !security.audit_chain_ok || security.active_alert_count != 0
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "security status requires review".into(),
+                diagnostics_id: None,
+            });
+        }
+        self.submit.execute(checked, request, ctx)
+    }
+}
+
+impl crate::ipc::IpcHandler for CtlRulesPreviewHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        use nrr_shared::ipc::IpcClientProfile;
+        use nrr_shared::ipc_payloads::{
+            CtlRuleType, CtlRulesPreviewRequest, CtlRulesPreviewResponse,
+        };
+        use nrr_shared::rules_json::{AddressMatchDto, CanonicalRulesJsonV1, RuleAction, RuleDto};
+        use sha2::{Digest, Sha256};
+
+        let refuse = |code, message: &'static str| IpcError {
+            code,
+            message: message.to_owned(),
+            diagnostics_id: None,
+        };
+        if ctx.client_profile != IpcClientProfile::CtlReadOnly || ctx.caller_stored().is_empty() {
+            return Err(refuse(
+                IpcErrorCode::Forbidden,
+                "identified automation caller required",
+            ));
+        }
+        let audience = nrr_shared::diagnostics_dto::DiagnosticsAudience::Principal(
+            ctx.caller_stored().to_owned(),
+        );
+        let security = self.diagnostics.get_status(&audience).security_status;
+        if !security.alerts_readable || !security.audit_chain_ok || security.active_alert_count != 0
+        {
+            return Err(refuse(
+                IpcErrorCode::PreconditionFailed,
+                "security status requires review",
+            ));
+        }
+        let input: CtlRulesPreviewRequest = serde_json::from_value(request.payload.clone())
+            .map_err(|_| {
+                refuse(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid rules preview request",
+                )
+            })?;
+        if input.base_revision.len() > 64 {
+            return Err(refuse(
+                IpcErrorCode::MalformedRequest,
+                "invalid rules preview request",
+            ));
+        }
+        let value = match input.rule_type {
+            CtlRuleType::Domain => {
+                nrr_domain::rule_value_validation::normalize_network_domain(&input.value)
+                    .ok_or_else(|| refuse(IpcErrorCode::MalformedRequest, "invalid domain"))?
+            }
+            CtlRuleType::Delete
+                if !input.base_revision.is_empty()
+                    && !input.value.is_empty()
+                    && input.value.len() <= 253
+                    && !input.value.chars().any(char::is_control) =>
+            {
+                input.value.clone()
+            }
+            CtlRuleType::Delete => {
+                return Err(refuse(IpcErrorCode::MalformedRequest, "invalid rule id"))
+            }
+        };
+        let (stored, base) = self
+            .source
+            .stored_book_for_review(ctx.caller_stored())
+            .map_err(|_| refuse(IpcErrorCode::PreconditionFailed, "stored rules unavailable"))?;
+        if base != input.base_revision {
+            return Err(refuse(
+                IpcErrorCode::PreconditionFailed,
+                "rules changed elsewhere",
+            ));
+        }
+        let mut book = match stored {
+            Some(raw) => {
+                let original: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                    refuse(IpcErrorCode::PreconditionFailed, "stored rules unavailable")
+                })?;
+                let parsed: CanonicalRulesJsonV1 = serde_json::from_str(&raw).map_err(|_| {
+                    refuse(IpcErrorCode::PreconditionFailed, "stored rules unavailable")
+                })?;
+                if parsed.schema_version == 0
+                    || parsed.schema_version > nrr_shared::rules_json::RULES_JSON_SCHEMA_VERSION
+                    || serde_json::to_value(&parsed).ok().as_ref() != Some(&original)
+                    || parsed
+                        .primary
+                        .iter()
+                        .chain(&parsed.secondary)
+                        .any(RuleDto::is_unrecognized)
+                {
+                    return Err(refuse(
+                        IpcErrorCode::PreconditionFailed,
+                        "stored rules cannot be safely edited",
+                    ));
+                }
+                parsed
+            }
+            None => CanonicalRulesJsonV1 {
+                schema_version: nrr_shared::rules_json::RULES_JSON_SCHEMA_VERSION,
+                primary: Vec::new(),
+                secondary: Vec::new(),
+            },
+        };
+        if input.rule_type == CtlRuleType::Delete {
+            let rules = match input.route {
+                nrr_shared::RouteRole::Primary => &mut book.primary,
+                nrr_shared::RouteRole::Secondary => &mut book.secondary,
+            };
+            if rules.iter().filter(|rule| rule.id == value).count() != 1 {
+                return Err(refuse(
+                    IpcErrorCode::PreconditionFailed,
+                    "rule not uniquely found",
+                ));
+            }
+            rules.retain(|rule| rule.id != value);
+        } else {
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(format!("{:?}:{value}", input.route).as_bytes())
+            );
+            let id = format!("ctl-{}", &digest[..24]);
+            if book
+                .primary
+                .iter()
+                .chain(&book.secondary)
+                .any(|rule| rule.id == id)
+            {
+                return Err(refuse(
+                    IpcErrorCode::PreconditionFailed,
+                    "rule already exists",
+                ));
+            }
+            let rule = RuleDto {
+                id,
+                enabled: true,
+                address_match: Some(AddressMatchDto::ExactFqdn {
+                    value: value.clone(),
+                }),
+                app_match: None,
+                comment: String::new(),
+                action: RuleAction::Route,
+                origin: None,
+            };
+            match input.route {
+                nrr_shared::RouteRole::Primary => book.primary.push(rule),
+                nrr_shared::RouteRole::Secondary => book.secondary.push(rule),
+            }
+        }
+        let rules_json = nrr_shared::rules_json::to_canonical_string(&book)
+            .map_err(|_| refuse(IpcErrorCode::Internal, "rules candidate unavailable"))?;
+        let content_hash = format!("{:x}", Sha256::digest(rules_json.as_bytes()));
+        let body = MutationSubmitRequest {
+            mutation_kind: MutationKind::RulesUpdate,
+            payload: serde_json::json!({"rules-json": rules_json, "content-hash": content_hash, "base-revision": base}),
+            dry_run: true,
+        };
+        self.submit.gates(&body, ctx)?;
+        let dry_run = self.submit.handle_dry_run(body, ctx)?;
+        let reviewed: MutationDryRunResponse = serde_json::from_value(dry_run)
+            .map_err(|_| refuse(IpcErrorCode::Internal, "rules preview unavailable"))?;
+        serde_json::to_value(CtlRulesPreviewResponse {
+            route: input.route,
+            rule_type: input.rule_type,
+            value,
+            base_revision: base,
+            confirmation_token: reviewed.confirmation_token,
+            review_risk_level: reviewed.review_risk_level,
+            requires_review: reviewed.review_summary.requires_review,
+        })
+        .map_err(|_| refuse(IpcErrorCode::Internal, "rules preview unavailable"))
+    }
+}
+
 impl MutationSubmitHandler {
     pub fn new(
         executor: Arc<dyn MutationExecutor>,
@@ -93,10 +336,17 @@ impl MutationSubmitHandler {
             token_store,
             operation_store,
             token_ttl: DEFAULT_MUTATION_TOKEN_TTL,
+            token_operation: IpcOperationName::MutationSubmit,
             alerts_repo: None,
             stability: None,
             other_principals_hold_revisions: None,
         }
+    }
+
+    /// Scope a reviewed operation's token to its own IPC entry point.
+    pub(crate) fn with_token_operation(mut self, operation: IpcOperationName) -> Self {
+        self.token_operation = operation;
+        self
     }
 
     /// Attach the security-alerts repository so
@@ -268,10 +518,9 @@ impl MutationSubmitHandler {
             }
         }
 
-        // Administrative rules lock. Refused on BOTH phases: the dry-run
-        // already persists a candidate revision, and a client that learns the
-        // answer only at confirm would show the user a diff it can never
-        // apply. Elevation, not the target partition, is the discriminator —
+        // Administrative rules lock. Refuse both phases so a client does not
+        // show a preview that this caller cannot apply. Elevation, not the
+        // target partition, is the discriminator —
         // an administrator keeps editing both the baseline and their own
         // rules. Kinds that do not change routing (alert acknowledgement)
         // stay open by `MutationKind::changes_rules`.
@@ -416,6 +665,22 @@ impl MutationSubmitHandler {
         if principal == nrr_storage::BASELINE_PRINCIPAL && !ctx.caller_is_elevated {
             summary = book_difference_only(summary);
         }
+        if self.token_operation == IpcOperationName::CtlRulesPreview
+            && summary.risk_signals.iter().any(|signal| {
+                matches!(
+                    signal,
+                    nrr_shared::ipc_payloads::RiskSignalDto::InvalidRuleValue { .. }
+                        | nrr_shared::ipc_payloads::RiskSignalDto::ChangeRefused { .. }
+                        | nrr_shared::ipc_payloads::RiskSignalDto::ApplyWillBeRefused
+                )
+            })
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "rules candidate refused".into(),
+                diagnostics_id: None,
+            });
+        }
         let unverified_rows = match body.mutation_kind {
             MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve => self
                 .executor
@@ -423,7 +688,7 @@ impl MutationSubmitHandler {
             _ => Vec::new(),
         };
         let token = self.token_store.issue(
-            IpcOperationName::MutationSubmit,
+            self.token_operation,
             StoredMutation::from_request(&body, ctx.caller_stored(), ctx.caller_is_elevated),
             BootInstant::now() + self.token_ttl,
         );
@@ -485,7 +750,7 @@ impl MutationSubmitHandler {
             .token_store
             .consume(
                 confirm_token(request)?,
-                IpcOperationName::MutationSubmit,
+                self.token_operation,
                 BootInstant::now(),
             )
             .map_err(IpcError::from)?;
@@ -728,6 +993,22 @@ mod tests {
         let parsed: MutationDryRunResponse = serde_json::from_value(resp).unwrap();
         assert!(!parsed.confirmation_token.is_empty());
         assert_eq!(tokens.len(), 1);
+    }
+
+    #[test]
+    fn ctl_rules_token_cannot_confirm_a_generic_mutation() {
+        let (generic, tokens, ops, executor) = make_handler();
+        let ctl = MutationSubmitHandler::new(executor, tokens, ops)
+            .with_token_operation(IpcOperationName::CtlRulesPreview);
+        let token = issue_token_as(&ctl, "S-1-5-21-rule-owner");
+        let result = generic.handle(
+            &user_scoped_confirm_envelope(rules_confirm_body(), &token),
+            &ctx_sid("S-1-5-21-rule-owner"),
+        );
+        assert!(
+            result.is_err(),
+            "ctl token must not authorize the generic operation"
+        );
     }
 
     #[test]

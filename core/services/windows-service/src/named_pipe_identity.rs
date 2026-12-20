@@ -117,6 +117,8 @@ fn classify_exe_basename(basename: &str) -> Option<IpcClientProfile> {
         Some(IpcClientProfile::AdminConsole)
     } else if matches(BinaryRole::Tui) {
         Some(IpcClientProfile::Tui)
+    } else if matches(BinaryRole::Ctl) {
+        Some(IpcClientProfile::CtlAutomation)
     } else if lower == nrr_shared::product_identity::BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME {
         // The name is not browser/extension authentication: a same-user
         // process can copy it. The profile permits negotiation and a narrow
@@ -537,6 +539,7 @@ mod tests {
                 BinaryRole::Tray => Some(IpcClientProfile::TrayLightweight),
                 BinaryRole::Console => Some(IpcClientProfile::AdminConsole),
                 BinaryRole::Tui => Some(IpcClientProfile::Tui),
+                BinaryRole::Ctl => Some(IpcClientProfile::CtlAutomation),
                 BinaryRole::Service => None,
             };
             assert_eq!(

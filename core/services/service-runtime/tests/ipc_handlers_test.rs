@@ -780,6 +780,663 @@ fn unprivileged_gui_ctx() -> IpcRequestContext {
 // ── Catalog coverage ─────────────────────────────────────────────────────────
 
 #[test]
+fn automation_dns_start_is_validated_through_production_router() {
+    let router = make_router(deps_default());
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let invalid = router.dispatch(
+        read_envelope(
+            IpcOperationName::DnsObservationStart,
+            serde_json::json!({"recover": true}),
+        ),
+        ctx.clone(),
+    );
+    assert_eq!(
+        invalid.error.expect("invalid observation request").code,
+        IpcErrorCode::MalformedRequest
+    );
+    let valid = router.dispatch(
+        read_envelope(IpcOperationName::DnsObservationStart, serde_json::json!({})),
+        ctx,
+    );
+    assert!(valid.ok, "observation start failed: {:?}", valid.error);
+}
+
+struct EmptyReviewRules;
+
+struct TwoReviewRules;
+
+impl nrr_service_runtime::per_sid_orchestrator::RulesProvider for TwoReviewRules {
+    fn active_rules(
+        &self,
+    ) -> Option<nrr_service_runtime::per_sid_orchestrator::ActiveRulesSnapshot> {
+        None
+    }
+
+    fn stored_book_for_review(&self, _principal: &str) -> Result<(Option<String>, String), String> {
+        Ok((Some(r#"{"schema-version":1,"primary":[{"id":"R-1","enabled":true,"address-match":{"kind":"exact-fqdn","value":"one.test"}},{"id":"R-2","enabled":true,"address-match":{"kind":"exact-fqdn","value":"two.test"}}],"secondary":[]}"#.into()), "known".into()))
+    }
+}
+
+#[test]
+fn ctl_delete_preview_keeps_other_rules() {
+    let recorder = Arc::new(RulePreviewRecorder::default());
+    let deps = Arc::try_unwrap(deps_with_executor(recorder.clone()))
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(TwoReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let result = router.dispatch(read_envelope(IpcOperationName::CtlRulesPreview,
+        serde_json::json!({"route":"primary", "rule-type":"delete", "value":"R-1", "base-revision":"known"})), ctx);
+    assert!(result.ok, "deletion preview failed: {:?}", result.error);
+    let calls = recorder.0.lock().unwrap();
+    let book: serde_json::Value =
+        serde_json::from_str(calls[0]["rules-json"].as_str().unwrap()).unwrap();
+    assert_eq!(book["primary"].as_array().unwrap().len(), 1);
+    assert_eq!(book["primary"][0]["id"], "R-2");
+}
+
+#[test]
+fn ctl_delete_rejects_stale_revision_and_wrong_route_without_a_preview() {
+    let recorder = Arc::new(RulePreviewRecorder::default());
+    let deps = Arc::try_unwrap(deps_with_executor(recorder.clone()))
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(TwoReviewRules));
+    let router = make_router(Arc::new(deps));
+    for (route, revision) in [("primary", "stale"), ("secondary", "known")] {
+        let mut ctx = unprivileged_gui_ctx();
+        ctx.client_profile = IpcClientProfile::CtlReadOnly;
+        let result = router.dispatch(read_envelope(IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":route, "rule-type":"delete", "value":"R-1", "base-revision":revision})), ctx);
+        assert!(!result.ok, "unsafe deletion must be rejected");
+    }
+    assert!(recorder.0.lock().unwrap().is_empty());
+}
+
+struct NewerReviewRules;
+
+struct FutureSchemaReviewRules;
+
+impl nrr_service_runtime::per_sid_orchestrator::RulesProvider for FutureSchemaReviewRules {
+    fn active_rules(
+        &self,
+    ) -> Option<nrr_service_runtime::per_sid_orchestrator::ActiveRulesSnapshot> {
+        None
+    }
+
+    fn stored_book_for_review(&self, _principal: &str) -> Result<(Option<String>, String), String> {
+        Ok((
+            Some(r#"{"schema-version":999,"primary":[],"secondary":[]}"#.into()),
+            "known".into(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct RulePreviewRecorder(Mutex<Vec<serde_json::Value>>);
+
+impl MutationExecutor for RulePreviewRecorder {
+    fn preview(
+        &self,
+        kind: nrr_service_runtime::ipc_handlers::payloads::MutationKind,
+        payload: &serde_json::Value,
+        principal: &str,
+    ) -> nrr_service_runtime::ipc_handlers::payloads::ReviewSummaryResponse {
+        self.0.lock().unwrap().push(payload.clone());
+        FakeExecutor.preview(kind, payload, principal)
+    }
+    fn execute(&self, payload: StoredMutation, principal: &str) -> MutationOutcome {
+        FakeExecutor.execute(payload, principal)
+    }
+    fn rollback(&self, principal: &str, target: Option<&str>) -> MutationOutcome {
+        FakeExecutor.rollback(principal, target)
+    }
+    fn rollback_target(
+        &self,
+        principal: &str,
+        target: Option<&str>,
+    ) -> Result<Option<RollbackTargetDto>, OperationError> {
+        FakeExecutor.rollback_target(principal, target)
+    }
+    fn safe_disable(
+        &self,
+        principal: &str,
+        reason: &str,
+        term: nrr_shared::ipc_payloads::SafeDisableTerm,
+    ) -> MutationOutcome {
+        FakeExecutor.safe_disable(principal, reason, term)
+    }
+}
+
+#[derive(Default)]
+struct RulesAudit(Mutex<Vec<String>>);
+
+impl IpcAuditEmitter for RulesAudit {
+    fn record_request(
+        &self,
+        _request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<(), String> {
+        self.0.lock().unwrap().push(ctx.caller_stored().to_owned());
+        Ok(())
+    }
+}
+
+impl nrr_service_runtime::per_sid_orchestrator::RulesProvider for NewerReviewRules {
+    fn active_rules(
+        &self,
+    ) -> Option<nrr_service_runtime::per_sid_orchestrator::ActiveRulesSnapshot> {
+        None
+    }
+
+    fn stored_book_for_review(&self, _principal: &str) -> Result<(Option<String>, String), String> {
+        Ok((
+            Some(r#"{"schema-version":1,"primary":[],"secondary":[],"future-field":true}"#.into()),
+            "known".into(),
+        ))
+    }
+}
+
+impl nrr_service_runtime::per_sid_orchestrator::RulesProvider for EmptyReviewRules {
+    fn active_rules(
+        &self,
+    ) -> Option<nrr_service_runtime::per_sid_orchestrator::ActiveRulesSnapshot> {
+        None
+    }
+
+    fn stored_book_for_review(&self, _principal: &str) -> Result<(Option<String>, String), String> {
+        Ok((None, String::new()))
+    }
+}
+
+#[test]
+fn ctl_connection_confirmation_is_audited_and_cannot_be_replayed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NoPolicy;
+    impl nrr_service_runtime::RoutePolicyProvider for NoPolicy {
+        fn get_for_sid(&self, _: &str) -> Option<nrr_shared::ipc_payloads::RoutePolicyDto> {
+            None
+        }
+        fn policy_absent_for_sid(&self, _: &str) -> Option<bool> {
+            Some(true)
+        }
+        fn first_policy(&self) -> Option<nrr_shared::ipc_payloads::FirstPolicyDto> {
+            Some(nrr_shared::ipc_payloads::FirstPolicyDto {
+                mode: nrr_shared::ipc_payloads::BehaviorModeDto::PreferPrimary,
+                leak_protection_at_least: nrr_shared::ipc_payloads::LeakProtectionDto::Off,
+            })
+        }
+    }
+    struct Writer(AtomicUsize);
+    impl nrr_service_runtime::RoutePolicyWriter for Writer {
+        fn update_for_sid(
+            &self,
+            _: &str,
+            _: &nrr_shared::ipc_payloads::RoutePolicyUpdateRequest,
+        ) -> Result<
+            nrr_shared::ipc_payloads::RoutePolicyDto,
+            nrr_service_runtime::RoutePolicyWriteError,
+        > {
+            panic!("the full update path must not be used")
+        }
+        fn assign_reviewed_connection(
+            &self,
+            _: &str,
+            _: nrr_shared::RouteRole,
+            _: &nrr_shared::ipc_payloads::RouteBindingDto,
+            _: &str,
+        ) -> Result<bool, nrr_service_runtime::RoutePolicyWriteError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+    let mut deps = Arc::try_unwrap(deps_default()).ok().expect("unique deps");
+    let audit = Arc::new(RulesAudit::default());
+    let writer = Arc::new(Writer(AtomicUsize::new(0)));
+    deps.audit_emitter = audit.clone();
+    deps.route_policy = Arc::new(NoPolicy);
+    deps.route_policy_writer = writer.clone();
+    let router = make_router(Arc::new(deps));
+    let mut reader = unprivileged_gui_ctx();
+    reader.client_profile = IpcClientProfile::CtlReadOnly;
+    let preview = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlConnectionPreview,
+            serde_json::json!({"role":"primary", "adapter-id":"pid-1"}),
+        ),
+        reader.clone(),
+    );
+    let fingerprint = preview.payload.expect("preview")["policy-fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    let proposal = router.dispatch(read_envelope(IpcOperationName::CtlConnectionPropose,
+        serde_json::json!({"role":"primary", "adapter-id":"pid-1", "expected-policy-fingerprint":fingerprint})), reader.clone());
+    let token = proposal.payload.expect("proposal")["confirmation-token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let mut owner = reader;
+    owner.client_profile = IpcClientProfile::CtlConnectionWriter;
+    let confirm = || {
+        let mut req = read_envelope(
+            IpcOperationName::CtlConnectionConfirm,
+            serde_json::json!({}),
+        );
+        req.confirmation_token = Some(token.clone());
+        req
+    };
+    let result = router.dispatch(confirm(), owner.clone());
+    assert!(result.ok, "confirm: {:?}", result.error);
+    assert_eq!(audit.0.lock().unwrap().as_slice(), &[owner.caller_stored()]);
+    assert_eq!(writer.0.load(Ordering::SeqCst), 1);
+    let again = router.dispatch(confirm(), owner);
+    assert!(!again.ok, "token cannot be reused");
+    assert_eq!(writer.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ctl_connection_confirmation_does_not_write_if_audit_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NoPolicy;
+    impl nrr_service_runtime::RoutePolicyProvider for NoPolicy {
+        fn get_for_sid(&self, _: &str) -> Option<nrr_shared::ipc_payloads::RoutePolicyDto> {
+            None
+        }
+        fn policy_absent_for_sid(&self, _: &str) -> Option<bool> {
+            Some(true)
+        }
+        fn first_policy(&self) -> Option<nrr_shared::ipc_payloads::FirstPolicyDto> {
+            Some(nrr_shared::ipc_payloads::FirstPolicyDto {
+                mode: nrr_shared::ipc_payloads::BehaviorModeDto::PreferPrimary,
+                leak_protection_at_least: nrr_shared::ipc_payloads::LeakProtectionDto::Off,
+            })
+        }
+    }
+    struct Writer(AtomicUsize);
+    impl nrr_service_runtime::RoutePolicyWriter for Writer {
+        fn update_for_sid(
+            &self,
+            _: &str,
+            _: &nrr_shared::ipc_payloads::RoutePolicyUpdateRequest,
+        ) -> Result<
+            nrr_shared::ipc_payloads::RoutePolicyDto,
+            nrr_service_runtime::RoutePolicyWriteError,
+        > {
+            panic!("the full update path must not be used")
+        }
+        fn assign_reviewed_connection(
+            &self,
+            _: &str,
+            _: nrr_shared::RouteRole,
+            _: &nrr_shared::ipc_payloads::RouteBindingDto,
+            _: &str,
+        ) -> Result<bool, nrr_service_runtime::RoutePolicyWriteError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+    struct FailingAudit;
+    impl IpcAuditEmitter for FailingAudit {
+        fn record_request(
+            &self,
+            _: &IpcRequestEnvelope,
+            _: &IpcRequestContext,
+        ) -> Result<(), String> {
+            Err("audit storage unavailable".into())
+        }
+    }
+    let mut deps = Arc::try_unwrap(deps_default()).ok().expect("unique deps");
+    let writer = Arc::new(Writer(AtomicUsize::new(0)));
+    deps.audit_emitter = Arc::new(FailingAudit);
+    deps.route_policy = Arc::new(NoPolicy);
+    deps.route_policy_writer = writer.clone();
+    let router = make_router(Arc::new(deps));
+    let mut reader = unprivileged_gui_ctx();
+    reader.client_profile = IpcClientProfile::CtlReadOnly;
+    let preview = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlConnectionPreview,
+            serde_json::json!({"role":"primary", "adapter-id":"pid-1"}),
+        ),
+        reader.clone(),
+    );
+    let fingerprint = preview.payload.expect("preview")["policy-fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    let proposal = router.dispatch(read_envelope(IpcOperationName::CtlConnectionPropose,
+        serde_json::json!({"role":"primary", "adapter-id":"pid-1", "expected-policy-fingerprint":fingerprint})), reader.clone());
+    let token = proposal.payload.expect("proposal")["confirmation-token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let mut owner = reader;
+    owner.client_profile = IpcClientProfile::CtlConnectionWriter;
+    let mut request = read_envelope(
+        IpcOperationName::CtlConnectionConfirm,
+        serde_json::json!({}),
+    );
+    request.confirmation_token = Some(token);
+    let result = router.dispatch(request, owner);
+    assert!(!result.ok, "audit failure must refuse the write");
+    assert_eq!(writer.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ctl_rules_preview_is_available_for_an_explicit_rule_change() {
+    let recorder = Arc::new(RulePreviewRecorder::default());
+    let deps = Arc::try_unwrap(deps_with_executor(recorder.clone()))
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(EmptyReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":""}),
+        ),
+        ctx,
+    );
+    assert!(response.ok, "preview failed: {:?}", response.error);
+    assert!(response.payload.expect("preview payload")["confirmation-token"].is_string());
+    let calls = recorder.0.lock().unwrap();
+    let book: serde_json::Value =
+        serde_json::from_str(calls[0]["rules-json"].as_str().unwrap()).unwrap();
+    assert_eq!(book["primary"][0]["address-match"]["kind"], "exact-fqdn");
+    assert_eq!(book["primary"][0]["address-match"]["value"], "example.test");
+    assert!(book["secondary"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn ctl_writer_cannot_request_baseline_rules_or_refresh_interfaces() {
+    let router = make_router(deps_default());
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlRulesWriter;
+    for (operation, payload) in [
+        (
+            IpcOperationName::RulesList,
+            serde_json::json!({"baseline":true}),
+        ),
+        (
+            IpcOperationName::SnapshotInterfacesGet,
+            serde_json::json!({"force-refresh":true}),
+        ),
+    ] {
+        let response = router.dispatch(read_envelope(operation, payload), ctx.clone());
+        assert_eq!(
+            response.error.expect("request must be refused").code,
+            IpcErrorCode::Forbidden
+        );
+    }
+}
+
+#[test]
+fn ctl_rules_preview_refuses_stale_or_extra_input() {
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(EmptyReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    for payload in [
+        serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":"stale"}),
+        serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":"", "admin-baseline":true}),
+        serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":"", "principal":"other"}),
+    ] {
+        let response = router.dispatch(
+            read_envelope(IpcOperationName::CtlRulesPreview, payload),
+            ctx.clone(),
+        );
+        assert!(!response.ok, "unexpected preview success");
+        assert!(
+            response.payload.is_none(),
+            "refusal must not return a token"
+        );
+    }
+}
+
+#[test]
+fn ctl_rules_preview_refuses_unknown_stored_fields() {
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(NewerReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":"known"}),
+        ),
+        ctx,
+    );
+    assert_eq!(
+        response.error.expect("unknown fields must be refused").code,
+        IpcErrorCode::PreconditionFailed
+    );
+    assert!(response.payload.is_none());
+}
+
+#[test]
+fn ctl_rules_preview_refuses_a_future_schema() {
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(FutureSchemaReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":"known"}),
+        ),
+        ctx,
+    );
+    assert_eq!(
+        response.error.expect("future schema must be refused").code,
+        IpcErrorCode::PreconditionFailed
+    );
+    assert!(response.payload.is_none());
+}
+
+#[test]
+fn ctl_rules_preview_refuses_an_active_integrity_alert() {
+    let mut deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(EmptyReviewRules));
+    let diagnostics = FakeDiagnostics::healthy();
+    diagnostics
+        .status
+        .lock()
+        .unwrap()
+        .security_status
+        .active_alert_count = 1;
+    deps.diagnostics = Arc::new(diagnostics);
+    let router = make_router(Arc::new(deps));
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":""}),
+        ),
+        ctx,
+    );
+    assert_eq!(
+        response.error.expect("alert must block preview").code,
+        IpcErrorCode::PreconditionFailed
+    );
+    assert!(response.payload.is_none());
+}
+
+#[test]
+fn ctl_rules_confirmation_is_bound_to_owner_and_consumed_once() {
+    let deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(EmptyReviewRules));
+    let router = make_router(Arc::new(deps));
+    let mut reader = unprivileged_gui_ctx();
+    reader.client_profile = IpcClientProfile::CtlReadOnly;
+    let preview = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":""}),
+        ),
+        reader.clone(),
+    );
+    let payload = preview.payload.expect("preview");
+    let token = payload["confirmation-token"].as_str().expect("token");
+    let confirm = || {
+        let mut request = read_envelope(IpcOperationName::CtlRulesConfirm, serde_json::json!({}));
+        request.confirmation_token = Some(token.into());
+        request
+    };
+    let mut other = reader.clone();
+    other.client_profile = IpcClientProfile::CtlRulesWriter;
+    other.caller_principal =
+        nrr_service_runtime::UserPrincipal::from_windows_sid("S-1-5-21-other").ok();
+    let denied = router.dispatch(confirm(), other);
+    assert!(!denied.ok, "another principal must not confirm the token");
+
+    // A refused consume spends the token, so the owner must preview again.
+    let mut owner = reader;
+    owner.client_profile = IpcClientProfile::CtlRulesWriter;
+    let replay = router.dispatch(confirm(), owner);
+    assert!(!replay.ok, "a consumed token cannot be replayed");
+}
+
+#[test]
+fn ctl_rules_confirmation_completes_only_once() {
+    let mut deps = Arc::try_unwrap(deps_default())
+        .ok()
+        .expect("unique deps")
+        .with_ctl_rules_source(Arc::new(EmptyReviewRules));
+    let audit = Arc::new(RulesAudit::default());
+    deps.audit_emitter = audit.clone();
+    let router = make_router(Arc::new(deps));
+    let mut reader = unprivileged_gui_ctx();
+    reader.client_profile = IpcClientProfile::CtlReadOnly;
+    let preview = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlRulesPreview,
+            serde_json::json!({"route":"primary", "rule-type":"domain", "value":"example.test", "base-revision":""}),
+        ),
+        reader.clone(),
+    );
+    let payload = preview.payload.expect("preview");
+    let token = payload["confirmation-token"].as_str().expect("token");
+    let confirm = || {
+        let mut request = read_envelope(IpcOperationName::CtlRulesConfirm, serde_json::json!({}));
+        request.confirmation_token = Some(token.into());
+        request
+    };
+    let mut owner = reader;
+    owner.client_profile = IpcClientProfile::CtlRulesWriter;
+    let result = router.dispatch(confirm(), owner.clone());
+    assert!(result.ok, "confirmation failed: {:?}", result.error);
+    assert_eq!(audit.0.lock().unwrap().as_slice(), &[owner.caller_stored()]);
+    let operation = result.payload.expect("confirmation")["operation-id"].clone();
+    let status = router.dispatch(
+        read_envelope(
+            IpcOperationName::OperationStatusGet,
+            serde_json::json!({"operation-id":operation}),
+        ),
+        owner.clone(),
+    );
+    assert_eq!(
+        status.payload.expect("operation status")["state"],
+        "completed"
+    );
+    assert!(
+        !router.dispatch(confirm(), owner).ok,
+        "a token is single use"
+    );
+    assert_eq!(
+        audit.0.lock().unwrap().len(),
+        1,
+        "a refused replay must not be audited as applied"
+    );
+}
+
+#[test]
+fn automation_interfaces_identifies_unavailable_saved_bindings_without_reporting_none() {
+    let router = make_router(deps_default());
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(
+            IpcOperationName::SnapshotInterfacesGet,
+            serde_json::json!({}),
+        ),
+        ctx,
+    );
+    assert!(response.ok, "live interfaces remain readable");
+    let payload = response.payload.expect("snapshot payload");
+    assert_eq!(payload["saved-bindings"]["status"], "unavailable");
+}
+#[test]
+fn automation_read_profile_cannot_change_policy_through_production_router() {
+    let router = make_router(deps_default());
+    let mut ctx = elevated_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    for (operation, payload) in [
+        (IpcOperationName::RoutePolicyUpdate, serde_json::json!({})),
+        (
+            IpcOperationName::MutationSubmit,
+            serde_json::json!({"mutation-kind": "rules-update", "payload": {}, "dry-run": true}),
+        ),
+    ] {
+        let response = router.dispatch(read_envelope(operation, payload), ctx.clone());
+        assert_eq!(
+            response
+                .error
+                .expect("read profile must refuse policy mutation")
+                .code,
+            IpcErrorCode::Forbidden,
+            "{}",
+            operation.slug()
+        );
+    }
+}
+
+#[test]
+fn automation_diagnostics_and_preview_reach_only_the_read_handlers() {
+    let router = make_router(deps_default());
+    let mut ctx = unprivileged_gui_ctx();
+    ctx.client_profile = IpcClientProfile::CtlReadOnly;
+    let events = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlDiagnosticEventsList,
+            serde_json::json!({}),
+        ),
+        ctx.clone(),
+    );
+    assert!(events.ok, "diagnostic summaries: {:?}", events.error);
+    let preview = router.dispatch(
+        read_envelope(
+            IpcOperationName::CtlConnectionPreview,
+            serde_json::json!({}),
+        ),
+        ctx,
+    );
+    assert_eq!(
+        preview.error.expect("empty preview rejected").code,
+        IpcErrorCode::MalformedRequest
+    );
+}
+
+#[test]
 fn production_handlers_register_every_operation_in_catalog() {
     let router = make_router(deps_default());
 
@@ -963,6 +1620,31 @@ fn production_handlers_register_every_operation_in_catalog() {
             env.confirmation_token = token.map(|t: &str| t.to_string());
         }
         let resp = router.dispatch(env, elevated_gui_ctx());
+
+        if matches!(
+            op,
+            IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionConfirm
+        ) {
+            let err = resp.error.expect("confirmation without a token must fail");
+            assert_eq!(err.code, IpcErrorCode::PreconditionFailed);
+            continue;
+        }
+
+        if matches!(
+            op,
+            IpcOperationName::DnsObservationStart
+                | IpcOperationName::DnsObservationGet
+                | IpcOperationName::CtlDiagnosticEventsList
+                | IpcOperationName::CtlConnectionPreview
+                | IpcOperationName::CtlConnectionPropose
+                | IpcOperationName::CtlRulesPreview
+        ) {
+            let err = resp
+                .error
+                .expect("GUI cannot use automation DNS observation");
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+            continue;
+        }
 
         if op == IpcOperationName::BrowserPolicySecondarySet {
             let err = resp.error.expect("browser policy storage is not wired");
@@ -2240,7 +2922,8 @@ fn geo_source_consent_ipc_revocation_discards_an_in_flight_observation() {
 
     let dir = tempfile::tempdir().expect("test state directory");
     let path = dir.path().join("ip-insight.db");
-    let runner = SqliteMigrationRunner::for_state_db(rusqlite::Connection::open(&path).expect("db"));
+    let runner =
+        SqliteMigrationRunner::for_state_db(rusqlite::Connection::open(&path).expect("db"));
     runner.run_pending_migrations().expect("migrate");
     let db = Arc::new(Mutex::new(runner.into_connection()));
     let deps = Arc::try_unwrap(deps_default())
@@ -2249,21 +2932,29 @@ fn geo_source_consent_ipc_revocation_discards_an_in_flight_observation() {
         .with_browser_policy_state(Arc::clone(&db));
     let router = make_router(Arc::new(deps));
     let caller = unprivileged_gui_ctx();
-    let principal = caller.caller_principal.as_ref().expect("personal principal");
+    let principal = caller
+        .caller_principal
+        .as_ref()
+        .expect("personal principal");
     let provider = "ip2location.io";
     let denied = "a".repeat(64);
     let allowed = "b".repeat(64);
     {
         let conn = db.lock().expect("state lock");
         let consent = SourceConsentRepository::new(&conn);
-        assert!(consent.prepare(principal, provider, &denied).expect("prepare"));
+        assert!(consent
+            .prepare(principal, provider, &denied)
+            .expect("prepare"));
         assert!(consent
             .replace(principal, provider, &denied, &allowed, true)
             .expect("fixture consent"));
     }
-    let observation_db = rusqlite::Connection::open(&path).expect("separate observation connection");
+    let observation_db =
+        rusqlite::Connection::open(&path).expect("separate observation connection");
     let coordinator = IpInsightCoordinator::new(Arc::new(Mutex::new(observation_db)));
-    coordinator.grant_source(principal, provider).expect("fixture grant");
+    coordinator
+        .grant_source(principal, provider)
+        .expect("fixture grant");
     let ip = "203.0.113.11".parse().expect("fixture address");
     let connection = coordinator
         .connect(principal, ip)
@@ -2292,10 +2983,15 @@ fn geo_source_consent_ipc_revocation_discards_an_in_flight_observation() {
         observed_at: 1,
     };
     assert!(
-        !coordinator.commit(principal, &lookup, &result).expect("commit"),
+        !coordinator
+            .commit(principal, &lookup, &result)
+            .expect("commit"),
         "a provider reply that finishes after the owner revoked consent must be discarded"
     );
-    assert!(coordinator.last(principal, ip).expect("observation").is_none());
+    assert!(coordinator
+        .last(principal, ip)
+        .expect("observation")
+        .is_none());
     {
         let conn = db.lock().expect("state lock");
         let consent = SourceConsentRepository::new(&conn);
@@ -2309,8 +3005,12 @@ fn geo_source_consent_ipc_revocation_discards_an_in_flight_observation() {
             )
             .expect("fixture regrant"));
     }
-    assert!(!coordinator.commit(principal, &lookup, &result).expect("commit"));
-    assert!(coordinator.start_lookup(principal, &connection, provider).is_err());
+    assert!(!coordinator
+        .commit(principal, &lookup, &result)
+        .expect("commit"));
+    assert!(coordinator
+        .start_lookup(principal, &connection, provider)
+        .is_err());
 }
 
 #[test]

@@ -54,7 +54,12 @@ struct ObserverContext {
 /// `context` must be the live `*mut ObserverContext` passed to the `Notify*`
 /// call (non-null, still alive because the notification has not been cancelled).
 #[cfg(target_os = "windows")]
-unsafe fn fire(context: *const c_void) {
+unsafe fn fire(
+    context: *const c_void,
+    source: &'static str,
+    notification_type: MIB_NOTIFICATION_TYPE,
+    interface: Option<(u32, u16)>,
+) {
     if context.is_null() {
         return;
     }
@@ -65,19 +70,46 @@ unsafe fn fire(context: *const c_void) {
     // A panic must NEVER unwind across the `extern "system"` FFI boundary (UB).
     // The poke only locks + notifies, but guard defensively.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ctx.skip_own_routes {
+            if let Some((ifindex, family)) = interface {
+                tracing::info!(
+                    target: "nrr::network-change",
+                    msg_key = "network-change-notification",
+                    reason = source,
+                    event_type = notification_type.0,
+                    ifindex,
+                    family,
+                    "Foreign network-change notification received",
+                );
+            } else {
+                tracing::info!(
+                    target: "nrr::network-change",
+                    msg_key = "network-change-notification",
+                    reason = source,
+                    event_type = notification_type.0,
+                    "Foreign network-change notification received",
+                );
+            }
+        }
         (ctx.on_change)();
     }));
 }
 
-/// `NotifyIpInterfaceChange` callback. The row/type are ignored — any interface
-/// change is a signal to re-evaluate routing.
+/// `NotifyIpInterfaceChange` callback. Only the identity fields of the partial
+/// OS row are diagnostic evidence; all notifications still trigger re-evaluation.
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn interface_change_callback(
     caller_context: *const c_void,
-    _row: *const MIB_IPINTERFACE_ROW,
-    _notification_type: MIB_NOTIFICATION_TYPE,
+    row: *const MIB_IPINTERFACE_ROW,
+    notification_type: MIB_NOTIFICATION_TYPE,
 ) {
-    fire(caller_context);
+    let interface = if row.is_null() {
+        None
+    } else {
+        // SAFETY: Windows provides these identity fields for this callback's duration.
+        Some(((*row).InterfaceIndex, (*row).Family.0))
+    };
+    fire(caller_context, "interface", notification_type, interface);
 }
 
 /// `NotifyRouteChange2` callback. Catches a secondary adapter silently changing/withdrawing
@@ -115,7 +147,7 @@ unsafe extern "system" fn route_change_callback(
             return;
         }
     }
-    fire(caller_context);
+    fire(caller_context, "route", notification_type, None);
 }
 
 /// `NotifyUnicastIpAddressChange` callback: an address added or removed moves
@@ -124,9 +156,9 @@ unsafe extern "system" fn route_change_callback(
 unsafe extern "system" fn address_change_callback(
     caller_context: *const c_void,
     _row: *const MIB_UNICASTIPADDRESS_ROW,
-    _notification_type: MIB_NOTIFICATION_TYPE,
+    notification_type: MIB_NOTIFICATION_TYPE,
 ) {
-    fire(caller_context);
+    fire(caller_context, "address", notification_type, None);
 }
 
 /// Drop guard for a live Windows subscription. Cancels BOTH notifications, then

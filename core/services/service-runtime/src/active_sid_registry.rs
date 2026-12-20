@@ -167,7 +167,12 @@ impl ActiveSidRegistry {
             // Console, terminal and browser are not GUI sessions or routing signals.
             IpcClientProfile::AdminConsole
             | IpcClientProfile::Tui
-            | IpcClientProfile::BrowserNative => {}
+            | IpcClientProfile::BrowserNative
+            | IpcClientProfile::CtlReadOnly
+            | IpcClientProfile::CtlRulesWriter
+            | IpcClientProfile::CtlConnectionWriter
+            | IpcClientProfile::CtlAutomation
+            | IpcClientProfile::Denied => {}
         }
         entry.last_event_at = now;
         let is_routing_active = entry.tray_connections > 0;
@@ -209,7 +214,12 @@ impl ActiveSidRegistry {
                 // Mirrors `on_connect`: never counted, never decremented.
                 IpcClientProfile::AdminConsole
                 | IpcClientProfile::Tui
-                | IpcClientProfile::BrowserNative => {}
+                | IpcClientProfile::BrowserNative
+                | IpcClientProfile::CtlReadOnly
+                | IpcClientProfile::CtlRulesWriter
+            | IpcClientProfile::CtlConnectionWriter
+            | IpcClientProfile::CtlAutomation
+                | IpcClientProfile::Denied => {}
             }
             entry.last_event_at = now;
             entry.connection_count == 0

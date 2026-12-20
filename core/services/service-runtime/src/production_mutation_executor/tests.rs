@@ -1568,6 +1568,24 @@ fn a_preview_writes_no_revision_row() {
 }
 
 #[test]
+fn rules_preview_writes_no_candidate_revision() {
+    let (exec, conn) = build_test_executor();
+    let payload = serde_json::json!({
+        "rules-json": build_rules_json_with_suffix("example.test"),
+        "content-hash": "preview",
+        "base-revision": "",
+    });
+    for _ in 0..3 {
+        let _ = exec.preview_rules_update(&payload, "S-1-5-21-preview-owner");
+    }
+    let guard = conn.lock().expect("lock");
+    let count: i64 = guard
+        .query_row("SELECT COUNT(*) FROM revisions", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(count, 0, "rules previews must not persist candidates");
+}
+
+#[test]
 fn execute_preset_import_round_trips_to_completed_outcome() {
     let (exec, _conn) = build_test_executor();
     let payload = serde_json::json!({
@@ -3367,6 +3385,44 @@ fn update_built_on(rules_json: &str, base: &str) -> StoredMutation {
         issuer_sid: String::new(),
         caller_is_elevated: false,
     }
+}
+
+#[test]
+fn a_rule_confirmed_after_another_writer_is_refused_without_losing_their_rule() {
+    let (exec, conn) = seeded_baseline();
+    let base = exec
+        .coordinator
+        .base_revision_for(UNDIVERGED)
+        .expect("base");
+    let proposed = update_built_on(
+        &book_of(&["a.example", "preview.example"], &["vpn.example"]),
+        &base,
+    );
+    let preview = exec.preview(MutationKind::RulesUpdate, &proposed.payload, UNDIVERGED);
+    assert!(!preview
+        .risk_signals
+        .iter()
+        .any(|signal| matches!(signal, RiskSignalDto::ChangeRefused { .. })));
+    let other = exec.execute(
+        update_built_on(
+            &book_of(&["a.example", "other.example"], &["vpn.example"]),
+            &base,
+        ),
+        UNDIVERGED,
+    );
+    assert!(matches!(other, MutationOutcome::Completed(_)), "{other:?}");
+    match exec.execute(proposed, UNDIVERGED) {
+        MutationOutcome::Failed(error) => assert_eq!(error.code, "rules-changed-elsewhere"),
+        other => panic!("stale confirmation must be refused: {other:?}"),
+    }
+    let guard = conn.lock().unwrap();
+    let active = nrr_storage::revisions::RevisionsRepository::new(&guard)
+        .get_active_for(UNDIVERGED)
+        .unwrap()
+        .expect("own active revision")
+        .rules_json;
+    assert!(active.contains("other.example"));
+    assert!(!active.contains("preview.example"));
 }
 
 /// Two writers start from the same rules; the second to land is refused

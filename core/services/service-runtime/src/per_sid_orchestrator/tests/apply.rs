@@ -264,6 +264,82 @@ fn a_skipped_guard_does_not_report_success_while_an_obsolete_permit_remains() {
 }
 
 #[test]
+fn incomplete_layer_readback_cannot_publish_dns_evidence() {
+    let sid = "S-1-5-21-incomplete-readback";
+    let dest = Ipv4Addr::new(192, 0, 2, 43);
+    let (api, orch, source, rules) = fixture_with_luid(Some(KS_LUID));
+    source.set(sid, snap_full("Wi-Fi", "TAP"));
+    rules.set(rules_with_secondary_ip(dest));
+    api.set_incomplete_wfp_enumeration(true);
+
+    orch.install_for_sid(sid).expect("install policy");
+    let register = crate::enforced_addresses::global_enforced_addresses();
+    assert!(!register.is_enforced(sid, dest));
+    assert!(!api.wfp_filters.lock().expect("live filters").is_empty());
+
+    api.set_incomplete_wfp_enumeration(false);
+    orch.reconcile_secondary_coverage(sid)
+        .expect("retry readback");
+    assert!(register.is_enforced(sid, dest));
+    register.forget(sid);
+}
+
+#[test]
+fn a_skipped_secondary_permit_never_publishes_dns_address_evidence() {
+    for periodic in [false, true] {
+        let sid = if periodic {
+            "S-1-5-21-dns-evidence-reconcile"
+        } else {
+            "S-1-5-21-dns-evidence-install"
+        };
+        let dest = Ipv4Addr::new(192, 0, 2, 42);
+        let (api, orch, source, rules) = fixture_with_luid(Some(KS_LUID));
+        source.set(sid, snap_full("Wi-Fi", "TAP"));
+        if periodic {
+            rules.set(rules_with_secondary_ip(Ipv4Addr::new(192, 0, 2, 41)));
+            orch.install_for_sid(sid).expect("install initial policy");
+        }
+        rules.set(rules_with_secondary_ip(dest));
+        let ComputedFilterSet::Install(plan) = orch
+            .compute_filters_for_sid(sid, false, None, ComputeIntent::Preview)
+            .expect("compute replacement policy")
+        else {
+            panic!("the Secondary rule needs a filter plan");
+        };
+        let permits: Vec<_> = plan
+            .filters
+            .iter()
+            .filter(|spec| {
+                spec.action == WfpAction::Permit
+                    && (spec.remote_ip == Some(dest) || spec.remote_ip_set.contains(&dest))
+            })
+            .map(|spec| spec.id.raw)
+            .collect();
+        assert!(
+            !permits.is_empty(),
+            "the fixture needs a destination permit"
+        );
+        api.set_fail_add_unmaterializable(&permits);
+        if periodic {
+            orch.reconcile_secondary_coverage(sid)
+                .expect("reconcile policy");
+        } else {
+            orch.install_for_sid(sid).expect("install policy");
+        }
+        assert!(api
+            .wfp_filters
+            .lock()
+            .expect("read live filters")
+            .iter()
+            .all(|record| !permits.contains(&record.id.raw)));
+        assert!(
+            !crate::enforced_addresses::global_enforced_addresses().is_enforced(sid, dest),
+            "periodic={periodic}: a permit skipped by WFP appeared in DNS evidence"
+        );
+    }
+}
+
+#[test]
 fn periodic_reconcile_retries_failed_policy_withdrawal_without_touching_another_user() {
     let sid = "S-1-5-21-A";
     let other_sid = "S-1-5-21-B";

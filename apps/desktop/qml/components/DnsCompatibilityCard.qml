@@ -45,6 +45,16 @@ Rectangle {
         Label {
             Layout.fillWidth: true
             Layout.preferredWidth: 0
+            visible: !card.compact && card.state["system-dns-isolation"] === "shared-unverified"
+            color: root.mutedTextColor
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.tr("settings.routing.dns-compatibility.shared-system-dns",
+                "System DNS may be shared. Per-user DNS isolation has not been verified.")
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
             color: root.textColor
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText

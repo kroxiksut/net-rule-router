@@ -1388,6 +1388,39 @@ impl RulesProvider for RulesPerSid {
     }
 }
 
+#[test]
+fn several_principals_do_not_learn_an_unowned_or_other_users_rule_host() {
+    const A: &str = "S-1-5-21-1-2-3-1001";
+    const B: &str = "S-1-5-21-1-2-3-1002";
+    let (cache, lookup) = in_memory_cache();
+    let books = HashMap::from([
+        (
+            A.to_owned(),
+            CanonicalRuleSet::from_rules(vec![suffix_rule("r-a", "a.example")]),
+        ),
+        (
+            B.to_owned(),
+            CanonicalRuleSet::from_rules(vec![suffix_rule("r-b", "b.example")]),
+        ),
+    ]);
+    let consumer = DnsObservationConsumer::new(
+        Arc::new(RulesPerSid(books)),
+        cache,
+        Arc::clone(&lookup) as Arc<dyn FqdnCacheLookup>,
+        active_sid(A),
+    )
+    .with_present_principals(Arc::new(|| vec![A.to_owned(), B.to_owned()]));
+    let unknown = obs("unknown.a.example", [10, 0, 0, 1]);
+    let other = DnsObservation {
+        owner: Some(B.to_owned()),
+        ..obs("other.a.example", [10, 0, 0, 2])
+    };
+    let result = consumer.consume(&[unknown, other], SystemTime::now());
+    assert_eq!(result.matched, 0);
+    assert!(lookup.ips_for_hostname("unknown.a.example").is_empty());
+    assert!(lookup.ips_for_hostname("other.a.example").is_empty());
+}
+
 /// Two signed-in users with their own suffix rules: an observation each one's
 /// rules name is cached for their routes, the first user's included, and a
 /// name nobody names stays out.
@@ -1417,8 +1450,14 @@ fn every_present_principal_gets_their_rule_hosts_cached() {
     }));
     let summary = consumer.consume(
         &[
-            obs("www.a.example", [10, 0, 0, 1]),
-            obs("www.b.example", [10, 0, 0, 2]),
+            DnsObservation {
+                owner: Some("S-1-5-21-1-2-3-1001".to_owned()),
+                ..obs("www.a.example", [10, 0, 0, 1])
+            },
+            DnsObservation {
+                owner: Some("S-1-5-21-1-2-3-1002".to_owned()),
+                ..obs("www.b.example", [10, 0, 0, 2])
+            },
             obs("www.c.example", [10, 0, 0, 3]),
         ],
         SystemTime::now(),

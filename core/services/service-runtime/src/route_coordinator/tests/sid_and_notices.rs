@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn dns_source_distinguishes_missing_policy_binding_and_adapter() {
+    use super::super::dns_source_diagnostics::Reason;
+    let policy = Arc::new(FakePolicy::new());
+    let coord = coordinator_with_policy(
+        Arc::new(MockWindowsApi::new()),
+        Arc::new(FakeRules::new()),
+        Arc::clone(&policy),
+    );
+    let sid = "S-TEST";
+    assert!(coord.resolve_secondary_dns_source(sid).is_none());
+    assert!(!coord
+        .dns_source_diagnostics
+        .observe(sid, Some(Reason::NoPolicy)));
+    policy.bind_without_secondary(sid);
+    assert!(coord.resolve_secondary_dns_source(sid).is_none());
+    assert!(!coord
+        .dns_source_diagnostics
+        .observe(sid, Some(Reason::NoBinding)));
+    policy.bind_secondary(sid, "missing-adapter");
+    assert!(coord.resolve_secondary_dns_source(sid).is_none());
+    assert!(!coord
+        .dns_source_diagnostics
+        .observe(sid, Some(Reason::NoMatch)));
+}
+
+#[test]
 fn effective_routing_sid_prefers_registry_then_console_under_service_driven() {
     // 1. A connected-tray SID always wins, regardless of scope/console.
     let api = Arc::new(MockWindowsApi::new());

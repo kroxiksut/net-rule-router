@@ -63,6 +63,8 @@ mod callback_guard;
 pub mod conn_observe;
 pub mod constants;
 pub mod dns;
+#[cfg(all(windows, feature = "lab-http-sys-doh"))]
+mod lab_http_doh;
 // DHCP and VPN clients change DNS settings without a link or route event.
 pub mod dns_config_change;
 pub mod dns_observe;

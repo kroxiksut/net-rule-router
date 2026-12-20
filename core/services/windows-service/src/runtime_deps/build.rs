@@ -707,6 +707,7 @@ pub(crate) fn build_supervised_runtime_deps(
             let pass_inputs = Arc::clone(&pass_inputs);
             let coord = Arc::clone(coord);
             let registry = Arc::clone(&sid_registry);
+            let dns_compatibility = block_notice_center.dns_compatibility();
             let leak_guard_log_state = Arc::clone(&leak_guard_log_state);
             // Names the tables behind a `state` move in the slow-pass line.
             let state_tables = nrr_service_runtime::pass_inputs::TableWriteDiff::new(
@@ -751,6 +752,7 @@ pub(crate) fn build_supervised_runtime_deps(
                 if nrr_service_runtime::teardown_in_progress() {
                     return;
                 }
+                dns_compatibility.refresh_system_dns_isolation();
                 // What this pass costs, phase by phase. A 10 s median with
                 // requests queueing behind it was measured as ONE number, which
                 // says nothing about what to take off the periodic path.
@@ -1335,6 +1337,14 @@ pub(crate) fn build_supervised_runtime_deps(
                 }
             }) as VpnClientAppPersistFn
         });
+    let served_principals: nrr_service_runtime::fake_ip::ServedPrincipalsFn = {
+        let registry = Arc::clone(&sid_registry);
+        let coord = route_coordinator.clone();
+        Arc::new(move || match coord.as_ref() {
+            Some(c) => c.served_sids(&registry.active_sids()),
+            None => registry.active_sids(),
+        })
+    };
     // Asked only for a connection whose owner could not be read.
     let several_served: nrr_service_runtime::conn_observation_consumer::SeveralServedFn = {
         let registry = Arc::clone(&sid_registry);
@@ -1456,7 +1466,18 @@ pub(crate) fn build_supervised_runtime_deps(
         };
         // Reverse lookups name no rule host: the setting alone decides them.
         let fcrdns_egress = match (route_coordinator.as_ref(), active_routing_sid.as_ref()) {
-            (Some(coord), Some(sid)) => Some(build_dns_egress_policy(coord, Arc::clone(sid), None)),
+            (Some(coord), Some(sid)) => Some(build_dns_egress_policy(
+                coord,
+                Arc::clone(sid),
+                settings_conn.as_ref().map(|conn| {
+                    nrr_service_runtime::dns_stack::egress_rule_hosts(
+                        Arc::clone(conn),
+                        Arc::clone(sid),
+                        Some(Arc::clone(&served_principals)),
+                        pause_coordinator.as_ref().map(|c| c.paused_view()),
+                    )
+                }),
+            )),
             _ => None,
         };
         spawn_fcrdns_learner_worker(
@@ -1636,14 +1657,9 @@ pub(crate) fn build_supervised_runtime_deps(
             );
         }
     }
-    let served_principals: nrr_service_runtime::fake_ip::ServedPrincipalsFn = {
-        let registry = Arc::clone(&sid_registry);
-        let coord = route_coordinator.clone();
-        Arc::new(move || match coord.as_ref() {
-            Some(c) => c.served_sids(&registry.active_sids()),
-            None => registry.active_sids(),
-        })
-    };
+    block_notice_center
+        .dns_compatibility()
+        .attach_shared_system_dns_users(Arc::clone(&served_principals));
     let fake_ip_armed = if let Some(stack_factory) = build_fake_ip_stack_factory(
         Arc::clone(&fake_ip_assembly),
         &api,

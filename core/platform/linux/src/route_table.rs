@@ -96,6 +96,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
+const RTA_UID: u16 = 25;
 
 /// Round `value` up to the netlink alignment.
 const fn align(value: usize) -> usize {
@@ -225,6 +226,90 @@ fn encode_route_dump(sequence: u32) -> Vec<u8> {
     // can never take back.
     body[0] = 0; // rtm_family = AF_UNSPEC
     frame(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, sequence, &body)
+}
+
+fn encode_destination_lookup(destination: IpAddr, sequence: u32) -> Vec<u8> {
+    let mut body = vec![0u8; RTMSG_LEN];
+    let address = match destination {
+        IpAddr::V4(ip) => {
+            body[0] = AF_INET_U8;
+            body[1] = 32;
+            ip.octets().to_vec()
+        }
+        IpAddr::V6(ip) => {
+            body[0] = AF_INET6_U8;
+            body[1] = 128;
+            ip.octets().to_vec()
+        }
+    };
+    push_attr(&mut body, RTA_DST, &address);
+    frame(RTM_GETROUTE, NLM_F_REQUEST, sequence, &body)
+}
+
+fn encode_principal_destination_lookup(destination: IpAddr, sequence: u32, uid: u32) -> Vec<u8> {
+    let request = encode_destination_lookup(destination, sequence);
+    let mut body = request[NLMSG_HEADER_LEN..].to_vec();
+    push_attr(&mut body, RTA_UID, &uid.to_ne_bytes());
+    frame(RTM_GETROUTE, NLM_F_REQUEST, sequence, &body)
+}
+
+/// Accept exactly one complete unicast route reply to this lookup.
+fn lookup_interface(datagram: &[u8], sequence: u32, family: AddressFamily) -> Option<u32> {
+    if datagram.len() < NLMSG_HEADER_LEN + RTMSG_LEN || datagram.len() > 32 * 1024 {
+        return None;
+    }
+    let length = u32::from_ne_bytes(datagram[0..4].try_into().ok()?) as usize;
+    let kind = u16::from_ne_bytes(datagram[4..6].try_into().ok()?);
+    let flags = u16::from_ne_bytes(datagram[6..8].try_into().ok()?);
+    let seq = u32::from_ne_bytes(datagram[8..12].try_into().ok()?);
+    if length != datagram.len()
+        || kind != RTM_NEWROUTE
+        || flags & (NLM_F_DUMP | 2) != 0
+        || seq != sequence
+    {
+        return None;
+    }
+    let body = &datagram[NLMSG_HEADER_LEN..length];
+    let expected = match family {
+        AddressFamily::Ipv4 => AF_INET_U8,
+        AddressFamily::Ipv6 => AF_INET6_U8,
+    };
+    if body[0] != expected {
+        return None;
+    }
+    let mut offset = RTMSG_LEN;
+    let mut saw_oif = false;
+    while offset < body.len() {
+        if body.len() - offset < RTATTR_HEADER_LEN {
+            return None;
+        }
+        let len = u16::from_ne_bytes([body[offset], body[offset + 1]]) as usize;
+        let kind = u16::from_ne_bytes([body[offset + 2], body[offset + 3]]);
+        if len < RTATTR_HEADER_LEN || len > body.len() - offset || align(len) > body.len() - offset
+        {
+            return None;
+        }
+        // A multipath or nexthop-object route is not a single observed OIF.
+        if kind == 9 || kind == 30 {
+            return None;
+        }
+        if kind == RTA_OIF {
+            if saw_oif || len != RTATTR_HEADER_LEN + 4 {
+                return None;
+            }
+            saw_oif = true;
+        }
+        offset += align(len);
+    }
+    let index = parse_route_message(body)?.interface_index;
+    (saw_oif && index != 0).then_some(index)
+}
+
+/// Exercise the production reply parser with bounded arbitrary netlink bytes.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_lookup_interface(data: &[u8]) {
+    let _ = lookup_interface(data, 1, AddressFamily::Ipv4);
+    let _ = lookup_interface(data, 1, AddressFamily::Ipv6);
 }
 
 /// Prepend the netlink header to a message body.
@@ -657,6 +742,77 @@ fn with_priority(body: &[u8], priority: u32) -> Vec<u8> {
 
 // ── Socket round-trip (Linux only) ───────────────────────────────────────────
 
+/// Observe one unbound route in this process's network namespace and routing
+/// context. This is not a lookup for another UID or a packet-enforcement check.
+#[cfg(target_os = "linux")]
+pub fn observe_unbound_egress(destination: IpAddr) -> Result<std::num::NonZeroU64, PlatformError> {
+    observe_egress(destination, None)
+}
+
+/// Observe a route lookup with the supplied Linux UID in this network namespace.
+/// This does not model socket marks, bindings, or packet filtering.
+#[cfg(target_os = "linux")]
+pub fn observe_principal_egress(
+    destination: IpAddr,
+    uid: u32,
+) -> Result<std::num::NonZeroU64, PlatformError> {
+    observe_egress(destination, Some(uid))
+}
+
+#[cfg(target_os = "linux")]
+fn observe_egress(
+    destination: IpAddr,
+    uid: Option<u32>,
+) -> Result<std::num::NonZeroU64, PlatformError> {
+    let scoped = match destination {
+        IpAddr::V4(ip) => ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
+    };
+    if scoped || destination.is_unspecified() || destination.is_multicast() {
+        return Err(PlatformError::NotSupported {
+            reason: "unbound route observation requires an ordinary unicast destination",
+        });
+    }
+    let socket = NetlinkRequestSocket::open()?;
+    let request = match uid {
+        Some(uid) => encode_principal_destination_lookup(destination, socket.sequence, uid),
+        None => encode_destination_lookup(destination, socket.sequence),
+    };
+    // SAFETY: the request buffer is live and its length matches the allocation.
+    let sent = unsafe {
+        libc::send(
+            socket.fd,
+            request.as_ptr().cast(),
+            request.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if sent < 0 {
+        return Err(last_errno("send route lookup"));
+    }
+    if sent as usize != request.len() {
+        return Err(lookup_error("incomplete request"));
+    }
+    let reply = socket.receive_lookup()?;
+    let family = if destination.is_ipv4() {
+        AddressFamily::Ipv4
+    } else {
+        AddressFamily::Ipv6
+    };
+    let index = lookup_interface(&reply, socket.sequence, family)
+        .and_then(|index| std::num::NonZeroU64::new(u64::from(index)))
+        .ok_or_else(|| lookup_error("missing or unsupported unicast route"))?;
+    Ok(index)
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_error(detail: &str) -> PlatformError {
+    PlatformError::Transient {
+        operation: "observe unbound route",
+        detail: detail.into(),
+    }
+}
+
 /// Read the IPv4 route table.
 #[cfg(target_os = "linux")]
 pub fn get_ipv4_routes() -> Result<Vec<RouteEntry>, PlatformError> {
@@ -836,6 +992,52 @@ fn last_errno(operation: &'static str) -> PlatformError {
 
 #[cfg(target_os = "linux")]
 impl NetlinkRequestSocket {
+    /// Wait at most one second for a single kernel lookup reply. Never accept
+    /// a truncated datagram or a message from another netlink peer.
+    fn receive_lookup(&self) -> Result<Vec<u8>, PlatformError> {
+        let mut pollfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd points to one live descriptor record.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 1000) };
+        if ready < 0 {
+            return Err(last_errno("wait for route lookup"));
+        }
+        if ready == 0 || pollfd.revents & libc::POLLIN == 0 {
+            return Err(lookup_error("route lookup timed out or socket failed"));
+        }
+        let mut buffer = vec![0u8; 32 * 1024];
+        // SAFETY: sockaddr_nl is plain data and both output buffers have the
+        // sizes passed to recvfrom.
+        let mut sender: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut sender_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: all pointers refer to live, writable buffers for this call.
+        let read = unsafe {
+            libc::recvfrom(
+                self.fd,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+                std::ptr::addr_of_mut!(sender).cast(),
+                &mut sender_len,
+            )
+        };
+        if read < 0 {
+            return Err(last_errno("receive route lookup"));
+        }
+        if read as usize > buffer.len()
+            || sender_len as usize != std::mem::size_of::<libc::sockaddr_nl>()
+            || sender.nl_family != libc::AF_NETLINK as libc::sa_family_t
+            || sender.nl_pid != 0
+        {
+            return Err(lookup_error("truncated reply or non-kernel sender"));
+        }
+        buffer.truncate(read as usize);
+        Ok(buffer)
+    }
+
     fn open() -> Result<Self, PlatformError> {
         // SAFETY: three integers in, a descriptor out.
         let fd = unsafe {
@@ -935,6 +1137,71 @@ impl Drop for NetlinkRequestSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principal_lookup_includes_the_requested_uid_for_both_families() {
+        for destination in ["192.0.2.1", "2001:db8::1"] {
+            let ip = destination.parse().expect("test IP");
+            let request = encode_principal_destination_lookup(ip, 9, 1001);
+            let uid_attribute = [
+                8u16.to_ne_bytes().as_slice(),
+                RTA_UID.to_ne_bytes().as_slice(),
+                1001u32.to_ne_bytes().as_slice(),
+            ]
+            .concat();
+            assert!(
+                request.ends_with(&uid_attribute),
+                "route lookup must carry the requesting UID"
+            );
+            assert_eq!(
+                u32::from_ne_bytes(request[..4].try_into().expect("length")) as usize,
+                request.len()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a destination and expected interface index from ip route get"]
+    fn live_destination_lookup_matches_kernel_route() {
+        let destination = std::env::var("NRR_LOOKUP_DESTINATION")
+            .expect("destination")
+            .parse::<IpAddr>()
+            .expect("IP address");
+        let expected = std::env::var("NRR_LOOKUP_EXPECTED_INDEX")
+            .expect("expected interface")
+            .parse::<u64>()
+            .expect("interface index");
+        let observed = observe_unbound_egress(destination).expect("kernel route");
+        assert_eq!(observed.get(), expected);
+    }
+
+    #[test]
+    fn destination_lookup_encodes_both_families_without_a_dump() {
+        for destination in ["192.0.2.1", "2001:db8::1"] {
+            let ip: IpAddr = destination.parse().expect("test IP");
+            let request = encode_destination_lookup(ip, 9);
+            assert_eq!(u16::from_ne_bytes([request[6], request[7]]), NLM_F_REQUEST);
+            assert_eq!(
+                request[NLMSG_HEADER_LEN + 1],
+                if ip.is_ipv4() { 32 } else { 128 }
+            );
+        }
+    }
+
+    #[test]
+    fn destination_lookup_rejects_malformed_and_wrong_sequence() {
+        assert_eq!(lookup_interface(&[], 9, AddressFamily::Ipv4), None);
+        let mut body = encode_route_mutation(RTM_NEWROUTE, &entry(), 9).expect("route fixture");
+        body[6..8].copy_from_slice(&0u16.to_ne_bytes());
+        assert_eq!(lookup_interface(&body, 8, AddressFamily::Ipv4), None);
+        assert_eq!(lookup_interface(&body, 9, AddressFamily::Ipv4), Some(7));
+        assert_eq!(lookup_interface(&body, 9, AddressFamily::Ipv6), None);
+        assert_eq!(
+            lookup_interface(&body[..body.len() - 3], 9, AddressFamily::Ipv4),
+            None
+        );
+    }
 
     fn entry() -> RouteEntry {
         RouteEntry {

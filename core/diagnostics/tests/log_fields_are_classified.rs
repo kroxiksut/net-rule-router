@@ -186,6 +186,7 @@ const PUBLIC: &[&str] = &[
     "left",
     "limit_secs",
     "lingering",
+    "layer",
     "link",
     "listener",
     "live",
@@ -364,6 +365,8 @@ const PUBLIC: &[&str] = &[
     "verbose",
     "verdict",
     "version",
+    // A boolean identifying the selected channel, without an address or name.
+    "via_secondary",
     "visited",
     "vpn_client_apps_learned",
     "wait_ms",

@@ -300,8 +300,8 @@ fn a_first_contact_outlives_the_pass_planned_before_it() {
         book: Mutex::new(site()),
         next: Mutex::new(None),
     });
-    let first = Ipv4Addr::new(203, 0, 113, 1);
-    let fresh = Ipv4Addr::new(203, 0, 113, 2);
+    let first = Ipv4Addr::new(10, 77, 0, 1);
+    let fresh = Ipv4Addr::new(10, 77, 0, 2);
     cache_answer(&cache, "site.example", &[first]);
     let coord = Arc::new(SecondaryRouteCoordinator::new(
         Arc::clone(&api) as Arc<dyn RouteTablePort>,
@@ -346,7 +346,7 @@ fn a_first_contact_outlives_the_pass_planned_before_it() {
     );
 
     rules.set(CanonicalRuleSet::from_rules(vec![ip_rule(
-        "a", 203, 0, 113, 1,
+        "a", 10, 77, 0, 1,
     )]));
     let delta = coord
         .recompute_for("S-IVANOV", &res(Some(target())))
@@ -577,9 +577,9 @@ fn a_first_contact_over_its_own_addresses_routes_what_the_full_plan_would() {
         .recompute_for("S-IVANOV", &res(Some(target())))
         .expect("recompute over a cold cache");
 
-    let fresh = Ipv4Addr::new(203, 0, 113, 1);
-    let shared = Ipv4Addr::new(203, 0, 113, 2);
-    let not_asked = Ipv4Addr::new(203, 0, 113, 3);
+    let fresh = Ipv4Addr::new(10, 77, 0, 1);
+    let shared = Ipv4Addr::new(10, 77, 0, 2);
+    let not_asked = Ipv4Addr::new(10, 77, 0, 3);
     let unnamed = Ipv4Addr::new(198, 51, 100, 9);
     {
         let guard = cache.lock().expect("cache");

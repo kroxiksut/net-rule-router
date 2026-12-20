@@ -514,7 +514,7 @@ fn with_the_dns_setting_on_the_public_resolvers_ride_the_tunnel_instead() {
     let secondary = target();
     let recompute = || {
         coord
-            .recompute_for("S-IVANOV", &res(Some(secondary.clone())))
+            .recompute_for("S-IVANOV", &res(Some(secondary)))
             .unwrap();
         table_dests(&api)
     };
@@ -576,7 +576,7 @@ fn a_failed_probe_does_not_expose_the_rule_host_resolver_to_the_primary_route() 
     let secondary = target();
     let resolver = IpAddr::V4(crate::dns_egress::RULE_HOST_RESOLVER);
     let recompute = || {
-        let resolved = coord.gate_secondary_on_liveness("S-IVANOV", Some(secondary.clone()));
+        let resolved = coord.gate_secondary_on_liveness("S-IVANOV", Some(secondary));
         coord.recompute_for("S-IVANOV", &res(resolved)).unwrap();
         api.get_ip_forward_table()
             .unwrap()

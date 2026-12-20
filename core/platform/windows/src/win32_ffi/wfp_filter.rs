@@ -93,12 +93,13 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
-    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FWPM_ACTION0,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_DESTINATION_ADDRESS,
-    FWPM_CONDITION_IP_FORWARD_INTERFACE, FWPM_CONDITION_IP_LOCAL_INTERFACE,
-    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
-    FWPM_FILTER_FLAGS, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
+    FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID,
+    FWPM_CONDITION_IP_DESTINATION_ADDRESS, FWPM_CONDITION_IP_FORWARD_INTERFACE,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAGS,
+    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_IPFORWARD_V4, FWPM_LAYER_IPFORWARD_V6,
     FWPM_LAYER_OUTBOUND_IPPACKET_V4, FWPM_LAYER_OUTBOUND_IPPACKET_V6,
     FWPM_LAYER_OUTBOUND_TRANSPORT_V4, FWPM_LAYER_OUTBOUND_TRANSPORT_V6, FWP_ACTION_BLOCK,
@@ -113,6 +114,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 
 use crate::error::PlatformError;
+mod readback_coverage;
 use crate::types::{
     WfpAction, WfpEngineToken, WfpFilterId, WfpFilterRecord, WfpFilterSpec, WfpLayerKey,
     WfpPrincipal, SERVICE_ACCOUNTS_PRINCIPAL, SERVICE_ACCOUNT_SIDS,
@@ -604,6 +606,21 @@ pub fn delete_filter(token: &WfpEngineToken, id: WfpFilterId) -> Result<(), Plat
 pub fn enumerate_our_filters(
     token: &WfpEngineToken,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+    enumerate_our_filters_with_coverage(token, false)
+}
+
+/// Enumerate every layer or return an error. This confirms enumeration
+/// completeness only, not the effective policy for a connection.
+pub fn enumerate_our_filters_complete(
+    token: &WfpEngineToken,
+) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+    enumerate_our_filters_with_coverage(token, true)
+}
+
+fn enumerate_our_filters_with_coverage(
+    token: &WfpEngineToken,
+    require_complete: bool,
+) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     let handle = token_to_handle(token);
     // Enumerate every layer we ever add filters at. Rule/route filters live
     // at ALE_AUTH_CONNECT_V4; the agnostic per-IP kill-switch pairs live at
@@ -624,7 +641,7 @@ pub fn enumerate_our_filters(
     let mut out = Vec::new();
     let mut answered = 0usize;
     let mut first_error: Option<PlatformError> = None;
-    for layer in [
+    let layers = [
         FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_OUTBOUND_IPPACKET_V4,
         FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -633,7 +650,9 @@ pub fn enumerate_our_filters(
         FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
         FWPM_LAYER_IPFORWARD_V4,
         FWPM_LAYER_IPFORWARD_V6,
-    ] {
+    ];
+    let total = layers.len();
+    for layer in layers {
         match enumerate_layer(handle, layer) {
             Ok(records) => {
                 answered += 1;
@@ -643,6 +662,7 @@ pub fn enumerate_our_filters(
                 tracing::warn!(
                     target: "nrr::wfp",
                     msg_key = "win-ffi-layer-enumerate-failed",
+                    layer = ?layer,
                     error = %e,
                     "a WFP layer would not enumerate; continuing with the layers that did"
                 );
@@ -652,10 +672,21 @@ pub fn enumerate_our_filters(
             }
         }
     }
-    if answered == 0 {
-        if let Some(e) = first_error {
-            return Err(e);
-        }
+    if readback_coverage::coverage(answered, total) == "unknown" {
+        tracing::warn!(
+            target: "nrr::wfp",
+            msg_key = "win-ffi-readback-incomplete",
+            status = "unknown",
+            answered,
+            total,
+            "WFP filter read-back is incomplete; returned rows cannot establish full coverage",
+        );
+    }
+    if !readback_coverage::may_return_rows(answered, total, require_complete) {
+        return Err(first_error.unwrap_or_else(|| PlatformError::Transient {
+            operation: "enumerate WFP filters",
+            detail: "no WFP layers answered".to_string(),
+        }));
     }
     Ok(out)
 }
@@ -898,6 +929,198 @@ struct DecodedConditions {
     ip_protocol: Option<u8>,
     /// Per-user reconcile deletes by this; `None` leaves a filter alone.
     user_sid: Option<String>,
+}
+
+/// Compare the complete condition list of a narrow app kill-switch filter.
+/// Unknown, duplicate, non-equality, and missing conditions all fail closed.
+fn app_pair_conditions_match(
+    row: &FWPM_FILTER0,
+    app_id: &[u8],
+    user_descriptor: &[u8],
+    interface: Option<u64>,
+) -> bool {
+    let expected_count = if interface.is_some() { 3 } else { 2 };
+    if row.numFilterConditions != expected_count || row.filterCondition.is_null() {
+        return false;
+    }
+    // SAFETY: WFP owns the condition array for the lifetime of the returned
+    // row. The count was bounded to the two supported filter shapes above.
+    let conditions = unsafe {
+        std::slice::from_raw_parts(row.filterCondition, row.numFilterConditions as usize)
+    };
+    let mut app_seen = false;
+    let mut user_seen = false;
+    let mut interface_seen = false;
+    for condition in conditions {
+        if condition.matchType != FWP_MATCH_EQUAL {
+            return false;
+        }
+        if condition.fieldKey == FWPM_CONDITION_ALE_APP_ID
+            && condition.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
+            && !app_seen
+        {
+            // SAFETY: the type selects byteBlob, owned by the live WFP row.
+            let blob = unsafe { condition.conditionValue.Anonymous.byteBlob };
+            if !condition_blob_matches(blob, app_id) {
+                return false;
+            }
+            app_seen = true;
+        } else if condition.fieldKey == FWPM_CONDITION_ALE_USER_ID
+            && condition.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE
+            && !user_seen
+        {
+            // SAFETY: the type selects sd, owned by the live WFP row.
+            let blob = unsafe { condition.conditionValue.Anonymous.sd };
+            if !condition_blob_matches(blob, user_descriptor) {
+                return false;
+            }
+            user_seen = true;
+        } else if condition.fieldKey == FWPM_CONDITION_IP_LOCAL_INTERFACE
+            && condition.conditionValue.r#type == FWP_UINT64
+            && !interface_seen
+        {
+            // SAFETY: the type selects the pointer to a WFP-owned u64.
+            let luid = unsafe { condition.conditionValue.Anonymous.uint64 };
+            if luid.is_null() || interface != Some(unsafe { *luid }) {
+                return false;
+            }
+            interface_seen = true;
+        } else {
+            return false;
+        }
+    }
+    app_seen && user_seen && interface_seen == interface.is_some()
+}
+
+fn condition_blob_matches(blob: *mut FWP_BYTE_BLOB, expected: &[u8]) -> bool {
+    if blob.is_null() || expected.is_empty() {
+        return false;
+    }
+    // SAFETY: callers select the blob union arm by its WFP type; the row
+    // remains live throughout this comparison.
+    let blob = unsafe { &*blob };
+    if blob.size as usize != expected.len() || blob.data.is_null() {
+        return false;
+    }
+    // SAFETY: WFP owns size bytes at data. Size is equal to the expected
+    // locally constructed descriptor or app ID length.
+    unsafe { std::slice::from_raw_parts(blob.data, expected.len()) == expected }
+}
+
+/// Observe the exact app permit/block pairs installed under their stable keys.
+/// Each lookup is a separate observation; this does not prove WFP arbitration
+/// or the route of a packet, and must never publish address evidence.
+pub fn verify_app_guard_pairs(
+    token: &WfpEngineToken,
+    specs: &[WfpFilterSpec],
+) -> Result<bool, PlatformError> {
+    // Keep diagnostic work bounded even for a very large application rule set.
+    if specs.len() > crate::types::MAX_APP_GUARD_READBACK_FILTERS
+        || !crate::types::app_guard_pairs_complete(specs)
+    {
+        return Ok(false);
+    }
+    let mut apps = std::collections::HashMap::<&str, Vec<u8>>::new();
+    let mut users = std::collections::HashMap::<&str, Vec<u8>>::new();
+    for spec in specs {
+        let (Some(path), Some(sid)) = (spec.app_pattern.as_deref(), spec.user_sid.as_deref())
+        else {
+            return Ok(false);
+        };
+        if path.len() > 32767 || sid.len() > 256 {
+            return Ok(false);
+        }
+        if !apps.contains_key(path) {
+            // Strict readback requires the OS-resolved identity. Do not use
+            // the installation fallback that derives a path without opening it.
+            apps.insert(
+                path,
+                super::app_id::app_id_via_helper(std::path::Path::new(path))?,
+            );
+        }
+        if !users.contains_key(sid) {
+            let (descriptor, size) = sddl_for_sid(sid)?;
+            let bytes = if descriptor.0.is_null() || size == 0 || size > 65536 {
+                None
+            } else {
+                // SAFETY: sddl_for_sid returns a LocalAlloc-owned descriptor
+                // with exactly size bytes, copied before LocalFree below.
+                Some(
+                    unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), size as usize) }
+                        .to_vec(),
+                )
+            };
+            free_sd_if_owned(descriptor);
+            let Some(bytes) = bytes else {
+                return Ok(false);
+            };
+            users.insert(sid, bytes);
+        }
+        let (Some(app), Some(user)) = (apps.get(path), users.get(sid)) else {
+            return Ok(false);
+        };
+        let key = filter_id_to_guid(spec.id);
+        let mut row: *mut FWPM_FILTER0 = std::ptr::null_mut();
+        // SAFETY: the session and key are valid; row is an output pointer
+        // released with FwpmFreeMemory0 after inspecting it.
+        let code = unsafe { FwpmFilterGetByKey0(token_to_handle(token), &key, &mut row) };
+        if code != 0 {
+            if code == FWP_E_FILTER_NOT_FOUND {
+                return Ok(false);
+            }
+            return Err(PlatformError::Win32 {
+                operation: "FwpmFilterGetByKey0",
+                code,
+                message: format!("Win32 error 0x{code:08X}"),
+            });
+        }
+        if row.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: the successful call returned a live FWPM_FILTER0. All
+        // pointers within it remain valid until the matching free below.
+        let matches = unsafe { app_guard_row_matches(&*row, spec, app, user) };
+        let mut allocation: *mut c_void = row.cast();
+        // SAFETY: this allocation came from FwpmFilterGetByKey0.
+        unsafe { FwpmFreeMemory0(&mut allocation) };
+        if !matches {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The caller keeps the WFP allocation live while this examines its pointers.
+unsafe fn app_guard_row_matches(
+    row: &FWPM_FILTER0,
+    spec: &WfpFilterSpec,
+    app: &[u8],
+    user: &[u8],
+) -> bool {
+    let layer = match spec.layer {
+        WfpLayerKey::AleAuthConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        WfpLayerKey::AleAuthConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        _ => return false,
+    };
+    let (action, flags) = match spec.action {
+        WfpAction::Permit => (FWP_ACTION_PERMIT, FWPM_FILTER_FLAGS(0)),
+        WfpAction::Block => (FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT),
+    };
+    if row.filterKey != filter_id_to_guid(spec.id)
+        || row.layerKey != layer
+        || row.subLayerKey != NRR_SUBLAYER_GUID
+        || row.action.r#type != action
+        || row.flags != flags
+        || row.weight.r#type != FWP_UINT64
+    {
+        return false;
+    }
+    // SAFETY: FWP_UINT64 selects the WFP-owned uint64 pointer.
+    let weight = unsafe { row.weight.Anonymous.uint64 };
+    !weight.is_null()
+        // SAFETY: the pointer belongs to the live WFP row.
+        && unsafe { *weight } == spec.weight
+        && app_pair_conditions_match(row, app, user, spec.local_interface_luid)
 }
 
 /// The address a filter names: remote at the local layers, destination at
@@ -1322,11 +1545,76 @@ fn descriptor_from_sddl(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn app_pair_readback_requires_exact_app_user_and_interface_conditions() {
+        let app_bytes = [1u8, 2, 3];
+        let user_bytes = [4u8, 5, 6];
+        let mut app = FWP_BYTE_BLOB {
+            size: 3,
+            data: app_bytes.as_ptr() as *mut u8,
+        };
+        let mut user = FWP_BYTE_BLOB {
+            size: 3,
+            data: user_bytes.as_ptr() as *mut u8,
+        };
+        let mut interface = 17u64;
+        let mut conditions = [
+            condition_app_id(&mut app),
+            condition_user_id(&mut user),
+            condition_local_interface(&mut interface),
+        ];
+        // SAFETY: zero is the documented empty FWPM_FILTER0 sentinel, as in add_filter.
+        let mut row: FWPM_FILTER0 = unsafe { MaybeUninit::zeroed().assume_init() };
+        row.numFilterConditions = conditions.len() as u32;
+        row.filterCondition = conditions.as_mut_ptr();
+        assert!(app_pair_conditions_match(
+            &row,
+            &app_bytes,
+            &user_bytes,
+            Some(17)
+        ));
+        assert!(!app_pair_conditions_match(
+            &row,
+            &[1, 2, 9],
+            &user_bytes,
+            Some(17)
+        ));
+        assert!(!app_pair_conditions_match(
+            &row,
+            &app_bytes,
+            &[4, 5, 9],
+            Some(17)
+        ));
+        assert!(!app_pair_conditions_match(
+            &row,
+            &app_bytes,
+            &user_bytes,
+            Some(18)
+        ));
+        row.numFilterConditions -= 1;
+        assert!(!app_pair_conditions_match(
+            &row,
+            &app_bytes,
+            &user_bytes,
+            Some(17)
+        ));
+    }
+
     use super::super::wfp_engine::{engine_close, engine_open};
     use super::super::wfp_transaction::{transaction_abort, transaction_begin, transaction_commit};
-    use super::*;
     use crate::types::{WfpAction, WfpLayerKey};
 
+    #[test]
+    #[ignore = "requires WFP engine read access on Windows"]
+    fn complete_enumeration_reads_all_live_layers_without_changes() {
+        let token = engine_open().expect("open WFP engine");
+        let result = enumerate_our_filters_complete(&token);
+        let closed = engine_close(token);
+        closed.expect("close WFP engine");
+        result.expect("read every configured WFP layer");
+    }
     /// The emergency reset deletes filters by this prefix and sub-layer with no
     /// binary to ask; a drift would leave every filter of ours in place.
     #[test]

@@ -279,6 +279,14 @@ pub enum IpcOperationName {
     /// notice — and the mute action on it — appear.
     BlockNoticeMutesList,
     DnsCompatibilityRecheck,
+    DnsObservationStart,
+    DnsObservationGet,
+    CtlDiagnosticEventsList,
+    CtlConnectionPreview,
+    CtlRulesPreview,
+    CtlRulesConfirm,
+    CtlConnectionPropose,
+    CtlConnectionConfirm,
     /// Add or refresh one block-notice mute for the caller. An absent expiry
     /// means "until removed". User-scoped and deliberately NOT elevated — a
     /// user silencing their own notices never meets a UAC prompt, same stance
@@ -408,7 +416,7 @@ pub enum IpcOperationName {
 }
 
 impl IpcOperationName {
-    pub const ALL: [Self; 94] = [
+    pub const ALL: [Self; 102] = [
         Self::ContractNegotiate,
         Self::BrowserPolicyGet,
         Self::BrowserPolicySecondarySet,
@@ -481,6 +489,14 @@ impl IpcOperationName {
         Self::BlockNoticeJournalAck,
         Self::BlockNoticeMutesList,
         Self::DnsCompatibilityRecheck,
+        Self::DnsObservationStart,
+        Self::DnsObservationGet,
+        Self::CtlDiagnosticEventsList,
+        Self::CtlConnectionPreview,
+        Self::CtlRulesPreview,
+        Self::CtlRulesConfirm,
+        Self::CtlConnectionPropose,
+        Self::CtlConnectionConfirm,
         Self::BlockNoticeMutesSet,
         Self::BlockNoticeMutesRemove,
         Self::BlockNoticeMutesClear,
@@ -579,6 +595,14 @@ impl IpcOperationName {
             Self::BlockNoticeJournalAck => "block-notices.journal.ack",
             Self::BlockNoticeMutesList => "block-notices.mutes.list",
             Self::DnsCompatibilityRecheck => "dns.compatibility.recheck",
+            Self::DnsObservationStart => "dns.observation.start",
+            Self::DnsObservationGet => "dns.observation.get",
+            Self::CtlDiagnosticEventsList => "ctl.diagnostic-events.list",
+            Self::CtlConnectionPreview => "ctl.connection.preview",
+            Self::CtlRulesPreview => "ctl.rules.preview",
+            Self::CtlRulesConfirm => "ctl.rules.confirm",
+            Self::CtlConnectionPropose => "ctl.connection.propose",
+            Self::CtlConnectionConfirm => "ctl.connection.confirm",
             Self::BlockNoticeMutesSet => "block-notices.mutes.set",
             Self::BlockNoticeMutesRemove => "block-notices.mutes.remove",
             Self::BlockNoticeMutesClear => "block-notices.mutes.clear",

@@ -124,6 +124,8 @@ pub enum BinaryRole {
     Tray,
     /// Terminal interface: the policy surface for a machine without a desktop.
     Tui,
+    /// Local automation client.
+    Ctl,
 }
 
 impl BinaryRole {
@@ -134,6 +136,7 @@ impl BinaryRole {
         BinaryRole::Gui,
         BinaryRole::Tray,
         BinaryRole::Tui,
+        BinaryRole::Ctl,
     ];
 
     /// Windows executable file name, including the `.exe` extension.
@@ -147,6 +150,7 @@ impl BinaryRole {
             Self::Gui => "NetRuleRouter.exe",
             Self::Tray => "NetRuleRouterTray.exe",
             Self::Tui => "nrr-tui.exe",
+            Self::Ctl => "nrr-ctl.exe",
         }
     }
 
@@ -158,6 +162,7 @@ impl BinaryRole {
             Self::Gui => "netrulerouter",
             Self::Tray => "netrulerouter-tray",
             Self::Tui => "nrr-tui",
+            Self::Ctl => "nrr-ctl",
         }
     }
 
@@ -249,7 +254,7 @@ mod tests {
     /// Terminal programs are typed by name, so one spelling serves every OS.
     #[test]
     fn terminal_programs_keep_one_name_across_families() {
-        for role in [BinaryRole::Console, BinaryRole::Tui] {
+        for role in [BinaryRole::Console, BinaryRole::Tui, BinaryRole::Ctl] {
             assert_eq!(
                 Some(role.unix_file_name()),
                 role.windows_file_name().strip_suffix(".exe"),

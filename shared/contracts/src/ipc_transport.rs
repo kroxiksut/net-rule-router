@@ -672,6 +672,8 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // immediately and still requires no elevation.
         IpcOperationName::InterfacesRefreshRequest => IpcOperationClass::DiagnosticQuery,
         IpcOperationName::DnsCompatibilityRecheck => IpcOperationClass::DiagnosticAction,
+        IpcOperationName::DnsObservationStart => IpcOperationClass::DiagnosticAction,
+        IpcOperationName::DnsObservationGet | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlConnectionPropose => IpcOperationClass::ReadSnapshot,
         // The baseline form; the payload branch above picks between the two.
         IpcOperationName::RollbackRequest => IpcOperationClass::MutationRequest,
         IpcOperationName::ProductImpactDisableTemporary => IpcOperationClass::SafeDisable,
@@ -687,6 +689,7 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         | IpcOperationName::RouteLinkProviderSet
         | IpcOperationName::MigrationMarkComplete
         | IpcOperationName::RoutingPauseToggle => IpcOperationClass::UserScopedConfiguration,
+        IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionConfirm => IpcOperationClass::UserScopedMutation,
         // Service-global mutations admin-gated upstream. Service stability
         // config shares the same envelope class as other service-global
         // settings writes.

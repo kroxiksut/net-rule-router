@@ -503,35 +503,35 @@ impl SiteChecker {
                     .map_or(left, |manual| left.min((manual.limits)(sid).timeout))
             })
         };
-        let entered_addresses = if held {
-            Vec::new()
-        } else if let Some(manual) = manual.as_ref() {
+        // Keep one result for the typed name through the probe and report.
+        // After a miss another user's cache fill must neither displace this
+        // caller's answer nor supply a destination when their lookup failed.
+        let entered_addresses = manual.as_ref().map(|manual| {
             let cached = w.cache.ips_for_hostname(site);
-            if cached.is_empty() {
-                let route = normalised_route(&w.routes.route_for(sid, site, None));
-                next_timeout()
-                    .map(|budget| manual.resolve(sid, site, budget, route == "primary"))
-                    .unwrap_or_default()
-            } else {
-                crate::dns_wire::only_v4(&cached)
+            if held || !cached.is_empty() {
+                return cached;
             }
-        } else {
-            Vec::new()
-        };
+            let route = normalised_route(&w.routes.route_for(sid, site, None));
+            next_timeout()
+                .map(|budget| manual.resolve(sid, site, budget, route == "primary"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(std::net::IpAddr::V4)
+                .collect()
+        });
         let real_addresses = |name: &str| -> Vec<std::net::IpAddr> {
             let own = traced.iter().find(|(n, _)| n == name);
-            let entered = manual.is_some() && name == site;
-            let known = entered
+            let entered = entered_addresses.as_ref().filter(|_| name == site);
+            let known = entered.is_some()
                 || own.is_some()
                 || seen.iter().any(|n| n == name)
                 || w.routes.covers(sid, name);
             if !known {
                 return Vec::new();
             }
-            let mut addresses = w.cache.ips_for_hostname(name);
-            if entered {
-                addresses.extend(entered_addresses.iter().copied().map(std::net::IpAddr::V4));
-            }
+            let mut addresses = entered
+                .cloned()
+                .unwrap_or_else(|| w.cache.ips_for_hostname(name));
             if let Some(address) = own.and_then(|(_, a)| *a) {
                 addresses.insert(0, std::net::IpAddr::V4(address));
             }

@@ -426,10 +426,7 @@ fn routing_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
         };
         if app.fake_ip_snapshot_fresh {
             if let Some(text) = text {
-                lines.push(ViewLine::new(vec![Segment::state(
-                    text,
-                    StateTone::Caution,
-                )]));
+                lines.push(ViewLine::text(text));
             }
         }
     }

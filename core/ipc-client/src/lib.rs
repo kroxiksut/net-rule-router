@@ -98,6 +98,10 @@ pub mod browser_probe;
 #[cfg(target_os = "linux")]
 pub mod browser_probe_unix;
 
+/// Explicit, verified read-only automation observations.
+#[cfg(any(windows, target_os = "linux", test))]
+pub mod ctl_probe;
+
 /// Unix `AF_UNIX` reconnect client — the sibling of the Windows
 /// `NamedPipeIpcClient`. Reuses the neutral [`protocol`] layer and the
 /// [`connection`] state machine; the transport is `transport_unix`. No SCM

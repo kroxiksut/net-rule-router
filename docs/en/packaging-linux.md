@@ -8,7 +8,7 @@
 
 | File | What it holds |
 |---|---|
-| `netrulerouter_<version>_amd64.deb`, `netrulerouter-<version>.x86_64.rpm` | The service, the `nrr-cli` console and the [`nrr-tui` terminal interface](tui.md) |
+| `netrulerouter_<version>_amd64.deb`, `netrulerouter-<version>.x86_64.rpm` | The service, the `nrr-cli` console, the [`nrr-tui` terminal interface](tui.md), and the [`nrr-ctl` diagnostics client](cli.md) |
 | `netrulerouter-gui_<version>_amd64.deb`, `netrulerouter-gui-<version>.x86_64.rpm` | The window and the tray icon, with the menu entry; requires `netrulerouter` of the same version |
 | `netrulerouter-<version>-linux-x86_64.tar.gz` | Everything, for systems that take neither package format |
 | `netrulerouter-headless-<version>-linux-x86_64.tar.gz` | The same without the window and the tray |

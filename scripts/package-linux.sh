@@ -330,7 +330,7 @@ $(printf '%s\n' "$expected" | sed 's|^|root|')"
 bash "$script_dir/clean-sync-duplicates.sh"
 
 if [ "$do_build" -eq 1 ]; then
-  cargo_args=(build --release --locked -p nrr-linux-service -p nrr-cli -p nrr-tui -p nrr-browser-native-host)
+  cargo_args=(build --release --locked -p nrr-linux-service -p nrr-cli -p nrr-tui -p nrr-ctl -p nrr-browser-native-host)
   if [ "$headless" -eq 0 ]; then
     cargo_args+=(-p nrr-launcher -p nrr-qt-host)
   fi
@@ -360,7 +360,7 @@ require_binary "$service_bin" "-p nrr-linux-service"
 browser_host_bin="$bin_dir/nrr-browser-native-host"
 require_binary "$browser_host_bin" "-p nrr-browser-native-host"
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
-  require_binary "$bin_dir/$name" "-p nrr-cli -p nrr-tui"
+  require_binary "$bin_dir/$name" "-p nrr-cli -p nrr-tui -p nrr-ctl"
 done
 base_elves=("$service_bin" "$browser_host_bin")
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do

@@ -27,6 +27,13 @@ nrr-platform-api = { path = "../core/platform/api", features = ["fuzzing"] }
 nrr-platform-linux = { path = "../core/platform/linux", features = ["fuzzing"] }
 nrr-service-runtime = { path = "../core/services/service-runtime", features = ["fuzzing"] }
 
+[[bin]]
+name = "linux_route_lookup"
+path = "fuzz_targets/linux_route_lookup.rs"
+test = false
+doc = false
+bench = false
+
 # A fuzz run wants the production optimisation level; debug assertions stay on
 # so an overflow in a parser is a finding, not silent wraparound.
 [profile.release]

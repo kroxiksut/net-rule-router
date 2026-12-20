@@ -2,10 +2,106 @@ use std::sync::Arc;
 
 use crate::dns_compatibility::DnsCompatibilityCenter;
 use crate::ipc::{
-    CheckedIpcHandler, HandlerOutcome, IpcError, IpcErrorCode, IpcRequestContext,
+    CheckedIpcHandler, HandlerOutcome, IpcError, IpcErrorCode, IpcHandler, IpcRequestContext,
     IpcRequestEnvelope, Prechecked,
 };
-use nrr_shared::ipc_payloads::DnsCompatibilityRecheckRequest;
+use nrr_shared::ipc_payloads::{
+    DnsCompatibilityRecheckRequest, DnsObservationStartRequest, DnsObservationTicket,
+};
+
+pub struct DnsObservationHandler {
+    pub center: Arc<DnsCompatibilityCenter>,
+}
+
+pub struct DnsObservationGetHandler {
+    pub center: Arc<DnsCompatibilityCenter>,
+}
+
+fn validate_observation_caller(ctx: &IpcRequestContext) -> Result<(), IpcError> {
+    if ctx.caller_stored().is_empty()
+        || ctx.client_profile != nrr_shared::ipc::IpcClientProfile::CtlReadOnly
+    {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "DNS observation requires an identified automation caller".to_owned(),
+            diagnostics_id: None,
+        });
+    }
+    Ok(())
+}
+
+fn invalid_observation_request() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::MalformedRequest,
+        message: "invalid DNS observation request".to_owned(),
+        diagnostics_id: None,
+    }
+}
+
+impl CheckedIpcHandler for DnsObservationHandler {
+    type Checked = DnsObservationStartRequest;
+
+    fn precheck(
+        &self,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<Self::Checked, IpcError> {
+        validate_observation_caller(ctx)?;
+        if request.operation != nrr_shared::ipc::IpcOperationName::DnsObservationStart
+            || !request.payload.is_object()
+        {
+            return Err(invalid_observation_request());
+        }
+        serde_json::from_value(request.payload.clone()).map_err(|_| invalid_observation_request())
+    }
+
+    fn execute(
+        &self,
+        _checked: Prechecked<Self::Checked>,
+        _request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> HandlerOutcome {
+        let ticket = self
+            .center
+            .request_observation(ctx.caller_stored())
+            .ok_or_else(|| IpcError {
+                code: IpcErrorCode::BusyConflict,
+                message: "DNS observation unavailable or cooling down".to_owned(),
+                diagnostics_id: None,
+            })?;
+        serde_json::to_value(ticket).map_err(|_| IpcError {
+            code: IpcErrorCode::Internal,
+            message: "DNS observation response could not be encoded".to_owned(),
+            diagnostics_id: None,
+        })
+    }
+}
+
+impl IpcHandler for DnsObservationGetHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        validate_observation_caller(ctx)?;
+        if request.operation != nrr_shared::ipc::IpcOperationName::DnsObservationGet
+            || !request.payload.is_object()
+        {
+            return Err(invalid_observation_request());
+        }
+        let ticket: DnsObservationTicket = serde_json::from_value(request.payload.clone())
+            .map_err(|_| invalid_observation_request())?;
+        let observation = self
+            .center
+            .observation_status(ctx.caller_stored(), &ticket)
+            .ok_or_else(|| IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "DNS observation ticket unavailable".to_owned(),
+                diagnostics_id: None,
+            })?;
+        serde_json::to_value(observation).map_err(|_| IpcError {
+            code: IpcErrorCode::Internal,
+            message: "DNS observation response could not be encoded".to_owned(),
+            diagnostics_id: None,
+        })
+    }
+}
 
 pub struct DnsCompatibilityRecheckHandler {
     center: Arc<DnsCompatibilityCenter>,
@@ -74,7 +170,7 @@ impl CheckedIpcHandler for DnsCompatibilityRecheckHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{IpcOperationClass, IPC_PROTOCOL_VERSION};
+    use crate::ipc::{IPC_PROTOCOL_VERSION, IpcOperationClass};
     use nrr_shared::ipc::{IpcClientProfile, IpcOperationName};
     use serde_json::json;
 
@@ -133,5 +229,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn observation_admits_only_identified_automation_and_an_empty_start_request() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let handler = DnsObservationHandler {
+            center: Arc::clone(&center),
+        };
+        let mut start = request(json!({}));
+        start.operation = IpcOperationName::DnsObservationStart;
+        assert!(matches!(
+            handler.precheck(&start, &context(true)),
+            Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                ..
+            })
+        ));
+        let mut ctl = context(false);
+        ctl.client_profile = IpcClientProfile::CtlReadOnly;
+        assert!(matches!(
+            handler.precheck(&start, &ctl),
+            Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                ..
+            })
+        ));
+        ctl.caller_principal = context(true).caller_principal;
+        for payload in [json!([]), json!({"sid": "other"}), json!({"recover": true})] {
+            start.payload = payload;
+            assert!(matches!(
+                handler.precheck(&start, &ctl),
+                Err(IpcError {
+                    code: IpcErrorCode::MalformedRequest,
+                    ..
+                })
+            ));
+        }
+        assert!(
+            !center
+                .snapshot(Some(ctl.caller_stored()), 0)
+                .recovery_pending
+        );
     }
 }

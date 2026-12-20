@@ -70,6 +70,27 @@ fn an_unchanged_state_prints_nothing_new() {
 }
 
 #[test]
+fn dns_check_stopping_without_a_new_verdict_is_announced() {
+    use nrr_shared::ipc_payloads::DnsCompatibilityStatus;
+
+    let texts = texts_en();
+    let mut app = app_at(Link::Connected, Some(&Fixture::healthy()));
+    app.dns_compatibility.status = DnsCompatibilityStatus::NeedsRecheck;
+    app.dns_compatibility.recovery_pending = true;
+    let mut session = PlainSession::new(Vec::new());
+    session.start(&app, &texts).expect("start");
+    let before = session.out.len();
+
+    app.dns_compatibility.recovery_pending = false;
+    session.changed(&app, &texts).expect("check ended");
+    let added = String::from_utf8_lossy(&session.out[before..]);
+    assert!(
+        added.contains("DNS compatibility: The system DNS path has not been verified."),
+        "{added}"
+    );
+}
+
+#[test]
 fn control_characters_from_the_service_never_reach_the_terminal() {
     assert_eq!(
         strip_controls("a\u{1b}[2Jb\u{8}c\rd\te"),

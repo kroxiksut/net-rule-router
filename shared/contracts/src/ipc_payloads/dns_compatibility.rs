@@ -4,6 +4,34 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct DnsCompatibilityRecheckRequest {}
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsObservationStartRequest {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DnsObservationTicket {
+    pub instance_id: String,
+    pub check_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnsObservationStatus {
+    Pending,
+    Complete,
+    Invalidated,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DnsObservationGetResponse {
+    pub ticket: DnsObservationTicket,
+    pub status: DnsObservationStatus,
+    pub readiness: Option<DnsResolverReadinessDto>,
+    pub secondary_readiness: Option<bool>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct DnsCompatibilityDto {
@@ -15,6 +43,9 @@ pub struct DnsCompatibilityDto {
     pub verified_program: Option<String>,
     #[serde(default)]
     pub history_incomplete: bool,
+    /// Whether per-user isolation of a shared system DNS path is established.
+    #[serde(default)]
+    pub system_dns_isolation: SystemDnsIsolationStatus,
     pub status: DnsCompatibilityStatus,
     pub issues: Vec<DnsCompatibilityIssueDto>,
     pub last_checked_ms: Option<u64>,
@@ -35,6 +66,7 @@ impl Default for DnsCompatibilityDto {
             sequence: 0,
             verified_program: None,
             history_incomplete: false,
+            system_dns_isolation: SystemDnsIsolationStatus::Unchecked,
             status: DnsCompatibilityStatus::Unchecked,
             issues: Vec::new(),
             last_checked_ms: None,
@@ -45,6 +77,17 @@ impl Default for DnsCompatibilityDto {
             secondary_readiness: unchecked_readiness(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemDnsIsolationStatus {
+    /// Multiple users share the system DNS path; isolation has not been verified.
+    SharedUnverified,
+    /// No supported observation establishes user isolation.
+    #[default]
+    #[serde(other)]
+    Unchecked,
 }
 
 fn unchecked_readiness() -> String {

@@ -49,7 +49,13 @@ impl DnsObservationConsumer {
             return;
         };
         for (index, obs) in observations.iter().enumerate() {
-            if kept[index] || answers_nothing(obs) {
+            if kept[index]
+                || !obs
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(sid))
+                || answers_nothing(obs)
+            {
                 continue;
             }
             if !obs
@@ -144,6 +150,18 @@ impl DnsObservationConsumer {
         let mut loopback_pinned: BTreeSet<&str> = BTreeSet::new();
         let several_served = kept.is_some();
         for (index, obs) in observations.iter().enumerate() {
+            // A matching rule does not establish who made the request. When
+            // several principals are served, never assign an unknown or
+            // another principal's observation to this principal's rules.
+            if several_served
+                && !obs
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(&sid))
+            {
+                summary.ignored = summary.ignored.saturating_add(1);
+                continue;
+            }
             if answers_nothing(obs) {
                 continue;
             }

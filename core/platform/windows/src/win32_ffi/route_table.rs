@@ -1,8 +1,9 @@
 //! Forwarding-table FFI (`GetIpForwardTable2`, `CreateIpForwardEntry2`,
 //! `DeleteIpForwardEntry2`), both address families.
 //!
-//! Backs three `WindowsApiPort` methods:
+//! Backs the route-table operations on `WindowsApiPort`:
 //! - `get_ip_forward_table` — enumerate all routes, IPv4 and IPv6
+//! - `observe_unbound_egress` — observe the current unconstrained egress interface
 //! - `create_ip_forward_entry` — add one route
 //! - `delete_ip_forward_entry` — remove one route
 //!
@@ -35,11 +36,13 @@
 
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU64;
 
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
-    GetIpForwardTable2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    GetBestInterfaceEx, GetIpForwardTable2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+    MIB_IPFORWARD_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
@@ -56,6 +59,43 @@ const GET_OP: &str = "GetIpForwardTable2";
 const CREATE_OP: &str = "CreateIpForwardEntry2";
 const DELETE_OP: &str = "DeleteIpForwardEntry2";
 const LUID_OP: &str = "ConvertInterfaceIndexToLuid";
+const BEST_INTERFACE_OP: &str = "GetBestInterfaceEx";
+
+/// Take a read-only observation in the calling thread's routing context.
+pub fn observe_unbound_egress(destination: IpAddr) -> Result<NonZeroU64, PlatformError> {
+    let requires_scope = match destination {
+        IpAddr::V4(ip) => ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
+    };
+    if requires_scope || destination.is_unspecified() || destination.is_multicast() {
+        return Err(PlatformError::NotSupported {
+            reason: "unbound route observation requires an ordinary unicast destination",
+        });
+    }
+
+    let address = inet_from_ip(destination);
+    let mut index = 0;
+    // SAFETY: SOCKADDR_INET stores a valid family-specific sockaddr at offset
+    // zero. The address and writable output index live through the call.
+    let status = unsafe { GetBestInterfaceEx(std::ptr::from_ref(&address).cast(), &mut index) };
+    if status != NO_ERROR.0 {
+        return Err(PlatformError::Win32 {
+            operation: BEST_INTERFACE_OP,
+            code: status,
+            message: format!("{BEST_INTERFACE_OP} returned 0x{status:08X}"),
+        });
+    }
+    if index == 0 {
+        return Err(PlatformError::Transient {
+            operation: BEST_INTERFACE_OP,
+            detail: "Windows reported an unspecified interface".into(),
+        });
+    }
+    NonZeroU64::new(interface_luid_for_index(index)?).ok_or_else(|| PlatformError::Transient {
+        operation: BEST_INTERFACE_OP,
+        detail: "Windows reported an unspecified interface LUID".into(),
+    })
+}
 
 /// Resolve a Windows `IfIndex` to its interface LUID (`NET_LUID.Value`).
 ///
@@ -388,6 +428,89 @@ fn inet_from_ipv4(addr: Ipv4Addr) -> SOCKADDR_INET {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows_api::ProductionWindowsApi;
+    use nrr_platform_api::route_table::RouteTablePort;
+
+    #[test]
+    fn the_live_unbound_route_selects_the_loopback_interface_for_both_families() {
+        let api = ProductionWindowsApi;
+        let addresses = api.unicast_ip_addresses().expect("observe local addresses");
+        for destination in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let (_, expected_index) = addresses
+                .iter()
+                .find(|(address, _)| *address == destination)
+                .expect("OS loopback address");
+            let expected = api
+                .interface_luid_for_index(*expected_index)
+                .expect("loopback LUID");
+            let observed = api
+                .observe_unbound_egress(destination)
+                .expect("Windows must observe the live unconstrained loopback route");
+            assert_eq!(observed.get(), expected, "destination {destination}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires dual-stack Primary and Secondary lab listeners and routes"]
+    fn the_live_unbound_route_matches_lab_tcp_connections() {
+        use std::collections::HashSet;
+        use std::net::{SocketAddr, TcpStream};
+        use std::time::Duration;
+
+        let fixtures = std::env::var("NRR_ROUTE_FIXTURE_ENDPOINTS")
+            .expect("set the lab targets as semicolon-separated socket-address=ifindex pairs");
+        let fixtures: Vec<(SocketAddr, u32)> = fixtures
+            .split(';')
+            .map(|pair| {
+                let (endpoint, index) = pair.split_once('=').expect("socket-address=ifindex pair");
+                (
+                    endpoint.parse().expect("lab socket address"),
+                    index.parse().expect("lab interface index"),
+                )
+            })
+            .collect();
+        assert_eq!(fixtures.len(), 4, "one target per family on each link");
+        for ipv4 in [true, false] {
+            let interfaces: HashSet<_> = fixtures
+                .iter()
+                .filter(|(endpoint, _)| endpoint.is_ipv4() == ipv4)
+                .map(|(_, index)| *index)
+                .collect();
+            assert_eq!(interfaces.len(), 2, "distinct links for each family");
+        }
+
+        let api = ProductionWindowsApi;
+        for (destination, expected_index) in fixtures {
+            let expected_luid = api
+                .interface_luid_for_index(expected_index)
+                .expect("resolve the expected lab interface");
+            let observed = api
+                .observe_unbound_egress(destination.ip())
+                .expect("observe the unconstrained lab route");
+            assert_eq!(observed.get(), expected_luid, "destination {destination}");
+
+            let stream = TcpStream::connect_timeout(&destination, Duration::from_secs(3))
+                .expect("connect to the isolated lab listener");
+            let source = stream.local_addr().expect("read the connected source");
+            let interfaces: HashSet<_> = api
+                .unicast_ip_addresses()
+                .expect("read current local addresses")
+                .into_iter()
+                .filter_map(|(address, index)| (address == source.ip()).then_some(index))
+                .collect();
+            assert_eq!(
+                interfaces,
+                HashSet::from([expected_index]),
+                "local endpoint {source} for destination {destination}"
+            );
+            println!(
+                "route_fixture source={source} destination={destination} ifindex={expected_index}"
+            );
+        }
+    }
 
     /// Smoke test: enumerate works on a real Windows host. The kernel
     /// always has at least one IPv4 route (loopback), so we expect

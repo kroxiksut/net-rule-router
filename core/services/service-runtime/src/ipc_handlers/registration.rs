@@ -15,6 +15,11 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
         db: deps.browser_policy.clone(),
         verifier: deps.ip_insight_consent_verifier.clone(),
     };
+    let dns_center = deps
+        .block_notice_center
+        .as_ref()
+        .map(|center| center.dns_compatibility())
+        .unwrap_or_else(|| Arc::new(crate::dns_compatibility::DnsCompatibilityCenter::default()));
     for op in IpcOperationName::ALL {
         match op {
             IpcOperationName::IpInsightConsentGet => {
@@ -27,16 +32,25 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                 registry.register_checked(op, ip_insight_consent::Prepare(consent.clone()));
             }
             IpcOperationName::DnsCompatibilityRecheck => {
-                let center = deps
-                    .block_notice_center
-                    .as_ref()
-                    .map(|center| center.dns_compatibility())
-                    .unwrap_or_else(|| {
-                        Arc::new(crate::dns_compatibility::DnsCompatibilityCenter::default())
-                    });
                 registry.register_checked(
                     op,
-                    dns_compatibility::DnsCompatibilityRecheckHandler::new(center),
+                    dns_compatibility::DnsCompatibilityRecheckHandler::new(Arc::clone(&dns_center)),
+                );
+            }
+            IpcOperationName::DnsObservationStart => {
+                registry.register_checked(
+                    op,
+                    dns_compatibility::DnsObservationHandler {
+                        center: Arc::clone(&dns_center),
+                    },
+                );
+            }
+            IpcOperationName::DnsObservationGet => {
+                registry.register(
+                    op,
+                    dns_compatibility::DnsObservationGetHandler {
+                        center: Arc::clone(&dns_center),
+                    },
                 );
             }
             IpcOperationName::ContractNegotiate => {
@@ -67,7 +81,8 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                 // wired so the GUI banner reflects per-SID state.
                 // Without a probe (test deps / degraded boot) the
                 // handler omits the enforcement banner.
-                let mut handler = SnapshotInterfacesHandler::new(deps.adapters.clone());
+                let mut handler = SnapshotInterfacesHandler::new(deps.adapters.clone())
+                    .with_route_policy(deps.route_policy.clone());
                 if let Some(probe) = deps.fail_closed_probe.clone() {
                     handler = handler.with_fail_closed_probe(probe);
                 }
@@ -167,6 +182,14 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             IpcOperationName::LogsList => {
                 registry.register(op, LogsListHandler::new(deps.diagnostics.clone()));
             }
+            IpcOperationName::CtlDiagnosticEventsList => {
+                registry.register(
+                    op,
+                    logs_list::CtlDiagnosticEventsHandler {
+                        diagnostics: deps.diagnostics.clone(),
+                    },
+                );
+            }
             IpcOperationName::AuditList => {
                 registry.register(op, AuditListHandler::new(deps.diagnostics.clone()));
             }
@@ -186,6 +209,89 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                         deps.route_policy_writer.clone(),
                         deps.route_policy_apply_trigger.clone(),
                     ),
+                );
+            }
+            IpcOperationName::CtlConnectionPreview => {
+                registry.register(
+                    op,
+                    route_policy_update::CtlConnectionPreviewHandler {
+                        policy: deps.route_policy.clone(),
+                        adapters: deps.adapters.clone(),
+                        diagnostics: deps.diagnostics.clone(),
+                    },
+                );
+            }
+            IpcOperationName::CtlConnectionPropose => {
+                registry.register(
+                    op,
+                    route_policy_update::CtlConnectionProposeHandler {
+                        preview: route_policy_update::CtlConnectionPreviewHandler {
+                            policy: deps.route_policy.clone(),
+                            adapters: deps.adapters.clone(),
+                            diagnostics: deps.diagnostics.clone(),
+                        },
+                        tokens: deps.mutation_tokens.clone(),
+                    },
+                );
+            }
+            IpcOperationName::CtlConnectionConfirm => {
+                registry.register_checked(
+                    op,
+                    route_policy_update::CtlConnectionConfirmHandler {
+                        writer: deps.route_policy_writer.clone(),
+                        adapters: deps.adapters.clone(),
+                        diagnostics: deps.diagnostics.clone(),
+                        tokens: deps.mutation_tokens.clone(),
+                        operations: deps.operations.clone(),
+                        apply_trigger: deps.route_policy_apply_trigger.clone(),
+                    },
+                );
+            }
+            IpcOperationName::CtlRulesPreview => {
+                if let Some(source) = deps.ctl_rules_source.clone() {
+                    let mut submit = MutationSubmitHandler::new(
+                        deps.mutation_executor.clone(),
+                        deps.mutation_tokens.clone(),
+                        deps.operations.clone(),
+                    )
+                    .with_token_operation(IpcOperationName::CtlRulesPreview);
+                    if let Some(repo) = deps.alerts_repo.clone() {
+                        submit = submit.with_alerts_repo(repo);
+                    }
+                    if let Some(stability) = deps.service_stability_provider.clone() {
+                        submit = submit.with_stability_provider(stability);
+                    }
+                    registry.register(
+                        op,
+                        mutation_submit::CtlRulesPreviewHandler {
+                            submit,
+                            source,
+                            diagnostics: deps.diagnostics.clone(),
+                        },
+                    );
+                } else {
+                    registry.register(op, UnimplementedHandler::new(op));
+                }
+            }
+            IpcOperationName::CtlRulesConfirm => {
+                let mut submit = MutationSubmitHandler::new(
+                    deps.mutation_executor.clone(),
+                    deps.mutation_tokens.clone(),
+                    deps.operations.clone(),
+                )
+                .with_token_operation(IpcOperationName::CtlRulesPreview);
+                if let Some(repo) = deps.alerts_repo.clone() {
+                    submit = submit.with_alerts_repo(repo);
+                }
+                if let Some(stability) = deps.service_stability_provider.clone() {
+                    submit = submit.with_stability_provider(stability);
+                }
+                registry.register_checked(
+                    op,
+                    mutation_submit::CtlRulesConfirmHandler {
+                        submit,
+                        diagnostics: deps.diagnostics.clone(),
+                    },
                 );
             }
             IpcOperationName::RouteLinkProviderSet => {

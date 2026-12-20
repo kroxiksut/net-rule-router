@@ -810,6 +810,15 @@ fn release_logged(store: &dyn SearchListStore) {
 }
 
 impl<R: CommandRunner, S: NrptRuleStore> SystemDnsRedirectPort for NrptDnsRedirect<R, S> {
+    #[cfg(feature = "lab-http-sys-doh")]
+    fn attach_local_https(
+        &self,
+        answer: nrr_platform_api::dns_redirect::DnsWireAnswer,
+    ) -> Result<Option<Box<dyn nrr_platform_api::dns_redirect::LocalDnsHttpsLease>>, PlatformError>
+    {
+        crate::lab_http_doh::attach(answer)
+    }
+
     fn redirect_to(&self, listener: SocketAddr) -> Result<RedirectHandle, PlatformError> {
         let ip = listener.ip().to_string();
         self.forget_rule_sets();

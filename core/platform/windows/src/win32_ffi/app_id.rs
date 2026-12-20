@@ -78,7 +78,7 @@ pub fn app_id_from_path(path: &Path) -> Result<Vec<u8>, PlatformError> {
     primary
 }
 
-fn app_id_via_helper(path: &Path) -> Result<Vec<u8>, PlatformError> {
+pub(super) fn app_id_via_helper(path: &Path) -> Result<Vec<u8>, PlatformError> {
     // Encode path as a null-terminated UTF-16 buffer for PCWSTR.
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);

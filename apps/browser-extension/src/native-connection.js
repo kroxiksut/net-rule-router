@@ -4,6 +4,16 @@ const CAPABILITY_NAMES = ['language', 'timezone', 'webrtc'];
 const CAPABILITY_STATES = ['supported', 'applied', 'unsupported', 'unknown'];
 const SERVICE_STATES = ['negotiated', 'unavailable', 'unknown'];
 
+function classifyNativeFailure(message) {
+  if (typeof message !== 'string') return 'disconnected';
+  if (/not found|not registered/i.test(message)) return 'not-found';
+  if (/forbidden|not allowed|permission/i.test(message)) return 'permission';
+  if (/failed to start/i.test(message)) return 'launch';
+  if (/has exited/i.test(message)) return 'exited';
+  if (/communicating/i.test(message)) return 'protocol';
+  return 'disconnected';
+}
+
 export function readSecondaryPolicy(report) {
   if (report?.version !== 1) return null;
   const field = (value, limit) => {
@@ -90,12 +100,14 @@ export function createNativeConnection(api) {
   let secondaryPolicy = null;
   let activePort = null;
   let settle = null;
+  let failureReason = null;
   let serviceCheck = { status: 'unknown', checkedAt: null };
 
-  function close(next) {
+  function close(next, reason = null) {
     const port = activePort;
     activePort = null;
     state = next;
+    failureReason = reason;
     capabilityStates = null;
     browserSettings = null;
     secondaryPolicy = null;
@@ -117,7 +129,7 @@ export function createNativeConnection(api) {
     try {
       port = api.runtime.connectNative(HOST);
     } catch {
-      state = 'unavailable';
+      close('unavailable', 'launch');
       return state;
     }
     activePort = port;
@@ -143,15 +155,14 @@ export function createNativeConnection(api) {
         }
       }
       const timer = setTimeout(() => {
-        if (serviceRequestId === null) close('unavailable');
+        if (serviceRequestId === null) close('unavailable', 'timeout');
         else finishHostConnection();
       }, TIMEOUT_MS);
       settle = result => { clearTimeout(timer); resolve(result); };
       port.onDisconnect.addListener(() => {
-        // Reading lastError suppresses Chromium's unchecked-disconnect warning.
-        void api.runtime.lastError;
+        const reason = classifyNativeFailure(api.runtime.lastError?.message);
         if (activePort !== port) return;
-        close('unavailable');
+        close('unavailable', state === 'host-responded-unverified' ? 'ended' : reason);
       });
       port.onMessage.addListener(message => {
         if (activePort !== port || state !== 'connecting') return;
@@ -220,6 +231,7 @@ export function createNativeConnection(api) {
     connect,
     disconnect: () => close('disconnected'),
     status: () => state,
+    failureReason: () => failureReason,
     capabilityStates: () => capabilityStates && { ...capabilityStates },
     browserSettings: () => browserSettings && structuredClone(browserSettings),
     secondaryPolicy: () => secondaryPolicy && structuredClone(secondaryPolicy),

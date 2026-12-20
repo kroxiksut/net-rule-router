@@ -13,8 +13,19 @@ function harness() {
     disconnect: () => { listeners.disconnect?.(); },
   };
   const api = { runtime: { connectNative: () => { calls += 1; return port; } } };
-  return { connection: createNativeConnection(api), listeners, get calls() { return calls; }, get sent() { return sent; } };
+  return { connection: createNativeConnection(api), api, listeners, get calls() { return calls; }, get sent() { return sent; } };
 }
+
+test('a disconnect reports the browser failure category without exposing its raw message', async () => {
+  const h = harness();
+  const result = h.connection.connect();
+  h.api.runtime.lastError = { message: 'Specified native messaging host not found.' };
+  h.listeners.disconnect();
+  assert.equal(await result, 'unavailable');
+  assert.equal(h.connection.failureReason(), 'not-found');
+  h.connection.disconnect();
+  assert.equal(h.connection.failureReason(), null);
+});
 
 function completeHello(h) {
   h.listeners.message({

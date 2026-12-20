@@ -12,7 +12,7 @@ Astra Linux, `.rpm` для семейства Red Hat (RHEL, AlmaLinux, Rocky, F
 
 | Файл | Что в нём |
 |---|---|
-| `netrulerouter_<версия>_amd64.deb`, `netrulerouter-<версия>.x86_64.rpm` | Служба, консоль `nrr-cli` и [терминальный интерфейс `nrr-tui`](tui.md) |
+| `netrulerouter_<версия>_amd64.deb`, `netrulerouter-<версия>.x86_64.rpm` | Служба, консоль `nrr-cli`, [терминальный интерфейс `nrr-tui`](tui.md) и [клиент диагностики `nrr-ctl`](cli.md) |
 | `netrulerouter-gui_<версия>_amd64.deb`, `netrulerouter-gui-<версия>.x86_64.rpm` | Окно и значок в трее, с пунктом меню; требует `netrulerouter` той же версии |
 | `netrulerouter-<версия>-linux-x86_64.tar.gz` | Всё сразу — для систем, которые не принимают ни тот, ни другой формат пакетов |
 | `netrulerouter-headless-<версия>-linux-x86_64.tar.gz` | То же без окна и трея |

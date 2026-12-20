@@ -797,6 +797,14 @@ impl RoutePolicyProvider for ProductionRoutePolicyProvider {
         stored_policy(&self.conn, sid)
     }
 
+    fn policy_absent_for_sid(&self, sid: &str) -> Option<bool> {
+        let guard = self.conn.lock().ok()?;
+        RouteBindingsRepository::new(&guard)
+            .has_policy_for_sid(sid)
+            .ok()
+            .map(|exists| !exists)
+    }
+
     /// What [`apply_install_default_mode`] makes of a first save that names
     /// no route and no protection.
     fn first_policy(&self) -> Option<FirstPolicyDto> {
@@ -804,16 +812,22 @@ impl RoutePolicyProvider for ProductionRoutePolicyProvider {
         let policy = nrr_storage::install_policy::InstallPolicyRepository::new(&guard)
             .get()
             .ok()?;
-        let mode = policy
-            .default_route_mode
-            .unwrap_or(BehaviorMode::PreferPrimary);
-        Some(FirstPolicyDto {
-            mode: storage_mode_to_dto(mode),
-            leak_protection_at_least: policy
-                .default_leak_protection
-                .effective(storage_mode_to_domain(mode))
-                .into(),
-        })
+        Some(first_policy_from_install(&policy))
+    }
+}
+
+fn first_policy_from_install(
+    policy: &nrr_storage::install_policy::InstallPolicy,
+) -> FirstPolicyDto {
+    let mode = policy
+        .default_route_mode
+        .unwrap_or(BehaviorMode::PreferPrimary);
+    FirstPolicyDto {
+        mode: storage_mode_to_dto(mode),
+        leak_protection_at_least: policy
+            .default_leak_protection
+            .effective(storage_mode_to_domain(mode))
+            .into(),
     }
 }
 
@@ -867,6 +881,142 @@ impl ProductionRoutePolicyWriter {
 impl RoutePolicyWriter for ProductionRoutePolicyWriter {
     fn stored_for_sid(&self, sid: &str) -> Option<RoutePolicyDto> {
         stored_policy(&self.conn, sid)
+    }
+
+    fn unbind_reviewed_connection(
+        &self,
+        sid: &str,
+        role: nrr_shared::RouteRole,
+        expected_fingerprint: &str,
+    ) -> Result<bool, RoutePolicyWriteError> {
+        if sid.is_empty() {
+            return Err(RoutePolicyWriteError::EmptySid);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| RoutePolicyWriteError::Storage("connection mutex poisoned".into()))?;
+        let repo = RouteBindingsRepository::new(&conn);
+        if !repo
+            .has_policy_for_sid(sid)
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?
+        {
+            return Ok(false);
+        }
+        let mut record = repo
+            .load_for_sid(sid)
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        let providers = repo
+            .load_link_provider_apps(sid, "secondary")
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        let actual = crate::ipc_handlers::route_policy_update::policy_fingerprint(&record_to_dto(
+            record.clone(),
+            providers,
+            false,
+        ))
+        .ok_or_else(|| RoutePolicyWriteError::Storage("policy fingerprint unavailable".into()))?;
+        if actual != expected_fingerprint {
+            return Ok(false);
+        }
+        match role {
+            nrr_shared::RouteRole::Primary => record.primary = None,
+            nrr_shared::RouteRole::Secondary => record.secondary = None,
+        }
+        repo.update_for_sid(sid, &record, now_secs())
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        crate::short_name_suffixes::global_user_short_name_suffixes().publish(sid, &record);
+        Ok(true)
+    }
+
+    fn assign_reviewed_connection(
+        &self,
+        sid: &str,
+        role: nrr_shared::RouteRole,
+        binding: &nrr_shared::ipc_payloads::RouteBindingDto,
+        expected_fingerprint: &str,
+    ) -> Result<bool, RoutePolicyWriteError> {
+        if sid.is_empty() {
+            return Err(RoutePolicyWriteError::EmptySid);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| RoutePolicyWriteError::Storage("connection mutex poisoned".into()))?;
+        let repo = RouteBindingsRepository::new(&conn);
+        let exists = repo
+            .has_policy_for_sid(sid)
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        let mut record = repo
+            .load_for_sid(sid)
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        let install = if exists {
+            None
+        } else {
+            Some(
+                nrr_storage::install_policy::InstallPolicyRepository::new(&conn)
+                    .get()
+                    .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?,
+            )
+        };
+        let actual = if exists {
+            let providers = repo
+                .load_link_provider_apps(sid, "secondary")
+                .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+            crate::ipc_handlers::route_policy_update::policy_fingerprint(&record_to_dto(
+                record.clone(),
+                providers,
+                false,
+            ))
+            .ok_or_else(|| {
+                RoutePolicyWriteError::Storage("policy fingerprint unavailable".into())
+            })?
+        } else {
+            let first = install.as_ref().ok_or_else(|| {
+                RoutePolicyWriteError::Storage("initial policy unavailable".into())
+            })?;
+            crate::ipc_handlers::route_policy_update::absent_policy_fingerprint(
+                &first_policy_from_install(first),
+            )
+            .ok_or_else(|| {
+                RoutePolicyWriteError::Storage("initial policy fingerprint unavailable".into())
+            })?
+        };
+        if actual != expected_fingerprint {
+            return Ok(false);
+        }
+        let other = match role {
+            nrr_shared::RouteRole::Primary => &record.secondary,
+            nrr_shared::RouteRole::Secondary => &record.primary,
+        };
+        if other.as_ref().is_some_and(|other| {
+            other.stable_id.eq_ignore_ascii_case(&binding.stable_id)
+                || other
+                    .known_stable_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&binding.stable_id))
+        }) {
+            return Err(RoutePolicyWriteError::PrimaryEqualsSecondary);
+        }
+        let selected = Some(dto_binding_to_record(binding));
+        match role {
+            nrr_shared::RouteRole::Primary => record.primary = selected,
+            nrr_shared::RouteRole::Secondary => record.secondary = selected,
+        }
+        if let Some(install) = install {
+            if record.mode == BehaviorMode::PreferPrimary {
+                if let Some(mode) = install.default_route_mode {
+                    record.mode = mode;
+                }
+            }
+            record.leak_protection = record
+                .leak_protection
+                .at_least(install.default_leak_protection)
+                .effective(storage_mode_to_domain(record.mode));
+        }
+        repo.update_for_sid(sid, &record, now_secs())
+            .map_err(|error| RoutePolicyWriteError::Storage(error.to_string()))?;
+        crate::short_name_suffixes::global_user_short_name_suffixes().publish(sid, &record);
+        Ok(true)
     }
 
     fn update_for_sid(
@@ -2126,6 +2276,238 @@ mod route_policy_provider_tests {
     use super::*;
     use nrr_storage::repository::MigrationRunner;
     use nrr_storage::route_bindings::BindingSource;
+
+    #[test]
+    fn reviewed_connection_does_not_replace_a_policy_created_after_preview() {
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        let writer = ProductionRoutePolicyWriter::new(Arc::clone(&conn));
+        let sid = "S-1-5-21-A";
+        let first = ProductionRoutePolicyProvider::new(conn.clone())
+            .first_policy()
+            .expect("first policy");
+        let stale = crate::ipc_handlers::route_policy_update::absent_policy_fingerprint(&first)
+            .expect("fingerprint");
+        let binding = nrr_shared::ipc_payloads::RouteBindingDto {
+            stable_id: "lab-primary".into(),
+            display_name: "lab-primary".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        assert!(writer
+            .assign_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &binding, &stale)
+            .expect("initial assignment"));
+        let other = nrr_shared::ipc_payloads::RouteBindingDto {
+            stable_id: "lab-other".into(),
+            display_name: "lab-other".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        assert!(!writer
+            .assign_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &other, &stale)
+            .expect("stale refusal"));
+        let saved = RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .load_for_sid(sid)
+            .expect("stored policy");
+        assert_eq!(saved.primary.expect("primary").stable_id, "lab-primary");
+    }
+
+    #[test]
+    fn first_reviewed_connection_honors_installed_protection_floor() {
+        use nrr_storage::install_policy::{InstallPolicy, InstallPolicyRepository};
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        InstallPolicyRepository::new(&conn.lock().expect("connection"))
+            .set(
+                &InstallPolicy {
+                    default_route_mode: Some(BehaviorMode::PreferSecondaryWhenAvailable),
+                    default_leak_protection: nrr_domain::LeakProtection::Everything,
+                    ..InstallPolicy::default()
+                },
+                1,
+            )
+            .expect("install policy");
+        let writer = ProductionRoutePolicyWriter::new(Arc::clone(&conn));
+        let sid = "S-1-5-21-A";
+        let binding = nrr_shared::ipc_payloads::RouteBindingDto {
+            stable_id: "lab-primary".into(),
+            display_name: "lab-primary".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        assert!(writer
+            .assign_reviewed_connection(
+                sid,
+                nrr_shared::RouteRole::Primary,
+                &binding,
+                &crate::ipc_handlers::route_policy_update::absent_policy_fingerprint(
+                    &ProductionRoutePolicyProvider::new(conn.clone())
+                        .first_policy()
+                        .expect("first policy"),
+                )
+                .expect("fingerprint"),
+            )
+            .expect("initial assignment"));
+        let saved = RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .load_for_sid(sid)
+            .expect("stored policy");
+        assert_eq!(saved.mode, BehaviorMode::PreferSecondaryWhenAvailable);
+        assert_eq!(
+            saved.leak_protection,
+            nrr_domain::LeakProtection::Everything
+        );
+    }
+
+    #[test]
+    fn first_reviewed_connection_refuses_changed_install_protection() {
+        use nrr_storage::install_policy::{InstallPolicy, InstallPolicyRepository};
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        let first = ProductionRoutePolicyProvider::new(conn.clone())
+            .first_policy()
+            .expect("first policy");
+        let fingerprint =
+            crate::ipc_handlers::route_policy_update::absent_policy_fingerprint(&first)
+                .expect("fingerprint");
+        InstallPolicyRepository::new(&conn.lock().expect("connection"))
+            .set(
+                &InstallPolicy {
+                    default_leak_protection: nrr_domain::LeakProtection::Everything,
+                    ..InstallPolicy::default()
+                },
+                1,
+            )
+            .expect("change installed protection");
+        let writer = ProductionRoutePolicyWriter::new(Arc::clone(&conn));
+        let sid = "S-1-5-21-A";
+        let binding = nrr_shared::ipc_payloads::RouteBindingDto {
+            stable_id: "lab-primary".into(),
+            display_name: "lab-primary".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        assert!(!writer
+            .assign_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &binding, &fingerprint)
+            .expect("stale refusal"));
+        assert!(
+            !RouteBindingsRepository::new(&conn.lock().expect("connection"))
+                .has_policy_for_sid(sid)
+                .expect("policy presence")
+        );
+    }
+
+    #[test]
+    fn unbinding_preserves_other_role_and_protection_and_rejects_stale_preview() {
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        let sid = "S-1-5-21-A";
+        let mut existing = RoutePolicyRecord::empty(BindingSource::UserAssigned);
+        let binding = |name: &str| nrr_storage::route_bindings::RouteBindingRecord {
+            stable_id: name.into(),
+            display_name: name.into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        existing.primary = Some(binding("main"));
+        existing.secondary = Some(binding("vpn"));
+        existing.leak_protection = nrr_domain::LeakProtection::Everything;
+        RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .update_for_sid(sid, &existing, 1)
+            .expect("existing policy");
+        let original = stored_policy(&conn, sid).expect("policy snapshot");
+        let fingerprint = crate::ipc_handlers::route_policy_update::policy_fingerprint(&original)
+            .expect("fingerprint");
+        let writer = ProductionRoutePolicyWriter::new(Arc::clone(&conn));
+        assert!(!writer
+            .unbind_reviewed_connection(sid, nrr_shared::RouteRole::Secondary, "stale")
+            .expect("stale refusal"));
+        assert_eq!(stored_policy(&conn, sid).expect("unchanged"), original);
+        assert!(writer
+            .unbind_reviewed_connection(sid, nrr_shared::RouteRole::Secondary, &fingerprint)
+            .expect("unbind"));
+        let saved = stored_policy(&conn, sid).expect("saved policy");
+        let mut expected = original.clone();
+        expected.secondary = None;
+        assert_eq!(saved, expected);
+        assert!(!writer
+            .unbind_reviewed_connection(sid, nrr_shared::RouteRole::Secondary, &fingerprint)
+            .expect("replay refusal"));
+        assert!(!writer
+            .unbind_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &fingerprint)
+            .expect("stale other role"));
+        assert_eq!(stored_policy(&conn, sid).expect("still unchanged"), saved);
+        let fresh = crate::ipc_handlers::route_policy_update::policy_fingerprint(&saved)
+            .expect("fresh fingerprint");
+        assert!(writer
+            .unbind_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &fresh)
+            .expect("unbind primary"));
+        expected.primary = None;
+        assert_eq!(stored_policy(&conn, sid).expect("both unbound"), expected);
+    }
+
+    #[test]
+    fn reviewed_connection_preserves_existing_leak_protection() {
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        let sid = "S-1-5-21-A";
+        let mut existing = RoutePolicyRecord::empty(BindingSource::UserAssigned);
+        existing.leak_protection = nrr_domain::LeakProtection::Everything;
+        RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .update_for_sid(sid, &existing, 1)
+            .expect("existing policy");
+        let policy = stored_policy(&conn, sid).expect("policy snapshot");
+        let fingerprint = crate::ipc_handlers::route_policy_update::policy_fingerprint(&policy)
+            .expect("fingerprint");
+        let binding = nrr_shared::ipc_payloads::RouteBindingDto {
+            stable_id: "lab-primary".into(),
+            display_name: "lab-primary".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        };
+        let writer = ProductionRoutePolicyWriter::new(Arc::clone(&conn));
+        assert!(writer
+            .assign_reviewed_connection(sid, nrr_shared::RouteRole::Primary, &binding, &fingerprint)
+            .expect("assignment"));
+        let saved = RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .load_for_sid(sid)
+            .expect("saved policy");
+        assert_eq!(
+            saved.leak_protection,
+            nrr_domain::LeakProtection::Everything
+        );
+        assert_eq!(saved.primary.expect("primary").stable_id, "lab-primary");
+    }
+
+    #[test]
+    fn missing_policy_is_distinguished_from_an_unreadable_database() {
+        let unreadable = ProductionRoutePolicyProvider::new(Arc::new(Mutex::new(
+            Connection::open_in_memory().expect("in-memory"),
+        )));
+        assert_eq!(unreadable.policy_absent_for_sid("test-sid"), None);
+
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            Connection::open_in_memory().expect("in-memory"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let provider =
+            ProductionRoutePolicyProvider::new(Arc::new(Mutex::new(runner.into_connection())));
+        assert_eq!(provider.policy_absent_for_sid("test-sid"), Some(true));
+    }
 
     /// First run sends the protections before any adapter is bound; the
     /// binding write that follows is built on this read.

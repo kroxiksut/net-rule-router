@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 
 /// Verifies an explicit user choice bound to this peer, source and revision.
 /// A client profile or UID/SID alone cannot satisfy this check.
-pub type IpInsightConsentVerifier =
-    dyn Fn(&IpcRequestContext, &str, &str) -> bool + Send + Sync;
+pub type IpInsightConsentVerifier = dyn Fn(&IpcRequestContext, &str, &str) -> bool + Send + Sync;
 
 #[derive(Clone)]
 pub(super) struct ConsentHandler {

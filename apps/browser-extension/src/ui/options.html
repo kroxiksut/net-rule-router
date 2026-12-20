@@ -27,6 +27,7 @@
     <section class="panel settings-page" id="connection-settings" hidden>
       <h2 data-i18n="connection_title"></h2>
       <p id="connection-detail" role="status" aria-live="polite"></p>
+      <p id="nrr-connection-failure" class="help" role="status" aria-live="polite" hidden></p>
       <p role="status" aria-live="polite"><span id="nrr-service-status"></span> <span id="nrr-service-checked-at"></span></p>
       <div id="nrr-capabilities" hidden>
         <p data-i18n="nrr_capabilities_title"></p>
@@ -135,6 +136,14 @@
         <details id="site-timezone-panel" class="panel site-timezone-panel" hidden>
           <summary data-i18n="site_timezone_title"></summary>
           <p class="help" data-i18n="site_timezone_help"></p>
+          <p id="site-timezone-permission" role="status" aria-live="polite"></p>
+          <div id="site-timezone-permission-help" hidden>
+            <p class="help" data-i18n="site_timezone_permission_help"></p>
+            <div class="actions">
+              <button type="button" id="open-timezone-permissions" data-i18n="site_timezone_open_permissions"></button>
+            </div>
+            <input id="timezone-permissions-url" type="text" readonly hidden data-i18n-label="site_timezone_permissions_link">
+          </div>
           <form id="site-timezone-form">
             <label for="timezone-host" data-i18n="hostname"></label>
             <input id="timezone-host" name="host" type="text" maxlength="253" required spellcheck="false" autocomplete="off">
@@ -164,7 +173,7 @@
       <section class="panel">
         <h2 data-i18n="capabilities"></h2>
         <dl class="facts">
-          <div><dt data-i18n="timezone"></dt><dd data-i18n="timezone_unavailable"></dd></div>
+          <div><dt data-i18n="timezone"></dt><dd id="timezone-capability" data-i18n="timezone_unavailable"></dd></div>
           <div><dt data-i18n="route"></dt><dd data-i18n="route_unavailable"></dd></div>
           <div><dt data-i18n="fingerprint"></dt><dd data-i18n="fingerprint_unchanged"></dd></div>
           <div><dt data-i18n="nrr_sync"></dt><dd data-i18n="nrr_sync_unavailable"></dd></div>

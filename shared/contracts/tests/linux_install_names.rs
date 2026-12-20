@@ -152,7 +152,8 @@ fn service_name_flaw(service_paths: &str) -> Option<String> {
         }
     }
     let consoles = shell_value(service_paths, "NRR_CONSOLE_EXE_NAMES").unwrap_or_default();
-    let want = [BinaryRole::Console, BinaryRole::Tui].map(BinaryRole::unix_file_name);
+    let want =
+        [BinaryRole::Console, BinaryRole::Tui, BinaryRole::Ctl].map(BinaryRole::unix_file_name);
     (consoles != want).then(|| format!("NRR_CONSOLE_EXE_NAMES is {consoles:?}, not {want:?}"))
 }
 
@@ -228,7 +229,7 @@ fn each_naming_regression_is_seen() {
     assert!(service_name_flaw(&other_daemon).is_some());
     let one_console = edit(
         &service,
-        "NRR_CONSOLE_EXE_NAMES=(\"nrr-cli\" \"nrr-tui\")",
+        "NRR_CONSOLE_EXE_NAMES=(\"nrr-cli\" \"nrr-tui\" \"nrr-ctl\")",
         "NRR_CONSOLE_EXE_NAMES=(\"nrr-cli\")",
     );
     assert!(service_name_flaw(&one_console).is_some());

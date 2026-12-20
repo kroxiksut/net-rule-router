@@ -1,5 +1,53 @@
 use super::*;
 
+#[test]
+fn legacy_connection_proposal_remains_compatible_when_unbind_is_added() {
+    let old = serde_json::json!({"role":"primary", "adapter-id":"adapter", "expected-policy-fingerprint":"old"});
+    let request: CtlConnectionProposeRequest =
+        serde_json::from_value(old.clone()).expect("legacy request");
+    assert!(!request.unbind);
+    assert_eq!(serde_json::to_value(request).expect("serialize"), old);
+    let old_response = serde_json::json!({"role":"primary", "adapter-id":"adapter", "current-adapter-id":null,
+        "policy-fingerprint":"old", "confirmation-token":"token", "requires-review":true});
+    let response: CtlConnectionProposeResponse =
+        serde_json::from_value(old_response.clone()).expect("legacy response");
+    assert!(!response.unbind);
+    assert_eq!(
+        serde_json::to_value(response).expect("serialize"),
+        old_response
+    );
+}
+
+#[test]
+fn dns_isolation_defaults_to_unchecked_for_older_or_unknown_payloads() {
+    let mut json = serde_json::to_value(DnsCompatibilityDto::default()).expect("serialize");
+    json.as_object_mut()
+        .expect("object")
+        .remove("system-dns-isolation");
+    let old: DnsCompatibilityDto = serde_json::from_value(json.clone()).expect("old payload");
+    assert_eq!(
+        old.system_dns_isolation,
+        SystemDnsIsolationStatus::Unchecked
+    );
+    json["system-dns-isolation"] = "future-status".into();
+    let future: DnsCompatibilityDto = serde_json::from_value(json).expect("future payload");
+    assert_eq!(
+        future.system_dns_isolation,
+        SystemDnsIsolationStatus::Unchecked
+    );
+    let current = DnsCompatibilityDto {
+        system_dns_isolation: SystemDnsIsolationStatus::SharedUnverified,
+        ..Default::default()
+    };
+    let json = serde_json::to_value(current).expect("serialize");
+    assert_eq!(json["system-dns-isolation"], "shared-unverified");
+    let decoded: DnsCompatibilityDto = serde_json::from_value(json).expect("decode");
+    assert_eq!(
+        decoded.system_dns_isolation,
+        SystemDnsIsolationStatus::SharedUnverified
+    );
+}
+
 // ── ServiceHealthResponse / FakeIpDatapathDto ────────────────────────────
 
 #[test]

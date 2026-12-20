@@ -352,6 +352,7 @@ fn armed_through(
         ),
         upstream_pool: Arc::clone(pool),
         redirect: parts.redirect,
+        retain_protected_redirect: false,
         listen_addr: parts.listener,
         // Every claim with the kind of link behind it; the neutral stack
         // decides which ones the redirect honours.

@@ -33,7 +33,7 @@ use crate::dns_resolver::{
     UpstreamResolver,
 };
 use crate::net_filter::is_non_routable;
-use crate::per_sid_orchestrator::RulesProvider;
+use crate::per_sid_orchestrator::{RulesProvider, RulesRead};
 use crate::recent_rule_addresses::RecentRuleAddressIndex;
 use crate::secondary_address_owners::SecondaryAddressOwners;
 use crate::supervised_runtime::RouteRecomputeHook;
@@ -115,6 +115,7 @@ pub fn principals_of_routing_user(
 pub struct ActiveRuleHostOracle {
     books: RememberedBooks,
     principals: ResolverPrincipalsFn,
+    served_list_available: bool,
     paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
 }
 
@@ -303,6 +304,7 @@ impl ActiveRuleHostOracle {
         Self {
             books: RememberedBooks::new(rules_provider),
             principals: principals_of_routing_user(active_sid),
+            served_list_available: false,
             paused: None,
         }
     }
@@ -336,6 +338,7 @@ impl ActiveRuleHostOracle {
     #[must_use]
     pub fn with_served(mut self, served: ResolverPrincipalsFn) -> Self {
         self.principals = served;
+        self.served_list_available = true;
         self
     }
 
@@ -352,6 +355,45 @@ impl ActiveRuleHostOracle {
         })
     }
 
+    /// A redirect-wide decision must preserve possible protected names.
+    /// Check the live books off the per-query path. A read failure, or an
+    /// unavailable served-user list, cannot establish that the redirect is safe to lift.
+    pub(crate) fn protected_dns_may_exist(&self) -> bool {
+        use nrr_domain::canonical::CanonicalAddressMatch::{
+            AnyZoneDomain, ExactFqdn, SuffixDomain, Zone,
+        };
+        with_principals(&self.principals, |principals| {
+            principals.is_empty()
+                || principals.iter().any(|sid| {
+                    if self
+                        .paused
+                        .as_ref()
+                        .is_some_and(|paused| paused.contains(sid))
+                    {
+                        return false;
+                    }
+                    match self.books.rules_provider.rules_read_for(sid) {
+                        RulesRead::Rules(snapshot) => {
+                            snapshot.rule_book.secondary.rules().iter().any(|rule| {
+                                rule.enabled
+                                    && matches!(
+                                        rule.address_match,
+                                        Some(
+                                            ExactFqdn(_)
+                                                | SuffixDomain(_)
+                                                | AnyZoneDomain(_)
+                                                | Zone(_)
+                                        )
+                                    )
+                            })
+                        }
+                        RulesRead::NoPolicy => false,
+                        RulesRead::Unreadable(_) => true,
+                    }
+                })
+        })
+    }
+
     fn names(&self, sid: &str, hostname: &str) -> bool {
         self.books
             .book_of(sid)
@@ -360,6 +402,31 @@ impl ActiveRuleHostOracle {
 }
 
 impl RuleHostOracle for ActiveRuleHostOracle {
+    fn sole_served_principal(&self) -> Option<String> {
+        if !self.served_list_available {
+            return None;
+        }
+        // Deliberately bypass the per-query memo: a send must see a change
+        // reported while this query was in progress.
+        let principals = (self.principals)();
+        let first = principals.first()?;
+        (!first.is_empty() && principals.iter().all(|sid| sid.eq_ignore_ascii_case(first)))
+            .then(|| first.clone())
+    }
+
+    fn served_principal_count(&self) -> Option<usize> {
+        if !self.served_list_available {
+            return None;
+        }
+        with_principals(&self.principals, |principals| {
+            let count = principals
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            (count > 0).then_some(count)
+        })
+    }
+
     fn is_rule_host(&self, hostname: &str) -> bool {
         self.any_routing(|routing| {
             for sid in routing {
@@ -624,7 +691,32 @@ pub(crate) fn next_query_id() -> u16 {
     }
 }
 
+struct BoundDnsEgress {
+    egress: crate::dns_egress::DnsEgress,
+    owner: Option<String>,
+}
+
+impl std::ops::Deref for BoundDnsEgress {
+    type Target = crate::dns_egress::DnsEgress;
+
+    fn deref(&self) -> &Self::Target {
+        &self.egress
+    }
+}
+
 impl DirectUdpUpstreamResolver {
+    fn check_binding(&self, egress: &BoundDnsEgress) -> Result<(), ResolveError> {
+        if !egress.via_secondary
+            || self.egress.as_ref().is_some_and(|policy| {
+                policy.bound_binding_is_current(egress, egress.owner.as_deref())
+            })
+        {
+            Ok(())
+        } else {
+            Err(ResolveError::Unavailable(SECONDARY_BINDING_CHANGED.into()))
+        }
+    }
+
     /// `timeout` is the per-attempt receive window; `attempts` bounds the
     /// send+wait cycles (so worst case ≈ `attempts × timeout`).
     pub fn new(server: std::net::SocketAddr, timeout: Duration, attempts: u32) -> Self {
@@ -662,34 +754,24 @@ impl DirectUdpUpstreamResolver {
             .unwrap_or(self.server)
     }
 
-    /// The upstream + source binding for one attempt. No policy — or a policy
-    /// that declines (feature off, secondary unusable) — means the primary
-    /// server, unbound.
-    fn egress_for(&self, attempt: u32) -> crate::dns_egress::DnsEgress {
-        self.egress
-            .as_ref()
-            .and_then(|policy| policy.decide(attempt))
-            .unwrap_or_else(|| crate::dns_egress::DnsEgress::primary(self.primary_server()))
-    }
-
-    /// [`Self::egress_for`] for a question about `hostname`: the policy may
-    /// send the additional link's rule hosts elsewhere.
-    fn egress_for_name(
-        &self,
-        hostname: &str,
-        attempt: u32,
-    ) -> Option<crate::dns_egress::DnsEgress> {
+    /// Keep the principal used to select the binding for this attempt.
+    fn select_egress(&self, hostname: Option<&str>, attempt: u32) -> Option<BoundDnsEgress> {
         use crate::dns_egress::NamedDnsEgress;
-        match self
+        let decision = self
             .egress
             .as_ref()
-            .map(|policy| policy.decide_for(hostname, attempt))
-        {
-            None | Some(NamedDnsEgress::CallerUpstream) => {
-                Some(crate::dns_egress::DnsEgress::primary(self.primary_server()))
-            }
-            Some(NamedDnsEgress::Secondary(egress)) => Some(egress),
-            Some(NamedDnsEgress::SecondaryUnavailable) => None,
+            .map(|policy| policy.decide_bound(hostname, attempt));
+        let (decision, owner) = match decision {
+            Some(bound) => (bound.decision, bound.owner),
+            None => (NamedDnsEgress::CallerUpstream, None),
+        };
+        match decision {
+            NamedDnsEgress::CallerUpstream => Some(BoundDnsEgress {
+                egress: crate::dns_egress::DnsEgress::primary(self.primary_server()),
+                owner: None,
+            }),
+            NamedDnsEgress::Secondary(egress) => Some(BoundDnsEgress { egress, owner }),
+            NamedDnsEgress::SecondaryUnavailable => None,
         }
     }
 
@@ -798,7 +880,7 @@ impl DirectUdpUpstreamResolver {
         id: u16,
         hostname: &str,
         qtype: u16,
-        egress: &crate::dns_egress::DnsEgress,
+        egress: &BoundDnsEgress,
         window: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
         let key = crate::dns_upstream_sockets::UpstreamKey {
@@ -825,9 +907,10 @@ impl DirectUdpUpstreamResolver {
         query: &[u8],
         id: u16,
         (hostname, qtype): (&str, u16),
-        egress: &crate::dns_egress::DnsEgress,
+        egress: &BoundDnsEgress,
         window: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
+        self.check_binding(egress)?;
         sock.send(query)
             .map_err(|e| ResolveError::Unavailable(format!("send: {e}")))?;
         let started = std::time::Instant::now();
@@ -911,7 +994,7 @@ impl DirectUdpUpstreamResolver {
         id: u16,
         hostname: &str,
         qtype: u16,
-        egress: &crate::dns_egress::DnsEgress,
+        egress: &BoundDnsEgress,
         window: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
         if window.is_zero() {
@@ -951,6 +1034,7 @@ impl DirectUdpUpstreamResolver {
                 socket
                     .bind(&std::net::SocketAddr::from((src, 0)).into())
                     .map_err(|e| unavailable("bind", e))?;
+                self.check_binding(egress)?;
                 socket
                     .connect_timeout(&egress.server.into(), connect_window()?)
                     .map_err(|e| unavailable("connect", e))?;
@@ -960,6 +1044,7 @@ impl DirectUdpUpstreamResolver {
                 .map_err(|e| unavailable("connect", e))?,
         };
         nrr_platform_api::own_traffic::mark_own_socket(&stream);
+        self.check_binding(egress)?;
         let reply =
             crate::dns_tcp_io::exchange_tcp_frame(&mut stream, query, deadline, Instant::now)
                 .map_err(|(stage, error)| match stage {
@@ -978,6 +1063,7 @@ impl DirectUdpUpstreamResolver {
 
 /// The `Unavailable` reason a truncated datagram carries.
 const TRUNCATED: &str = "truncated (TC=1)";
+const SECONDARY_BINDING_CHANGED: &str = "secondary binding changed";
 
 /// The largest datagram an upstream can send. A smaller buffer fails the
 /// receive on Windows, and an oversized answer counted against the server.
@@ -991,10 +1077,11 @@ impl DirectUdpUpstreamResolver {
         query: &[u8],
         id: u16,
         ip: Ipv4Addr,
-        egress: &crate::dns_egress::DnsEgress,
+        egress: &BoundDnsEgress,
     ) -> Result<Vec<String>, ResolveError> {
         use crate::dns_wire::{parse_ptr_response, PtrResponseOutcome};
         let sock = self.open_socket(egress)?;
+        self.check_binding(egress)?;
         sock.send(query)
             .map_err(|e| ResolveError::Unavailable(format!("send: {e}")))?;
         let started = std::time::Instant::now();
@@ -1053,10 +1140,17 @@ impl DirectUdpUpstreamResolver {
         };
         let mut last = ResolveError::Unavailable("no attempts".into());
         for attempt in 0..self.attempts {
-            let egress = self.egress_for(attempt);
+            let Some(egress) = self.select_egress(None, attempt) else {
+                return Err(ResolveError::Unavailable(
+                    "secondary DNS unavailable".into(),
+                ));
+            };
             match self.attempt_ptr(&query, id, ip, &egress) {
                 Ok(names) => return Ok(names),
                 Err(ResolveError::NoRecords) => return Err(ResolveError::NoRecords),
+                Err(ResolveError::Unavailable(reason)) if reason == SECONDARY_BINDING_CHANGED => {
+                    return Err(ResolveError::Unavailable(reason));
+                }
                 Err(e) => last = e,
             }
         }
@@ -1133,7 +1227,7 @@ impl DirectUdpUpstreamResolver {
                 return Err(ResolveError::Unavailable("budget exhausted".into()));
             }
             let epoch = self.pool.as_ref().map(|pool| pool.readiness_epoch());
-            let Some(egress) = self.egress_for_name(hostname, attempt) else {
+            let Some(egress) = self.select_egress(Some(hostname), attempt) else {
                 if let Some(observation) = observation.as_deref_mut() {
                     *observation = DnsEgressObservation::NoEligibleEgress;
                 }
@@ -1162,8 +1256,25 @@ impl DirectUdpUpstreamResolver {
                     return Ok(resolved);
                 }
                 Err(ResolveError::NoRecords) => {
+                    tracing::debug!(
+                        target: "nrr::dns-resolver",
+                        msg_key = "dns-upstream-no-records",
+                        host = %hostname,
+                        upstream = %egress.server,
+                        via_secondary = egress.via_secondary,
+                        attempt,
+                        family = family.as_str(),
+                        "direct upstream address query returned no records",
+                    );
                     self.note_attempt(&egress, true, epoch);
                     return Err(ResolveError::NoRecords);
+                }
+                Err(ResolveError::Unavailable(reason)) if reason == SECONDARY_BINDING_CHANGED => {
+                    if let Some(observation) = observation.as_deref_mut() {
+                        *observation = DnsEgressObservation::NoEligibleEgress;
+                    }
+                    // A revoked binding is not evidence that the tunnel failed.
+                    return Err(ResolveError::Unavailable(reason));
                 }
                 Err(e) => {
                     self.note_attempt(&egress, false, epoch);
@@ -2562,17 +2673,22 @@ impl crate::dns_resolver::EnforcedAddressView for ActiveSidEnforcedAddresses {
             .as_ref()
             .map(|oracle| oracle.owners_of(hostname))
             .unwrap_or_default();
+        // Resolve the routing user once and retain immutable readback sets for
+        // the whole answer. A concurrent publish or sign-in must not make two
+        // different users appear to cover one answer together.
+        let owners = if owners.is_empty() {
+            (self.active_sid)().into_iter().collect::<Vec<_>>()
+        } else {
+            owners
+        };
         if owners.is_empty() {
-            return answered
-                .iter()
-                .copied()
-                .filter(|ip| !self.is_enforced(*ip))
-                .collect();
+            return answered.to_vec();
         }
+        let snapshots = self.register.snapshots(&owners);
         answered
             .iter()
             .copied()
-            .filter(|ip| !owners.iter().all(|sid| self.register.is_enforced(sid, *ip)))
+            .filter(|ip| !snapshots.iter().all(|set| set.contains(ip)))
             .collect()
     }
 }
@@ -2631,9 +2747,13 @@ impl FcrdnsUpstreamResolver {
     fn lookup_resolver(&self) -> Option<DirectUdpUpstreamResolver> {
         if let Some((policy, setting)) = self.tunnel.as_ref() {
             if setting.load(std::sync::atomic::Ordering::Relaxed) {
-                let egress = policy.decide(0)?;
+                let bound = policy.decide_bound(None, 0);
+                let crate::dns_egress::NamedDnsEgress::Secondary(egress) = bound.decision else {
+                    return None;
+                };
                 let pinned = PinnedEgress {
                     egress,
+                    owner: bound.owner,
                     policy: Arc::clone(policy),
                 };
                 let mut resolver = DirectUdpUpstreamResolver::new(egress.server, self.timeout, 2)
@@ -2651,12 +2771,34 @@ impl FcrdnsUpstreamResolver {
 /// back to the captured upstream; outcomes still reach the live policy.
 struct PinnedEgress {
     egress: crate::dns_egress::DnsEgress,
+    owner: Option<String>,
     policy: Arc<dyn crate::dns_egress::DnsEgressPolicy>,
 }
 
 impl crate::dns_egress::DnsEgressPolicy for PinnedEgress {
     fn decide(&self, _attempt: u32) -> Option<crate::dns_egress::DnsEgress> {
         Some(self.egress)
+    }
+
+    fn decide_bound(
+        &self,
+        _hostname: Option<&str>,
+        _attempt: u32,
+    ) -> crate::dns_egress::BoundDnsDecision {
+        crate::dns_egress::BoundDnsDecision {
+            decision: crate::dns_egress::NamedDnsEgress::Secondary(self.egress),
+            owner: self.owner.clone(),
+        }
+    }
+
+    fn bound_binding_is_current(
+        &self,
+        egress: &crate::dns_egress::DnsEgress,
+        owner: Option<&str>,
+    ) -> bool {
+        *egress == self.egress
+            && owner == self.owner.as_deref()
+            && self.policy.bound_binding_is_current(egress, owner)
     }
 
     fn note_outcome(&self, via_secondary: bool, ok: bool) {

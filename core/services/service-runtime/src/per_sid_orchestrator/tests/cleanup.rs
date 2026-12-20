@@ -1,4 +1,5 @@
 use super::*;
+use nrr_platform_api::types::WfpFilterRecord;
 
 // ── WFP cleanup (persist-on-stop feature) ───────────────────────────────
 
@@ -21,7 +22,8 @@ fn orch_sharing_session(session: Arc<WfpSession>) -> Arc<PerSidApplyOrchestrator
 
 #[test]
 fn only_permitted_addresses_are_published_as_enforced() {
-    let spec = |action: WfpAction, ip: Option<Ipv4Addr>, set: Vec<Ipv4Addr>| WfpFilterSpec {
+    let sid = "S-1-5-21-publish-test";
+    let record = |action, ip, set| WfpFilterRecord {
         layer: nrr_platform_api::types::WfpLayerKey::AleAuthConnectV4,
         action,
         remote_ip: ip,
@@ -30,7 +32,7 @@ fn only_permitted_addresses_are_published_as_enforced() {
         remote_port: None,
         weight: 0,
         id: WfpFilterId { raw: 1 },
-        user_sid: None,
+        user_sid: Some(sid.into()),
         app_pattern: None,
         local_interface_luid: None,
         remote_subnet: None,
@@ -41,19 +43,23 @@ fn only_permitted_addresses_are_published_as_enforced() {
     let permitted = Ipv4Addr::new(203, 0, 113, 158);
     let packed = Ipv4Addr::new(203, 0, 113, 142);
     let doh_blocked = Ipv4Addr::new(198, 51, 100, 4);
-    let sid = "S-1-5-21-publish-test";
+    let other_user = Ipv4Addr::new(192, 0, 2, 60);
 
     PerSidApplyOrchestrator::publish_enforced_addresses(
-        sid,
+        crate::enforced_addresses::global_enforced_addresses().begin_readback(sid),
         &[
-            spec(WfpAction::Permit, Some(permitted), Vec::new()),
+            record(WfpAction::Permit, Some(permitted), Vec::new()),
             // The packed form: one filter guarding a whole address set.
-            spec(WfpAction::Permit, None, vec![packed]),
+            record(WfpAction::Permit, None, vec![packed]),
             // The DoH lockdown names ~85 addresses it BLOCKS. Answering a
             // client with one of them would be the opposite of enforced.
-            spec(WfpAction::Block, Some(doh_blocked), Vec::new()),
+            record(WfpAction::Block, Some(doh_blocked), Vec::new()),
             // A catch-all carries no address and contributes nothing.
-            spec(WfpAction::Permit, None, Vec::new()),
+            record(WfpAction::Permit, None, Vec::new()),
+            WfpFilterRecord {
+                user_sid: Some("S-1-5-21-other".into()),
+                ..record(WfpAction::Permit, Some(other_user), Vec::new())
+            },
         ],
     );
 
@@ -61,6 +67,7 @@ fn only_permitted_addresses_are_published_as_enforced() {
     assert!(register.is_enforced(sid, permitted));
     assert!(register.is_enforced(sid, packed), "packed sets count too");
     assert!(!register.is_enforced(sid, doh_blocked));
+    assert!(!register.is_enforced(sid, other_user));
     assert_eq!(register.snapshot(sid).len(), 2);
 }
 

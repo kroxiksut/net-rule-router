@@ -1,24 +1,24 @@
 Service: OK
-╭> Screens────────────────╮╭Rules status───────────────────────────────────────╮
-│> 1 Status               ││Rules are working                                  │
-│  2 First run            ││Your rules are working.                            │
-│  3 Connections          ││Service: healthy                                   │
-│  4 Rules                │╰───────────────────────────────────────────────────╯
-│  5 Overlaps             │╭Connections────────────────────────────────────────╮
-│  6 Suggested addresses  ││Main connection: Ethernet — Example Network Adapter│
-│  7 Connection trace     ││— Available — Rules applied                        │
-│  8 Cache                ││Additional connection (e.g. VPN): Example Tunnel — │
-│  9 Diagnostics and logs ││Example Network Adapter — Available — Rules applied│
-│  0 Settings             ││                                                   │
+╭> Screens────────────────╮╭Rules status — +1 more rows────────────────────────╮
+│> 1 Status               ││Check shared-IP routing                            │
+│  2 First run            ││Sites sharing an IP may not follow different rules;│
+│  3 Connections          ││review Routing settings.                           │
+│  4 Rules                ││Service: healthy                                   │
+│  5 Overlaps             ││There is not enough information for a              │
+│  6 Suggested addresses  ││virtual-address recommendation. Review Routing     │
+│  7 Connection trace     ││settings and Diagnostics; sites sharing an IP may  │
+│  8 Cache                ││use the same connection.                           │
+│  9 Diagnostics and logs ││                                                   │
+│  0 Settings             │╰───────────────────────────────────────────────────╯
+│                         │╭Connections────────────────────────────────────────╮
+│                         ││Main connection: Ethernet — Example Network Adapter│
+│                         ││— Available — Rules applied                        │
+│                         ││Additional connection (e.g. VPN): Example Tunnel — │
+│                         ││Example Network Adapter — Available — Rules applied│
+│                         ││                                                   │
 │                         ││                                                   │
 │                         │╰───────────────────────────────────────────────────╯
 │                         │╭Notifications──────────────────────────────────────╮
 │                         ││No notifications.                                  │
-│                         ││                                                   │
-│                         ││                                                   │
-│                         ││                                                   │
-│                         ││                                                   │
-│                         ││                                                   │
-│                         ││                                                   │
 ╰─────────────────────────╯╰───────────────────────────────────────────────────╯
 F1: help   q: quit

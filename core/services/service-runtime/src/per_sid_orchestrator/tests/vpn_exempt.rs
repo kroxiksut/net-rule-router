@@ -1752,15 +1752,15 @@ fn verify_after_apply_confirms_live_and_detects_phantom() {
         .map(|f| f.id)
         .collect();
     assert_eq!(
-        orch.verify_installed_filters_live("A", &installed, count),
-        Some(0),
+        orch.verify_installed_filters_live("A", &installed)
+            .map(|live| live.len()),
+        Some(count),
         "all installed filters are live in the engine",
     );
     // An id never added → phantom detected.
     let bogus = vec![WfpFilterId { raw: 0xDEAD_BEEF }];
-    assert_eq!(
-        orch.verify_installed_filters_live("A", &bogus, 1),
-        Some(1),
+    assert!(
+        orch.verify_installed_filters_live("A", &bogus).is_none(),
         "an id not present in the live engine is a phantom",
     );
 }

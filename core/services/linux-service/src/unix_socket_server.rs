@@ -122,6 +122,7 @@ fn profile_for_program(program: &str) -> Option<IpcClientProfile> {
         p if p == BinaryRole::Tray.unix_file_name() => Some(IpcClientProfile::TrayLightweight),
         p if p == BinaryRole::Console.unix_file_name() => Some(IpcClientProfile::AdminConsole),
         p if p == BinaryRole::Tui.unix_file_name() => Some(IpcClientProfile::Tui),
+        p if p == BinaryRole::Ctl.unix_file_name() => Some(IpcClientProfile::CtlAutomation),
         // A basename is not authentication. This only removes privileges from
         // the default profile before a browser host sends its first request.
         p if nrr_shared::product_identity::BROWSER_NATIVE_HOST_WINDOWS_FILE_NAME
@@ -458,11 +459,30 @@ enum ReaderMsg {
 /// subscribes — until it disconnects, a frame is malformed or the acceptor
 /// shuts down.
 fn handle_connection(
+    stream: UnixStream,
+    identity: nrr_platform_linux::peer_cred::UnixClientIdentity,
+    router: Arc<IpcRouter>,
+    event_bus: Option<Arc<EventBus>>,
+    shutdown: &AtomicBool,
+) {
+    let original_profile = connection_profile(identity.program_name.as_deref());
+    handle_connection_for_profile(
+        stream,
+        identity,
+        router,
+        event_bus,
+        shutdown,
+        original_profile,
+    );
+}
+
+fn handle_connection_for_profile(
     mut stream: UnixStream,
     identity: nrr_platform_linux::peer_cred::UnixClientIdentity,
     router: Arc<IpcRouter>,
     event_bus: Option<Arc<EventBus>>,
     shutdown: &AtomicBool,
+    original_profile: IpcClientProfile,
 ) {
     let principal: Option<UserPrincipal> = Some(identity.principal.clone());
     // What the OS says the program is — not what the connection claims. A
@@ -470,7 +490,6 @@ fn handle_connection(
     // so anything on the socket could ask for everything a GUI can simply by
     // saying nothing. An unidentifiable program gets the most restricted
     // profile; its own handshake can still narrow it further, never widen it.
-    let original_profile = connection_profile(identity.program_name.as_deref());
     let mut profile = original_profile;
 
     let mut reader = match stream.try_clone() {
@@ -538,7 +557,14 @@ fn handle_connection(
     while !shutdown.load(Ordering::SeqCst) {
         match reader_rx.recv_timeout(PUSH_SAFETY_INTERVAL) {
             Ok(ReaderMsg::Request(request)) => {
-                profile = narrow_profile_from_handshake(profile, &request);
+                let proposed_profile = narrow_profile_from_handshake(profile, &request);
+                // Before its first successful handshake, ctl only has the
+                // read-only surface. A rejected handshake must not grant a writer.
+                let defer_ctl = profile == IpcClientProfile::CtlAutomation
+                    && request.operation == nrr_shared::ipc::IpcOperationName::ContractNegotiate;
+                if !defer_ctl {
+                    profile = proposed_profile;
+                }
                 // A declared browser kind can narrow any client to handshake-only
                 // use, but it cannot grant access to personal policy.
                 let request_profile = if request.operation
@@ -548,7 +574,7 @@ fn handle_connection(
                 {
                     IpcClientProfile::AdminConsole
                 } else {
-                    profile
+                    automation_before_handshake(profile)
                 };
                 let ctx = IpcRequestContext {
                     client_profile: request_profile,
@@ -564,6 +590,9 @@ fn handle_connection(
                     }),
                 };
                 let response = router.dispatch(request, ctx);
+                if defer_ctl && response.ok {
+                    profile = proposed_profile;
+                }
                 match adopt_subscription(&mut subscription_id, &response, event_bus.as_deref()) {
                     SubscriptionChange::Unchanged => {}
                     SubscriptionChange::Opened(sub_id) => {
@@ -681,6 +710,14 @@ fn narrow_profile_from_handshake(
     }
 }
 
+fn automation_before_handshake(profile: IpcClientProfile) -> IpcClientProfile {
+    if profile == IpcClientProfile::CtlAutomation {
+        IpcClientProfile::CtlReadOnly
+    } else {
+        profile
+    }
+}
+
 /// Synthetic response written when the concurrency cap rejects a connection
 /// before any protocol exchange.
 fn write_busy_response(mut stream: UnixStream) -> std::io::Result<()> {
@@ -756,7 +793,17 @@ mod tests {
         for declared in IpcClientProfile::ALL {
             assert_eq!(
                 IpcClientProfile::BrowserNative.narrowed_by(declared),
-                IpcClientProfile::BrowserNative
+                if matches!(
+                    declared,
+                    IpcClientProfile::CtlReadOnly
+                        | IpcClientProfile::CtlRulesWriter
+                        | IpcClientProfile::CtlConnectionWriter
+                        | IpcClientProfile::CtlAutomation
+                ) {
+                    IpcClientProfile::Denied
+                } else {
+                    IpcClientProfile::BrowserNative
+                }
             );
         }
     }
@@ -797,6 +844,124 @@ mod tests {
             ),
             IpcClientProfile::AdminConsole
         );
+    }
+
+    #[test]
+    fn automation_connection_writer_cannot_follow_a_narrower_declaration() {
+        use nrr_shared::ipc::IpcOperationName;
+        use nrr_shared::ipc_payloads::{ContractNegotiateClientKind, ContractNegotiateRequest};
+        let negotiate = |kind| IpcRequestEnvelope {
+            payload: serde_json::to_value(ContractNegotiateRequest {
+                client_version: nrr_shared::ipc::IPC_PROTOCOL_VERSION,
+                client_kind: kind,
+                supported_features: Vec::new(),
+                contract_revision: nrr_shared::ipc::IPC_CONTRACT_REVISION,
+            })
+            .expect("handshake payload"),
+            ..request_for(IpcOperationName::ContractNegotiate)
+        };
+        let initial = IpcClientProfile::CtlAutomation;
+        assert_eq!(
+            automation_before_handshake(initial),
+            IpcClientProfile::CtlReadOnly
+        );
+        let read =
+            narrow_profile_from_handshake(initial, &negotiate(ContractNegotiateClientKind::Ctl));
+        assert_eq!(read, IpcClientProfile::CtlReadOnly);
+        assert_eq!(
+            narrow_profile_from_handshake(
+                read,
+                &negotiate(ContractNegotiateClientKind::CtlConnectionWriter)
+            ),
+            IpcClientProfile::Denied
+        );
+    }
+
+    #[test]
+    fn rejected_automation_handshake_does_not_authorize_writer_on_same_socket() {
+        use nrr_service_runtime::ipc::{HandlerOutcome, IpcHandler, IpcRequestContext};
+        use nrr_service_runtime::ipc_handlers::ContractNegotiateHandler;
+        use nrr_shared::ipc::IpcOperationName;
+        use nrr_shared::ipc_payloads::{ContractNegotiateClientKind, ContractNegotiateRequest};
+
+        struct ObserveProfile;
+        impl IpcHandler for ObserveProfile {
+            fn handle(&self, _: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+                Ok(serde_json::json!({"profile": ctx.client_profile.slug()}))
+            }
+        }
+        let mut registry = IpcHandlerRegistry::new();
+        registry.register(
+            IpcOperationName::ContractNegotiate,
+            ContractNegotiateHandler::new(),
+        );
+        registry.register(IpcOperationName::CtlConnectionPropose, ObserveProfile);
+        let audit: Arc<dyn IpcAuditEmitter> = Arc::new(NoopIpcAuditEmitter);
+        let router = Arc::new(IpcRouter::new(registry, audit, 1));
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let identity = nrr_platform_linux::peer_cred::UnixClientIdentity {
+            principal: UserPrincipal::from_linux_uid(1000),
+            caller_is_elevated: false,
+            pid: 1,
+            uid: 1000,
+            gid: 1000,
+            program_name: Some("nrr-ctl".into()),
+            start_time: None,
+        };
+        let worker = thread::spawn(move || {
+            handle_connection_for_profile(
+                server,
+                identity,
+                router,
+                None,
+                &AtomicBool::new(false),
+                IpcClientProfile::CtlAutomation,
+            )
+        });
+        let mut handshake = request_for(IpcOperationName::ContractNegotiate);
+        handshake.payload = serde_json::to_value(ContractNegotiateRequest {
+            client_version: 0,
+            client_kind: ContractNegotiateClientKind::CtlConnectionWriter,
+            supported_features: Vec::new(),
+            contract_revision: nrr_shared::ipc::IPC_CONTRACT_REVISION,
+        })
+        .expect("handshake");
+        write_frame(&mut client, &handshake).expect("send handshake");
+        let rejected: IpcResponseEnvelope = read_frame(&mut client).expect("handshake response");
+        assert!(!rejected.ok, "unsupported client version must be rejected");
+        write_frame(
+            &mut client,
+            &request_for(IpcOperationName::CtlConnectionPropose),
+        )
+        .expect("send query");
+        let after: IpcResponseEnvelope = read_frame(&mut client).expect("query response");
+        assert_eq!(after.payload.expect("payload")["profile"], "ctl-read-only");
+        handshake.payload = serde_json::to_value(ContractNegotiateRequest {
+            client_version: nrr_shared::ipc::IPC_PROTOCOL_VERSION,
+            client_kind: ContractNegotiateClientKind::CtlConnectionWriter,
+            supported_features: Vec::new(),
+            contract_revision: nrr_shared::ipc::IPC_CONTRACT_REVISION,
+        })
+        .expect("valid handshake");
+        write_frame(&mut client, &handshake).expect("send valid handshake");
+        let accepted: IpcResponseEnvelope = read_frame(&mut client).expect("accepted handshake");
+        assert!(accepted.ok);
+        write_frame(
+            &mut client,
+            &request_for(IpcOperationName::CtlConnectionPropose),
+        )
+        .expect("send query after handshake");
+        let after_success: IpcResponseEnvelope =
+            read_frame(&mut client).expect("query after handshake");
+        assert_eq!(
+            after_success.payload.expect("payload")["profile"],
+            "ctl-connection-writer"
+        );
+        drop(client);
+        worker.join().expect("worker");
     }
 
     /// Anything else — including the daemon itself, which never connects to

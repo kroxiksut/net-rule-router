@@ -24,12 +24,17 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   let timer;
   let interval;
+  let scriptsAllowed = false;
   const originalSetInterval = globalThis.setInterval;
   globalThis.setInterval = (callback, delay) => { timer = callback; interval = delay; return 1; };
   globalThis.browser = {
     i18n: { getMessage: (key, value) => value ? `${key}: ${value}` : key, getUILanguage: () => 'en' },
     permissions: { request: async () => true },
-    runtime: { sendMessage: async message => {
+    userScripts: { getScripts: async () => {
+      if (!scriptsAllowed) throw new Error('permission unavailable');
+      return [];
+    } },
+    runtime: { id: 'test-extension', getManifest: () => ({ permissions: ['userScripts'] }), sendMessage: async message => {
       if (message.type === 'getState') return { ok: true, integration: 'host-responded-unverified',
         nrrServiceStatus: 'negotiated', nrrServiceCheckedAt: 1700000000000,
         nrrCapabilityStates: { language: 'supported', timezone: 'unsupported', webrtc: 'applied' },
@@ -42,6 +47,8 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   try {
     await import('../src/ui/options.js');
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(node('site-timezone-permission').textContent, 'site_timezone_permission_off');
+    assert.equal(node('site-timezone-permission-help').hidden, false);
     assert.equal(node('connection').textContent, 'connection_host_responded_unverified');
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_negotiated');
     assert.ok(node('nrr-service-checked-at').textContent.includes('2023'));
@@ -65,10 +72,13 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_unavailable');
     assert.ok(node('nrr-service-checked-at').textContent.includes('2023'));
     node('global-language').value = 'unsaved input';
+    scriptsAllowed = true;
     assert.equal(typeof timer, 'function', 'the open page must refresh the host status');
     assert.equal(interval, 3000);
     await timer();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(node('site-timezone-permission').textContent, 'site_timezone_permission_on');
+    assert.equal(node('site-timezone-permission-help').hidden, true);
     assert.equal(node('connection').textContent, 'connection_unavailable');
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_unknown');
     assert.equal(node('nrr-service-checked-at').textContent, '');

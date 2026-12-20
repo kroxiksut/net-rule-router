@@ -19,6 +19,7 @@ path = "src/lib.rs"
 # Compile browser-stub infrastructure only when enabled.
 # Default off — minimises attack surface.
 browser-stub = []
+lab-http-sys-doh = ["dep:base64", "windows/Win32_Networking_HttpServer"]
 
 [dependencies]
 # Neutral platform-port definitions this crate implements. The
@@ -40,6 +41,7 @@ getrandom   = "0.3"
 tracing     = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+base64 = { version = "0.22", optional = true }
 jiff.workspace = true
 # Service Control Manager bindings behind the neutral `ServiceControlPort`
 # (`service_control.rs`): register/remove/start/stop/query the background

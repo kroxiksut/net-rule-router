@@ -36,6 +36,7 @@ impl SecondaryRouteCoordinator {
             unassigned_tunnel_notified: Mutex::new(HashMap::new()),
             too_wide_local_network_notified: Default::default(),
             no_next_hop_logged: Mutex::new(std::collections::HashSet::new()),
+            dns_source_diagnostics: Default::default(),
             no_policy_logged: Mutex::new(std::collections::HashSet::new()),
             no_secondary_logged: Mutex::new(std::collections::HashSet::new()),
             probed_ifindex: Mutex::new(HashMap::new()),

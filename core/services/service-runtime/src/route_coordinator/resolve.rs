@@ -22,29 +22,55 @@ impl SecondaryRouteCoordinator {
         &self,
         sid: &str,
     ) -> Option<crate::dns_egress::SecondarySource> {
-        let policy = self.route_source.load_for_sid(sid)?;
-        let binding = policy.secondary.as_ref()?;
-        let links = self.api.get_adapter_infos().ok()?;
-        let mut matching = links.iter().filter(|link| {
-            super::binding_resolver::durable_adapter_binding_matches(link, &binding.stable_id)
-        });
-        let link = matching.next()?;
-        if matching.next().is_some() {
-            return None;
+        use super::dns_source_diagnostics::Reason;
+        let result = (|| {
+            let policy = self
+                .route_source
+                .load_for_sid(sid)
+                .ok_or(Reason::NoPolicy)?;
+            let binding = policy.secondary.as_ref().ok_or(Reason::NoBinding)?;
+            let links = self
+                .api
+                .get_adapter_infos()
+                .map_err(|_| Reason::AdapterEnumeration)?;
+            let mut matching = links.iter().filter(|link| {
+                super::binding_resolver::durable_adapter_binding_matches(link, &binding.stable_id)
+            });
+            let link = matching.next().ok_or(Reason::NoMatch)?;
+            if matching.next().is_some() {
+                return Err(Reason::AmbiguousMatch);
+            }
+            let target = self.resolve_binding_target(
+                sid,
+                binding,
+                policy.primary.as_ref(),
+                &links,
+                "secondary",
+                None,
+            );
+            let target = target.ok_or(Reason::TargetUnavailable)?;
+            let target = self
+                .gate_secondary_on_liveness(sid, Some(target))
+                .ok_or(Reason::LivenessRejected)?;
+            if link.index != target.interface_index {
+                return Err(Reason::IndexMismatch);
+            }
+            crate::dns_egress::SecondarySource::from_adapter(link).ok_or_else(|| {
+                if !link.oper_status.is_up() {
+                    Reason::AdapterDown
+                } else if link.index == 0 {
+                    Reason::InvalidIndex
+                } else {
+                    Reason::NoIpv4
+                }
+            })
+        })();
+        let reason = result.as_ref().err().copied();
+        if self.dns_source_diagnostics.observe(sid, reason) {
+            tracing::info!(target: "nrr::dns-resolver", sid = %sid, reason = ?reason,
+                "secondary DNS source availability changed");
         }
-        let target = self.resolve_binding_target(
-            sid,
-            binding,
-            policy.primary.as_ref(),
-            &links,
-            "secondary",
-            None,
-        );
-        let target = self.gate_secondary_on_liveness(sid, target)?;
-        if link.index != target.interface_index {
-            return None;
-        }
-        crate::dns_egress::SecondarySource::from_adapter(link)
+        result.ok()
     }
 
     /// resolve the secondary (VPN)

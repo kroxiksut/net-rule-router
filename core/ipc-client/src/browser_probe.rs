@@ -69,10 +69,14 @@ fn exchange(handle: HANDLE) -> bool {
     deadline_pipe(handle).is_some_and(|mut io| negotiate(&mut io))
 }
 
-fn deadline_pipe(handle: HANDLE) -> Option<DeadlineIo<PipeIo>> {
+pub(crate) fn deadline_pipe(handle: HANDLE) -> Option<DeadlineIo<PipeIo>> {
+    deadline_pipe_until(handle, Instant::now() + Duration::from_secs(2))
+}
+
+pub(crate) fn deadline_pipe_until(handle: HANDLE, deadline: Instant) -> Option<DeadlineIo<PipeIo>> {
     Some(DeadlineIo {
         inner: PipeIo::new(handle).ok()?,
-        deadline: Instant::now() + Duration::from_secs(2),
+        deadline,
     })
 }
 
@@ -116,7 +120,7 @@ fn browser_response_ok(response: &Value) -> bool {
         )
 }
 
-trait SetDeadlineTimeout {
+pub(crate) trait SetDeadlineTimeout {
     fn set_remaining(&mut self, remaining: Duration);
 }
 
@@ -126,7 +130,7 @@ impl SetDeadlineTimeout for PipeIo {
     }
 }
 
-struct DeadlineIo<T> {
+pub(crate) struct DeadlineIo<T> {
     inner: T,
     deadline: Instant,
 }

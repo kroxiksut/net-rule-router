@@ -301,6 +301,23 @@ impl<W: Write> PlainSession<W> {
 
         let now = summary(app, texts);
         let mut before = std::mem::take(&mut self.seen);
+        // A transcript cannot erase an earlier "Checking DNS" line. Repeat
+        // the current system-path verdict when the check stops but the
+        // verdict has not changed (for example after network invalidation).
+        if app.screen == ScreenId::Status && !app.dns_compatibility.recovery_pending {
+            let title = texts.get(crate::dns_compatibility::TITLE);
+            let checking = format!("{title}: {}", texts.get(crate::dns_compatibility::CHECKING));
+            let verdict = format!(
+                "{title}: {}",
+                texts.get(crate::dns_compatibility::system_path(
+                    app.dns_compatibility.resolver.system_path
+                ))
+            );
+            if before.contains(&checking) && (before.contains(&verdict) || !now.contains(&verdict))
+            {
+                writeln!(self.out, "{}", strip_controls(&verdict))?;
+            }
+        }
         for line in &now {
             match before.iter().position(|b| b == line) {
                 Some(i) => {

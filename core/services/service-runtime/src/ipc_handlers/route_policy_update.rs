@@ -13,13 +13,483 @@
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    CheckedIpcHandler, HandlerOutcome, IpcError, IpcErrorCode, IpcRequestContext,
+    CheckedIpcHandler, HandlerOutcome, IpcError, IpcErrorCode, IpcHandler, IpcRequestContext,
     IpcRequestEnvelope, Prechecked,
 };
 use crate::ipc_handlers::payloads::RoutePolicyUpdateRequest;
 use crate::ipc_handlers::providers::{
-    RoutePolicyApplyTrigger, RoutePolicyWriteError, RoutePolicyWriter,
+    AdaptersSnapshotProvider, RoutePolicyApplyTrigger, RoutePolicyProvider, RoutePolicyWriteError,
+    RoutePolicyWriter,
 };
+
+use nrr_diagnostics::facade::service::DiagnosticsFacade;
+use nrr_shared::diagnostics_dto::DiagnosticsAudience;
+use nrr_shared::ipc::IpcClientProfile;
+use nrr_shared::ipc_payloads::{
+    CtlConnectionPreviewRequest, CtlConnectionPreviewResponse, RoutePolicyDto,
+};
+use nrr_shared::RouteRole;
+use sha2::{Digest, Sha256};
+
+/// A separate read-only preview; no policy writer, operation token or apply trigger.
+pub struct CtlConnectionPreviewHandler {
+    pub policy: Arc<dyn RoutePolicyProvider>,
+    pub adapters: Arc<dyn AdaptersSnapshotProvider>,
+    pub diagnostics: Arc<dyn DiagnosticsFacade>,
+}
+
+/// A proposal extends the read-only preview with a bounded, single-use token.
+pub struct CtlConnectionProposeHandler {
+    pub preview: CtlConnectionPreviewHandler,
+    pub tokens: Arc<crate::ipc_handlers::mutation_token_store::MutationTokenStore>,
+}
+
+impl IpcHandler for CtlConnectionProposeHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        use nrr_shared::ipc::IpcOperationName;
+        use nrr_shared::ipc_payloads::{CtlConnectionProposeRequest, CtlConnectionProposeResponse};
+        if !matches!(
+            ctx.client_profile,
+            IpcClientProfile::CtlReadOnly
+                | IpcClientProfile::CtlRulesWriter
+                | IpcClientProfile::CtlConnectionWriter
+        ) {
+            return Err(preview_error(
+                IpcErrorCode::Forbidden,
+                "identified automation caller required",
+            ));
+        }
+        let mut body: CtlConnectionProposeRequest = serde_json::from_value(request.payload.clone())
+            .map_err(|_| {
+                preview_error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid connection proposal",
+                )
+            })?;
+        let preview: CtlConnectionPreviewResponse = if body.unbind {
+            if !body.adapter_id.is_empty() || ctx.caller_stored().is_empty() {
+                return Err(preview_error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid connection proposal",
+                ));
+            }
+            let security = self
+                .preview
+                .diagnostics
+                .get_status(&DiagnosticsAudience::Principal(
+                    ctx.caller_stored().to_owned(),
+                ))
+                .security_status;
+            if !security.alerts_readable
+                || !security.audit_chain_ok
+                || security.active_alert_count != 0
+            {
+                return Err(preview_error(
+                    IpcErrorCode::PreconditionFailed,
+                    "security status requires review",
+                ));
+            }
+            let policy = self
+                .preview
+                .policy
+                .get_for_sid(ctx.caller_stored())
+                .ok_or_else(|| {
+                    preview_error(
+                        IpcErrorCode::PreconditionFailed,
+                        "connection preview unavailable or stale",
+                    )
+                })?;
+            let fingerprint = policy_fingerprint(&policy).ok_or_else(|| {
+                preview_error(IpcErrorCode::Internal, "connection preview unavailable")
+            })?;
+            if !body.expected_policy_fingerprint.is_empty()
+                && fingerprint != body.expected_policy_fingerprint
+            {
+                return Err(preview_error(
+                    IpcErrorCode::PreconditionFailed,
+                    "connection preview unavailable or stale",
+                ));
+            }
+            let current = match body.role {
+                RouteRole::Primary => &policy.primary,
+                RouteRole::Secondary => &policy.secondary,
+            };
+            let current = current.as_ref().ok_or_else(|| {
+                preview_error(
+                    IpcErrorCode::PreconditionFailed,
+                    "connection is not assigned",
+                )
+            })?;
+            if self
+                .preview
+                .policy
+                .get_for_sid(ctx.caller_stored())
+                .as_ref()
+                != Some(&policy)
+            {
+                return Err(preview_error(
+                    IpcErrorCode::PreconditionFailed,
+                    "connection preview unavailable or stale",
+                ));
+            }
+            CtlConnectionPreviewResponse {
+                role: body.role,
+                adapter_id: String::new(),
+                current_adapter_id: Some(current.stable_id.clone()),
+                policy_fingerprint: fingerprint,
+                first_policy: None,
+                requires_review: true,
+            }
+        } else {
+            let mut preview_request = request.clone();
+            preview_request.payload = serde_json::json!({
+                "role": body.role,
+                "adapter-id": body.adapter_id,
+                "expected-policy-fingerprint": body.expected_policy_fingerprint,
+            });
+            let mut read_ctx = ctx.clone();
+            read_ctx.client_profile = IpcClientProfile::CtlReadOnly;
+            serde_json::from_value(self.preview.handle(&preview_request, &read_ctx)?).map_err(
+                |_| preview_error(IpcErrorCode::Internal, "connection preview unavailable"),
+            )?
+        };
+        // The confirmation always compares the exact policy shown in the
+        // proposal, even when the caller did not already know its fingerprint.
+        body.expected_policy_fingerprint = preview.policy_fingerprint.clone();
+        let token = self.tokens.issue(
+            IpcOperationName::CtlConnectionPropose,
+            crate::ipc_handlers::mutation_token_store::StoredMutation::confirmation_of(
+                serde_json::to_value(&body).map_err(|_| {
+                    preview_error(IpcErrorCode::Internal, "connection proposal unavailable")
+                })?,
+                ctx.caller_stored(),
+                ctx.caller_is_elevated,
+            ),
+            crate::boot_clock::BootInstant::now()
+                + crate::ipc_handlers::mutation_token_store::DEFAULT_MUTATION_TOKEN_TTL,
+        );
+        serde_json::to_value(CtlConnectionProposeResponse {
+            role: preview.role,
+            adapter_id: preview.adapter_id,
+            unbind: body.unbind,
+            current_adapter_id: preview.current_adapter_id,
+            policy_fingerprint: preview.policy_fingerprint,
+            first_policy: preview.first_policy,
+            confirmation_token: token,
+            requires_review: preview.requires_review,
+        })
+        .map_err(|_| preview_error(IpcErrorCode::Internal, "connection proposal unavailable"))
+    }
+}
+
+/// Confirmation is scoped to the caller and repeats the security and adapter
+/// checks before asking the writer to compare and save under its storage lock.
+pub struct CtlConnectionConfirmHandler {
+    pub writer: Arc<dyn RoutePolicyWriter>,
+    pub adapters: Arc<dyn AdaptersSnapshotProvider>,
+    pub diagnostics: Arc<dyn DiagnosticsFacade>,
+    pub tokens: Arc<crate::ipc_handlers::mutation_token_store::MutationTokenStore>,
+    pub operations: Arc<crate::ipc_handlers::operation_status_store::OperationStatusStore>,
+    pub apply_trigger: Option<Arc<dyn RoutePolicyApplyTrigger>>,
+}
+
+impl CtlConnectionConfirmHandler {
+    fn check_security(&self, ctx: &IpcRequestContext) -> Result<(), IpcError> {
+        let audience = DiagnosticsAudience::Principal(ctx.caller_stored().to_owned());
+        let security = self.diagnostics.get_status(&audience).security_status;
+        if !security.alerts_readable || !security.audit_chain_ok || security.active_alert_count != 0
+        {
+            return Err(preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "security status requires review",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl CheckedIpcHandler for CtlConnectionConfirmHandler {
+    type Checked = nrr_shared::ipc_payloads::CtlConnectionProposeRequest;
+
+    fn precheck(
+        &self,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<Self::Checked, IpcError> {
+        use nrr_shared::ipc::{IpcClientProfile, IpcOperationName};
+        if ctx.client_profile != IpcClientProfile::CtlConnectionWriter
+            || ctx.caller_stored().is_empty()
+            || request.payload != serde_json::json!({})
+        {
+            return Err(preview_error(
+                IpcErrorCode::Forbidden,
+                "identified automation caller and empty confirmation required",
+            ));
+        }
+        self.check_security(ctx)?;
+        let token = request.confirmation_token.as_deref().ok_or_else(|| {
+            preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "confirmation token required",
+            )
+        })?;
+        let stored = self
+            .tokens
+            .consume_for(
+                token,
+                IpcOperationName::CtlConnectionPropose,
+                ctx.caller_stored(),
+                crate::boot_clock::BootInstant::now(),
+            )
+            .map_err(IpcError::from)?;
+        serde_json::from_value(stored.payload)
+            .map_err(|_| preview_error(IpcErrorCode::Internal, "connection proposal unavailable"))
+    }
+
+    fn execute(
+        &self,
+        checked: Prechecked<Self::Checked>,
+        _request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> HandlerOutcome {
+        use crate::ipc_handlers::operation_status_store::{owner_of, OperationError};
+        use std::time::Instant;
+        self.check_security(ctx)?;
+        let body = checked.into_inner();
+        let binding = if body.unbind {
+            if !body.adapter_id.is_empty() {
+                return Err(preview_error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid connection proposal",
+                ));
+            }
+            None
+        } else {
+            let snapshot = self
+                .adapters
+                .adapters_snapshot_for(false, ctx.caller_stored());
+            let mut candidates = snapshot
+                .adapters
+                .iter()
+                .filter(|adapter| adapter.persistent_id == body.adapter_id);
+            let binding = match candidates.next() {
+                Some(adapter)
+                    if adapter.usable
+                        && candidates.next().is_none()
+                        && matches!(
+                            snapshot.data_source.as_str(),
+                            "windows-live" | "linux-live"
+                        ) =>
+                {
+                    nrr_shared::ipc_payloads::RouteBindingDto {
+                        stable_id: adapter.persistent_id.clone(),
+                        display_name: adapter.name.clone(),
+                        user_confirmed: true,
+                        known_stable_ids: Vec::new(),
+                    }
+                }
+                _ => {
+                    return Err(preview_error(
+                        IpcErrorCode::PreconditionFailed,
+                        "preview.adapter-unavailable",
+                    ))
+                }
+            };
+            Some(binding)
+        };
+        let operation_id = self.operations.enqueue_for(owner_of(ctx));
+        let result = if let Some(binding) = binding {
+            self.writer.assign_reviewed_connection(
+                ctx.caller_stored(),
+                body.role,
+                &binding,
+                &body.expected_policy_fingerprint,
+            )
+        } else {
+            self.writer.unbind_reviewed_connection(
+                ctx.caller_stored(),
+                body.role,
+                &body.expected_policy_fingerprint,
+            )
+        };
+        match result {
+            Ok(true) => {
+                if let Some(trigger) = &self.apply_trigger {
+                    trigger.on_policy_changed(ctx.caller_stored());
+                }
+                self.operations
+                    .complete(&operation_id, serde_json::json!({}), Instant::now());
+            }
+            result => {
+                let code = if matches!(result, Ok(false)) {
+                    "connection-policy-stale"
+                } else {
+                    "connection-assignment-failed"
+                };
+                self.operations.fail(
+                    &operation_id,
+                    OperationError {
+                        code: code.into(),
+                        message: "connection assignment was not completed".into(),
+                        args: Default::default(),
+                    },
+                    Instant::now(),
+                );
+            }
+        }
+        serde_json::to_value(nrr_shared::ipc_payloads::MutationConfirmResponse { operation_id })
+            .map_err(|_| preview_error(IpcErrorCode::Internal, "connection assignment unavailable"))
+    }
+}
+
+pub(crate) fn policy_fingerprint(policy: &RoutePolicyDto) -> Option<String> {
+    // This field is calculated from the active rule book and is not stored in
+    // the connection policy. Rule changes must not invalidate its revision.
+    let mut stored = policy.clone();
+    stored.doh_lockdown_effective = false;
+    let bytes = serde_json::to_vec(&stored).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(crate) fn absent_policy_fingerprint(
+    first: &nrr_shared::ipc_payloads::FirstPolicyDto,
+) -> Option<String> {
+    let bytes = serde_json::to_vec(first).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(b"nrr-ctl:absent-route-policy:v2\0");
+    digest.update(bytes);
+    Some(format!("{:x}", digest.finalize()))
+}
+fn preview_error(code: IpcErrorCode, message: &'static str) -> IpcError {
+    IpcError {
+        code,
+        message: message.into(),
+        diagnostics_id: None,
+    }
+}
+
+impl IpcHandler for CtlConnectionPreviewHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        if ctx.client_profile != IpcClientProfile::CtlReadOnly || ctx.caller_stored().is_empty() {
+            return Err(preview_error(
+                IpcErrorCode::Forbidden,
+                "identified automation caller required",
+            ));
+        }
+        let invalid = || {
+            preview_error(
+                IpcErrorCode::MalformedRequest,
+                "invalid connection preview request",
+            )
+        };
+        let unavailable = || {
+            preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "connection preview unavailable or stale",
+            )
+        };
+        if !request.payload.is_object() {
+            return Err(invalid());
+        }
+        let req: CtlConnectionPreviewRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| invalid())?;
+        if req.adapter_id.is_empty()
+            || req.adapter_id.len() > 512
+            || req.adapter_id.chars().any(char::is_control)
+            || req
+                .expected_policy_fingerprint
+                .as_ref()
+                .is_some_and(|value| {
+                    value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        {
+            return Err(invalid());
+        }
+        let caller = ctx.caller_stored();
+        let audience = DiagnosticsAudience::Principal(caller.to_owned());
+        let security = self.diagnostics.get_status(&audience).security_status;
+        if !security.alerts_readable || !security.audit_chain_ok || security.active_alert_count != 0
+        {
+            return Err(preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "security status requires review",
+            ));
+        }
+        let policy = self.policy.get_for_sid(caller);
+        let (fingerprint, first_policy) = match policy.as_ref() {
+            Some(policy) => (policy_fingerprint(policy).ok_or_else(unavailable)?, None),
+            None if self.policy.policy_absent_for_sid(caller) == Some(true) => {
+                let first = self.policy.first_policy().ok_or_else(unavailable)?;
+                (
+                    absent_policy_fingerprint(&first).ok_or_else(unavailable)?,
+                    Some(first),
+                )
+            }
+            None => return Err(unavailable()),
+        };
+        if req
+            .expected_policy_fingerprint
+            .as_ref()
+            .is_some_and(|value| value != &fingerprint)
+        {
+            return Err(unavailable());
+        }
+        let snapshot = self.adapters.adapters_snapshot_for(false, caller);
+        if !matches!(snapshot.data_source.as_str(), "windows-live" | "linux-live") {
+            return Err(unavailable());
+        }
+        let mut candidates = snapshot
+            .adapters
+            .iter()
+            .filter(|adapter| adapter.persistent_id == req.adapter_id);
+        if !candidates.next().is_some_and(|adapter| adapter.usable) || candidates.next().is_some() {
+            return Err(preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "preview.adapter-unavailable",
+            ));
+        }
+        let (current, other) = match (req.role, policy.as_ref()) {
+            (RouteRole::Primary, Some(policy)) => {
+                (policy.primary.as_ref(), policy.secondary.as_ref())
+            }
+            (RouteRole::Secondary, Some(policy)) => {
+                (policy.secondary.as_ref(), policy.primary.as_ref())
+            }
+            (_, None) => (None, None),
+        };
+        if other.is_some_and(|binding| {
+            binding.stable_id.eq_ignore_ascii_case(&req.adapter_id)
+                || binding
+                    .known_stable_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&req.adapter_id))
+        }) {
+            return Err(preview_error(
+                IpcErrorCode::PreconditionFailed,
+                "adapter is already assigned to the other role",
+            ));
+        }
+        let unchanged = match policy.as_ref() {
+            Some(policy) => self.policy.get_for_sid(caller).as_ref() == Some(policy),
+            None => {
+                self.policy.policy_absent_for_sid(caller) == Some(true)
+                    && self.policy.first_policy() == first_policy
+            }
+        };
+        if !unchanged {
+            return Err(unavailable());
+        }
+        serde_json::to_value(CtlConnectionPreviewResponse {
+            role: req.role,
+            adapter_id: req.adapter_id,
+            current_adapter_id: current.map(|binding| binding.stable_id.clone()),
+            policy_fingerprint: fingerprint,
+            first_policy,
+            requires_review: true,
+        })
+        .map_err(|_| preview_error(IpcErrorCode::Internal, "connection preview unavailable"))
+    }
+}
 
 pub struct RoutePolicyUpdateHandler {
     writer: Arc<dyn RoutePolicyWriter>,
@@ -366,6 +836,520 @@ mod tests {
             external_address_auto_check: false,
             binding_source: BindingSourceDto::UserAssigned,
         }
+    }
+
+    fn default_first_policy() -> nrr_shared::ipc_payloads::FirstPolicyDto {
+        nrr_shared::ipc_payloads::FirstPolicyDto {
+            mode: BehaviorModeDto::PreferPrimary,
+            leak_protection_at_least: LeakProtectionDto::Off,
+        }
+    }
+
+    #[test]
+    fn changing_derived_doh_state_does_not_change_connection_policy_fingerprint() {
+        let before = sample_dto();
+        let mut after = before.clone();
+        after.doh_lockdown_effective = !before.doh_lockdown_effective;
+        assert_eq!(policy_fingerprint(&before), policy_fingerprint(&after));
+    }
+
+    #[test]
+    fn first_connection_preview_changes_if_installed_protection_changes() {
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        use nrr_shared::ipc_payloads::{AdapterEntry, FirstPolicyDto};
+        let adapters = Arc::new(FakeAdapters::with_one(AdapterEntry {
+            persistent_id: "lab-adapter".into(),
+            adapter_name: "lab-adapter".into(),
+            ipv6_if_index: 1,
+            physical_address: None,
+            name: "lab".into(),
+            interface_description: String::new(),
+            interface_type: "ethernet".into(),
+            oper_status: "up".into(),
+            usable: true,
+        }));
+        let make_handler = |floor| CtlConnectionPreviewHandler {
+            policy: Arc::new(FakeRoutePolicy {
+                stored: Mutex::new(None),
+                first: Some(FirstPolicyDto {
+                    mode: BehaviorModeDto::PreferPrimary,
+                    leak_protection_at_least: floor,
+                }),
+            }),
+            adapters: adapters.clone(),
+            diagnostics: Arc::new(FakeDiagnostics::healthy()),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let request = req(serde_json::json!({"role":"primary", "adapter-id":"lab-adapter"}));
+        let off = make_handler(LeakProtectionDto::Off)
+            .handle(&request, &caller)
+            .expect("first preview");
+        let on = make_handler(LeakProtectionDto::Everything)
+            .handle(&request, &caller)
+            .expect("second preview");
+        assert_ne!(off["policy-fingerprint"], on["policy-fingerprint"]);
+    }
+
+    #[test]
+    fn connection_unbind_proposal_keeps_policy_until_confirmation() {
+        use crate::ipc_handlers::mutation_token_store::MutationTokenStore;
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        let original = sample_dto();
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(Some(original.clone())),
+            first: None,
+        });
+        let proposal = CtlConnectionProposeHandler {
+            preview: CtlConnectionPreviewHandler {
+                policy: policy.clone(),
+                adapters: Arc::new(FakeAdapters::empty()),
+                diagnostics: Arc::new(FakeDiagnostics::healthy()),
+            },
+            tokens: Arc::new(MutationTokenStore::new()),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let reply = proposal.handle(&req(serde_json::json!({
+            "role": "primary", "adapter-id": "", "unbind": true,
+            "expected-policy-fingerprint": policy_fingerprint(&original).expect("fingerprint"),
+        })), &caller).expect("review unbinding");
+        assert_eq!(reply["current-adapter-id"], "Wi-Fi");
+        assert!(reply["confirmation-token"].as_str().is_some());
+        assert_eq!(*policy.stored.lock().expect("policy"), Some(original));
+    }
+
+    #[test]
+    fn connection_unbind_can_review_disconnected_adapter_without_prior_fingerprint() {
+        use crate::ipc_handlers::mutation_token_store::MutationTokenStore;
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        let original = sample_dto();
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(Some(original.clone())),
+            first: None,
+        });
+        let tokens = Arc::new(MutationTokenStore::new());
+        let proposal = CtlConnectionProposeHandler {
+            preview: CtlConnectionPreviewHandler {
+                policy,
+                adapters: Arc::new(FakeAdapters::empty()),
+                diagnostics: Arc::new(FakeDiagnostics::healthy()),
+            },
+            tokens: tokens.clone(),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let reply = proposal
+            .handle(
+                &req(
+                    serde_json::json!({"role":"primary", "adapter-id":"", "unbind":true,
+            "expected-policy-fingerprint":""}),
+                ),
+                &caller,
+            )
+            .expect("review offline adapter");
+        assert_eq!(reply["current-adapter-id"], "Wi-Fi");
+        assert_eq!(
+            reply["policy-fingerprint"],
+            policy_fingerprint(&original).expect("fingerprint")
+        );
+        let token = reply["confirmation-token"].as_str().expect("token");
+        let stored = tokens
+            .consume_for(
+                token,
+                IpcOperationName::CtlConnectionPropose,
+                caller.caller_stored(),
+                crate::boot_clock::BootInstant::now(),
+            )
+            .expect("scoped token");
+        assert_eq!(
+            stored.payload["expected-policy-fingerprint"],
+            reply["policy-fingerprint"]
+        );
+    }
+
+    #[test]
+    fn connection_unbind_refuses_untrusted_audit_before_proposal_and_confirmation() {
+        use crate::ipc_handlers::mutation_token_store::MutationTokenStore;
+        use crate::ipc_handlers::operation_status_store::OperationStatusStore;
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        let original = sample_dto();
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(Some(original.clone())),
+            first: None,
+        });
+        let diagnostics = Arc::new(FakeDiagnostics::healthy());
+        let adapters = Arc::new(FakeAdapters::empty());
+        let tokens = Arc::new(MutationTokenStore::new());
+        let proposal = CtlConnectionProposeHandler {
+            preview: CtlConnectionPreviewHandler {
+                policy: policy.clone(),
+                adapters: adapters.clone(),
+                diagnostics: diagnostics.clone(),
+            },
+            tokens: tokens.clone(),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let request = req(
+            serde_json::json!({"role":"primary", "adapter-id":"", "unbind":true,
+            "expected-policy-fingerprint":policy_fingerprint(&original).expect("fingerprint")}),
+        );
+        diagnostics
+            .status
+            .lock()
+            .expect("status")
+            .security_status
+            .audit_chain_ok = false;
+        assert_eq!(
+            proposal
+                .handle(&request, &caller)
+                .expect_err("untrusted audit")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+        diagnostics
+            .status
+            .lock()
+            .expect("status")
+            .security_status
+            .audit_chain_ok = true;
+        let reviewed = proposal.handle(&request, &caller).expect("review");
+        let writer = Arc::new(ScriptedWriter {
+            outcome: Mutex::new(Ok(original.clone())),
+            seen_sid: Mutex::new(None),
+        });
+        let confirm = CtlConnectionConfirmHandler {
+            writer: writer.clone(),
+            adapters,
+            diagnostics: diagnostics.clone(),
+            tokens,
+            operations: Arc::new(OperationStatusStore::new()),
+            apply_trigger: None,
+        };
+        diagnostics
+            .status
+            .lock()
+            .expect("status")
+            .security_status
+            .active_alert_count = 1;
+        caller.client_profile = IpcClientProfile::CtlConnectionWriter;
+        let mut request = req(serde_json::json!({}));
+        request.confirmation_token = Some(
+            reviewed["confirmation-token"]
+                .as_str()
+                .expect("token")
+                .into(),
+        );
+        request.operation = IpcOperationName::CtlConnectionConfirm;
+        request.operation_class = IpcOperationClass::UserScopedMutation;
+        assert_eq!(
+            confirm
+                .handle(&request, &caller)
+                .expect_err("new integrity alert")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+        assert!(writer.seen_sid.lock().expect("writer").is_none());
+        assert_eq!(*policy.stored.lock().expect("policy"), Some(original));
+    }
+
+    #[test]
+    fn connection_confirmation_rejects_another_user_and_does_not_write() {
+        use crate::ipc_handlers::mutation_token_store::MutationTokenStore;
+        use crate::ipc_handlers::operation_status_store::OperationStatusStore;
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        use nrr_shared::ipc_payloads::AdapterEntry;
+        let tokens = Arc::new(MutationTokenStore::new());
+        let adapters = Arc::new(FakeAdapters::with_one(AdapterEntry {
+            persistent_id: "lab-adapter".into(),
+            adapter_name: "lab-adapter".into(),
+            ipv6_if_index: 1,
+            physical_address: None,
+            name: "lab".into(),
+            interface_description: String::new(),
+            interface_type: "ethernet".into(),
+            oper_status: "up".into(),
+            usable: true,
+        }));
+        let diagnostics = Arc::new(FakeDiagnostics::healthy());
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(None),
+            first: Some(default_first_policy()),
+        });
+        let proposal = CtlConnectionProposeHandler {
+            preview: CtlConnectionPreviewHandler {
+                policy: policy.clone(),
+                adapters: adapters.clone(),
+                diagnostics: diagnostics.clone(),
+            },
+            tokens: tokens.clone(),
+        };
+        let mut alice = ctx("S-1-5-21-1-2-3-1000");
+        alice.client_profile = IpcClientProfile::CtlReadOnly;
+        let response = proposal.handle(&req(serde_json::json!({
+            "role":"primary", "adapter-id":"lab-adapter",
+            "expected-policy-fingerprint":absent_policy_fingerprint(&default_first_policy()).expect("fingerprint"),
+        })), &alice).expect("proposal");
+        let token = response["confirmation-token"].as_str().expect("token");
+        let writer = Arc::new(ScriptedWriter {
+            outcome: Mutex::new(Ok(sample_dto())),
+            seen_sid: Mutex::new(None),
+        });
+        let confirm = CtlConnectionConfirmHandler {
+            writer: writer.clone(),
+            adapters,
+            diagnostics,
+            tokens,
+            operations: Arc::new(OperationStatusStore::new()),
+            apply_trigger: None,
+        };
+        let mut bob = ctx("S-1-5-21-1-2-3-1001");
+        bob.client_profile = IpcClientProfile::CtlConnectionWriter;
+        let mut request = req(serde_json::json!({}));
+        request.confirmation_token = Some(token.into());
+        request.operation = IpcOperationName::CtlConnectionConfirm;
+        request.operation_class = IpcOperationClass::UserScopedMutation;
+        let error = confirm
+            .handle(&request, &bob)
+            .expect_err("other user must fail");
+        assert_eq!(error.code, IpcErrorCode::ConfirmationUnknown);
+        assert!(writer.seen_sid.lock().unwrap().is_none());
+        assert!(policy.stored.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn connection_confirmation_changes_only_the_reviewed_role_once() {
+        use crate::ipc_handlers::mutation_token_store::MutationTokenStore;
+        use crate::ipc_handlers::operation_status_store::OperationStatusStore;
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics};
+        use crate::production_handlers_misc::{
+            ProductionRoutePolicyProvider, ProductionRoutePolicyWriter,
+        };
+        use nrr_shared::ipc_payloads::AdapterEntry;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::route_bindings::RouteBindingsRepository;
+        let runner = nrr_storage::migration::SqliteMigrationRunner::for_state_db(
+            rusqlite::Connection::open_in_memory().expect("database"),
+        );
+        runner.run_pending_migrations().expect("migrations");
+        let conn = Arc::new(Mutex::new(runner.into_connection()));
+        let policy = Arc::new(ProductionRoutePolicyProvider::new(conn.clone()));
+        let writer = Arc::new(ProductionRoutePolicyWriter::new(conn.clone()));
+        let adapters = Arc::new(FakeAdapters::with_one(AdapterEntry {
+            persistent_id: "lab-adapter".into(),
+            adapter_name: "lab-adapter".into(),
+            ipv6_if_index: 1,
+            physical_address: None,
+            name: "lab".into(),
+            interface_description: String::new(),
+            interface_type: "ethernet".into(),
+            oper_status: "up".into(),
+            usable: true,
+        }));
+        let tokens = Arc::new(MutationTokenStore::new());
+        let diagnostics = Arc::new(FakeDiagnostics::healthy());
+        let proposal = CtlConnectionProposeHandler {
+            preview: CtlConnectionPreviewHandler {
+                policy: policy.clone(),
+                adapters: adapters.clone(),
+                diagnostics: diagnostics.clone(),
+            },
+            tokens: tokens.clone(),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let response = proposal.handle(&req(serde_json::json!({
+            "role":"primary", "adapter-id":"lab-adapter",
+            "expected-policy-fingerprint":absent_policy_fingerprint(&policy.first_policy().expect("first policy")).expect("fingerprint"),
+        })), &caller).expect("proposal");
+        let token = response["confirmation-token"].as_str().expect("token");
+        let operations = Arc::new(OperationStatusStore::new());
+        let confirm = CtlConnectionConfirmHandler {
+            writer,
+            adapters,
+            diagnostics,
+            tokens,
+            operations: operations.clone(),
+            apply_trigger: None,
+        };
+        caller.client_profile = IpcClientProfile::CtlConnectionWriter;
+        let mut request = req(serde_json::json!({}));
+        request.confirmation_token = Some(token.into());
+        request.operation = IpcOperationName::CtlConnectionConfirm;
+        request.operation_class = IpcOperationClass::UserScopedMutation;
+        let response = confirm.handle(&request, &caller).expect("confirm");
+        let op = response["operation-id"].as_str().expect("operation id");
+        assert_eq!(
+            operations.get(op).expect("status").state,
+            crate::ipc_handlers::operation_status_store::OperationState::Completed
+        );
+        let saved = RouteBindingsRepository::new(&conn.lock().expect("connection"))
+            .load_for_sid(caller.caller_stored())
+            .expect("stored policy");
+        assert_eq!(saved.primary.expect("primary").stable_id, "lab-adapter");
+        assert!(saved.secondary.is_none());
+        assert_eq!(
+            confirm.handle(&request, &caller).expect_err("replay").code,
+            IpcErrorCode::ConfirmationUnknown
+        );
+    }
+    #[test]
+    fn automation_can_preview_first_connection_without_changing_policy() {
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        use nrr_shared::ipc_payloads::AdapterEntry;
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(None),
+            first: Some(default_first_policy()),
+        });
+        let handler = CtlConnectionPreviewHandler {
+            policy: policy.clone(),
+            adapters: Arc::new(FakeAdapters::with_one(AdapterEntry {
+                persistent_id: "lab-adapter".into(),
+                adapter_name: "lab-adapter".into(),
+                ipv6_if_index: 1,
+                physical_address: None,
+                name: "lab".into(),
+                interface_description: String::new(),
+                interface_type: "ethernet".into(),
+                oper_status: "up".into(),
+                usable: true,
+            })),
+            diagnostics: Arc::new(FakeDiagnostics::healthy()),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let mut request = req(serde_json::json!({"role":"primary", "adapter-id":"lab-adapter"}));
+        request.operation = IpcOperationName::CtlConnectionPreview;
+        let response = handler.handle(&request, &caller).expect("first preview");
+        assert_eq!(response["current-adapter-id"], serde_json::Value::Null);
+        assert_eq!(response["requires-review"], true);
+        assert!(policy.stored.lock().expect("policy").is_none());
+        request.payload["expected-policy-fingerprint"] = response["policy-fingerprint"].clone();
+        *policy.stored.lock().expect("policy") = Some(sample_dto());
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("policy was created")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+    }
+
+    #[test]
+    fn automation_refuses_first_preview_if_policy_presence_cannot_be_read() {
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics};
+        struct UnreadablePolicy;
+        impl RoutePolicyProvider for UnreadablePolicy {
+            fn get_for_sid(&self, _sid: &str) -> Option<RoutePolicyDto> {
+                None
+            }
+        }
+        let handler = CtlConnectionPreviewHandler {
+            policy: Arc::new(UnreadablePolicy),
+            adapters: Arc::new(FakeAdapters::empty()),
+            diagnostics: Arc::new(FakeDiagnostics::healthy()),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let mut request = req(serde_json::json!({"role":"primary", "adapter-id":"lab-adapter"}));
+        request.operation = IpcOperationName::CtlConnectionPreview;
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("unreadable policy")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+    }
+
+    #[test]
+    fn automation_connection_preview_has_no_write_path_and_rejects_stale_policy() {
+        use crate::ipc_handlers::test_fakes::{FakeAdapters, FakeDiagnostics, FakeRoutePolicy};
+        use nrr_shared::ipc_payloads::AdapterEntry;
+        let policy = Arc::new(FakeRoutePolicy {
+            stored: Mutex::new(Some(sample_dto())),
+            first: None,
+        });
+        let adapters = Arc::new(FakeAdapters::with_one(AdapterEntry {
+            persistent_id: "lab-adapter".into(),
+            adapter_name: "lab-adapter".into(),
+            ipv6_if_index: 1,
+            physical_address: None,
+            name: "lab".into(),
+            interface_description: String::new(),
+            interface_type: "ethernet".into(),
+            oper_status: "up".into(),
+            usable: true,
+        }));
+        let handler = CtlConnectionPreviewHandler {
+            policy: policy.clone(),
+            adapters: adapters.clone(),
+            diagnostics: Arc::new(FakeDiagnostics::healthy()),
+        };
+        let mut caller = ctx("S-1-5-21-1-2-3-1000");
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        let mut request = req(serde_json::json!({"role":"secondary", "adapter-id":"lab-adapter"}));
+        request.operation = nrr_shared::ipc::IpcOperationName::CtlConnectionPreview;
+        let original = policy.stored.lock().expect("policy").clone();
+        let response = handler.handle(&request, &caller).expect("preview");
+        assert_eq!(response["requires-review"], true);
+        assert_eq!(response["adapter-id"], "lab-adapter");
+        assert!(response.get("confirmation-token").is_none());
+        assert_eq!(*policy.stored.lock().expect("policy"), original);
+        request.payload["expected-policy-fingerprint"] = serde_json::json!("0".repeat(64));
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("stale preview")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+        request.payload = serde_json::json!({"role":"secondary", "adapter-id":"missing-adapter"});
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("missing adapter")
+                .message,
+            "preview.adapter-unavailable",
+            "an unavailable adapter must be distinguishable without exposing its identity"
+        );
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("missing adapter")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+        let mut conflicting = sample_dto();
+        conflicting.primary.as_mut().expect("primary").stable_id = "lab-adapter".into();
+        *policy.stored.lock().expect("policy") = Some(conflicting);
+        request.payload = serde_json::json!({"role":"secondary", "adapter-id":"lab-adapter"});
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("other role")
+                .code,
+            IpcErrorCode::PreconditionFailed
+        );
+        *policy.stored.lock().expect("policy") = original.clone();
+        request.payload = serde_json::json!({"role":"secondary", "adapter-id":"lab-adapter", "leak-protection":"off"});
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("unexpected field")
+                .code,
+            IpcErrorCode::MalformedRequest
+        );
+        caller.caller_principal = None;
+        assert_eq!(
+            handler
+                .handle(&request, &caller)
+                .expect_err("unknown owner")
+                .code,
+            IpcErrorCode::Forbidden
+        );
+        assert_eq!(*policy.stored.lock().expect("policy"), original);
     }
 
     /// `dto` as a client echoes it back: the snapshot-only keys dropped.

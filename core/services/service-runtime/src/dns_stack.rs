@@ -40,6 +40,9 @@ pub struct DnsStackPlatform {
     pub upstream_pool: Arc<UpstreamDnsPool>,
     /// Points the OS at the listener and takes it back.
     pub redirect: Arc<dyn SystemDnsRedirectPort>,
+    /// Whether this platform must keep a live redirect for protected DNS
+    /// when the ordinary upstream pool goes dark.
+    pub retain_protected_redirect: bool,
     /// Where the listener binds — the address the redirect points the OS at.
     pub listen_addr: SocketAddr,
     /// Namespaces other connections claim, with the kind of link that
@@ -131,7 +134,10 @@ pub fn stored_binding_egress_policy(
     links: Arc<dyn crate::production_auto_rule_probe::EgressSources>,
 ) -> Arc<dyn crate::dns_egress::DnsEgressPolicy> {
     let rule_hosts = egress_rule_hosts(settings_conn, Arc::clone(&active_sid), served, paused);
-    let source = move || active_sid().and_then(|sid| links.secondary_dns_source(&sid));
+    let source = crate::dns_egress::PrincipalSecondarySource::new(
+        active_sid,
+        Arc::new(move |sid| links.secondary_dns_source(sid)),
+    );
     Arc::new(
         crate::dns_egress::SecondaryPreferredEgress::new(
             crate::dns_egress::global_dns_via_secondary(),
@@ -366,13 +372,10 @@ fn build_dns_resolver_instance(
     // listener, an upstream that does not answer takes every name with it.
     // The pool refuses a server that is merely configured.
     let upstream_pool = &platform.upstream_pool;
-    let Some(upstream_dns) = upstream_pool.refresh() else {
-        tracing::warn!(
-            target: "nrr::dns-resolver",
-            msg_key = "dns-stack-modeb-no-upstream-answered",
-            "Mode B requested but no upstream DNS server answered a probe; staying reactive",
-        );
-        return Err(ArmRefusal::Unavailable);
+    // The pool limits repeated empty sweeps while allowing recovery on an
+    // unchanged network. Never redirect to a server that did not answer.
+    let Some(upstream_dns) = upstream_pool.reprobe() else {
+        return Err(ArmRefusal::NoUpstream);
     };
 
     let rules = || {
@@ -621,18 +624,30 @@ fn build_dns_resolver_instance(
         listener = %platform.listen_addr,
         "Mode B armed: the local DNS resolver forwards non-rule queries to an upstream that answered a probe",
     );
+    let active_sid = Arc::clone(&inputs.active_sid);
+    let served_sids = inputs.served_sids.clone();
     let service = DnsResolverService::new(
         listener,
         Arc::clone(&platform.redirect),
         platform.listen_addr,
     )
     .with_liveness(inputs.liveness.clone())
+    .with_local_https_principal(Arc::new(move || {
+        let active = active_sid()?;
+        let served = served_sids.as_ref()?();
+        (served.as_slice() == [active.as_str()]).then_some(active)
+    }))
     // A corporate VPN announces its domain and servers; the product stays out
     // of names it has no business answering.
     .with_namespace_exemptions(exemptions)
     // The OS completes a short name before it asks anyone, and the redirect
     // can cost it the suffixes to complete with.
     .with_short_name_suffixes(Arc::new(move || user_suffix().into_iter().collect()));
+    let service = if platform.retain_protected_redirect {
+        service.with_protected_dns(Arc::new(move || oracle.protected_dns_may_exist()))
+    } else {
+        service
+    };
     // A VPN connecting mid-session claims its namespace the moment its link
     // appears, and a quiet machine costs the guard no read at all.
     Ok(if fed {

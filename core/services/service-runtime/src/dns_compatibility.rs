@@ -9,13 +9,16 @@ use nrr_domain::dns_compatibility::{Ledger, Observation};
 use nrr_platform_api::dns::{AddressFamily, DnsResolverError, DnsResolverPort};
 use nrr_shared::ipc_payloads::{
     DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus, DnsResolverReadinessDto,
-    StatusUpdateEvent, SystemDnsPathStatus,
+    DnsObservationGetResponse, DnsObservationStatus, DnsObservationTicket, StatusUpdateEvent,
+    SystemDnsIsolationStatus, SystemDnsPathStatus,
 };
 
 const MAX_PRINCIPALS: usize = 16;
 const MAX_PRINCIPAL_BYTES: usize = 256;
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 const DNS_DROP_FRESH_MS: u64 = 60_000;
+const RECHECK_COOLDOWN: Duration = Duration::from_secs(30);
+const OBSERVATION_TTL: Duration = Duration::from_secs(60);
 pub(crate) const SYSTEM_PROBE_REPLY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 1);
 
 pub(crate) fn now_ms() -> u64 {
@@ -24,6 +27,8 @@ pub(crate) fn now_ms() -> u64 {
 
 #[derive(Debug, Default)]
 struct PrincipalState {
+    observation: Option<ObservationRecord>,
+    system_dns_isolation: SystemDnsIsolationStatus,
     sequence: u64,
     ledger: Ledger,
     last_seen_ms: u64,
@@ -47,6 +52,14 @@ struct PrincipalState {
     confirmation_started: Option<Instant>,
 }
 
+#[derive(Debug)]
+struct ObservationRecord {
+    check_id: u64,
+    generation: u64,
+    started: Instant,
+    completed_sequence: Option<u64>,
+}
+
 pub type SecondaryStatus = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 pub type ProgramNormalizer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -54,6 +67,7 @@ pub type ProgramNormalizer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub struct DnsCompatibilityCenter {
     network_watch_available: AtomicBool,
     network_generation: AtomicU64,
+    automatic_recheck_pending: AtomicBool,
     instance_id: std::sync::OnceLock<String>,
     sequence: AtomicU64,
     principals: Mutex<BTreeMap<String, PrincipalState>>,
@@ -67,6 +81,7 @@ pub struct DnsCompatibilityCenter {
     secondary_status: RwLock<Option<SecondaryStatus>>,
     known_resolvers: std::sync::OnceLock<crate::own_resolver_watch::KnownResolvers>,
     program_normalizer: RwLock<Option<ProgramNormalizer>>,
+    shared_system_dns_users: RwLock<Option<crate::fake_ip::ServedPrincipalsFn>>,
 }
 
 impl DnsCompatibilityCenter {
@@ -74,20 +89,82 @@ impl DnsCompatibilityCenter {
         self.invalidate_network_with_watch(Some(available));
     }
 
-    pub(crate) fn invalidate_network(&self) {
+    pub(crate) fn invalidate_network(self: &Arc<Self>) {
         self.invalidate_network_with_watch(None);
+        self.schedule_automatic_recheck();
+    }
+
+    fn schedule_automatic_recheck(self: &Arc<Self>) {
+        if !self.network_watch_available.load(Ordering::Relaxed) {
+            return;
+        }
+        let delay = self
+            .principals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|state| {
+                state.network_invalidated
+                    && !state.recheck_active
+                    && state.last_checked_ms.is_some()
+            })
+            .filter_map(|state| state.last_recheck)
+            .map(|at| RECHECK_COOLDOWN.saturating_sub(at.elapsed()))
+            .min();
+        let Some(delay) = delay else { return };
+        if self.automatic_recheck_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let center = Arc::downgrade(self);
+        if std::thread::Builder::new()
+            .name("nrr-dns-automatic-recheck".to_owned())
+            .spawn(move || {
+                std::thread::sleep(delay.max(Duration::from_millis(250)));
+                let Some(center) = center.upgrade() else {
+                    return;
+                };
+                center
+                    .automatic_recheck_pending
+                    .store(false, Ordering::Release);
+                let owners: Vec<String> = center
+                    .principals
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|(_, state)| {
+                        state.network_invalidated && state.last_checked_ms.is_some()
+                    })
+                    .map(|(owner, _)| owner.clone())
+                    .collect();
+                for owner in owners {
+                    let _ = center.request_recheck_mode(&owner, false, false);
+                }
+                center.schedule_automatic_recheck();
+            })
+            .is_err()
+        {
+            self.automatic_recheck_pending
+                .store(false, Ordering::Release);
+        }
     }
 
     fn invalidate_network_with_watch(&self, available: Option<bool>) {
         let at_ms = now_ms();
-        let owners = {
+        let (owners, invalidated_readiness) = {
             let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(available) = available {
                 self.network_watch_available
                     .store(available, Ordering::Relaxed);
             }
             self.network_generation.fetch_add(1, Ordering::Relaxed);
+            let mut invalidated_readiness = false;
             for state in states.values_mut() {
+                invalidated_readiness |= !state.network_invalidated
+                    && !state.clock_invalidated
+                    && (state.resolver.listener != "unchecked"
+                        || state.resolver.redirect != "unchecked"
+                        || state.resolver.upstream != "unchecked"
+                        || state.resolver.system_path != SystemDnsPathStatus::Unchecked);
                 state.network_invalidated = true;
                 state.resolver = DnsResolverReadinessDto::default();
                 state.foreign_dns_drop_at = None;
@@ -102,8 +179,18 @@ impl DnsCompatibilityCenter {
                 state.last_seen_ms = state.last_seen_ms.max(at_ms);
                 state.sequence = self.next_sequence();
             }
-            states.keys().cloned().collect::<Vec<_>>()
+            (
+                states.keys().cloned().collect::<Vec<_>>(),
+                invalidated_readiness,
+            )
         };
+        if invalidated_readiness {
+            tracing::info!(
+                target: "nrr::dns-compatibility",
+                msg_key = "dns-readiness-network-invalidated",
+                "Previously checked DNS readiness was invalidated by a network change",
+            );
+        }
         for owner in owners {
             self.publish(&owner, at_ms);
         }
@@ -625,6 +712,88 @@ impl DnsCompatibilityCenter {
             .unwrap_or_else(|p| p.into_inner()) = Some(status);
     }
 
+    pub fn attach_shared_system_dns_users(&self, users: crate::fake_ip::ServedPrincipalsFn) {
+        *self
+            .shared_system_dns_users
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(users);
+    }
+
+    fn system_dns_isolation_for(&self, principal: Option<&str>) -> SystemDnsIsolationStatus {
+        let Some(principal) = principal.filter(|p| !p.is_empty() && p.len() <= MAX_PRINCIPAL_BYTES)
+        else {
+            return SystemDnsIsolationStatus::Unchecked;
+        };
+        let users = self
+            .shared_system_dns_users
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(users) = users else {
+            return SystemDnsIsolationStatus::Unchecked;
+        };
+        let users = users();
+        let mut distinct = std::collections::BTreeSet::new();
+        for user in users.iter().filter(|user| !user.is_empty()) {
+            distinct.insert(user.to_ascii_lowercase());
+        }
+        if distinct.len() > 1 && distinct.contains(&principal.to_ascii_lowercase()) {
+            SystemDnsIsolationStatus::SharedUnverified
+        } else {
+            SystemDnsIsolationStatus::Unchecked
+        }
+    }
+
+    /// Publish only changes when the set of Windows-served users changes.
+    pub fn refresh_system_dns_isolation(&self) {
+        let mut owners: Vec<String> = self
+            .principals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let users = self
+            .shared_system_dns_users
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(users) = users {
+            owners.extend(
+                users()
+                    .into_iter()
+                    .filter(|user| !user.is_empty() && user.len() <= MAX_PRINCIPAL_BYTES),
+            );
+        }
+        owners.sort();
+        owners.dedup();
+        let at_ms = now_ms();
+        for owner in owners {
+            let isolation = self.system_dns_isolation_for(Some(&owner));
+            let changed = {
+                let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
+                if !states.contains_key(&owner)
+                    && (isolation == SystemDnsIsolationStatus::Unchecked
+                        || states.len() >= MAX_PRINCIPALS)
+                {
+                    false
+                } else {
+                    let state = states.entry(owner.clone()).or_default();
+                    if state.system_dns_isolation == isolation {
+                        false
+                    } else {
+                        state.system_dns_isolation = isolation;
+                        state.sequence = self.next_sequence();
+                        true
+                    }
+                }
+            };
+            if changed {
+                self.publish(&owner, at_ms);
+            }
+        }
+    }
+
     pub fn attach_program_normalizer(&self, normalizer: ProgramNormalizer) {
         *self
             .program_normalizer
@@ -654,30 +823,152 @@ impl DnsCompatibilityCenter {
     }
 
     pub fn request_recheck(self: &Arc<Self>, principal: &str) -> bool {
+        self.request_recheck_mode(principal, true, false).is_some()
+    }
+
+    pub(crate) fn request_observation(
+        self: &Arc<Self>,
+        principal: &str,
+    ) -> Option<DnsObservationTicket> {
+        let instance_id = self.instance_id().to_owned();
+        if instance_id.is_empty() {
+            return None;
+        }
+        let check_id = self.request_recheck_mode(principal, false, true)?;
+        Some(DnsObservationTicket {
+            instance_id,
+            check_id,
+        })
+    }
+
+    pub(crate) fn observation_status(
+        &self,
+        principal: &str,
+        ticket: &DnsObservationTicket,
+    ) -> Option<DnsObservationGetResponse> {
+        if principal.is_empty()
+            || ticket.instance_id != self.instance_id()
+            || ticket.instance_id.is_empty()
+        {
+            return None;
+        }
+        let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.get_mut(principal)?;
+        let record = state.observation.as_ref()?;
+        if record.check_id != ticket.check_id || record.started.elapsed() > OBSERVATION_TTL {
+            return None;
+        }
+        let at = now_ms();
+        let stale_check = state.last_checked_ms.is_none_or(|checked| {
+            at.checked_sub(checked)
+                .is_none_or(|age| age > nrr_domain::dns_compatibility::RECHECK_AFTER_MS)
+        });
+        let invalid = record.generation != self.network_generation.load(Ordering::Relaxed)
+            || !self.network_watch_available.load(Ordering::Relaxed)
+            || state.sequence >= MAX_SEQUENCE
+            || state.clock_invalidated
+            || at < state.last_seen_ms
+            || record.completed_sequence.is_some_and(|seq| {
+                seq != state.sequence || state.network_invalidated || stale_check
+            });
+        let status = if invalid {
+            DnsObservationStatus::Invalidated
+        } else if record.completed_sequence.is_some() {
+            DnsObservationStatus::Complete
+        } else {
+            DnsObservationStatus::Pending
+        };
+        // A clock reversal must not turn a later poll into a valid observation.
+        if at < state.last_seen_ms {
+            state.observation = None;
+        }
+        let complete = status == DnsObservationStatus::Complete;
+        let mut readiness = complete.then(|| state.resolver.clone());
+        if let Some(resolver) = readiness.as_mut() {
+            if resolver.redirect == "ready"
+                && resolver.system_path != SystemDnsPathStatus::ReplyUnconfirmed
+                && state.foreign_dns_drop_at.is_some_and(|drop_at| {
+                    at.checked_sub(drop_at)
+                        .is_some_and(|age| age <= DNS_DROP_FRESH_MS)
+                })
+            {
+                resolver.system_path = SystemDnsPathStatus::FilterBlock;
+                if resolver.listener == "unavailable" {
+                    resolver.listener = "unchecked".to_owned();
+                }
+            }
+        }
+        Some(DnsObservationGetResponse {
+            ticket: ticket.clone(),
+            status,
+            readiness,
+            secondary_readiness: state.secondary_ready.filter(|_| complete),
+        })
+    }
+
+    fn request_recheck_mode(
+        self: &Arc<Self>,
+        principal: &str,
+        allow_recovery: bool,
+        explicit_observation: bool,
+    ) -> Option<u64> {
         if principal.is_empty() || principal.len() > MAX_PRINCIPAL_BYTES {
-            return false;
+            return None;
         }
         let principal = principal.to_owned();
         let generation;
+        let check_id;
         {
             let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
             if states.len() >= MAX_PRINCIPALS && !states.contains_key(&principal) {
-                return false;
+                return None;
+            }
+            if !allow_recovery
+                && !explicit_observation
+                && (!self.network_watch_available.load(Ordering::Relaxed)
+                    || !states.get(&principal).is_some_and(|state| {
+                        state.network_invalidated
+                            && state.last_checked_ms.is_some()
+                            && state.last_recheck.is_some()
+                    }))
+            {
+                return None;
             }
             let state = states.entry(principal.clone()).or_default();
             generation = self.network_generation.load(Ordering::Relaxed);
             if state.recheck_active
                 || state
                     .last_recheck
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                    .is_some_and(|at| at.elapsed() < RECHECK_COOLDOWN)
             {
-                return false;
+                return None;
+            }
+            check_id = self.next_sequence();
+            if explicit_observation && check_id >= MAX_SEQUENCE {
+                return None;
             }
             state.last_recheck = Some(Instant::now());
             state.recovery_pending = true;
             state.recheck_active = true;
             state.check_started_ms = Some(now_ms());
-            state.sequence = self.next_sequence();
+            state.sequence = check_id;
+            if explicit_observation {
+                state.observation = Some(ObservationRecord {
+                    check_id,
+                    generation,
+                    started: Instant::now(),
+                    completed_sequence: None,
+                });
+            } else if allow_recovery {
+                state.observation = None;
+            }
+        }
+        if !allow_recovery && !explicit_observation {
+            tracing::info!(
+                target: "nrr::dns-compatibility",
+                msg_key = "dns-automatic-recheck-started",
+                "Automatic DNS compatibility observation started after a network change",
+            );
         }
         self.publish(&principal, now_ms());
         let center = Arc::clone(self);
@@ -696,7 +987,9 @@ impl DnsCompatibilityCenter {
                         Some(controller) => {
                             use crate::dns_resolver_service::DnsReadinessStatus;
                             let first = controller.inspect_readiness_observed();
-                            if first.listener_status() == DnsReadinessStatus::Unavailable {
+                            if allow_recovery
+                                && first.listener_status() == DnsReadinessStatus::Unavailable
+                            {
                                 let mut last = center
                                     .last_recovery
                                     .lock()
@@ -766,11 +1059,11 @@ impl DnsCompatibilityCenter {
                 None,
             );
         }
-        true
+        Some(check_id)
     }
 
     fn finish_recheck(
-        &self,
+        self: &Arc<Self>,
         principal: &str,
         generation: u64,
         result: DnsResolverReadinessDto,
@@ -784,12 +1077,26 @@ impl DnsCompatibilityCenter {
                 state.recheck_active = false;
             }
             if self.network_generation.load(Ordering::Relaxed) != generation {
+                tracing::info!(
+                    target: "nrr::dns-compatibility",
+                    msg_key = "dns-recheck-network-changed",
+                    reason = "network-changed",
+                    "DNS compatibility check discarded because the network changed",
+                );
+                drop(states);
+                self.schedule_automatic_recheck();
                 return;
             }
             let watched = self.network_watch_available.load(Ordering::Relaxed);
             let result = if watched {
                 result
             } else {
+                tracing::info!(
+                    target: "nrr::dns-compatibility",
+                    msg_key = "dns-recheck-network-watch-unavailable",
+                    reason = "network-watch-unavailable",
+                    "DNS compatibility remains unchecked because network observation is unavailable",
+                );
                 DnsResolverReadinessDto::default()
             };
             let secondary = secondary.filter(|_| watched);
@@ -833,6 +1140,13 @@ impl DnsCompatibilityCenter {
                 state.recovery_pending = false;
                 state.last_seen_ms = now_ms;
                 state.sequence = self.next_sequence();
+                if let Some(observation) = state
+                    .observation
+                    .as_mut()
+                    .filter(|record| record.generation == generation)
+                {
+                    observation.completed_sequence = Some(state.sequence);
+                }
             }
         }
         self.publish(principal, now_ms);
@@ -840,13 +1154,33 @@ impl DnsCompatibilityCenter {
 
     #[must_use]
     pub fn snapshot(&self, principal: Option<&str>, now_ms: u64) -> DnsCompatibilityDto {
+        let isolation = self.system_dns_isolation_for(principal);
         let mut principals = self.principals.lock().unwrap_or_else(|p| p.into_inner());
+        if isolation == SystemDnsIsolationStatus::SharedUnverified {
+            if let Some(principal) = principal {
+                if !principals.contains_key(principal) && principals.len() < MAX_PRINCIPALS {
+                    principals.insert(principal.to_owned(), PrincipalState::default());
+                }
+            }
+        }
         let Some(state) = principal.and_then(|key| principals.get_mut(key)) else {
-            return DnsCompatibilityDto::default();
+            return DnsCompatibilityDto {
+                system_dns_isolation: isolation,
+                ..DnsCompatibilityDto::default()
+            };
         };
+        if state.system_dns_isolation != isolation {
+            state.system_dns_isolation = isolation;
+            state.sequence = self.next_sequence();
+        }
         if now_ms < state.last_seen_ms && !state.clock_invalidated {
             state.clock_invalidated = true;
             state.sequence = self.next_sequence();
+            tracing::info!(
+                target: "nrr::dns-compatibility",
+                msg_key = "dns-readiness-clock-invalidated",
+                "DNS readiness invalidated because the snapshot predates the last observation",
+            );
         }
         let programs = state.ledger.snapshot(now_ms);
         let mut issues = Vec::new();
@@ -930,6 +1264,7 @@ impl DnsCompatibilityCenter {
             DnsCompatibilityStatus::Unchecked
         };
         DnsCompatibilityDto {
+            system_dns_isolation: isolation,
             status,
             issues,
             last_checked_ms: state.last_checked_ms,
@@ -1034,6 +1369,68 @@ mod tests {
     use super::*;
     use nrr_domain::dns_compatibility::Reason;
 
+    #[test]
+    fn shared_system_dns_is_reported_only_to_served_users_when_multiple_are_present() {
+        let center = DnsCompatibilityCenter::default();
+        center.attach_shared_system_dns_users(Arc::new(|| {
+            vec!["user-a".into(), "user-b".into(), "user-a".into()]
+        }));
+        assert_eq!(
+            center.snapshot(Some("user-a"), 1).system_dns_isolation,
+            SystemDnsIsolationStatus::SharedUnverified
+        );
+        assert_eq!(
+            center.snapshot(Some("user-b"), 1).system_dns_isolation,
+            SystemDnsIsolationStatus::SharedUnverified
+        );
+        assert_eq!(
+            center.snapshot(Some("other"), 1).system_dns_isolation,
+            SystemDnsIsolationStatus::Unchecked
+        );
+        assert_eq!(
+            center.snapshot(None, 1).system_dns_isolation,
+            SystemDnsIsolationStatus::Unchecked
+        );
+        center.attach_shared_system_dns_users(Arc::new(|| vec!["user-a".into(), "user-a".into()]));
+        assert_eq!(
+            center.snapshot(Some("user-a"), 1).system_dns_isolation,
+            SystemDnsIsolationStatus::Unchecked
+        );
+    }
+
+    #[test]
+    fn shared_system_dns_changes_are_published_to_each_affected_user() {
+        let users = Arc::new(Mutex::new(vec!["user-a".to_owned()]));
+        let center = DnsCompatibilityCenter::default();
+        let source = Arc::clone(&users);
+        center.attach_shared_system_dns_users(Arc::new(move || {
+            source.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }));
+        let events = Arc::new(crate::ipc_handlers::event_bus::EventBus::new());
+        let a = events.subscribe_as("gui-a".into(), Some("user-a".into()), None);
+        let b = events.subscribe_as("gui-b".into(), Some("user-b".into()), None);
+        center.attach_events(Arc::clone(&events));
+        users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push("user-b".into());
+        center.refresh_system_dns_isolation();
+        for subscription in [&a, &b] {
+            let pushed = events.peek_pending_for(&subscription.subscription_id, 10);
+            assert!(pushed.iter().any(|event| matches!(&event.event,
+                StatusUpdateEvent::DnsCompatibilityChanged { state, .. }
+                    if state.system_dns_isolation == SystemDnsIsolationStatus::SharedUnverified)));
+        }
+        users.lock().unwrap_or_else(|p| p.into_inner()).truncate(1);
+        center.refresh_system_dns_isolation();
+        assert_eq!(
+            center
+                .snapshot(Some("user-a"), now_ms())
+                .system_dns_isolation,
+            SystemDnsIsolationStatus::Unchecked
+        );
+    }
+
     #[derive(Default)]
     struct NetworkChange(Mutex<Option<nrr_platform_api::network_change::NetworkChangeCallback>>);
 
@@ -1088,6 +1485,64 @@ mod tests {
             upstream: "ready".to_owned(),
             system_path: SystemDnsPathStatus::Unchecked,
         }
+    }
+
+    #[test]
+    fn observation_ticket_is_owner_scoped_and_invalidated_after_network_change() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        let controller = Arc::new(crate::dns_resolver_service::DnsResolverController::default());
+        controller.set_factory(Arc::new(|| {
+            Err(crate::dns_resolver_service::ArmRefusal::Unavailable)
+        }));
+        controller.start();
+        center.attach_resolver(Arc::clone(&controller));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        center.attach_secondary_status(Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().expect("release").recv_timeout(Duration::from_secs(3));
+            Some(false)
+        }));
+        let ticket = center.request_observation("owner").expect("ticket");
+        entered_rx.recv_timeout(Duration::from_secs(3)).expect("observation entered");
+        let pending = center.observation_status("owner", &ticket).expect("pending");
+        assert_eq!(pending.status, DnsObservationStatus::Pending);
+        assert!(pending.readiness.is_none());
+        assert!(pending.secondary_readiness.is_none());
+        assert!(center.request_observation("owner").is_none());
+        assert!(center.observation_status("other", &ticket).is_none());
+        let mut wrong_ticket = ticket.clone();
+        wrong_ticket.instance_id.push('x');
+        assert!(center.observation_status("owner", &wrong_ticket).is_none());
+        wrong_ticket = ticket.clone();
+        wrong_ticket.check_id += 1;
+        assert!(center.observation_status("owner", &wrong_ticket).is_none());
+        release_tx.send(()).expect("release probe");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let completed = loop {
+            let response = center.observation_status("owner", &ticket).expect("observation");
+            if response.status != DnsObservationStatus::Pending {
+                break response;
+            }
+            assert!(Instant::now() < deadline, "observation did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(completed.status, DnsObservationStatus::Complete);
+        assert!(completed.readiness.is_some());
+        assert_eq!(completed.secondary_readiness, Some(false));
+        assert!(center.last_recovery.lock().expect("recovery timestamp").is_none());
+
+        network.fire();
+        let invalid = center.observation_status("owner", &ticket).expect("invalidated");
+        assert_eq!(invalid.status, DnsObservationStatus::Invalidated);
+        assert!(invalid.readiness.is_none());
+        assert!(invalid.secondary_readiness.is_none());
+        center.principals.lock().expect("principals").get_mut("owner")
+            .expect("owner").observation.as_mut().expect("record").started =
+            Instant::now() - OBSERVATION_TTL - Duration::from_secs(1);
+        assert!(center.observation_status("owner", &ticket).is_none());
     }
 
     #[test]
@@ -1387,6 +1842,185 @@ mod tests {
     }
 
     #[test]
+    fn a_discarded_dns_recheck_explains_why_readiness_is_unchecked() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // Scoped tracing subscribers share callsite interest caches across
+        // parallel tests. Run this log assertion in its own process.
+        const CHILD: &str = "NRR_DNS_LOG_TEST_CHILD";
+        const TEST: &str = "dns_compatibility::tests::a_discarded_dns_recheck_explains_why_readiness_is_unchecked";
+        if std::env::var(CHILD).as_deref() != Ok(TEST) {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, TEST)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("start isolated DNS log test");
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().expect("check isolated DNS log test") {
+                    let output = child.wait_with_output().expect("read isolated DNS log test");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        status.success() && stdout.contains("test result: ok. 1 passed;"),
+                        "isolated DNS log test failed: {status}\n{stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    return;
+                }
+                if start.elapsed() >= Duration::from_secs(10) {
+                    let _ = child.kill();
+                    child.wait().expect("reap timed-out DNS log test");
+                    panic!("isolated DNS log test timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("log directory");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        writer
+            .filter()
+            .set_mode(nrr_diagnostics::LoggingMode::Diagnostic);
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::LocalResolverUnavailable),
+            now_ms(),
+        );
+        let generation = center.network_generation.load(Ordering::Relaxed);
+        network.fire();
+        tracing::subscriber::with_default(subscriber, || {
+            center.finish_recheck("owner", generation, ready_dns(), Vec::new(), Some(true));
+            center.set_network_watch_available(false);
+            center.finish_recheck(
+                "owner",
+                center.network_generation.load(Ordering::Relaxed),
+                ready_dns(),
+                Vec::new(),
+                Some(true),
+            );
+        });
+        let lines = std::fs::read_dir(dir.path())
+            .expect("log directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("log file").path()).expect("log"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines.contains("network-changed"), "{lines}");
+        assert!(lines.contains("network-watch-unavailable"), "{lines}");
+    }
+
+    #[test]
+    fn completed_dns_readiness_invalidation_is_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = tempfile::TempDir::new().expect("log directory");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        writer
+            .filter()
+            .set_mode(nrr_diagnostics::LoggingMode::Diagnostic);
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::LocalResolverUnavailable),
+            now_ms(),
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        assert_eq!(
+            center.snapshot(Some("owner"), now_ms()).resolver.listener,
+            "ready"
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            network.fire();
+            network.fire();
+        });
+        assert_eq!(
+            center.snapshot(Some("owner"), now_ms()).resolver.listener,
+            "unchecked"
+        );
+        let lines = std::fs::read_dir(dir.path())
+            .expect("log directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("log file").path()).expect("log"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            lines
+                .matches("diag.event.dns-readiness-network-invalidated")
+                .count(),
+            1,
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn completed_dns_readiness_clock_invalidation_is_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = tempfile::TempDir::new().expect("log directory");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::LocalResolverUnavailable),
+            now_ms(),
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        let ready = center.snapshot(Some("owner"), now_ms());
+        assert_eq!(ready.resolver.listener, "ready");
+        let at = ready.last_checked_ms.expect("completed check");
+        tracing::subscriber::with_default(subscriber, || {
+            for time in [at - 1, at - 1, at + 1] {
+                let state = center.snapshot(Some("owner"), time);
+                assert_eq!(state.status, DnsCompatibilityStatus::NeedsRecheck);
+                assert_eq!(state.resolver.listener, "unchecked");
+            }
+        });
+        let lines = std::fs::read_dir(dir.path())
+            .expect("log directory")
+            .map(|entry| std::fs::read_to_string(entry.expect("log file").path()).expect("log"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            lines
+                .matches("diag.event.dns-readiness-clock-invalidated")
+                .count(),
+            1,
+            "{lines}"
+        );
+    }
+
+    #[test]
     fn an_old_vpn_dial_cannot_certify_a_new_request_for_the_same_browser_and_site() {
         use crate::fake_ip::FlowObserver;
         let center = Arc::new(DnsCompatibilityCenter::default());
@@ -1454,6 +2088,56 @@ mod tests {
             center.snapshot(Some("owner"), now_ms()).status,
             DnsCompatibilityStatus::Verified
         );
+    }
+
+    #[test]
+    fn a_network_notice_rechecks_previous_dns_diagnostics_without_another_click() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        let controller = Arc::new(crate::dns_resolver_service::DnsResolverController::default());
+        controller.set_factory(Arc::new(|| {
+            Err(crate::dns_resolver_service::ArmRefusal::Unavailable)
+        }));
+        controller.start();
+        assert_eq!(
+            controller.inspect_readiness_observed().listener_status(),
+            crate::dns_resolver_service::DnsReadinessStatus::Unavailable
+        );
+        center.attach_resolver(Arc::clone(&controller));
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::LocalResolverUnavailable),
+            now_ms(),
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        center
+            .principals
+            .lock()
+            .expect("principals")
+            .get_mut("owner")
+            .expect("owner")
+            .last_recheck = Some(Instant::now() - Duration::from_secs(31));
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        center.attach_secondary_status(Arc::new(move |_| {
+            let _ = checked_tx.send(());
+            Some(false)
+        }));
+        network.fire();
+        checked_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("previously checked owner gets an automatic diagnostic recheck");
+        assert!(center
+            .last_recovery
+            .lock()
+            .expect("recovery timestamp")
+            .is_none());
     }
 
     #[test]

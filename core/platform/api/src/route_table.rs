@@ -14,6 +14,9 @@
 //! [`RouteTablePort`] and work on any OS, while the filter engine stays behind
 //! its own Windows-shaped port.
 
+use std::net::IpAddr;
+use std::num::NonZeroU64;
+
 use crate::adapters::AdapterInfo;
 use crate::enforcement::{RouteTableRef, UserPrincipal};
 use crate::error::PlatformError;
@@ -29,6 +32,27 @@ pub trait RouteTablePort: Send + Sync {
 
     /// Enumerate the routes, both families.
     fn get_ip_forward_table(&self) -> Result<Vec<RouteEntry>, PlatformError>;
+
+    /// Observe the OS-selected egress LUID to a unicast destination in the
+    /// calling thread's routing context, with no bound source or interface.
+    /// This does not describe another process's context or packet enforcement.
+    fn observe_unbound_egress(&self, _destination: IpAddr) -> Result<NonZeroU64, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "unbound route observation is not available on this platform",
+        })
+    }
+
+    /// Observe route selection for a specific principal where the OS supports it.
+    /// This does not establish a socket's binding or prove packet enforcement.
+    fn observe_principal_egress(
+        &self,
+        _destination: IpAddr,
+        _principal: &UserPrincipal,
+    ) -> Result<NonZeroU64, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "principal route observation is not available on this platform",
+        })
+    }
 
     /// Add a single route entry.
     fn create_ip_forward_entry(&self, entry: &RouteEntry) -> Result<(), PlatformError>;

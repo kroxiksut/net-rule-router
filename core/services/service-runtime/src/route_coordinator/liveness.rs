@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod sampling;
+use sampling::{sample_first_contact_egress, EgressSample};
+
 pub(super) use crate::fqdn_cache_lookup::snapshot_or_live;
 
 /// What a pass planned one principal's routes from.
@@ -343,7 +346,10 @@ impl SecondaryRouteCoordinator {
             return 0;
         }
         match self.reconciler.install_additional(&wanted) {
-            Ok(_) => wanted.len(),
+            Ok(_) => {
+                self.trace_first_contact_egress(sid, &wanted);
+                wanted.len()
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "nrr::route-coordinator",
@@ -353,6 +359,62 @@ impl SecondaryRouteCoordinator {
                     "first-contact routes did not install — the next recompute adds them",
                 );
                 0
+            }
+        }
+    }
+
+    /// Sample the OS-selected interface after submission. Linux can supply a UID;
+    /// other platforms observe the service context. Neither proves packet enforcement.
+    fn trace_first_contact_egress(&self, sid: &str, wanted: &[RouteEntry]) {
+        if !tracing::enabled!(target: "nrr::route-coordinator", tracing::Level::DEBUG) {
+            return;
+        }
+        let Some(secondary) = self
+            .resolve_secondary_luid(sid)
+            .and_then(std::num::NonZeroU64::new)
+        else {
+            return;
+        };
+        // A single OS call can outlast this budget. Do not start another
+        // after it expires, and count every unobserved route explicitly.
+        let started = std::time::Instant::now();
+        let principal = nrr_platform_api::enforcement::UserPrincipal::from_stored(sid)
+            .ok()
+            .filter(|principal| {
+                principal.as_unix_uid().is_some_and(|uid| {
+                    *principal == nrr_platform_api::enforcement::UserPrincipal::from_linux_uid(uid)
+                })
+            });
+        let samples = sample_first_contact_egress(
+            wanted.iter().map(|route| route.destination),
+            secondary,
+            |destination| match principal.as_ref() {
+                Some(principal) => self
+                    .api
+                    .observe_principal_egress(destination, principal)
+                    .ok(),
+                None => self.api.observe_unbound_egress(destination).ok(),
+            },
+            || started.elapsed() >= std::time::Duration::from_millis(100),
+        );
+        for (family, sample) in ["ipv4", "ipv6"].into_iter().zip(samples) {
+            let EgressSample {
+                on_secondary,
+                elsewhere,
+                unavailable,
+                skipped,
+            } = sample;
+            if on_secondary + elsewhere + unavailable + skipped > 0 {
+                tracing::debug!(
+                    target: "nrr::route-coordinator",
+                    family,
+                    context = if principal.is_some() { "linux_uid" } else { "service" },
+                    on_secondary,
+                    elsewhere,
+                    unavailable,
+                    skipped,
+                    "Observed first-contact route selection; packet enforcement is not verified",
+                );
             }
         }
     }

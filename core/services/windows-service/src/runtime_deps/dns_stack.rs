@@ -64,6 +64,7 @@ pub(super) fn build_dns_resolver_factory(
             NrptDnsRedirect::new(PowerShellRunner, TransactedNrptStore)
                 .with_search_list(Arc::new(WindowsSearchList)),
         ),
+        retain_protected_redirect: true,
         listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 53)),
         claimed_namespaces: Arc::new(claimed_namespaces),
         network_changes: Arc::new(
@@ -160,9 +161,12 @@ pub(super) fn build_dns_egress_policy(
     rule_hosts: Option<Arc<dyn nrr_service_runtime::dns_resolver::RuleHostOracle>>,
 ) -> Arc<dyn nrr_service_runtime::dns_egress::DnsEgressPolicy> {
     let coordinator = Arc::clone(coordinator);
-    let source = Arc::new(move || {
-        active_sid().and_then(|sid| coordinator.resolve_secondary_dns_source(&sid))
-    });
+    let source = Arc::new(
+        nrr_service_runtime::dns_egress::PrincipalSecondarySource::new(
+            active_sid,
+            Arc::new(move |sid| coordinator.resolve_secondary_dns_source(sid)),
+        ),
+    );
     let mut policy = nrr_service_runtime::dns_egress::SecondaryPreferredEgress::new(
         nrr_service_runtime::dns_egress::global_dns_via_secondary(),
         source,

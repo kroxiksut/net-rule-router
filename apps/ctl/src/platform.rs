@@ -1,0 +1,268 @@
+#[cfg(any(windows, target_os = "linux"))]
+pub use nrr_ipc_client::ctl_probe::DnsObservationError;
+use nrr_platform_api::service_control::{ServiceControlError, ServiceStatusReport};
+use nrr_shared::ipc_payloads::{
+    CtlConnectionPreviewRequest, CtlConnectionPreviewResponse, CtlConnectionProposeRequest,
+    CtlConnectionProposeResponse, CtlDiagnosticEventsRequest, CtlDiagnosticEventsResponse,
+    CtlRulesPreviewRequest, CtlRulesPreviewResponse, CtlSnapshotInterfacesResponse,
+    DnsObservationGetResponse, RulesListResponse,
+};
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub enum DnsObservationError {
+    Unavailable,
+    Busy,
+    Denied,
+    Timeout,
+    Invalidated,
+}
+
+#[cfg(windows)]
+pub fn initialize() -> bool {
+    nrr_platform_windows::dll_search::restrict_dll_search().is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn initialize() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn query_status() -> Result<Option<ServiceStatusReport>, ServiceControlError> {
+    use nrr_platform_api::service_control::ServiceControlPort;
+    nrr_platform_windows::service_control::WindowsServiceControl::new().query()
+}
+
+#[cfg(windows)]
+pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
+    nrr_ipc_client::ctl_probe::read_interfaces()
+}
+
+#[cfg(windows)]
+pub fn read_rules() -> Option<RulesListResponse> {
+    nrr_ipc_client::ctl_probe::read_rules()
+}
+
+#[cfg(windows)]
+pub fn read_diagnostic_events(
+    request: CtlDiagnosticEventsRequest,
+) -> Option<CtlDiagnosticEventsResponse> {
+    nrr_ipc_client::ctl_probe::read_diagnostic_events(request)
+}
+
+#[cfg(windows)]
+pub fn preview_connection(
+    request: CtlConnectionPreviewRequest,
+) -> Result<CtlConnectionPreviewResponse, &'static str> {
+    nrr_ipc_client::ctl_probe::preview_connection(request)
+}
+
+#[cfg(windows)]
+pub fn preview_rules(
+    request: CtlRulesPreviewRequest,
+) -> Result<CtlRulesPreviewResponse, &'static str> {
+    nrr_ipc_client::ctl_probe::preview_rules(request)
+}
+
+#[cfg(windows)]
+pub fn propose_connection(
+    request: CtlConnectionProposeRequest,
+) -> Result<CtlConnectionProposeResponse, &'static str> {
+    nrr_ipc_client::ctl_probe::propose_connection(request)
+}
+
+#[cfg(windows)]
+pub fn confirm_rules(token: &str) -> Result<(), &'static str> {
+    nrr_ipc_client::ctl_probe::confirm_rules(token)
+}
+
+#[cfg(windows)]
+pub fn confirm_connection(token: &str) -> Result<(), &'static str> {
+    nrr_ipc_client::ctl_probe::confirm_connection(token)
+}
+
+#[cfg(windows)]
+pub fn check_dns() -> Result<DnsObservationGetResponse, DnsObservationError> {
+    nrr_ipc_client::ctl_probe::check_dns()
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .ok()?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::read_interfaces_verified(stream, deadline, || lease.is_alive())
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_rules() -> Option<RulesListResponse> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .ok()?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::read_rules_verified(stream, deadline, || lease.is_alive())
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_diagnostic_events(
+    request: CtlDiagnosticEventsRequest,
+) -> Option<CtlDiagnosticEventsResponse> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .ok()?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::read_diagnostic_events_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        request,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn preview_connection(
+    request: CtlConnectionPreviewRequest,
+) -> Result<CtlConnectionPreviewResponse, &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "preview-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::preview_connection_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        request,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_dns() -> Result<DnsObservationGetResponse, DnsObservationError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| DnsObservationError::Unavailable)?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::check_dns_verified(stream, deadline, || lease.is_alive())
+}
+
+#[cfg(target_os = "linux")]
+pub fn preview_rules(
+    request: CtlRulesPreviewRequest,
+) -> Result<CtlRulesPreviewResponse, &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "preview-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::preview_rules_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        request,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn propose_connection(
+    request: CtlConnectionProposeRequest,
+) -> Result<CtlConnectionProposeResponse, &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "preview-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::propose_connection_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        request,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn confirm_rules(token: &str) -> Result<(), &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "confirmation-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::confirm_rules_verified(stream, deadline, || lease.is_alive(), token)
+}
+
+#[cfg(target_os = "linux")]
+pub fn confirm_connection(token: &str) -> Result<(), &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "confirmation-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::confirm_connection_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        token,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn read_rules() -> Option<RulesListResponse> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn read_diagnostic_events(
+    _request: CtlDiagnosticEventsRequest,
+) -> Option<CtlDiagnosticEventsResponse> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn preview_connection(
+    _request: CtlConnectionPreviewRequest,
+) -> Result<CtlConnectionPreviewResponse, &'static str> {
+    Err("preview-unavailable")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn check_dns() -> Result<DnsObservationGetResponse, DnsObservationError> {
+    Err(DnsObservationError::Unavailable)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn preview_rules(
+    _request: CtlRulesPreviewRequest,
+) -> Result<CtlRulesPreviewResponse, &'static str> {
+    Err("preview-unavailable")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn propose_connection(
+    _request: CtlConnectionProposeRequest,
+) -> Result<CtlConnectionProposeResponse, &'static str> {
+    Err("preview-unavailable")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn confirm_rules(_token: &str) -> Result<(), &'static str> {
+    Err("confirmation-unavailable")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn confirm_connection(_token: &str) -> Result<(), &'static str> {
+    Err("confirmation-unavailable")
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_status() -> Result<Option<ServiceStatusReport>, ServiceControlError> {
+    use nrr_platform_api::service_control::ServiceControlPort;
+    use nrr_platform_linux::service_control::{LinuxServiceControl, PasswordPrompt};
+    LinuxServiceControl::new(PasswordPrompt::Never).query()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn query_status() -> Result<Option<ServiceStatusReport>, ServiceControlError> {
+    Err(ServiceControlError::Unsupported {
+        operation: "status",
+    })
+}

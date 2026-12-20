@@ -62,8 +62,25 @@ const CLIENTS_POLICY_SURFACES: [IpcClientProfile; 3] = [
     IpcClientProfile::TrayLightweight,
     IpcClientProfile::Tui,
 ];
+const CLIENTS_POLICY_AND_CTL_WRITER: [IpcClientProfile; 6] = [
+    IpcClientProfile::GuiInteractive,
+    IpcClientProfile::TrayLightweight,
+    IpcClientProfile::Tui,
+    IpcClientProfile::CtlRulesWriter,
+    IpcClientProfile::CtlConnectionWriter,
+    IpcClientProfile::CtlAutomation,
+];
+const CLIENTS_POLICY_OBSERVATION: [IpcClientProfile; 7] = [
+    IpcClientProfile::GuiInteractive,
+    IpcClientProfile::TrayLightweight,
+    IpcClientProfile::Tui,
+    IpcClientProfile::CtlReadOnly,
+    IpcClientProfile::CtlRulesWriter,
+    IpcClientProfile::CtlConnectionWriter,
+    IpcClientProfile::CtlAutomation,
+];
 
-const IPC_OPERATION_CATALOG: [IpcOperationSpec; 94] = [
+const IPC_OPERATION_CATALOG: [IpcOperationSpec; 102] = [
     IpcOperationSpec {
         name: IpcOperationName::IpInsightConsentPrepare,
         class: IpcInteractionClass::Command,
@@ -114,6 +131,87 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 94] = [
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
+        name: IpcOperationName::DnsObservationStart,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::DnsObservationGet,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlDiagnosticEventsList,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlConnectionPreview,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlRulesPreview,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlRulesConfirm,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[IpcClientProfile::CtlRulesWriter, IpcClientProfile::CtlAutomation],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlConnectionPropose,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[IpcClientProfile::CtlReadOnly, IpcClientProfile::CtlRulesWriter, IpcClientProfile::CtlConnectionWriter, IpcClientProfile::CtlAutomation],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlConnectionConfirm,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[IpcClientProfile::CtlConnectionWriter, IpcClientProfile::CtlAutomation],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
         name: IpcOperationName::ContractNegotiate,
         class: IpcInteractionClass::HealthCheck,
         execution: IpcExecutionModel::SyncReply,
@@ -138,7 +236,7 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 94] = [
         name: IpcOperationName::SnapshotInterfacesGet,
         class: IpcInteractionClass::Query,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &CLIENTS_POLICY_SURFACES,
+        allowed_clients: &CLIENTS_POLICY_OBSERVATION,
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
@@ -176,7 +274,7 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 94] = [
         name: IpcOperationName::OperationStatusGet,
         class: IpcInteractionClass::LongRunningOperation,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &CLIENTS_POLICY_SURFACES,
+        allowed_clients: &CLIENTS_POLICY_AND_CTL_WRITER,
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
@@ -228,7 +326,7 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 94] = [
         name: IpcOperationName::RulesList,
         class: IpcInteractionClass::Query,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &CLIENTS_POLICY_SURFACES,
+        allowed_clients: &CLIENTS_POLICY_OBSERVATION,
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {

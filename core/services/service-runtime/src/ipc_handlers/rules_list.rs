@@ -32,6 +32,23 @@ impl IpcHandler for RulesListHandler {
             })?
         };
 
+        if matches!(
+            ctx.client_profile,
+            nrr_shared::ipc::IpcClientProfile::CtlReadOnly
+                | nrr_shared::ipc::IpcClientProfile::CtlRulesWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlConnectionWriter
+                | nrr_shared::ipc::IpcClientProfile::CtlAutomation
+        ) && (ctx.caller_stored().is_empty() || req.baseline)
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message:
+                    "automation requires an identified caller and that caller's effective rules"
+                        .to_owned(),
+                diagnostics_id: None,
+            });
+        }
+
         // Scope the listing to the caller's per-SID active
         // revision (read-through to baseline when un-diverged). An empty
         // caller SID maps to the baseline partition. Without this, a user
@@ -124,6 +141,28 @@ mod tests {
 
     /// The terminal shows the set it writes: the caller's own rules, or the
     /// baseline when it edits that.
+    #[test]
+    fn automation_can_only_list_its_identified_callers_effective_rules() {
+        let provider = Arc::new(WhoseRules::default());
+        let h = RulesListHandler::new(provider.clone());
+        let mut user = IpcRequestContext {
+            client_profile: IpcClientProfile::CtlReadOnly,
+            ..ctx()
+        };
+        assert!(h.handle(&req(serde_json::json!({})), &user).is_err());
+        user.caller_principal = Some(crate::UserPrincipal::from_linux_uid(1000));
+        assert!(h
+            .handle(&req(serde_json::json!({ "baseline": true })), &user)
+            .is_err());
+        assert!(provider.0.lock().expect("lock").is_none());
+        h.handle(&req(serde_json::json!({})), &user)
+            .expect("own rules");
+        assert_eq!(
+            provider.0.lock().expect("lock").as_deref(),
+            Some(user.caller_stored())
+        );
+    }
+
     #[test]
     fn the_baseline_is_read_when_asked_for_and_the_callers_own_rules_otherwise() {
         let provider = Arc::new(WhoseRules::default());

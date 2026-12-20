@@ -29,7 +29,7 @@ NRR_LEGACY_SERVICE_INSTALL_DIR="/usr/lib/$NRR_PRODUCT_NAME_UNIX"
 # beside the daemon and linked from /usr/bin: a link keeps the real path in
 # /proc/<pid>/exe, so the interface finds the locales staged next to it, and
 # `nrr-cli reinstall` the daemon next to it.
-NRR_CONSOLE_EXE_NAMES=("nrr-cli" "nrr-tui")
+NRR_CONSOLE_EXE_NAMES=("nrr-cli" "nrr-tui" "nrr-ctl")
 NRR_COMMAND_LINK_DIR="/usr/bin"
 NRR_STAGED_LOCALES_DIR="$NRR_SERVICE_INSTALL_DIR/locales"
 

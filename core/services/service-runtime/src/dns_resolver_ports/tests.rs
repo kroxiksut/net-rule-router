@@ -181,6 +181,10 @@ fn the_confirming_query_follows_the_egress_policy() {
                 via_secondary: true,
             })
         }
+
+        fn binding_is_current(&self, egress: &crate::dns_egress::DnsEgress) -> bool {
+            self.decide(0).as_ref() == Some(egress)
+        }
     }
 
     // Documentation space standing in for the name.
@@ -830,6 +834,59 @@ fn secondary_book(rules: Vec<CanonicalRule>) -> CanonicalRuleBook {
     }
 }
 
+#[test]
+fn redirect_hold_reads_live_policy_for_every_served_user_and_preserves_unknown_policy() {
+    struct ChangingRules(Mutex<RulesRead>);
+
+    impl RulesProvider for ChangingRules {
+        fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
+            None
+        }
+
+        fn rules_read_for(&self, principal: &str) -> RulesRead {
+            if principal == BOB {
+                self.0.lock().expect("read test rules").clone()
+            } else {
+                RulesRead::NoPolicy
+            }
+        }
+    }
+
+    let rules = Arc::new(ChangingRules(Mutex::new(RulesRead::NoPolicy)));
+    let oracle = ActiveRuleHostOracle::new(rules.clone(), Arc::new(|| Some(ALICE.into())))
+        .with_served(Arc::new(|| vec![ALICE.into(), BOB.into()]));
+    assert!(!oracle.protected_dns_may_exist());
+
+    let address_rule = |address_match| CanonicalRule {
+        address_match: Some(address_match),
+        ..exact_rule("secondary", "protected.example")
+    };
+    let write = |read| *rules.0.lock().expect("write test rules") = read;
+    write(RulesRead::Rules(ActiveRulesSnapshot {
+        rule_book: CanonicalRuleBook {
+            primary: CanonicalRuleSet::from_rules(vec![exact_rule("primary", "safe.example")]),
+            secondary: CanonicalRuleSet::from_rules(vec![address_rule(
+                CanonicalAddressMatch::ExactIp("192.0.2.22".parse().expect("ip")),
+            )]),
+        },
+    }));
+    assert!(!oracle.protected_dns_may_exist());
+
+    write(RulesRead::Rules(ActiveRulesSnapshot {
+        rule_book: secondary_book(vec![address_rule(CanonicalAddressMatch::AnyZoneDomain(
+            "protected".into(),
+        ))]),
+    }));
+    assert!(oracle.protected_dns_may_exist());
+    write(RulesRead::Unreadable("unavailable".into()));
+    assert!(oracle.protected_dns_may_exist());
+    write(RulesRead::NoPolicy);
+    assert!(!oracle.protected_dns_may_exist());
+
+    let without_attribution = ActiveRuleHostOracle::new(rules, Arc::new(|| None));
+    assert!(without_attribution.protected_dns_may_exist());
+}
+
 /// Alice routes the resolver; Bob's rule host is still a rule host, owned by
 /// Bob alone.
 fn two_users() -> (Arc<PerUserRules>, ResolverPrincipalsFn) {
@@ -867,6 +924,82 @@ fn a_host_is_a_rule_host_for_whichever_served_user_names_it() {
         vec![ALICE.to_owned()]
     );
     assert!(oracle.owners_of("nobody.example").is_empty());
+}
+
+#[test]
+fn shared_dns_cannot_choose_alices_secondary_for_two_served_users() {
+    use crate::dns_egress::{
+        DnsEgressPolicy, NamedDnsEgress, SecondaryPreferredEgress, SecondarySource,
+    };
+    use std::num::NonZeroU32;
+    use std::sync::atomic::AtomicBool;
+
+    let rules = Arc::new(PerUserRules(vec![
+        (
+            ALICE,
+            secondary_book(vec![
+                exact_rule("a", "alice-site.example"),
+                exact_rule("shared-a", "shared.example"),
+            ]),
+        ),
+        (
+            BOB,
+            secondary_book(vec![
+                exact_rule("b", "bob-site.example"),
+                exact_rule("shared-b", "shared.example"),
+            ]),
+        ),
+    ]));
+    let served: ResolverPrincipalsFn = Arc::new(|| vec![ALICE.into(), BOB.into()]);
+    let paused = Arc::new(crate::routing_pause::PausedPrincipals::default());
+    let oracle = Arc::new(
+        ActiveRuleHostOracle::new(rules, Arc::new(|| Some(ALICE.into())))
+            .with_served(served)
+            .with_paused(Arc::clone(&paused)),
+    );
+    let source = Arc::new(|| {
+        Some(SecondarySource {
+            address: Ipv4Addr::new(10, 1, 0, 2),
+            interface_index: NonZeroU32::MIN,
+        })
+    });
+    let enabled = Arc::new(AtomicBool::new(false));
+    let policy = Arc::new(
+        SecondaryPreferredEgress::new(Arc::clone(&enabled), source).with_rule_hosts(oracle),
+    );
+    for name in ["alice-site.example", "bob-site.example", "shared.example"] {
+        assert_eq!(
+            policy.decide_for(name, 0),
+            NamedDnsEgress::SecondaryUnavailable,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        policy.decide_for("ordinary.example", 0),
+        NamedDnsEgress::CallerUpstream
+    );
+    crate::routing_pause::PausedPrincipals::set_for_test(&paused, BOB, true);
+    assert_eq!(
+        policy.decide_for("alice-site.example", 0),
+        NamedDnsEgress::SecondaryUnavailable,
+        "a paused served user still makes the shared request ambiguous"
+    );
+    enabled.store(true, Ordering::SeqCst);
+    assert_eq!(
+        policy.decide_for("ordinary.example", 0),
+        NamedDnsEgress::SecondaryUnavailable
+    );
+    let (provider, addr) = listening_dns();
+    let resolver =
+        DirectUdpUpstreamResolver::new(addr, Duration::from_millis(30), 1).with_egress(policy);
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        assert!(resolver.resolve("shared.example", family).is_err());
+        assert!(resolver.resolve("ordinary.example", family).is_err());
+    }
+    assert!(
+        !heard_a_query(&provider),
+        "refusal must not query the primary"
+    );
 }
 
 /// A paused user's rule host gets its real address: a substituted one would
@@ -919,6 +1052,35 @@ fn one_users_guard_withholds_only_the_hosts_that_users_rules_name() {
     assert!(
         !guard.blocking_for_host("alice-site.example"),
         "Bob's guard must not fail Alice's names"
+    );
+}
+
+#[test]
+fn one_answer_cannot_mix_permits_from_different_routing_users() {
+    use crate::dns_resolver::EnforcedAddressView;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let first = ip(203, 0, 113, 30);
+    let second = ip(203, 0, 113, 31);
+    let calls = AtomicUsize::new(0);
+    let view = ActiveSidEnforcedAddresses {
+        active_sid: Arc::new(move || {
+            Some(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ALICE.to_owned()
+            } else {
+                BOB.to_owned()
+            })
+        }),
+        register: Arc::new(crate::enforced_addresses::EnforcedAddressRegister::default()),
+        owners: None,
+    };
+    view.register.publish(ALICE, [first]);
+    view.register.publish(BOB, [second]);
+    let missing = view.unenforced_for_host("example.com", &[first, second]);
+    assert_eq!(
+        missing,
+        vec![second],
+        "one answer must use one routing user"
     );
 }
 
@@ -1471,11 +1633,20 @@ fn direct_udp_gives_the_whole_call_back_inside_the_budget() {
 
 /// The `message_key` lines `run` writes to the operational log.
 fn logged_lines(msg_key: &str, run: impl FnOnce()) -> Vec<serde_json::Value> {
+    logged_lines_with_mode(msg_key, nrr_diagnostics::LoggingMode::Default, run)
+}
+
+fn logged_lines_with_mode(
+    msg_key: &str,
+    mode: nrr_diagnostics::LoggingMode,
+    run: impl FnOnce(),
+) -> Vec<serde_json::Value> {
     use tracing_subscriber::layer::SubscriberExt;
     let dir = tempfile::TempDir::new().expect("temp dir");
     let writer = Arc::new(nrr_diagnostics::LogWriter::open(
         nrr_diagnostics::LogWriterConfig::new(dir.path()),
     ));
+    writer.filter().set_mode(mode);
     let subscriber =
         tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
     tracing::subscriber::with_default(subscriber, run);
@@ -1490,6 +1661,53 @@ fn logged_lines(msg_key: &str, run: impl FnOnce()) -> Vec<serde_json::Value> {
         );
     }
     lines
+}
+
+#[test]
+fn no_records_reports_the_upstream_and_selected_channel() {
+    for rcode in [RCODE_NXDOMAIN, 0] {
+        let addr = spawn_fake_dns(move |query| {
+            vec![build_error_response(query, rcode).expect("empty DNS answer")]
+        });
+        let resolver = DirectUdpUpstreamResolver::new(addr, Duration::from_secs(2), 1);
+        let lines = logged_lines_with_mode(
+            "dns-upstream-no-records",
+            nrr_diagnostics::LoggingMode::DeveloperTrace,
+            || {
+                assert_eq!(
+                    resolver.resolve("absent.example", AddressFamily::Ipv4),
+                    Err(ResolveError::NoRecords)
+                );
+            },
+        );
+        assert_eq!(lines.len(), 1, "missing upstream decision: {lines:?}");
+        assert_eq!(lines[0]["payload"]["upstream"], addr.to_string());
+        assert_eq!(lines[0]["payload"]["via_secondary"], false);
+        assert_eq!(lines[0]["payload"]["family"], "ipv4");
+        assert_eq!(lines[0]["payload"]["host"], "absent.example");
+    }
+}
+
+#[test]
+fn no_records_in_diagnostic_mode_redacts_upstream_address() {
+    let addr = spawn_fake_dns(|query| {
+        vec![build_error_response(query, RCODE_NXDOMAIN).expect("empty DNS answer")]
+    });
+    let resolver = DirectUdpUpstreamResolver::new(addr, Duration::from_secs(2), 1);
+    let lines = logged_lines_with_mode(
+        "dns-upstream-no-records",
+        nrr_diagnostics::LoggingMode::Diagnostic,
+        || {
+            assert_eq!(
+                resolver.resolve("absent.example", AddressFamily::Ipv4),
+                Err(ResolveError::NoRecords)
+            );
+        },
+    );
+    assert_eq!(lines.len(), 1, "missing diagnostic event: {lines:?}");
+    assert_eq!(lines[0]["payload"]["upstream"], "<redacted>");
+    assert_eq!(lines[0]["payload"]["host"], "absent.example");
+    assert_eq!(lines[0]["payload"]["via_secondary"], false);
 }
 
 /// A zone apex with no address of its own: the second source answers «no such
@@ -2130,10 +2348,253 @@ fn heard_a_query(sock: &UdpSocket) -> bool {
     sock.recv_from(&mut buf).is_ok()
 }
 
+#[test]
+fn secondary_tcp_retry_refuses_a_changed_binding() {
+    use crate::dns_egress::{SecondaryPreferredEgress, SecondarySource};
+    use std::net::TcpListener;
+    use std::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    for replacement in [
+        None,
+        Some(SecondarySource {
+            address: Ipv4Addr::new(127, 0, 0, 2),
+            interface_index: NonZeroU32::MIN,
+        }),
+        Some(SecondarySource {
+            address: Ipv4Addr::LOCALHOST,
+            interface_index: NonZeroU32::new(2).expect("index"),
+        }),
+    ] {
+        let (primary, primary_addr) = listening_dns();
+        // Windows can reserve a UDP port that the TCP allocator considers free.
+        let mut last_error = None;
+        let mut pair = None;
+        for _ in 0..64 {
+            let attempt = || -> std::io::Result<_> {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let server = udp.local_addr()?;
+                let tcp = TcpListener::bind(server)?;
+                Ok((tcp, udp, server))
+            };
+            match attempt() {
+                Ok(value) => {
+                    pair = Some(value);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let (tcp, udp, server) =
+            pair.unwrap_or_else(|| panic!("loopback TCP/UDP bind: {last_error:?}"));
+        tcp.set_nonblocking(true).expect("nonblocking");
+        udp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let source = Arc::new(Mutex::new(Some(SecondarySource {
+            address: Ipv4Addr::LOCALHOST,
+            interface_index: NonZeroU32::MIN,
+        })));
+        let changed = Arc::clone(&source);
+        let server_task = std::thread::spawn(move || {
+            let mut query = [0u8; 512];
+            let (size, peer) = udp.recv_from(&mut query).expect("udp query");
+            *changed.lock().expect("source") = replacement;
+            query[2] |= 0x82; // Response with TC set: retry would use the old binding.
+            udp.send_to(&query[..size], peer)
+                .expect("truncated response");
+        });
+        let rules = Arc::new(FakeRules {
+            primary: CanonicalRuleSet::from_rules(Vec::new()),
+            secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", "routed.example")]),
+        });
+        let oracle = Arc::new(
+            ActiveRuleHostOracle::new(rules, Arc::new(|| Some("S-1-5-21-1".into())))
+                .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+        );
+        let policy = SecondaryPreferredEgress::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(move || *source.lock().expect("source")),
+        )
+        .with_rule_hosts(oracle)
+        .with_rule_host_server(server);
+        let mut resolver =
+            DirectUdpUpstreamResolver::new(primary_addr, Duration::from_millis(300), 1)
+                .with_egress(Arc::new(policy));
+        resolver.pin_interface = |_, _, _| Ok(());
+        let result = resolver.resolve_tunnel_only_within(
+            "routed.example",
+            AddressFamily::Ipv4,
+            Duration::from_secs(2),
+        );
+        server_task.join().expect("server task");
+        assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+        assert!(
+            tcp.accept().is_err(),
+            "TCP SYN used a revoked secondary binding"
+        );
+        assert!(!heard_a_query(&primary), "revocation fell back to primary");
+    }
+}
+
+#[test]
+fn secondary_udp_does_not_send_after_binding_disappears() {
+    use crate::dns_egress::{SecondaryPreferredEgress, SecondarySource};
+    use std::num::NonZeroU32;
+
+    let (primary, primary_addr) = listening_dns();
+    let (secondary, secondary_addr) = listening_dns();
+    let reads = AtomicUsize::new(0);
+    let policy = SecondaryPreferredEgress::new(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::new(move || {
+            (reads.fetch_add(1, Ordering::Relaxed) == 0).then_some(SecondarySource {
+                address: Ipv4Addr::LOCALHOST,
+                interface_index: NonZeroU32::MIN,
+            })
+        }),
+    )
+    .with_rule_hosts(Arc::new(
+        ActiveRuleHostOracle::new(
+            Arc::new(FakeRules {
+                primary: CanonicalRuleSet::from_rules(Vec::new()),
+                secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", "routed.example")]),
+            }),
+            Arc::new(|| Some("S-1-5-21-1".into())),
+        )
+        .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+    ))
+    .with_rule_host_server(secondary_addr);
+    let mut resolver = DirectUdpUpstreamResolver::new(primary_addr, Duration::from_millis(100), 1)
+        .with_egress(Arc::new(policy));
+    resolver.pin_interface = |_, _, _| Ok(());
+    let result = resolver.resolve_tunnel_only_within(
+        "routed.example",
+        AddressFamily::Ipv4,
+        Duration::from_secs(1),
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert!(
+        !heard_a_query(&secondary),
+        "UDP query used a revoked secondary binding"
+    );
+    assert!(!heard_a_query(&primary), "revocation fell back to primary");
+}
+
+#[test]
+fn secondary_udp_refuses_a_different_served_sid_on_the_same_binding() {
+    use crate::dns_egress::{SecondaryPreferredEgress, SecondarySource};
+    use std::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    for replacement in [
+        vec!["S-1-5-21-2".to_owned()],
+        vec!["S-1-5-21-1".to_owned(), "S-1-5-21-2".to_owned()],
+    ] {
+        let (primary, primary_addr) = listening_dns();
+        let (secondary, secondary_addr) = listening_dns();
+        let served = Arc::new(Mutex::new(vec!["S-1-5-21-1".to_owned()]));
+        let observed = Arc::clone(&served);
+        let oracle = Arc::new(
+            ActiveRuleHostOracle::new(
+                Arc::new(FakeRules {
+                    primary: CanonicalRuleSet::from_rules(Vec::new()),
+                    secondary: CanonicalRuleSet::from_rules(vec![exact_rule(
+                        "r-s",
+                        "routed.example",
+                    )]),
+                }),
+                Arc::new(|| Some("S-1-5-21-1".into())),
+            )
+            .with_served(Arc::new(move || observed.lock().expect("served").clone())),
+        );
+        let policy = SecondaryPreferredEgress::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(move || {
+                *served.lock().expect("served") = replacement.clone();
+                Some(SecondarySource {
+                    address: Ipv4Addr::LOCALHOST,
+                    interface_index: NonZeroU32::MIN,
+                })
+            }),
+        )
+        .with_rule_hosts(oracle)
+        .with_rule_host_server(secondary_addr);
+        let mut resolver =
+            DirectUdpUpstreamResolver::new(primary_addr, Duration::from_millis(100), 1)
+                .with_egress(Arc::new(policy));
+        resolver.pin_interface = |_, _, _| Ok(());
+        let result = one_query(|| {
+            resolver.resolve_tunnel_only_within(
+                "routed.example",
+                AddressFamily::Ipv4,
+                Duration::from_secs(1),
+            )
+        });
+        assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+        assert!(
+            !heard_a_query(&secondary),
+            "DNS used a different served SID on the same binding"
+        );
+        assert!(!heard_a_query(&primary), "SID change fell back to primary");
+    }
+}
+
+#[test]
+fn secondary_ptr_does_not_send_or_retry_after_binding_disappears() {
+    use crate::dns_egress::{DnsEgress, SecondaryPreferredEgress};
+    use std::num::NonZeroU32;
+
+    let (secondary, secondary_addr) = listening_dns();
+    let (primary, primary_addr) = listening_dns();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    let policy = SecondaryPreferredEgress::new(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Arc::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            None
+        }),
+    )
+    .with_rule_hosts(Arc::new(
+        ActiveRuleHostOracle::new(
+            Arc::new(FakeRules {
+                primary: CanonicalRuleSet::from_rules(Vec::new()),
+                secondary: CanonicalRuleSet::from_rules(Vec::new()),
+            }),
+            Arc::new(|| Some("S-1-5-21-1".into())),
+        )
+        .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+    ));
+    let pinned = PinnedEgress {
+        egress: DnsEgress {
+            server: secondary_addr,
+            bind: Some(Ipv4Addr::LOCALHOST.into()),
+            interface_index: Some(NonZeroU32::MIN),
+            via_secondary: true,
+        },
+        owner: Some("S-1-5-21-1".into()),
+        policy: Arc::new(policy),
+    };
+    let mut resolver = DirectUdpUpstreamResolver::new(primary_addr, Duration::from_millis(100), 2)
+        .with_egress(Arc::new(pinned));
+    resolver.pin_interface = |_, _, _| Ok(());
+    assert!(resolver.resolve_ptr(Ipv4Addr::new(203, 0, 113, 9)).is_err());
+    assert!(
+        !heard_a_query(&secondary),
+        "PTR used a revoked secondary binding"
+    );
+    assert!(!heard_a_query(&primary), "PTR fell back to primary");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "revocation retried");
+}
+
 struct FixedTunnel(Option<crate::dns_egress::DnsEgress>);
 impl crate::dns_egress::DnsEgressPolicy for FixedTunnel {
     fn decide(&self, _attempt: u32) -> Option<crate::dns_egress::DnsEgress> {
         self.0
+    }
+
+    fn binding_is_current(&self, egress: &crate::dns_egress::DnsEgress) -> bool {
+        self.0.as_ref() == Some(egress)
     }
 }
 
@@ -2218,9 +2679,12 @@ fn rejected_secondary_binding_sends_no_udp_query_or_tcp_handshake() {
     };
     let host = "protected.example";
     assert!(resolver.resolve(host, AddressFamily::Ipv4).is_err());
-    let tcp_egress = crate::dns_egress::DnsEgress {
-        server: tcp.local_addr().expect("TCP server address"),
-        ..egress
+    let tcp_egress = BoundDnsEgress {
+        egress: crate::dns_egress::DnsEgress {
+            server: tcp.local_addr().expect("TCP server address"),
+            ..egress
+        },
+        owner: None,
     };
     assert!(resolver
         .attempt_tcp(&[], 1, host, 1, &tcp_egress, Duration::from_millis(50))
@@ -2253,10 +2717,10 @@ fn with_the_setting_off_only_additional_link_rule_hosts_skip_the_provider() {
         primary: CanonicalRuleSet::from_rules(vec![exact_rule("r-p", "main.example")]),
         secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", "tunnel.example")]),
     });
-    let oracle = Arc::new(ActiveRuleHostOracle::new(
-        rules,
-        Arc::new(|| Some("S-1-5-21-1".to_string())),
-    ));
+    let oracle = Arc::new(
+        ActiveRuleHostOracle::new(rules, Arc::new(|| Some("S-1-5-21-1".to_string())))
+            .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+    );
     let policy = crate::dns_egress::SecondaryPreferredEgress::new(
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(|| {
@@ -2345,6 +2809,29 @@ fn reverse_lookups_follow_dns_through_the_tunnel() {
 }
 
 #[test]
+fn shared_ptr_does_not_fall_back_to_primary_when_secondary_is_unavailable() {
+    let (provider, provider_addr) = listening_dns();
+    let (rules, served) = two_users();
+    let oracle = Arc::new(
+        ActiveRuleHostOracle::new(rules, Arc::new(|| Some(ALICE.into()))).with_served(served),
+    );
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let policy =
+        crate::dns_egress::SecondaryPreferredEgress::new(Arc::clone(&enabled), Arc::new(|| None))
+            .with_rule_hosts(oracle);
+    let resolver = DirectUdpUpstreamResolver::new(provider_addr, Duration::from_millis(30), 1)
+        .with_egress(Arc::new(policy));
+    assert!(resolver.resolve_ptr(ip(203, 0, 113, 9)).is_err());
+    assert!(
+        !heard_a_query(&provider),
+        "a refused PTR must not reach the provider"
+    );
+    enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = resolver.resolve_ptr(ip(203, 0, 113, 9));
+    assert!(heard_a_query(&provider), "feature off retains the provider");
+}
+
+#[test]
 fn secondary_rule_host_never_uses_system_dns_when_background_dns_cannot_use_secondary() {
     let (_silent, addr) = listening_dns();
     let routed = "routed.example";
@@ -2371,13 +2858,16 @@ fn secondary_rule_host_never_uses_system_dns_when_background_dns_cannot_use_seco
                 },
             );
         }
-        let oracle = Arc::new(ActiveRuleHostOracle::new(
-            Arc::new(FakeRules {
-                primary: CanonicalRuleSet::from_rules(Vec::new()),
-                secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", routed)]),
-            }),
-            Arc::new(|| Some("S-1-5-21-1".into())),
-        ));
+        let oracle = Arc::new(
+            ActiveRuleHostOracle::new(
+                Arc::new(FakeRules {
+                    primary: CanonicalRuleSet::from_rules(Vec::new()),
+                    secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", routed)]),
+                }),
+                Arc::new(|| Some("S-1-5-21-1".into())),
+            )
+            .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+        );
         let policy = crate::dns_egress::SecondaryPreferredEgress::new(
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(move || {

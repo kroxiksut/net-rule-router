@@ -3,7 +3,7 @@
 # below is missing.
 #
 # The script adds on its own what lib/service-paths.sh, lib/desktop-paths.sh
-# and the checkout already name: the service, nrr-cli, nrr-tui and their links
+# and the checkout already name: the service, nrr-cli, nrr-tui, nrr-ctl and their links
 # in /usr/bin, every tracked file of locales/ and presets/ (base); the unit,
 # the service alias, the logrotate and polkit files (service); the window, the
 # tray, their links, desktop entries and icons, every tracked QML file (gui);

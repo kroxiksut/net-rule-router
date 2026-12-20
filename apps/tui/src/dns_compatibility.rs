@@ -3,7 +3,9 @@ use nrr_shared::browser_dns_settings::{
 };
 use nrr_shared::display_text::display_text;
 use nrr_shared::ipc::IpcOperationName;
-use nrr_shared::ipc_payloads::{DnsCompatibilityDto, DnsCompatibilityStatus, SystemDnsPathStatus};
+use nrr_shared::ipc_payloads::{
+    DnsCompatibilityDto, DnsCompatibilityStatus, SystemDnsIsolationStatus, SystemDnsPathStatus,
+};
 use serde_json::json;
 
 use crate::backend::Reply;
@@ -53,6 +55,15 @@ pub const RESOLVER: Key = key(
     "settings.routing.dns-compatibility.resolver",
     "Our DNS listener: {listener}; system redirect: {redirect}; upstream DNS: {upstream}.",
 );
+pub(crate) fn system_dns_isolation(status: SystemDnsIsolationStatus) -> Option<Key> {
+    match status {
+        SystemDnsIsolationStatus::SharedUnverified => Some(key(
+            "settings.routing.dns-compatibility.shared-system-dns",
+            "System DNS may be shared. Per-user DNS isolation has not been verified.",
+        )),
+        SystemDnsIsolationStatus::Unchecked => None,
+    }
+}
 pub(crate) fn system_path(status: SystemDnsPathStatus) -> Key {
     match status {
         SystemDnsPathStatus::Reachable => key(
@@ -260,6 +271,9 @@ pub fn readiness(value: &str) -> Key {
 pub fn messages(app: &AppState, texts: &Texts) -> Vec<String> {
     let state = &app.dns_compatibility;
     let mut lines = vec![texts.get(status(state))];
+    if let Some(notice) = system_dns_isolation(state.system_dns_isolation) {
+        lines.push(texts.get(notice));
+    }
     if state.history_incomplete {
         lines.push(texts.get(HISTORY_INCOMPLETE));
     }
@@ -446,6 +460,9 @@ pub fn keys() -> Vec<Key> {
         .map(system_path),
     );
     keys.extend(["confirmed", "suspected"].map(evidence));
+    keys.extend(system_dns_isolation(
+        SystemDnsIsolationStatus::SharedUnverified,
+    ));
     keys.extend(
         [
             BrowserDnsBrowser::Chrome,

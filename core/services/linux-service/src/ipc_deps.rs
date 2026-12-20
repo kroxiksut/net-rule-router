@@ -612,6 +612,9 @@ pub(crate) fn build_ipc_surface(
     // user cannot open a file below a directory they cannot traverse.
     let deps = deps
         .with_browser_policy_state(Arc::clone(&stats_state_conn))
+        .with_ctl_rules_source(Arc::new(ProductionRulesProvider::new(Arc::clone(
+            &stats_state_conn,
+        ))))
         .with_conn_trace_expectation(
             expectation_rules,
             Arc::new(

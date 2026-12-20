@@ -294,6 +294,9 @@ impl IpcServer for WindowsNamedPipeServer {
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             worker_shutdown: Arc::new(AtomicBool::new(false)),
             active_count: Arc::new(AtomicUsize::new(0)),
+            first_frame_closed_reported: Arc::new(AtomicBool::new(false)),
+            first_frame_invalid_reported: Arc::new(AtomicBool::new(false)),
+            global_cap_reported: AtomicBool::new(false),
             worker_handles: Arc::new(Mutex::new(Vec::new())),
             event_bus: self.event_bus.clone(),
             per_sid: Arc::clone(&self.per_sid),
@@ -334,6 +337,9 @@ pub struct WindowsNamedPipeAcceptor {
     /// Concurrent connection count. Accept ticks busy-close inbound
     /// connections when the count is at `MAX_CONCURRENT_CONNECTIONS`.
     active_count: Arc<AtomicUsize>,
+    first_frame_closed_reported: Arc<AtomicBool>,
+    first_frame_invalid_reported: Arc<AtomicBool>,
+    global_cap_reported: AtomicBool,
     per_sid: Arc<PerPrincipalSlots<String>>,
     /// Worker handles for `join_workers`. Periodically pruned of
     /// finished entries so the vec does not grow unboundedly.
@@ -470,8 +476,9 @@ impl IpcAcceptor for WindowsNamedPipeAcceptor {
             Ok(()) => true,
             Err(e) => {
                 let code = e.code().0 as u32;
-                if code == 535 {
-                    // ERROR_PIPE_CONNECTED — client already attached.
+                if code == 0x80070217 || code == 535 {
+                    // ERROR_PIPE_CONNECTED — client already attached. The
+                    // Windows bindings normally return the HRESULT form.
                     true
                 } else if code == 0x800703E5 || code == 997 {
                     // ERROR_IO_PENDING (997 / 0x800703E5 HRESULT form) —
@@ -531,6 +538,9 @@ impl IpcAcceptor for WindowsNamedPipeAcceptor {
         // Throttle: busy-close if at cap. Idle outcome — the supervisor keeps
         // ticking; this is normal load shedding, not policy failure.
         if self.active_count.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+            if !self.global_cap_reported.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "nrr::ipc", msg_key = "svc-ipc-global-connection-cap", "service connection capacity reached");
+            }
             send_busy_close(pipe);
             return AcceptOutcome::Idle;
         }
@@ -544,6 +554,8 @@ impl IpcAcceptor for WindowsNamedPipeAcceptor {
         let registry_clone = self.active_sids.clone();
         let event_bus_clone = self.event_bus.clone();
         let per_sid_clone = Arc::clone(&self.per_sid);
+        let first_frame_closed_reported = Arc::clone(&self.first_frame_closed_reported);
+        let first_frame_invalid_reported = Arc::clone(&self.first_frame_invalid_reported);
         // The slot is a GUARD, not a pair of counter writes: a panic in
         // dispatch unwinds past a trailing `fetch_sub` and leaks the slot, and
         // thirty-two of those close the transport for good.
@@ -561,6 +573,8 @@ impl IpcAcceptor for WindowsNamedPipeAcceptor {
                     registry_clone,
                     event_bus_clone,
                     &per_sid_clone,
+                    first_frame_closed_reported,
+                    first_frame_invalid_reported,
                 );
             });
 
@@ -752,6 +766,8 @@ fn handle_connection(
     active_sids: Option<Arc<ActiveSidRegistry>>,
     event_bus: Option<Arc<EventBus>>,
     per_sid: &Arc<PerPrincipalSlots<String>>,
+    first_frame_closed_reported: Arc<AtomicBool>,
+    first_frame_invalid_reported: Arc<AtomicBool>,
 ) {
     let pipe = pipe.0;
     // TODO: `audit` is unused; a rejected client (svc-ipc-client-rejected) is
@@ -819,7 +835,14 @@ fn handle_connection(
     // and bypass the `unsafe impl Send` on the wrapper.
     let reader_handle = thread::Builder::new()
         .name("nrr-ipc-reader".into())
-        .spawn(move || run_reader_loop(reader_pipe, reader_tx))
+        .spawn(move || {
+            run_reader_loop(
+                reader_pipe,
+                reader_tx,
+                first_frame_closed_reported,
+                first_frame_invalid_reported,
+            )
+        })
         .ok();
 
     let mut writer = match PipeIo::new(pipe) {
@@ -840,6 +863,9 @@ fn handle_connection(
         }
     };
     let mut subscription_id: Option<String> = None;
+    // The executable proves the ctl ceiling. Until it successfully declares a
+    // kind, admit only its existing read-only surface on this connection.
+    let mut ctl_declared_profile = None;
 
     // Step 2: serve frames until error or shutdown.
     while !shutdown.load(Ordering::SeqCst) {
@@ -851,8 +877,33 @@ fn handle_connection(
                     request_id = %request.request_id,
                     "request received"
                 );
+                let ctl_next_profile = if identity.profile
+                    == nrr_shared::ipc::IpcClientProfile::CtlAutomation
+                    && request.operation == nrr_shared::ipc::IpcOperationName::ContractNegotiate
+                {
+                    serde_json::from_value::<nrr_shared::ipc_payloads::ContractNegotiateRequest>(
+                        request.payload.clone(),
+                    )
+                    .ok()
+                    .map(|negotiation| {
+                        narrowed_ctl_profile(
+                            identity.profile,
+                            ctl_declared_profile,
+                            negotiation.client_kind.declared_ceiling(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let request_profile = if identity.profile
+                    == nrr_shared::ipc::IpcClientProfile::CtlAutomation
+                {
+                    ctl_declared_profile.unwrap_or(nrr_shared::ipc::IpcClientProfile::CtlReadOnly)
+                } else {
+                    identity.profile
+                };
                 let ctx = IpcRequestContext {
-                    client_profile: identity.profile,
+                    client_profile: request_profile,
                     caller_is_elevated: identity.caller_is_elevated,
                     caller_principal: nrr_service_runtime::UserPrincipal::from_windows_sid(
                         &identity.caller_sid,
@@ -864,6 +915,11 @@ fn handle_connection(
                 };
 
                 let response = router.dispatch(request, ctx);
+                if response.ok {
+                    if let Some(profile) = ctl_next_profile {
+                        ctl_declared_profile = Some(profile);
+                    }
+                }
                 tracing::trace!(
                     target: "nrr::ipc",
                     ok = response.ok,
@@ -991,6 +1047,14 @@ fn handle_connection(
     // _registry_guard drops here → on_disconnect.
 }
 
+fn narrowed_ctl_profile(
+    observed: nrr_shared::ipc::IpcClientProfile,
+    current: Option<nrr_shared::ipc::IpcClientProfile>,
+    declared: nrr_shared::ipc::IpcClientProfile,
+) -> nrr_shared::ipc::IpcClientProfile {
+    current.unwrap_or(observed).narrowed_by(declared)
+}
+
 /// Message types from the reader sub-thread to the main connection loop.
 /// Bounded mpsc keeps the reader from racing too far ahead of the
 /// dispatcher.
@@ -1024,7 +1088,12 @@ fn attach_waker(
 /// Body of the per-connection reader thread. Lives behind a fn boundary
 /// so Rust 2021's disjoint capture analysis does not flag the closure as
 /// `!Send` when it accesses the `HANDLE` field of `SendableHandle`.
-fn run_reader_loop(pipe: SendableHandle, reader_tx: std::sync::mpsc::SyncSender<ReaderMsg>) {
+fn run_reader_loop(
+    pipe: SendableHandle,
+    reader_tx: std::sync::mpsc::SyncSender<ReaderMsg>,
+    first_frame_closed_reported: Arc<AtomicBool>,
+    first_frame_invalid_reported: Arc<AtomicBool>,
+) {
     let mut io = match PipeIo::new(pipe.0) {
         Ok(io) => io,
         Err(e) => {
@@ -1047,11 +1116,22 @@ fn run_reader_loop(pipe: SendableHandle, reader_tx: std::sync::mpsc::SyncSender<
         }) {
             Ok(InboundFrame::Request(req)) => ReaderMsg::Request(req),
             Ok(InboundFrame::UnsupportedOperation(answer)) => ReaderMsg::Unsupported(answer),
+            Err(e) if first && e.is_transport_dead() => {
+                if !first_frame_closed_reported.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "nrr::ipc", msg_key = "svc-ipc-first-frame-closed", "client connection closed before the first frame");
+                }
+                ReaderMsg::Closed
+            }
             Err(e) if e.is_transport_dead() => ReaderMsg::Closed,
             // Nothing arrived in the window — a read that timed out reaches us
             // as a broken frame. Treat it as a client that never introduced
             // itself and give the slot back, rather than as a protocol offence.
-            Err(_) if first => ReaderMsg::Closed,
+            Err(_) if first => {
+                if !first_frame_invalid_reported.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "nrr::ipc", msg_key = "svc-ipc-first-frame-invalid", "client sent an invalid first frame");
+                }
+                ReaderMsg::Closed
+            }
             Err(_) => ReaderMsg::Malformed,
         };
         if first {
@@ -1297,6 +1377,52 @@ impl Write for PipeIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctl_handshake_never_widens_an_earlier_declaration() {
+        use nrr_shared::ipc::IpcClientProfile::{
+            CtlReadOnly, CtlRulesWriter, Denied, GuiInteractive,
+        };
+        assert_eq!(
+            narrowed_ctl_profile(CtlRulesWriter, None, CtlReadOnly),
+            CtlReadOnly
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlRulesWriter, None, CtlRulesWriter),
+            CtlRulesWriter
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlRulesWriter, Some(CtlReadOnly), CtlRulesWriter),
+            Denied
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlRulesWriter, None, GuiInteractive),
+            Denied
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlRulesWriter, Some(Denied), CtlRulesWriter),
+            Denied
+        );
+    }
+
+    #[test]
+    fn connection_writer_cannot_change_a_prior_rules_or_read_only_declaration() {
+        use nrr_shared::ipc::IpcClientProfile::{
+            CtlAutomation, CtlConnectionWriter, CtlReadOnly, CtlRulesWriter, Denied,
+        };
+        assert_eq!(
+            narrowed_ctl_profile(CtlAutomation, None, CtlConnectionWriter),
+            CtlConnectionWriter
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlAutomation, Some(CtlReadOnly), CtlConnectionWriter),
+            Denied
+        );
+        assert_eq!(
+            narrowed_ctl_profile(CtlAutomation, Some(CtlRulesWriter), CtlConnectionWriter),
+            Denied
+        );
+    }
     use nrr_service_runtime::{IpcHandlerRegistry, NoopIpcAuditEmitter};
     use nrr_shared::ipc_wire::read_frame;
 
@@ -1309,6 +1435,148 @@ mod tests {
     #[test]
     fn max_concurrent_connections_is_documented_value() {
         assert_eq!(MAX_CONCURRENT_CONNECTIONS, 32);
+    }
+
+    #[test]
+    fn a_peer_closed_before_its_first_frame_leaves_a_bounded_diagnostic() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        tracing::subscriber::with_default(subscriber, || {
+            let reported = Arc::new(AtomicBool::new(false));
+            for _ in 0..2 {
+                let (server, client) = overlapped_pipe_pair("first-frame-diagnostic");
+                // SAFETY: this test owns the connected client handle.
+                unsafe {
+                    let _ = CloseHandle(client);
+                }
+                let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+                run_reader_loop(
+                    SendableHandle(server),
+                    tx,
+                    Arc::clone(&reported),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                // SAFETY: the reader returned and this test owns the server handle.
+                unsafe {
+                    let _ = CloseHandle(server);
+                }
+            }
+        });
+        let logs = std::fs::read_dir(dir.path())
+            .expect("logs")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect::<String>();
+        assert_eq!(
+            logs.matches("diag.event.svc-ipc-first-frame-closed")
+                .count(),
+            1,
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_first_frame_leaves_a_bounded_diagnostic_without_content() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        tracing::subscriber::with_default(subscriber, || {
+            let reported = Arc::new(AtomicBool::new(false));
+            for _ in 0..2 {
+                let (server, client) = overlapped_pipe_pair("first-frame-invalid");
+                let mut peer = PipeIo::new(client).expect("pipe io");
+                peer.write_all(&[0, 0, 0, 0]).expect("zero-length frame");
+                let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+                run_reader_loop(
+                    SendableHandle(server),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::clone(&reported),
+                );
+                drop(peer);
+                // SAFETY: this test owns both handles after the reader returned.
+                unsafe {
+                    let _ = CloseHandle(client);
+                    let _ = CloseHandle(server);
+                }
+            }
+        });
+        let logs = std::fs::read_dir(dir.path())
+            .expect("logs")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect::<String>();
+        assert_eq!(
+            logs.matches("diag.event.svc-ipc-first-frame-invalid")
+                .count(),
+            1,
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn global_connection_capacity_refusal_leaves_a_bounded_diagnostic() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let server = WindowsNamedPipeServer::new(empty_router(), empty_audit());
+        let name = server.pipe_name();
+        let acceptor = WindowsNamedPipeAcceptor {
+            router: Arc::clone(&server.router),
+            audit: Arc::clone(&server.audit),
+            security: Arc::new(PipeSecurityAttributes::for_pipe().expect("security")),
+            active_sids: None,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            worker_shutdown: Arc::new(AtomicBool::new(false)),
+            active_count: Arc::new(AtomicUsize::new(MAX_CONCURRENT_CONNECTIONS)),
+            first_frame_closed_reported: Arc::new(AtomicBool::new(false)),
+            first_frame_invalid_reported: Arc::new(AtomicBool::new(false)),
+            global_cap_reported: AtomicBool::new(false),
+            worker_handles: Arc::new(Mutex::new(Vec::new())),
+            event_bus: None,
+            per_sid: Arc::clone(&server.per_sid),
+            pipe_name: Arc::clone(&server.pipe_name),
+            accept_watch: None,
+            held: Arc::clone(&server.held),
+            in_connect: Arc::new(AtomicBool::new(false)),
+        };
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..2 {
+                let pipe_name = name.clone();
+                let peer = std::thread::spawn(move || {
+                    let pipe = connect_test_client(&pipe_name).expect("connect");
+                    let mut io = PipeIo::new(pipe).expect("pipe io");
+                    let _: serde_json::Value = read_frame(&mut io).expect("busy response");
+                    // SAFETY: this test owns the client handle.
+                    unsafe {
+                        let _ = CloseHandle(pipe);
+                    }
+                });
+                assert!(matches!(acceptor.accept_one(), AcceptOutcome::Idle));
+                peer.join().expect("peer");
+            }
+        });
+        let logs = std::fs::read_dir(dir.path())
+            .expect("logs")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("read"))
+            .collect::<String>();
+        assert_eq!(
+            logs.matches("diag.event.svc-ipc-global-connection-cap")
+                .count(),
+            1,
+            "{logs}"
+        );
     }
 
     fn empty_router() -> Arc<IpcRouter> {
@@ -1581,6 +1849,47 @@ mod tests {
         let outcome = supervisor.join().expect("supervisor thread");
         assert!(matches!(outcome, AcceptOutcome::Connected));
 
+        acceptor.request_shutdown();
+        acceptor.join_workers();
+    }
+
+    #[test]
+    fn client_connected_before_accept_receives_the_server_reply() {
+        let server = WindowsNamedPipeServer::new(empty_router(), empty_audit());
+        let pipe_name = server.pipe_name();
+        let acceptor: Arc<dyn IpcAcceptor> = Arc::from(server.bind().expect("bind"));
+        let first_acceptor = Arc::clone(&acceptor);
+        let first = thread::spawn(move || first_acceptor.accept_one());
+        thread::sleep(Duration::from_millis(50));
+        let first_client = connect_test_client(&pipe_name).expect("first client connects");
+        let mut first_io = PipeIo::new(first_client).expect("first client pipe");
+        first_io.set_timeout(Some(Duration::from_secs(5)));
+        let _: IpcResponseEnvelope = read_frame(&mut first_io).expect("first reply");
+        unsafe {
+            let _ = CloseHandle(first_client);
+        }
+        assert!(matches!(
+            first.join().expect("first accept"),
+            AcceptOutcome::Connected
+        ));
+        let client = connect_test_client(&pipe_name).expect("client connects before accept");
+        let acc_for_thread = Arc::clone(&acceptor);
+        let supervisor = thread::spawn(move || acc_for_thread.accept_one());
+        let mut io = PipeIo::new(client).expect("client pipe");
+        io.set_timeout(Some(Duration::from_secs(5)));
+        let response: IpcResponseEnvelope =
+            read_frame(&mut io).expect("server replies to the already connected client");
+        assert_eq!(
+            response.error.expect("rejection").code,
+            IpcErrorCode::Forbidden
+        );
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+        assert!(matches!(
+            supervisor.join().expect("supervisor"),
+            AcceptOutcome::Connected
+        ));
         acceptor.request_shutdown();
         acceptor.join_workers();
     }

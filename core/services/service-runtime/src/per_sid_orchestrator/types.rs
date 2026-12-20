@@ -247,6 +247,12 @@ pub trait RulesProvider: Send + Sync {
         self.active_rules_for(principal)
     }
 
+    /// Read the stored book and its content revision together for a reviewed
+    /// edit. An unavailable source is an error, never an empty rule set.
+    fn stored_book_for_review(&self, _principal: &str) -> Result<(Option<String>, String), String> {
+        Err("stored rules review is unavailable".to_owned())
+    }
+
     /// A name for the book [`Self::stored_rules_for`] returns, read without
     /// decoding it: an unchanged name is an unchanged book. `None` when the
     /// provider cannot name it; the caller then re-reads on its own clock.

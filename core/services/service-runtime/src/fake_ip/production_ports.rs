@@ -66,7 +66,17 @@ impl UpstreamAddressResolver for CacheUpstreamResolver {
 pub struct ConfirmedNameResolver {
     resolver: Arc<dyn DnsResolverPort>,
     cache: Arc<Mutex<dyn CacheRepository + Send>>,
-    memo: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    memo: Mutex<HashMap<NameMemoKey, (Vec<IpAddr>, Instant, Duration)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum NameMemoKey {
+    Legacy(String),
+    Owner {
+        sid: String,
+        route: RouteRole,
+        hostname: String,
+    },
 }
 
 /// How long a dial-time answer is reused before asking again. Long enough to
@@ -90,28 +100,37 @@ impl ConfirmedNameResolver {
         }
     }
 
-    fn remembered(&self, hostname: &str) -> Option<Vec<IpAddr>> {
+    fn remembered(&self, key: &NameMemoKey) -> Option<Vec<IpAddr>> {
         let memo = self.memo.lock().unwrap_or_else(|p| p.into_inner());
-        memo.get(hostname)
-            .filter(|(_, at)| at.elapsed() < NAME_MEMO_TTL)
-            .map(|(ips, _)| ips.clone())
+        memo.get(key)
+            .filter(|(_, at, ttl)| at.elapsed() < *ttl)
+            .map(|(ips, _, _)| ips.clone())
     }
 
-    fn remember(&self, hostname: &str, addresses: &[IpAddr]) {
+    fn remember(&self, key: NameMemoKey, addresses: &[IpAddr], ttl_seconds: Option<u32>) {
+        let ttl = ttl_seconds
+            .map(|seconds| Duration::from_secs(u64::from(seconds)))
+            .unwrap_or(NAME_MEMO_TTL)
+            .min(NAME_MEMO_TTL);
+        if ttl.is_zero() {
+            return;
+        }
         let mut memo = self.memo.lock().unwrap_or_else(|p| p.into_inner());
         if memo.len() >= NAME_MEMO_CAP {
             memo.clear();
         }
-        memo.insert(hostname.to_string(), (addresses.to_vec(), Instant::now()));
+        memo.insert(key, (addresses.to_vec(), Instant::now(), ttl));
     }
 }
 
 impl RelayNameResolver for ConfirmedNameResolver {
     fn resolve(&self, hostname: &str) -> Vec<IpAddr> {
-        if let Some(known) = self.remembered(hostname) {
+        let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
+        let key = NameMemoKey::Legacy(hostname.clone());
+        if let Some(known) = self.remembered(&key) {
             return known;
         }
-        let Ok(record) = self.resolver.resolve(hostname, AddressFamily::Ipv4) else {
+        let Ok(record) = self.resolver.resolve(&hostname, AddressFamily::Ipv4) else {
             // Remember nothing on failure: the next connection attempt — often
             // the browser's own retry a second later — should try again.
             return Vec::new();
@@ -120,7 +139,7 @@ impl RelayNameResolver for ConfirmedNameResolver {
         if addresses.is_empty() {
             return addresses;
         }
-        self.remember(hostname, &addresses);
+        self.remember(key, &addresses, record.ttl_seconds);
         // Write it where every other surface reads from, so the routes and
         // filters for this host stop being empty as well — the relay carrying
         // the flow is only half the job.
@@ -143,6 +162,46 @@ impl RelayNameResolver for ConfirmedNameResolver {
             }
         }
         addresses
+    }
+
+    fn resolve_for(&self, hostname: &str, owner: Option<&str>, route: RouteRole) -> Vec<IpAddr> {
+        let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
+        let Some(sid) = owner.filter(|sid| !sid.is_empty()) else {
+            // An unknown owner must not consume or populate a personal memo.
+            return self
+                .resolver
+                .resolve(&hostname, AddressFamily::Ipv4)
+                .map(|record| record.addresses)
+                .unwrap_or_default();
+        };
+        let key = NameMemoKey::Owner {
+            sid: sid.to_ascii_uppercase(),
+            route,
+            hostname: hostname.clone(),
+        };
+        if let Some(known) = self.remembered(&key) {
+            return known;
+        }
+        let Ok(record) = self.resolver.resolve(&hostname, AddressFamily::Ipv4) else {
+            return Vec::new();
+        };
+        if !record.addresses.is_empty()
+            && record.ttl_seconds.is_some()
+            && hostname.len() <= 253
+            && sid.len() <= 256
+        {
+            let addresses: Vec<_> = record
+                .addresses
+                .iter()
+                .copied()
+                .take(super::dialer::MAX_DIAL_ADDRESSES)
+                .collect();
+            self.remember(key, &addresses, record.ttl_seconds);
+            return addresses;
+        }
+        // The resolver and its egress are still shared. Do not write a
+        // flow-scoped answer to the common persistent FQDN cache.
+        record.addresses
     }
 }
 
@@ -629,6 +688,118 @@ mod tests {
     };
     use nrr_domain::RuleId;
     use std::net::Ipv4Addr;
+
+    struct ChangingDns(std::sync::atomic::AtomicUsize, u32);
+
+    impl DnsResolverPort for ChangingDns {
+        fn resolve(
+            &self,
+            hostname: &str,
+            _: AddressFamily,
+        ) -> Result<nrr_platform_api::dns::ResolvedRecord, nrr_platform_api::dns::DnsResolverError>
+        {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(nrr_platform_api::dns::ResolvedRecord {
+                canonical_hostname: nrr_platform_api::dns::canonicalize_hostname(hostname),
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, (n % 256) as u8))],
+                ttl_seconds: Some(self.1),
+            })
+        }
+    }
+
+    fn memo_fixture(
+        ttl: u32,
+    ) -> (
+        Arc<ChangingDns>,
+        ConfirmedNameResolver,
+        crate::fqdn_cache_lookup::SqliteFqdnCacheLookup,
+    ) {
+        use nrr_domain::decision_lookup::FreshnessThresholds;
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::store::SqliteCacheStore;
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        let runner = SqliteMigrationRunner::for_cache_db(conn);
+        runner.run_pending_migrations().expect("migrate");
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> =
+            Arc::new(Mutex::new(SqliteCacheStore::new(
+                runner.into_connection(),
+                FreshnessThresholds::default_production(),
+            )));
+        let dns = Arc::new(ChangingDns(Default::default(), ttl));
+        let lookup = crate::fqdn_cache_lookup::SqliteFqdnCacheLookup::new(
+            Arc::clone(&cache),
+            FreshnessThresholds::default_production(),
+        );
+        let resolver = ConfirmedNameResolver::new(dns.clone(), cache);
+        (dns, resolver, lookup)
+    }
+
+    #[test]
+    fn owner_memo_separates_users_and_routes_and_canonicalizes_names() {
+        let (dns, resolver, lookup) = memo_fixture(60);
+        let alice = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        assert_eq!(
+            alice,
+            resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary)
+        );
+        let bob = resolver.resolve_for("example.com", Some("S-1-5-21-2"), RouteRole::Secondary);
+        let primary = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Primary);
+        assert_ne!(alice, bob);
+        assert_ne!(alice, primary);
+        assert_eq!(dns.0.load(Ordering::SeqCst), 3);
+        assert!(
+            lookup.ips_for_hostname("example.com").is_empty(),
+            "personal answers must not enter the shared database"
+        );
+    }
+
+    #[test]
+    fn owner_memo_canonicalizes_equivalent_names() {
+        let (dns, resolver, _) = memo_fixture(60);
+        let first = resolver.resolve_for("Example.COM.", Some("S-1-5-21-1"), RouteRole::Secondary);
+        let second = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        assert_eq!(first, second);
+        assert_eq!(dns.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn owner_memo_never_reuses_a_personal_answer_without_an_owner() {
+        let (dns, resolver, _) = memo_fixture(60);
+        let personal =
+            resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        let unknown = resolver.resolve_for("example.com", None, RouteRole::Secondary);
+        let again = resolver.resolve_for("example.com", None, RouteRole::Secondary);
+        assert_ne!(personal, unknown);
+        assert_ne!(unknown, again);
+        assert_eq!(dns.0.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn owner_memo_does_not_extend_zero_dns_ttl() {
+        let (dns, resolver, _) = memo_fixture(0);
+        let _ = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        let _ = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        assert_eq!(dns.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn owner_memo_is_bounded_across_users_and_routes() {
+        let (dns, resolver, _) = memo_fixture(60);
+        for n in 0..=NAME_MEMO_CAP {
+            let _ = resolver.resolve_for(
+                &format!("h{n}.example"),
+                Some(if n % 2 == 0 {
+                    "S-1-5-21-1"
+                } else {
+                    "S-1-5-21-2"
+                }),
+                RouteRole::Secondary,
+            );
+        }
+        let _ = resolver.resolve_for("h0.example", Some("S-1-5-21-1"), RouteRole::Secondary);
+        assert_eq!(dns.0.load(Ordering::SeqCst), NAME_MEMO_CAP + 2);
+    }
 
     /// `on_flow_opened` runs while a TCP connection is being established, so it
     /// must hand the fact over and return without waiting on SID resolution or

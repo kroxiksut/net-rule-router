@@ -83,6 +83,29 @@ pub trait WfpEnginePort: Send + Sync {
         &self,
         token: &WfpEngineToken,
     ) -> Result<Vec<WfpFilterRecord>, PlatformError>;
+
+    /// Enumerate all supported layers, failing if any layer could not be read.
+    /// This does not establish how WFP will classify a particular connection.
+    fn wfp_enumerate_our_filters_complete(
+        &self,
+        _token: &WfpEngineToken,
+    ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "complete WFP filter enumeration is unavailable",
+        })
+    }
+
+    /// Read back complete app guard pairs against their expected conditions.
+    /// A match is diagnostic evidence of installed filters, not a packet verdict.
+    fn wfp_verify_app_guard_pairs(
+        &self,
+        _token: &WfpEngineToken,
+        _specs: &[WfpFilterSpec],
+    ) -> Result<bool, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "strict WFP app guard readback is unavailable",
+        })
+    }
 }
 
 /// Everything the Windows apply layer needs from the OS: the neutral route
@@ -149,6 +172,7 @@ pub struct MockWindowsApi {
     fail_commit_response: Mutex<Option<bool>>,
     drop_next_abort: Mutex<bool>,
     hide_wfp_enumeration: Mutex<bool>,
+    incomplete_wfp_enumeration: Mutex<bool>,
     next_wfp_enumeration_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     next_engine_token: Mutex<u64>,
     #[allow(dead_code)]
@@ -181,6 +205,7 @@ impl MockWindowsApi {
             fail_commit_response: Mutex::new(None),
             drop_next_abort: Mutex::new(false),
             hide_wfp_enumeration: Mutex::new(false),
+            incomplete_wfp_enumeration: Mutex::new(false),
             next_wfp_enumeration_hook: Mutex::new(None),
             next_engine_token: Mutex::new(1),
             next_filter_id: Mutex::new(1),
@@ -227,6 +252,12 @@ impl MockWindowsApi {
     /// Model enumeration that omits filters even though key deletion works.
     pub fn hide_wfp_enumeration(&self, hide: bool) {
         *self.hide_wfp_enumeration.lock().unwrap() = hide;
+    }
+
+    /// Simulate a layer that could not be enumerated while other rows remain
+    /// available to best-effort cleanup.
+    pub fn set_incomplete_wfp_enumeration(&self, incomplete: bool) {
+        *self.incomplete_wfp_enumeration.lock().unwrap() = incomplete;
     }
 
     /// Coordinate a bounded race at the next enumeration's engine boundary.
@@ -564,6 +595,19 @@ impl WfpEnginePort for MockWindowsApi {
             return Ok(Vec::new());
         }
         Ok(self.wfp_filters.lock().unwrap().clone())
+    }
+
+    fn wfp_enumerate_our_filters_complete(
+        &self,
+        token: &WfpEngineToken,
+    ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+        if *self.incomplete_wfp_enumeration.lock().unwrap() {
+            return Err(PlatformError::Transient {
+                operation: "enumerate WFP filters",
+                detail: "a layer could not be read".to_string(),
+            });
+        }
+        self.wfp_enumerate_our_filters(token)
     }
 }
 

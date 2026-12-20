@@ -205,3 +205,76 @@ fn a_declined_narrow_sync_falls_back_to_the_full_route_pass() {
     assert_eq!(calls.scoped.lock().unwrap().len(), 1);
     assert_eq!(*calls.full.lock().unwrap(), 1);
 }
+
+#[test]
+fn dns_evidence_is_withdrawn_before_route_sync_without_removing_filters_or_other_users() {
+    for reconcile in [false, true] {
+        let sid = if reconcile {
+            "S-1-5-21-sync-reconcile"
+        } else {
+            "S-1-5-21-sync-install"
+        };
+        let other = "S-1-5-21-sync-other";
+        let third = "S-1-5-21-sync-third";
+        let old = Ipv4Addr::new(192, 0, 2, 70);
+        let api = Arc::new(MockWindowsApi::new());
+        let session = Arc::new(
+            WfpSession::open(Arc::clone(&api) as Arc<dyn WindowsApiPort>).expect("session"),
+        );
+        let source = Arc::new(ScriptedSource::default());
+        let rules = Arc::new(ScriptedRules::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let register = crate::enforced_addresses::global_enforced_addresses();
+        let hook: RouteSyncHook = {
+            let register = Arc::clone(&register);
+            let api = Arc::clone(&api);
+            let observed = Arc::clone(&observed);
+            Arc::new(move || {
+                observed.lock().expect("observations").push((
+                    register.is_enforced(sid, old),
+                    register.is_enforced(other, old),
+                    register.is_enforced(third, old),
+                    api.wfp_filters.lock().expect("filters").len(),
+                ));
+                Ok(())
+            })
+        };
+        let orch = PerSidApplyOrchestrator::new(
+            session,
+            Arc::clone(&source) as Arc<dyn RoutePolicySource>,
+            Arc::clone(&rules) as Arc<dyn RulesProvider>,
+            Arc::new(MockFqdnCacheLookup::new()) as Arc<dyn FqdnCacheLookup>,
+            Arc::new(CollectAudit::default()) as Arc<dyn PerSidApplyAudit>,
+        )
+        .with_kill_switch_resolver(Arc::new(|_, _| Some(full_ks_resolution())))
+        .with_route_sync(hook);
+        source.set(sid, snap_block("Wi-Fi", "TAP"));
+        rules.set(rules_with_secondary_ip(old));
+        if reconcile {
+            orch.install_for_sid(sid).expect("initial install");
+            rules.set(rules_with_secondary_ips(&[
+                old,
+                Ipv4Addr::new(192, 0, 2, 71),
+            ]));
+        }
+        let live_before = api.wfp_filters.lock().expect("filters").len();
+        register.publish(sid, [old]);
+        register.publish(other, [old]);
+        register.publish(third, [old]);
+        observed.lock().expect("observations").clear();
+        if reconcile {
+            orch.reconcile_secondary_coverage(sid).expect("reconcile");
+        } else {
+            orch.install_for_sid(sid).expect("install");
+        }
+        let calls = observed.lock().expect("observations").clone();
+        register.forget(sid);
+        register.forget(other);
+        register.forget(third);
+        assert_eq!(
+            calls,
+            vec![(false, true, true, live_before)],
+            "reconcile={reconcile}"
+        );
+    }
+}

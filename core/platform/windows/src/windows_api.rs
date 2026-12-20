@@ -71,6 +71,14 @@ impl RouteTablePort for ProductionWindowsApi {
         production_get_ip_forward_table()
     }
 
+    #[cfg(windows)]
+    fn observe_unbound_egress(
+        &self,
+        destination: std::net::IpAddr,
+    ) -> Result<std::num::NonZeroU64, PlatformError> {
+        crate::win32_ffi::route_table::observe_unbound_egress(destination)
+    }
+
     fn create_ip_forward_entry(&self, entry: &RouteEntry) -> Result<(), PlatformError> {
         // Real CreateIpForwardEntry2 on Windows.
         production_create_ip_forward_entry(entry)
@@ -169,6 +177,41 @@ impl WfpEnginePort for ProductionWindowsApi {
         // Real FwpmFilterCreateEnumHandle0 + FwpmFilterEnum0 +
         // FwpmFilterDestroyEnumHandle0 on Windows.
         production_wfp_enumerate_our_filters(token)
+    }
+
+    fn wfp_enumerate_our_filters_complete(
+        &self,
+        token: &WfpEngineToken,
+    ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::win32_ffi::wfp_filter::enumerate_our_filters_complete(token)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = token;
+            Err(PlatformError::NotSupported {
+                reason: "complete WFP filter enumeration requires Windows",
+            })
+        }
+    }
+
+    fn wfp_verify_app_guard_pairs(
+        &self,
+        token: &WfpEngineToken,
+        specs: &[WfpFilterSpec],
+    ) -> Result<bool, PlatformError> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::win32_ffi::wfp_filter::verify_app_guard_pairs(token, specs)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (token, specs);
+            Err(PlatformError::NotSupported {
+                reason: "strict WFP app guard readback requires Windows",
+            })
+        }
     }
 }
 

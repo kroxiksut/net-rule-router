@@ -12,8 +12,15 @@
 //! - **Linux / macOS** — systemd-resolved / `resolv.conf`, `scutil` (future).
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use crate::error::PlatformError;
+
+/// Resolves one DNS wire message with the running resolver's own policy.
+pub type DnsWireAnswer = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Holds a local HTTPS ingress open until the resolver stops.
+pub trait LocalDnsHttpsLease: Send {}
 
 /// A namespace the product steps out of, and who answers for it instead.
 ///
@@ -56,6 +63,15 @@ pub enum RedirectState {
 /// listener. One implementation per OS; the mechanism is entirely behind this
 /// trait so the neutral resolver core never learns about NRPT / resolv.conf.
 pub trait SystemDnsRedirectPort: Send + Sync {
+    /// Optionally attach a local HTTPS ingress to the same wire handler. This
+    /// does not change system DNS settings or select a resolver on its own.
+    fn attach_local_https(
+        &self,
+        _answer: DnsWireAnswer,
+    ) -> Result<Option<Box<dyn LocalDnsHttpsLease>>, PlatformError> {
+        Ok(None)
+    }
+
     /// Point the OS resolver at `listener`. Idempotent: re-calling replaces any
     /// prior redirect of ours. Returns a handle to persist and later `restore`.
     fn redirect_to(&self, listener: SocketAddr) -> Result<RedirectHandle, PlatformError>;

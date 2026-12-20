@@ -1,8 +1,8 @@
 #![allow(clippy::assertions_on_constants)]
 
 use super::{
-    ipc_lifecycle_stages, ipc_operation_catalog, CompatibilityClientBehavior, IpcClientProfile,
-    IpcExecutionModel, IpcInteractionClass, IpcOperationName, IpcOperationSpec,
+    ipc_lifecycle_stages, ipc_operation_catalog, ipc_operation_spec, CompatibilityClientBehavior,
+    IpcClientProfile, IpcExecutionModel, IpcInteractionClass, IpcOperationName, IpcOperationSpec,
     VersionCompatibilityCase, IPC_CONTRACT_VERSION_POLICY, IPC_CORRELATION_MODEL,
     IPC_ENVELOPE_PAYLOAD_BOUNDARY, IPC_RETRY_POLICY, IPC_STATE_UPDATE_MODEL,
     IPC_VERSION_COMPATIBILITY_MATRIX,
@@ -33,6 +33,97 @@ fn catalog_uses_canonical_operation_names_and_non_empty_client_sets() {
 
 fn open_to(item: &IpcOperationSpec, profile: IpcClientProfile) -> bool {
     item.allowed_clients.contains(&profile)
+}
+
+#[test]
+fn automation_dns_start_is_explicit_and_never_grants_manual_recovery() {
+    let profile = IpcClientProfile::CtlReadOnly;
+    let start = IpcOperationName::from_slug("dns.observation.start").expect("observation start");
+    let get = IpcOperationName::from_slug("dns.observation.get").expect("observation get");
+    for spec in ipc_operation_catalog() {
+        if matches!(spec.name, IpcOperationName::DnsCompatibilityRecheck) {
+            assert!(!open_to(spec, profile));
+        }
+        if spec.name == start || spec.name == get {
+            assert_eq!(
+                spec.allowed_clients,
+                &[
+                    profile,
+                    IpcClientProfile::CtlRulesWriter,
+                    IpcClientProfile::CtlConnectionWriter,
+                    IpcClientProfile::CtlAutomation,
+                ]
+            );
+            assert!(!spec.requires_service_mutation_privilege);
+        }
+    }
+}
+
+#[test]
+fn automation_profile_is_read_only_and_cannot_widen_at_negotiation() {
+    let automation = IpcClientProfile::from_str("ctl-read-only")
+        .expect("the automation client needs a separate profile");
+    assert!(!automation.may_prompt_for_elevation());
+    for spec in ipc_operation_catalog() {
+        assert_eq!(
+            open_to(spec, automation),
+            matches!(
+                spec.name,
+                IpcOperationName::ContractNegotiate
+                    | IpcOperationName::SnapshotInterfacesGet
+                    | IpcOperationName::RulesList
+                    | IpcOperationName::DnsObservationStart
+                    | IpcOperationName::DnsObservationGet
+                    | IpcOperationName::CtlDiagnosticEventsList
+                    | IpcOperationName::CtlConnectionPreview
+                    | IpcOperationName::CtlConnectionPropose
+                    | IpcOperationName::CtlRulesPreview
+            ),
+            "automation profile must explicitly admit {}",
+            spec.name.slug()
+        );
+    }
+    for other in IpcClientProfile::ALL {
+        for narrowed in [automation.narrowed_by(other), other.narrowed_by(automation)] {
+            for spec in ipc_operation_catalog() {
+                if open_to(spec, narrowed) {
+                    assert!(open_to(spec, automation) && open_to(spec, other));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ctl_writer_confirms_only_the_dedicated_rules_operation() {
+    let writer = IpcClientProfile::CtlRulesWriter;
+    assert!(!writer.may_prompt_for_elevation());
+    assert!(writer.permits(crate::ipc_transport::IpcOperationClass::UserScopedMutation));
+    assert!(open_to(
+        ipc_operation_spec(IpcOperationName::CtlRulesConfirm).expect("confirm spec"),
+        writer
+    ));
+    assert!(!open_to(
+        ipc_operation_spec(IpcOperationName::MutationSubmit).expect("mutation spec"),
+        writer
+    ));
+    assert_eq!(
+        writer.narrowed_by(IpcClientProfile::CtlReadOnly),
+        IpcClientProfile::CtlReadOnly
+    );
+    assert_eq!(
+        IpcClientProfile::CtlReadOnly.narrowed_by(writer),
+        IpcClientProfile::Denied
+    );
+    for observed in IpcClientProfile::ALL {
+        if observed != writer && observed != IpcClientProfile::CtlAutomation {
+            assert_ne!(
+                observed.narrowed_by(writer),
+                writer,
+                "a declaration cannot widen {observed:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -184,19 +275,27 @@ fn gui_and_tray_profiles_have_different_capabilities() {
     let gui_only: Vec<_> = catalog
         .iter()
         .filter(|item| {
-            !item
-                .allowed_clients
-                .contains(&IpcClientProfile::TrayLightweight)
+            item.allowed_clients
+                .contains(&IpcClientProfile::GuiInteractive)
+                && !item
+                    .allowed_clients
+                    .contains(&IpcClientProfile::TrayLightweight)
         })
         .collect();
     assert!(
         !gui_only.is_empty(),
         "the tray is meant to be the narrower surface"
     );
-    // Every one of them still admits the window.
-    assert!(gui_only.iter().all(|item| item
-        .allowed_clients
-        .contains(&IpcClientProfile::GuiInteractive)));
+    // The tray must remain a subset of the window; dedicated automation
+    // operations need not be admitted to either interactive surface.
+    assert!(catalog
+        .iter()
+        .filter(|item| item
+            .allowed_clients
+            .contains(&IpcClientProfile::TrayLightweight))
+        .all(|item| item
+            .allowed_clients
+            .contains(&IpcClientProfile::GuiInteractive)));
 }
 
 #[test]
@@ -408,4 +507,45 @@ fn the_service_has_no_autostart_toggle() {
     assert!(ipc_operation_catalog()
         .iter()
         .all(|item| item.name.slug() != "autostart.toggle"));
+}
+
+#[test]
+fn ctl_connection_writer_is_a_separate_narrowed_automation_profile() {
+    let observed = IpcClientProfile::from_str("ctl-automation").expect("automation ceiling");
+    let rules = IpcClientProfile::from_str("ctl-rules-writer").expect("rules profile");
+    let connection = IpcClientProfile::from_str("ctl-connection-writer").expect("connection profile");
+    let read = IpcClientProfile::CtlReadOnly;
+    assert_eq!(observed.narrowed_by(connection), connection);
+    assert_eq!(observed.narrowed_by(rules), rules);
+    assert_eq!(connection.narrowed_by(read), read);
+    assert_ne!(connection.narrowed_by(rules), rules);
+    assert_ne!(read.narrowed_by(connection), connection);
+    assert!(!connection.may_prompt_for_elevation());
+}
+
+#[test]
+fn connection_confirm_is_restricted_to_its_own_writer_profile() {
+    let confirm = IpcOperationName::from_slug("ctl.connection.confirm")
+        .expect("connection confirm operation");
+    let spec = ipc_operation_spec(confirm).expect("connection confirm catalog");
+    let writer = IpcClientProfile::from_str("ctl-connection-writer").expect("connection writer");
+    assert!(open_to(spec, writer));
+    assert!(!open_to(spec, IpcClientProfile::CtlReadOnly));
+    assert!(!open_to(spec, IpcClientProfile::CtlRulesWriter));
+}
+
+#[test]
+fn connection_proposal_is_available_after_narrowing_to_each_ctl_surface() {
+    let propose = IpcOperationName::from_slug("ctl.connection.propose")
+        .expect("connection proposal operation");
+    let spec = ipc_operation_spec(propose).expect("connection proposal catalog");
+    for profile in [
+        IpcClientProfile::CtlReadOnly,
+        IpcClientProfile::CtlRulesWriter,
+        IpcClientProfile::CtlConnectionWriter,
+        IpcClientProfile::CtlAutomation,
+    ] {
+        assert!(open_to(spec, profile), "{profile:?} cannot review a connection");
+    }
+    assert!(!open_to(spec, IpcClientProfile::AdminConsole));
 }

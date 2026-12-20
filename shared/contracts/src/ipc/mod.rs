@@ -74,15 +74,29 @@ pub enum IpcClientProfile {
     /// Reserved for a future browser native host. This profile is not itself
     /// authentication and permits only explicitly listed read operations.
     BrowserNative,
+    /// Local automation, restricted to explicitly admitted observations.
+    CtlReadOnly,
+    /// Automation may confirm its own explicitly reviewed rules change.
+    CtlRulesWriter,
+    /// Transport-observed ceiling for the automation executable.
+    CtlAutomation,
+    /// Automation may confirm its own reviewed connection assignment.
+    CtlConnectionWriter,
+    /// Internal result of incompatible automation profile negotiation.
+    Denied,
 }
 
 impl IpcClientProfile {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::GuiInteractive,
         Self::TrayLightweight,
         Self::AdminConsole,
         Self::Tui,
         Self::BrowserNative,
+        Self::CtlReadOnly,
+        Self::CtlRulesWriter,
+        Self::CtlAutomation,
+        Self::CtlConnectionWriter,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -92,6 +106,11 @@ impl IpcClientProfile {
             Self::AdminConsole => "admin-console",
             Self::Tui => "tui",
             Self::BrowserNative => "browser-native",
+            Self::CtlReadOnly => "ctl-read-only",
+            Self::CtlRulesWriter => "ctl-rules-writer",
+            Self::CtlAutomation => "ctl-automation",
+            Self::CtlConnectionWriter => "ctl-connection-writer",
+            Self::Denied => "denied",
         }
     }
 
@@ -112,6 +131,12 @@ impl IpcClientProfile {
             // The operation catalogue restricts this broad class to negotiation
             // and the personal browser policy read.
             Self::BrowserNative => matches!(class, C::ReadSnapshot),
+            Self::CtlReadOnly => matches!(class, C::ReadSnapshot | C::DiagnosticAction),
+            Self::CtlRulesWriter | Self::CtlConnectionWriter | Self::CtlAutomation => matches!(
+                class,
+                C::ReadSnapshot | C::DiagnosticAction | C::UserScopedMutation
+            ),
+            Self::Denied => false,
         }
     }
 
@@ -129,6 +154,36 @@ impl IpcClientProfile {
     /// The browser profile is narrower than all existing profiles. When tray
     /// and terminal are incomparable, their intersection is the console.
     pub fn narrowed_by(self, declared: Self) -> Self {
+        if self == Self::Denied || declared == Self::Denied {
+            return Self::Denied;
+        }
+        if self == Self::CtlAutomation {
+            return match declared {
+                Self::CtlAutomation | Self::CtlReadOnly | Self::CtlRulesWriter | Self::CtlConnectionWriter => declared,
+                _ => Self::Denied,
+            };
+        }
+        if declared == Self::CtlAutomation {
+            return match self {
+                Self::CtlReadOnly | Self::CtlRulesWriter | Self::CtlConnectionWriter => self,
+                _ => Self::Denied,
+            };
+        }
+        if self == Self::CtlRulesWriter && declared == Self::CtlReadOnly {
+            return Self::CtlReadOnly;
+        }
+        if self == Self::CtlConnectionWriter && declared == Self::CtlReadOnly {
+            return Self::CtlReadOnly;
+        }
+        if self == Self::CtlReadOnly
+            || declared == Self::CtlReadOnly
+            || self == Self::CtlRulesWriter
+            || declared == Self::CtlRulesWriter
+            || self == Self::CtlConnectionWriter
+            || declared == Self::CtlConnectionWriter
+        {
+            return if self == declared { self } else { Self::Denied };
+        }
         if self.is_within(declared) {
             self
         } else if declared.is_within(self) {
@@ -179,6 +234,10 @@ impl FromStr for IpcClientProfile {
             "console" | "admin-console" => Ok(Self::AdminConsole),
             "tui" => Ok(Self::Tui),
             "browser-native" => Ok(Self::BrowserNative),
+            "ctl-read-only" => Ok(Self::CtlReadOnly),
+            "ctl-rules-writer" => Ok(Self::CtlRulesWriter),
+            "ctl-automation" => Ok(Self::CtlAutomation),
+            "ctl-connection-writer" => Ok(Self::CtlConnectionWriter),
             _ => Err("unknown ipc client profile"),
         }
     }

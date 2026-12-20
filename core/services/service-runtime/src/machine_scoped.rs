@@ -40,6 +40,14 @@ impl MachineScopedSetting {
             | Op::IpInsightConsentPrepare
             | Op::IpInsightConsentSet
             | Op::DnsCompatibilityRecheck
+            | Op::DnsObservationStart
+            | Op::DnsObservationGet
+            | Op::CtlDiagnosticEventsList
+            | Op::CtlConnectionPreview
+            | Op::CtlConnectionPropose
+            | Op::CtlConnectionConfirm
+            | Op::CtlRulesPreview
+            | Op::CtlRulesConfirm
             | Op::ServiceHealthGet
             | Op::SnapshotInitialGet
             | Op::SnapshotInterfacesGet

@@ -5,8 +5,92 @@
 //! the plan exists — including the locking that keeps two triggers for one SID
 //! from interleaving.
 
+use super::readback_hosts::same_v4_hosts;
 use super::*;
+use nrr_platform_api::types::WfpFilterRecord;
 use nrr_platform_api::wfp::{RetireHeld, WfpReplaceError, WfpReplaceOutcome};
+
+/// Compare the fields available in WFP readback. The app ID cannot be decoded
+/// to a path, so an app-scoped spec cannot establish address evidence here.
+fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool {
+    spec.app_pattern.is_none()
+        && record.app_pattern.is_none()
+        && record.id.raw == spec.id.raw
+        && record.layer == spec.layer
+        && record.action == spec.action
+        && record.weight == spec.weight
+        && record.user_sid == spec.user_sid
+        && record.local_interface_luid == spec.local_interface_luid
+        && same_v4_hosts(
+            record.remote_ip,
+            &record.remote_ip_set,
+            spec.remote_ip,
+            &spec.remote_ip_set,
+        )
+        && record.remote_ip_set_v6 == spec.remote_ip_set_v6
+        && record.remote_port == spec.remote_port
+        && record.remote_subnet == spec.remote_subnet
+        && record.remote_subnet_v6 == spec.remote_subnet_v6
+        && record.remote_subnet_set == spec.remote_subnet_set
+        && record.ip_protocol == spec.ip_protocol
+}
+
+#[cfg(test)]
+mod readback_condition_tests {
+    use super::*;
+    use nrr_platform_api::types::{WfpAction, WfpFilterId, WfpLayerKey};
+
+    #[test]
+    fn same_id_does_not_confirm_a_different_interface_or_user() {
+        let spec = WfpFilterSpec {
+            id: WfpFilterId { raw: 1 },
+            layer: WfpLayerKey::AleAuthConnectV4,
+            action: WfpAction::Permit,
+            remote_ip: Some(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            remote_ip_set: Vec::new(),
+            remote_ip_set_v6: Vec::new(),
+            remote_port: None,
+            weight: 10,
+            user_sid: Some("user-a".into()),
+            app_pattern: None,
+            local_interface_luid: Some(7),
+            remote_subnet: None,
+            remote_subnet_v6: None,
+            remote_subnet_set: Vec::new(),
+            ip_protocol: None,
+        };
+        let record = WfpFilterRecord {
+            id: spec.id,
+            layer: spec.layer,
+            action: spec.action,
+            remote_ip: spec.remote_ip,
+            remote_ip_set: Vec::new(),
+            remote_ip_set_v6: Vec::new(),
+            remote_port: None,
+            weight: spec.weight,
+            user_sid: spec.user_sid.clone(),
+            app_pattern: None,
+            local_interface_luid: Some(7),
+            remote_subnet: None,
+            remote_subnet_v6: None,
+            remote_subnet_set: Vec::new(),
+            ip_protocol: None,
+        };
+        assert!(readback_matches_spec(&record, &spec));
+        let mut other = record.clone();
+        other.local_interface_luid = Some(8);
+        assert!(!readback_matches_spec(&other, &spec));
+        other = record.clone();
+        other.user_sid = Some("user-b".into());
+        assert!(!readback_matches_spec(&other, &spec));
+        other = record.clone();
+        other.ip_protocol = Some(17);
+        assert!(!readback_matches_spec(&other, &spec));
+        let mut app_scoped = spec;
+        app_scoped.app_pattern = Some("app.exe".into());
+        assert!(!readback_matches_spec(&record, &app_scoped));
+    }
+}
 
 impl PerSidApplyOrchestrator {
     /// Snapshot of the SIDs currently holding filter sets. Sorted for
@@ -37,50 +121,41 @@ impl PerSidApplyOrchestrator {
             .unwrap_or(0)
     }
 
-    /// Confirms every id in `installed_ids` is actually live in WFP after an
-    /// install. Missing ids are PHANTOMS (recorded installed but never
-    /// materialised). Logs the outcome; returns `Some(phantom_count)` on a
-    /// successful enumeration and `None` when the live filters could not be
-    /// read (verification skipped). Best-effort — the production caller
-    /// ignores the return (the check is a safety net, not a gate); the value
-    /// exists so tests can assert on it. `expected` is the count claimed
-    /// installed.
-    // pub(super): the tests for this live in a sibling module and call it directly.
+    /// Read back the candidate set as a unit. An absent key or unreadable
+    /// enumeration leaves no evidence for DNS to use.
     pub(super) fn verify_installed_filters_live(
         &self,
         sid: &str,
         installed_ids: &[WfpFilterId],
-        expected: usize,
-    ) -> Option<usize> {
+    ) -> Option<Vec<WfpFilterRecord>> {
         if installed_ids.is_empty() {
-            return Some(0);
+            return Some(Vec::new());
         }
-        match self.session.enumerate_our_filters() {
-            Ok(live) => {
-                let live_ids: std::collections::HashSet<u64> =
-                    live.iter().map(|r| r.id.raw).collect();
-                let phantom = installed_ids
-                    .iter()
-                    .filter(|id| !live_ids.contains(&id.raw))
-                    .count();
+        let expected: HashSet<_> = installed_ids.iter().map(|id| id.raw).collect();
+        match self.session.enumerate_our_filters_complete() {
+            Ok(mut live) => {
+                live.retain(|record| expected.contains(&record.id.raw));
+                let live_ids: HashSet<_> = live.iter().map(|r| r.id.raw).collect();
+                let phantom = expected.difference(&live_ids).count();
                 if phantom > 0 {
                     tracing::error!(
                         target: "nrr::per_sid_orchestrator",
                         msg_key = "persid-apply-phantom-filters",
                         sid,
                         phantom,
-                        expected,
+                        expected = expected.len(),
                         "verify-after-apply: filters recorded as installed are NOT live in WFP (phantom) — real enforcement is weaker than reported",
                     );
+                    return None;
                 } else {
                     tracing::debug!(
                         target: "nrr::per_sid_orchestrator",
                         sid,
-                        verified = expected,
+                        verified = expected.len(),
                         "verify-after-apply: every installed filter confirmed live in WFP",
                     );
                 }
-                Some(phantom)
+                Some(live)
             }
             Err(e) => {
                 tracing::warn!(
@@ -92,6 +167,70 @@ impl PerSidApplyOrchestrator {
                 );
                 None
             }
+        }
+    }
+
+    fn verify_and_publish_address_evidence(
+        &self,
+        sid: &str,
+        ids: &[WfpFilterId],
+        specs: &[WfpFilterSpec],
+    ) {
+        // This is diagnostic only. App conditions cannot be represented by the
+        // address readback record, and must never publish address evidence.
+        let app_guards: Vec<_> = specs
+            .iter()
+            .filter(|spec| spec.is_app_guard_candidate())
+            .take(nrr_platform_api::types::MAX_APP_GUARD_READBACK_FILTERS + 1)
+            .cloned()
+            .collect();
+        if !app_guards.is_empty() {
+            match self.session.verify_app_guard_pairs(&app_guards) {
+                Ok(true) => tracing::debug!(
+                    target: "nrr::per_sid_orchestrator",
+                    sid,
+                    filters = app_guards.len(),
+                    "App guard conditions matched in sequential WFP readback"
+                ),
+                Ok(false) => tracing::debug!(
+                    target: "nrr::per_sid_orchestrator",
+                    sid,
+                    filters = app_guards.len(),
+                    "App guard conditions could not be confirmed"
+                ),
+                Err(error) => tracing::debug!(
+                    target: "nrr::per_sid_orchestrator",
+                    sid,
+                    %error,
+                    "App guard readback failed"
+                ),
+            }
+        }
+        let register = crate::enforced_addresses::global_enforced_addresses();
+        let ticket = register.begin_readback(sid);
+        if let Some(mut records) = self.verify_installed_filters_live(sid, ids) {
+            let by_id: std::collections::HashMap<_, _> =
+                specs.iter().map(|spec| (spec.id.raw, spec)).collect();
+            if by_id.len() != specs.len() {
+                register.complete_readback(ticket, []);
+                return;
+            }
+            let before = records.len();
+            records.retain(|record| {
+                by_id
+                    .get(&record.id.raw)
+                    .is_some_and(|spec| readback_matches_spec(record, spec))
+            });
+            tracing::debug!(
+                target: "nrr::per_sid_orchestrator",
+                sid,
+                comparable = records.len(),
+                not_comparable = before - records.len(),
+                "Compared observable WFP conditions before publishing DNS address evidence"
+            );
+            Self::publish_enforced_addresses(ticket, &records);
+        } else {
+            register.complete_readback(ticket, []);
         }
     }
 
@@ -324,6 +463,9 @@ impl PerSidApplyOrchestrator {
         // Route before block — same ordering invariant the reconcile enforces
         // (see `reconcile_to_desired`). A cold install lands the whole pin set
         // at once, so every destination it covers must already be routed.
+        // The route pass can change the path before the filters are replaced.
+        // Withdraw this SID's DNS evidence first; leave the filters in place.
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
         self.sync_routes_before_pins(sid, &filters);
         let _filter_state = self
             .filter_state_lock
@@ -338,6 +480,7 @@ impl PerSidApplyOrchestrator {
                 FilterDiffReport::no_additions(FilterReconcileDisposition::Skipped),
             ));
         }
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
         // A lost response still owes these keys to retry and crash cleanup.
         if let Some(ledger) = self.ledger.as_ref() {
             let planned: Vec<WfpFilterId> = filters.iter().map(|s| s.id).collect();
@@ -378,9 +521,14 @@ impl PerSidApplyOrchestrator {
         if without_route_policy {
             self.publish_withdrawn_route_policy(sid, &filters);
         }
-        // Enumeration diagnoses phantom installs; an absent response cannot
-        // undo a commit the engine already acknowledged.
-        self.verify_installed_filters_live(sid, &installed_ids, count);
+        // A successful submission is insufficient when the replacement was
+        // partial. Publish DNS address evidence only from a complete readback.
+        if !without_route_policy
+            && apply_outcome.skipped.is_empty()
+            && apply_outcome.retire_held.is_none()
+        {
+            self.verify_and_publish_address_evidence(sid, &installed_ids, &filters);
+        }
         // Destinations this set scopes to, deduplicated. Compared against the
         // previous install BEFORE the state is replaced.
         let (destinations, secondary_resolved) = Self::coverage_of(&filters);
@@ -392,7 +540,6 @@ impl PerSidApplyOrchestrator {
             &networks,
             secondary_resolved,
         );
-        Self::publish_enforced_addresses(sid, &filters);
         let (tracked_ids, uncertain_ids): (Vec<_>, Vec<_>) = tracked_ids
             .into_iter()
             .partition(|id| !replay_required || !skipped.contains(&id.raw));
@@ -632,7 +779,25 @@ impl PerSidApplyOrchestrator {
 
         if to_add.is_empty() && to_remove.is_empty() {
             if without_route_policy {
+                crate::enforced_addresses::global_enforced_addresses().forget(sid);
                 self.publish_withdrawn_route_policy(sid, &desired);
+            } else if crate::enforced_addresses::global_enforced_addresses()
+                .snapshot(sid)
+                .is_empty()
+                && desired.iter().any(|spec| {
+                    spec.action == WfpAction::Permit
+                        && spec.user_sid.as_deref() == Some(sid)
+                        && (spec.remote_ip.is_some() || !spec.remote_ip_set.is_empty())
+                })
+            {
+                // Retry a failed readback without rewriting the installed set.
+                let _filter_state = self
+                    .filter_state_lock
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !self.adds_refused(sid, "reconcile-address-evidence") {
+                    self.verify_and_publish_address_evidence(sid, &tracked, &desired);
+                }
             }
             // Once per run of passes that changed nothing.
             let first_quiet = audit_no_op
@@ -657,6 +822,8 @@ impl PerSidApplyOrchestrator {
         }
 
         // A destination pin needs its route before the block can land.
+        // DNS must not reuse the previous confirmation during route sync.
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
         self.sync_routes_before_pins(sid, &to_add);
 
         let _filter_state = self
@@ -668,6 +835,7 @@ impl PerSidApplyOrchestrator {
                 FilterReconcileDisposition::Skipped,
             ));
         }
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
 
         // Add before retiring; a missing guard holds retirement back. Retained
         // permits can defeat the new coverage, so verify them before success.
@@ -756,7 +924,10 @@ impl PerSidApplyOrchestrator {
             &networks,
             secondary_resolved,
         );
-        Self::publish_enforced_addresses(sid, &desired);
+        if !without_route_policy && replaced.skipped.is_empty() && !retirement_held {
+            let expected: Vec<_> = desired.iter().map(|spec| spec.id).collect();
+            self.verify_and_publish_address_evidence(sid, &expected, &desired);
+        }
         let live_total = {
             let removed_ids: std::collections::HashSet<u64> =
                 removed.iter().map(|id| id.raw).collect();
@@ -836,6 +1007,7 @@ impl PerSidApplyOrchestrator {
             .filter_state_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
         // A failed delete still owes its keys to retry and cleanup.
         let installed: Vec<WfpFilterId> = {
             let g = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -907,6 +1079,7 @@ impl PerSidApplyOrchestrator {
             let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
             for entry in g.values_mut() {
                 entry.replay_required = true;
+                crate::enforced_addresses::global_enforced_addresses().forget(&entry.sid);
             }
             g.values().flat_map(PerSidFilterSet::owned_ids).collect()
         };
@@ -1013,6 +1186,7 @@ impl PerSidApplyOrchestrator {
             .values_mut()
         {
             entry.replay_required = true;
+            crate::enforced_addresses::global_enforced_addresses().forget(&entry.sid);
         }
         self.session
             .cleanup_blocks_only()
@@ -1538,9 +1712,9 @@ impl PerSidApplyOrchestrator {
             .filter_state_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        crate::enforced_addresses::global_enforced_addresses().forget(sid);
         let submitted = self.delete_superseded_filters(sid, previous, &[])?;
         self.publish_withdrawn_route_policy(sid, &[]);
-        Self::publish_enforced_addresses(sid, &[]);
         self.upsert_state(sid, Vec::new());
         self.emit_audit(sid, kind, 0, "no-policy");
         Ok(if submitted {
@@ -1807,24 +1981,32 @@ impl PerSidApplyOrchestrator {
         self.upsert_state_with_destinations(sid, installed, Vec::new(), Vec::new(), false);
     }
 
-    /// Publish the addresses this filter set PERMITS, so the resolver can tell
-    /// "the policy carries this address" from "a name once resolved to it".
+    /// Publish exact IPv4 permits read back for this SID. This is a sampled
+    /// filter membership check used to avoid redundant DNS reconciliation.
     ///
     /// Permits only: [`Self::coverage_of`] names every address the set touches,
     /// blocks included — the DoH lockdown alone names ~85 — and answering a
     /// client with a blocked address is the opposite of the question being
     /// asked here.
     // `pub(super)` because the impl and its tests are now separate files.
-    pub(super) fn publish_enforced_addresses(sid: &str, filters: &[WfpFilterSpec]) {
+    pub(super) fn publish_enforced_addresses(
+        ticket: crate::enforced_addresses::ReadbackTicket,
+        filters: &[WfpFilterRecord],
+    ) {
+        let sid = ticket.sid();
         let permitted = filters
             .iter()
-            .filter(|spec| spec.action == WfpAction::Permit)
-            .flat_map(|spec| {
-                spec.remote_ip
+            .filter(|record| {
+                record.action == WfpAction::Permit && record.user_sid.as_deref() == Some(sid)
+            })
+            .flat_map(|record| {
+                record
+                    .remote_ip
                     .into_iter()
-                    .chain(spec.remote_ip_set.iter().copied())
-            });
-        crate::enforced_addresses::global_enforced_addresses().publish(sid, permitted);
+                    .chain(record.remote_ip_set.iter().copied())
+            })
+            .collect::<Vec<_>>();
+        crate::enforced_addresses::global_enforced_addresses().complete_readback(ticket, permitted);
     }
 
     /// What a filter set covers: the destinations it scopes to (deduplicated,

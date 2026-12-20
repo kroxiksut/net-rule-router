@@ -1448,8 +1448,24 @@ fn the_rule_host_branch_answers_inside_the_budget_it_was_given() {
 }
 
 fn saturated_listener(cached: &[Ipv4Addr]) -> DnsInterceptListener {
+    saturated_listener_for(cached, Some(1))
+}
+
+fn saturated_listener_for(cached: &[Ipv4Addr], served: Option<usize>) -> DnsInterceptListener {
+    struct Served(Option<usize>);
+
+    impl RuleHostOracle for Served {
+        fn is_rule_host(&self, hostname: &str) -> bool {
+            hostname == "routed.example"
+        }
+
+        fn served_principal_count(&self) -> Option<usize> {
+            self.0
+        }
+    }
+
     DnsInterceptListener::new(
-        Arc::new(Oracle(vec!["routed.example".to_string()])),
+        Arc::new(Served(served)),
         Arc::new(NeverAnswers),
         Arc::new(CachedSink(cached.to_vec())),
         Arc::new(OkReconciler),
@@ -1457,6 +1473,30 @@ fn saturated_listener(cached: &[Ipv4Addr]) -> DnsInterceptListener {
         Duration::from_millis(150),
         Duration::from_millis(150),
     )
+}
+
+fn assert_no_unowned_cache_answer(served: Option<usize>) {
+    let l = saturated_listener_for(&[Ipv4Addr::new(203, 0, 113, 7)], served);
+    let _held: Vec<_> = (0..MAX_CONCURRENT_RULE_HOST_RESOLVES)
+        .map(|_| l.rule_host_lane.enter(Duration::ZERO).expect("slot"))
+        .collect();
+    let request = query("routed.example", QTYPE_A);
+    let action = l.answer_query_within(&request, &question(&request), Duration::ZERO, QUERY_BUDGET);
+    assert_empty_response(action, RCODE_SERVFAIL);
+    assert_eq!(
+        l.answer_query(&query("ordinary.example", QTYPE_A)),
+        ListenerAction::ForwardFiltered
+    );
+}
+
+#[test]
+fn a_saturated_lane_never_answers_a_protected_name_from_another_users_cache() {
+    assert_no_unowned_cache_answer(Some(2));
+}
+
+#[test]
+fn a_saturated_lane_with_an_unavailable_user_list_withholds_protected_addresses() {
+    assert_no_unowned_cache_answer(None);
 }
 
 /// Every slot taken: the name still resolves, from what enforcement already

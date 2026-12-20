@@ -110,7 +110,7 @@ What both installers do:
 - The window, the tray, the background service and the console (`nrr-cli`) are always installed: removing and repairing the program rely on the console. The terminal interface (`nrr-tui`) is ticked by default and can be left out.
 - The offline documentation (these pages as HTML, opened by Help > Documentation without an internet connection) is ticked by default and can be left out; the application then opens the pages online.
 - They add NetRuleRouter to the Start menu, and on request to the desktop (unticked by default). They ask whether these shortcuts and the PATH entry below are for every user of the computer (the default) or only for you; the program and its service are installed for the whole computer either way.
-- On request (unticked by default) they put `nrr-cli` and `nrr-tui` on PATH, so they run from any new terminal. Only these two commands are added, not the program folder.
+- The local diagnostics client `nrr-ctl.exe` is included in both package variants. Run it from the install directory or by its full path. On request (unticked by default) the installer puts `nrr-cli` and `nrr-tui` on PATH, so they run from any new terminal. Only these two commands are added, not the program folder.
 - The last page offers to start NetRuleRouter. It starts as you, not with the installer's administrator rights.
 - Updating or removing the program closes its window, tray and terminal tools by itself, in every signed-in account; nothing has to be closed by hand.
 - They set up the background service and start it. It starts with Windows; when the service was already set to start with the application instead, that choice is kept.
