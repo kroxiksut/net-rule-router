@@ -46,6 +46,29 @@ use crate::resolution_source::StorageResolutionSource;
 /// All methods operate synchronously on a single connection (WAL mode).
 /// Callers in async context must wrap calls in `tokio::task::spawn_blocking`.
 pub trait CacheRepository {
+    /// Store only in the authenticated OS user's partition. The caller must
+    /// establish ownership independently of the hostname and of rule matches.
+    fn upsert_resolution_for(&self, principal: &str, entry: ResolutionEntry) -> StorageResult<()>;
+
+    /// Raw observations for this exact owner and host, one per address/source.
+    /// No legacy fallback, freshness decision or proof of a DNS egress path.
+    fn resolutions_for(
+        &self,
+        principal: &str,
+        canonical_hostname: &str,
+    ) -> StorageResult<Vec<ResolutionEntry>>;
+
+    /// Like `snapshot_resolutions` for one owner. Fail if more than `limit`
+    /// rows are present so a planner cannot mistake a partial set for a plan.
+    fn snapshot_resolutions_for(
+        &self,
+        principal: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<crate::dto::ResolutionSnapshotRow>>;
+
+    /// Delete only this user's observations. Return the number removed.
+    fn clear_resolutions_for(&self, principal: &str) -> StorageResult<usize>;
+
     /// A number that moves whenever the cache is written, by this connection or
     /// any other. `None` means it cannot tell, and a caller must then assume
     /// every read may differ from the last one.

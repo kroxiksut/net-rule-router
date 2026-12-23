@@ -177,6 +177,8 @@ ColumnLayout {
     // When the user picks "Custom…" in the liveness dropdown, reveal the spin
     // box even before a value is committed. Also implied by a non-preset value.
     property bool livenessCustomSelected: false
+    ManagedPolicySettings { root: panel.root }
+
     // Relocated from Diagnostics & Logs: machine-wide,
     // admin-gated routing policy that rides the same service-stability config.
     // rule-scope: keep enforcing while the service runs (even with the app

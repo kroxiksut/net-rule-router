@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use nrr_shared::ipc::{IpcOperationName, IPC_CONTRACT_REVISION};
+use nrr_shared::ipc_payloads::CtlSecurityAlertsResponse;
+use nrr_shared::ipc_payloads::CtlSecuritySummaryResponse;
 use nrr_shared::ipc_payloads::{
     ContractNegotiateClientKind, CtlConnectionPreviewRequest, CtlConnectionPreviewResponse,
     CtlConnectionProposeRequest, CtlConnectionProposeResponse, CtlDiagnosticEventsRequest,
@@ -253,6 +255,30 @@ fn diagnostic_events(
     )
 }
 
+fn security_summary(
+    io: &mut (impl Read + Write),
+) -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    negotiate(io).ok_or(DnsObservationError::Unavailable)?;
+    exchange_reply(
+        io,
+        IpcOperationName::CtlSecuritySummary,
+        "ctl-observation-1",
+        serde_json::json!({}),
+    )
+}
+
+fn security_alerts(
+    io: &mut (impl Read + Write),
+) -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    negotiate(io).ok_or(DnsObservationError::Unavailable)?;
+    exchange_reply(
+        io,
+        IpcOperationName::CtlSecurityAlertsList,
+        "ctl-observation-1",
+        serde_json::json!({}),
+    )
+}
+
 fn connection_preview(
     io: &mut (impl Read + Write),
     request: CtlConnectionPreviewRequest,
@@ -489,6 +515,27 @@ pub fn read_rules() -> Option<RulesListResponse> {
 }
 
 #[cfg(windows)]
+pub fn read_security_summary() -> Option<CtlSecuritySummaryResponse> {
+    read_security_summary_detailed().ok()
+}
+
+#[cfg(windows)]
+pub fn read_security_summary_detailed() -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    with_verified_service(Instant::now() + Duration::from_secs(5), |io| {
+        Some(security_summary(io))
+    })
+    .unwrap_or(Err(DnsObservationError::Unavailable))
+}
+
+#[cfg(windows)]
+pub fn read_security_alerts() -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    with_verified_service(Instant::now() + Duration::from_secs(5), |io| {
+        Some(security_alerts(io))
+    })
+    .unwrap_or(Err(DnsObservationError::Unavailable))
+}
+
+#[cfg(windows)]
 pub fn read_diagnostic_events(
     request: CtlDiagnosticEventsRequest,
 ) -> Option<CtlDiagnosticEventsResponse> {
@@ -637,6 +684,37 @@ pub fn read_rules_verified(
     peer_alive: impl FnMut() -> bool,
 ) -> Option<RulesListResponse> {
     with_verified_stream(stream, deadline, peer_alive, rules)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_security_summary_verified(
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+) -> Option<CtlSecuritySummaryResponse> {
+    read_security_summary_verified_detailed(stream, deadline, peer_alive).ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_security_summary_verified_detailed(
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+) -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    with_verified_stream(stream, deadline, peer_alive, |io| {
+        Some(security_summary(io))
+    })
+    .unwrap_or(Err(DnsObservationError::Unavailable))
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_security_alerts_verified(
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+) -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    with_verified_stream(stream, deadline, peer_alive, |io| Some(security_alerts(io)))
+        .unwrap_or(Err(DnsObservationError::Unavailable))
 }
 
 #[cfg(target_os = "linux")]
@@ -878,6 +956,22 @@ mod tests {
         Exchange {
             incoming: Cursor::new(bytes),
             outgoing: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn security_alerts_preserve_only_authenticated_denials() {
+        for (code, expected) in [
+            ("forbidden", DnsObservationError::Denied),
+            ("internal", DnsObservationError::Unavailable),
+        ] {
+            let mut io = exchange(IPC_CONTRACT_REVISION, "ignored", serde_json::json!({}));
+            let mut cursor = Cursor::new(io.incoming.get_ref().clone());
+            let _: Value = read_frame(&mut cursor).expect("handshake");
+            let offset = cursor.position() as usize;
+            io.incoming.get_mut().truncate(offset);
+            write_frame(io.incoming.get_mut(), &serde_json::json!({"request-id":"ctl-observation-1","ok":false,"error":{"code":code}})).expect("error frame");
+            assert!(matches!(security_alerts(&mut io), Err(actual) if actual == expected));
         }
     }
 
@@ -1219,5 +1313,34 @@ mod tests {
             observed.readiness.expect("reported readiness").redirect,
             "ready"
         );
+    }
+    trait SummaryErrorForTest {
+        fn error_for_test(self) -> Option<DnsObservationError>;
+    }
+    impl<T> SummaryErrorForTest for Option<T> {
+        fn error_for_test(self) -> Option<DnsObservationError> {
+            self.is_none().then_some(DnsObservationError::Unavailable)
+        }
+    }
+    impl<T> SummaryErrorForTest for Result<T, DnsObservationError> {
+        fn error_for_test(self) -> Option<DnsObservationError> {
+            self.err()
+        }
+    }
+
+    #[test]
+    fn security_summary_distinguishes_denial_from_service_failure() {
+        for (code, expected) in [
+            ("forbidden", DnsObservationError::Denied),
+            ("internal", DnsObservationError::Unavailable),
+        ] {
+            let mut io = exchange(IPC_CONTRACT_REVISION, "ignored", serde_json::json!({}));
+            let mut cursor = Cursor::new(io.incoming.get_ref().clone());
+            let _: Value = read_frame(&mut cursor).expect("handshake");
+            let offset = cursor.position() as usize;
+            io.incoming.get_mut().truncate(offset);
+            write_frame(io.incoming.get_mut(), &serde_json::json!({"request-id":"ctl-observation-1","ok":false,"error":{"code":code,"message":"private diagnostic must not escape"}})).expect("error frame");
+            assert_eq!(security_summary(&mut io).error_for_test(), Some(expected));
+        }
     }
 }

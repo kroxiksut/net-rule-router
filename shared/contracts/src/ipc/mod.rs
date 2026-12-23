@@ -159,7 +159,10 @@ impl IpcClientProfile {
         }
         if self == Self::CtlAutomation {
             return match declared {
-                Self::CtlAutomation | Self::CtlReadOnly | Self::CtlRulesWriter | Self::CtlConnectionWriter => declared,
+                Self::CtlAutomation
+                | Self::CtlReadOnly
+                | Self::CtlRulesWriter
+                | Self::CtlConnectionWriter => declared,
                 _ => Self::Denied,
             };
         }

@@ -909,3 +909,67 @@ fn another_adapter_going_away_keeps_the_first_contact() {
         1
     );
 }
+#[test]
+fn route_reconcile_uses_only_the_served_users_dns_answers() {
+    use crate::fqdn_cache_lookup::SqliteFqdnCacheLookup;
+    use nrr_domain::decision_lookup::FreshnessThresholds;
+    use nrr_storage::dto::ResolutionEntry;
+    use nrr_storage::migration::SqliteMigrationRunner;
+    use nrr_storage::repository::{CacheRepository, MigrationRunner};
+    use nrr_storage::resolution_source::StorageResolutionSource;
+    use nrr_storage::store::SqliteCacheStore;
+
+    let runner =
+        SqliteMigrationRunner::for_cache_db(rusqlite::Connection::open_in_memory().expect("open"));
+    runner.run_pending_migrations().expect("migrate");
+    let thresholds = FreshnessThresholds::default_production();
+    let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
+    for (sid, last) in [("S-IVANOV", 1), ("S-PETROV", 2)] {
+        store
+            .upsert_resolution_for(
+                sid,
+                ResolutionEntry {
+                    canonical_hostname: "same.example".into(),
+                    raw_hostname_sample: None,
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 77, 0, last))],
+                    ttl_seconds: Some(300),
+                    source: StorageResolutionSource::Dns,
+                    resolved_at: std::time::SystemTime::now(),
+                    active_revision_id: None,
+                },
+            )
+            .expect("scoped answer");
+    }
+    let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+    let lookup = Arc::new(SqliteFqdnCacheLookup::new(cache, thresholds).with_principal_cache());
+    let api = Arc::new(MockWindowsApi::new());
+    let rules = Arc::new(FakeRules::new());
+    let rule = CanonicalRule {
+        id: RuleId("same".into()),
+        enabled: true,
+        address_match: Some(CanonicalAddressMatch::ExactFqdn("same.example".into())),
+        app_match: None,
+        comment: String::new(),
+        action: nrr_domain::RuleAction::Route,
+        origin: None,
+    };
+    for sid in ["S-IVANOV", "S-PETROV"] {
+        rules.set_secondary(sid, CanonicalRuleSet::from_rules(vec![rule.clone()]));
+    }
+    let coord = SecondaryRouteCoordinator::new(
+        Arc::clone(&api) as Arc<dyn RouteTablePort>,
+        rules as Arc<dyn RulesProvider>,
+        Arc::new(FakePolicy::new()) as Arc<dyn RoutePolicySource>,
+        lookup as Arc<dyn FqdnCacheLookup>,
+        Arc::new(|| false) as RuleScopeProvider,
+    );
+    for (sid, last) in [("S-IVANOV", 1), ("S-PETROV", 2)] {
+        coord
+            .recompute_for(sid, &res(Some(target())))
+            .expect("reconcile");
+        assert_eq!(
+            table_dests(&api),
+            HashSet::from([Ipv4Addr::new(10, 77, 0, last)])
+        );
+    }
+}

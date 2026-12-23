@@ -79,14 +79,12 @@ La guía completa, incluido qué hacer si pierdes el acceso a la red, está en [
 |---|---|---|---|---|---|
 | Windows 10, 11 | x64 | ZIP portátil, instalador EXE, MSI | sí | sí | probado en Windows 10 y Windows 11 |
 | Windows 11 en ARM | ARM64 | ZIP portátil, instalador EXE, MSI | sí | sí | compilado, aún no probado |
-| Linux, `.deb`: Ubuntu 22.04+, Debian 11+ y derivados (Linux Mint, Astra Linux 1.7+) | x86_64, ARM64 | `.deb` | con Qt 6.6+: Ubuntu 24.10+, Debian 13, Astra Linux 1.8 | sí | probado en Ubuntu 26.04 LTS; en Astra Linux 1.7 y 1.8 sin ventana; se espera que funcione en el resto |
-| Linux, `.rpm`: Fedora, RHEL / AlmaLinux / Rocky Linux 8+ y derivados (p. ej., RED OS 7.3+) | x86_64, ARM64 | `.rpm` | con Qt 6.6+: Fedora, familia RHEL 10, RED OS 8 si su Qt es suficientemente reciente | sí | probado en un sistema de la familia RHEL (RED OS 8) sin ventana; se espera que funcione en Fedora y RHEL |
-| Otros Linux con systemd, nftables y glibc 2.28+ (openSUSE, ALT y otros) | x86_64, ARM64 | `.tar.gz` | con Qt 6.6+ | sí | se espera que funcione, aún no probado |
+| Linux | x86_64; ARM64 sin verificar | `.deb`, `.rpm`, `.tar.gz` | requiere Qt 6.6+ | disponible | Pruebas anteriores: Ubuntu 26.04 LTS con ventana; Astra Linux 1.8 y RED OS 8 sin ventana. Falta verificar otros sistemas y las garantías de red de la compilación actual; consulte el [estado de Linux](docs/en/supported-systems.md#linux). |
 | Windows de 32 bits | x86 | — | — | — | no compatible |
 | macOS | — | — | — | — | aún no compatible; previsto después de Linux |
 
-- **Probado** significa que se instaló, se utilizó con reglas reales y se volvió a desinstalar en ese sistema. **Se espera que funcione** significa que el sistema cumple los requisitos, pero no se ha comprobado en un equipo real. Las compilaciones ARM64 aún no se han ejecutado en hardware real.
-- En Linux, el servicio, `nrr-cli` y `nrr-tui` requieren systemd, nftables 0.9.6 o posterior y glibc 2.28 o posterior. La ventana necesita Qt 6.6 o posterior del propio sistema; si Qt es más antiguo, el resto funciona sin la ventana.
+- Las pruebas anteriores solo acreditan los escenarios comprobados entonces, no todas las funciones de la compilación actual. Las compilaciones ARM64 aún no se han ejecutado en hardware real.
+- Linux requiere systemd, nftables y bibliotecas compatibles; la versión de glibc por sí sola no confirma su funcionamiento. La ventana necesita Qt 6.6 o posterior del propio sistema.
 - Si la ventana no funciona, la interfaz de terminal ofrece las mismas funciones desde una terminal.
 - Además de las comprobaciones anteriores, el conjunto automatizado de pruebas se ejecuta con cada cambio en los ejecutores Windows Server 2025 y Ubuntu de GitHub.
 

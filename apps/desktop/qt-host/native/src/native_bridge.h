@@ -255,6 +255,10 @@ public:
     /// set of them; both mutations take `{"ids": ["..."]}`. Payloads are opaque
     /// pass-through — the wire shapes live in `nrr_shared::ipc_payloads`.
     Q_INVOKABLE QString rpcAutoRuleCandidatesList();
+    Q_INVOKABLE QString rpcManagedPolicyStatusGet();
+    Q_INVOKABLE QString rpcManagedPolicyRequestsList();
+    Q_INVOKABLE QString rpcManagedPolicyRequestsSubmit(const QVariantMap &payload);
+    Q_INVOKABLE QString rpcManagedPolicyRequestsReject(const QVariantMap &payload);
     Q_INVOKABLE QString rpcAutoRuleCandidatesAccept(const QVariantMap &payload);
     Q_INVOKABLE QString rpcAutoRuleCandidatesDismiss(const QVariantMap &payload);
     /// Erases the service's memory of these suggestions (`{"ids": ["..."]}`) —

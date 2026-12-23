@@ -22,6 +22,22 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
         .unwrap_or_else(|| Arc::new(crate::dns_compatibility::DnsCompatibilityCenter::default()));
     for op in IpcOperationName::ALL {
         match op {
+            IpcOperationName::ManagedPolicyStatusGet => registry.register(
+                op,
+                managed_policy_requests::Status(deps.managed_policy_requests.clone()),
+            ),
+            IpcOperationName::ManagedPolicyRequestsList => registry.register(
+                op,
+                managed_policy_requests::List(deps.managed_policy_requests.clone()),
+            ),
+            IpcOperationName::ManagedPolicyRequestsSubmit => registry.register_checked(
+                op,
+                managed_policy_requests::Submit(deps.managed_policy_requests.clone()),
+            ),
+            IpcOperationName::ManagedPolicyRequestsReject => registry.register_checked(
+                op,
+                managed_policy_requests::Reject(deps.managed_policy_requests.clone()),
+            ),
             IpcOperationName::IpInsightConsentGet => {
                 registry.register(op, ip_insight_consent::Get(consent.clone()));
             }
@@ -181,6 +197,22 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             }
             IpcOperationName::LogsList => {
                 registry.register(op, LogsListHandler::new(deps.diagnostics.clone()));
+            }
+            IpcOperationName::CtlSecuritySummary => {
+                registry.register(
+                    op,
+                    logs_list::CtlSecuritySummaryHandler {
+                        diagnostics: deps.diagnostics.clone(),
+                    },
+                );
+            }
+            IpcOperationName::CtlSecurityAlertsList => {
+                registry.register(
+                    op,
+                    security_alerts::CtlSecurityAlertsHandler {
+                        diagnostics: deps.diagnostics.clone(),
+                    },
+                );
             }
             IpcOperationName::CtlDiagnosticEventsList => {
                 registry.register(

@@ -47,6 +47,7 @@ Addresses your sites need:
   Reading the suggestions from the service...
 Suggested addresses:
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -87,6 +88,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -127,6 +129,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -169,6 +172,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -212,6 +216,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -253,6 +258,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection
@@ -295,6 +301,7 @@ Suggested addresses (3):
        keeps appearing together with the site · seen in 4 visits · belongs to this site 75% of the time
        The rule covers every name under img.example.com. Seen so far: a.img.example.com, b.img.example.com.
 Commands on this screen:
+  u: managed policy requests
   e: switch between suggestions and recent decisions explaining their absence
   h and a domain: check that site, even when no suggestion exists
   a and an item number, for example a 2: add that item to the additional connection

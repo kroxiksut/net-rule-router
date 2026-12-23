@@ -631,6 +631,12 @@ pub struct WfpFilterRecord {
     pub id: WfpFilterId,
     pub layer: WfpLayerKey,
     pub action: WfpAction,
+    /// The native row had the expected filter header and every condition was
+    /// represented by this address-oriented projection. Missing, unsupported,
+    /// or lossy conditions make this false even when the row is still useful
+    /// for cleanup. It does not attest to packet classification.
+    #[serde(default)]
+    pub address_projection_complete: bool,
     pub remote_ip: Option<Ipv4Addr>,
     /// The packed remote-address set (multiple OR'd
     /// `FWPM_CONDITION_IP_REMOTE_ADDRESS` conditions). Mirrors

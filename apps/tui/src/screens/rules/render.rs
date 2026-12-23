@@ -101,7 +101,17 @@ fn state_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
     let rules = &app.rules;
     let table = &rules.table;
     let mut lines = Vec::new();
-    if rules.admin_locked {
+    if rules.managed_recovery_required() {
+        lines.push(ViewLine::new(vec![Segment::state(
+            texts.get(crate::screens::managed_policy::RECOVERY_REQUIRED),
+            StateTone::Caution,
+        )]));
+    } else if rules.managed_locked() {
+        lines.push(ViewLine::new(vec![Segment::state(
+            texts.get(text::LOCKED_TITLE), StateTone::Caution,
+        )]));
+        lines.push(ViewLine::text(texts.get(crate::screens::managed_policy::MEMBER_HELP)));
+    } else if rules.admin_locked {
         lines.push(ViewLine::new(vec![Segment::state(
             texts.get(text::LOCKED_TITLE),
             StateTone::Caution,

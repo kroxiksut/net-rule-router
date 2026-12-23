@@ -247,7 +247,7 @@ pub trait DnsEgressPolicy: Send + Sync {
 }
 
 /// Source address and interface from the same resolved secondary adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SecondarySource {
     pub address: Ipv4Addr,
     pub interface_index: NonZeroU32,
@@ -283,17 +283,87 @@ pub trait SecondarySourceAddr: Send + Sync {
     }
 }
 
+pub type PrincipalSourceLookup = dyn Fn(&str) -> Option<SecondarySource> + Send + Sync;
+
+/// A DNS attempt explicitly assigned to one principal. It never uses the
+/// machine's active-user selection or falls back to the primary link.
+pub struct ScopedSecondaryEgress {
+    sid: String,
+    source: Arc<PrincipalSourceLookup>,
+    server: Option<SocketAddr>,
+}
+
+impl ScopedSecondaryEgress {
+    pub fn new(sid: String, source: Arc<PrincipalSourceLookup>) -> Self {
+        Self {
+            sid,
+            source,
+            server: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_server(mut self, server: SocketAddr) -> Self {
+        self.server = Some(server);
+        self
+    }
+
+    fn current(&self) -> Option<DnsEgress> {
+        if self.sid.is_empty() {
+            return None;
+        }
+        let source = (self.source)(&self.sid)?;
+        Some(DnsEgress {
+            server: self.server.unwrap_or_else(|| {
+                let address = if global_dns_via_secondary().load(Ordering::Relaxed) {
+                    PUBLIC_DNS_SERVERS[0]
+                } else {
+                    RULE_HOST_RESOLVER
+                };
+                SocketAddr::from((address, DNS_PORT))
+            }),
+            bind: Some(IpAddr::V4(source.address)),
+            interface_index: Some(source.interface_index),
+            via_secondary: true,
+        })
+    }
+}
+
+impl DnsEgressPolicy for ScopedSecondaryEgress {
+    fn decide(&self, _attempt: u32) -> Option<DnsEgress> {
+        self.current()
+    }
+
+    fn decide_bound(&self, _hostname: Option<&str>, _attempt: u32) -> BoundDnsDecision {
+        match self.current() {
+            Some(egress) => BoundDnsDecision {
+                decision: NamedDnsEgress::Secondary(egress),
+                owner: Some(self.sid.clone()),
+            },
+            None => BoundDnsDecision {
+                decision: NamedDnsEgress::SecondaryUnavailable,
+                owner: None,
+            },
+        }
+    }
+
+    fn bound_binding_is_current(&self, egress: &DnsEgress, owner: Option<&str>) -> bool {
+        owner.is_some_and(|sid| sid.eq_ignore_ascii_case(&self.sid))
+            && self.current().is_some_and(|current| current == *egress)
+    }
+}
+
 /// Resolves the selected principal directly, while checking the routing user
 /// still agrees. The source and interface come from the same lookup.
 pub struct PrincipalSecondarySource {
     active: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    resolve: Arc<dyn Fn(&str) -> Option<SecondarySource> + Send + Sync>,
+    resolve: Arc<PrincipalSourceLookup>,
 }
 
 impl PrincipalSecondarySource {
     pub fn new(
         active: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-        resolve: Arc<dyn Fn(&str) -> Option<SecondarySource> + Send + Sync>,
+        resolve: Arc<PrincipalSourceLookup>,
     ) -> Self {
         Self { active, resolve }
     }
@@ -347,8 +417,8 @@ pub struct SecondaryPreferredEgress {
     /// every name the caller's way while the setting is off.
     rule_hosts: Option<Arc<dyn crate::dns_resolver::RuleHostOracle>>,
     rule_host_server: SocketAddr,
-    /// Rate limit the shared-listener attribution warning across all names.
-    last_attribution_warning: Mutex<Option<Instant>>,
+    /// Rate limit unavailable diagnostics across all names.
+    last_unavailable_warning: Mutex<Option<Instant>>,
 }
 
 impl SecondaryPreferredEgress {
@@ -363,7 +433,7 @@ impl SecondaryPreferredEgress {
             cooldown: SECONDARY_COOLDOWN,
             rule_hosts: None,
             rule_host_server: SocketAddr::from((RULE_HOST_RESOLVER, DNS_PORT)),
-            last_attribution_warning: Mutex::new(None),
+            last_unavailable_warning: Mutex::new(None),
         }
     }
 
@@ -397,29 +467,21 @@ impl SecondaryPreferredEgress {
 }
 
 impl SecondaryPreferredEgress {
-    fn shared_owner_is_ambiguous(&self) -> bool {
-        let count = self
-            .rule_hosts
-            .as_ref()
-            .and_then(|oracle| oracle.served_principal_count());
-        if count == Some(1) {
-            return false;
-        }
+    fn report_secondary_unavailable(&self, reason: &'static str) {
         let mut last = self
-            .last_attribution_warning
+            .last_unavailable_warning
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         if last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
             tracing::warn!(
                 target: "nrr::dns-resolver",
-                served_count = ?count,
-                reason = if count.is_some() { "multiple_served_principals" } else { "served_principals_unavailable" },
-                "shared DNS cannot identify the requesting user; withholding the secondary decision"
+                msg_key = "dnsegress-secondary-unavailable",
+                reason,
+                "The additional DNS connection is unavailable for this request; protected names must wait"
             );
             *last = Some(now);
         }
-        true
     }
 
     /// Is the tunnel currently being skipped? Clears the latch once the
@@ -466,12 +528,21 @@ impl SecondaryPreferredEgress {
             .as_ref()
             .and_then(|oracle| oracle.sole_served_principal())
         else {
-            self.shared_owner_is_ambiguous();
+            let count = self
+                .rule_hosts
+                .as_ref()
+                .and_then(|oracle| oracle.served_principal_count());
+            self.report_secondary_unavailable(if count.is_some_and(|n| n > 1) {
+                "multiple_owners"
+            } else {
+                "owner_unknown"
+            });
             return unbound(NamedDnsEgress::SecondaryUnavailable);
         };
         // Tunnel down / no address — the query would leave over the primary
         // link anyway (defeating the point) or fail to bind.
-        let src = if self.skipping_tunnel() {
+        let cooling = self.skipping_tunnel();
+        let src = if cooling {
             None
         } else {
             self.source.current_for(&owner)
@@ -479,7 +550,12 @@ impl SecondaryPreferredEgress {
         let server = match query_egress(rule_host, setting_on, src.is_some()) {
             QueryEgress::CallerUpstream => return unbound(NamedDnsEgress::CallerUpstream),
             QueryEgress::SecondaryUnavailable => {
-                return unbound(NamedDnsEgress::SecondaryUnavailable)
+                self.report_secondary_unavailable(if cooling {
+                    "cooldown"
+                } else {
+                    "source_unavailable"
+                });
+                return unbound(NamedDnsEgress::SecondaryUnavailable);
             }
             QueryEgress::PublicResolvers => {
                 let slot = self.rotation.fetch_add(1, Ordering::Relaxed);
@@ -589,6 +665,103 @@ pub fn global_dns_via_secondary() -> Arc<AtomicBool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_refusals_explain_missing_source_cooldown_and_ambiguous_owner() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::TempDir::new().expect("temporary log directory");
+        let writer = Arc::new(nrr_diagnostics::LogWriter::open(
+            nrr_diagnostics::LogWriterConfig::new(dir.path()),
+        ));
+        let subscriber =
+            tracing_subscriber::registry().with(nrr_diagnostics::NdjsonTracingLayer::new(writer));
+        tracing::subscriber::with_default(subscriber, || {
+            let missing = rule_host_policy(false, None);
+            assert_eq!(
+                missing.decide_for("rule.example", 0),
+                NamedDnsEgress::SecondaryUnavailable
+            );
+            let cooling = rule_host_policy(false, Some(Ipv4Addr::new(10, 0, 0, 2)));
+            fail(&cooling, SECONDARY_FAILURE_THRESHOLD);
+            assert_eq!(
+                cooling.decide_for("rule.example", 0),
+                NamedDnsEgress::SecondaryUnavailable
+            );
+            let unknown =
+                SecondaryPreferredEgress::new(Arc::new(AtomicBool::new(true)), Arc::new(|| None));
+            assert_eq!(unknown.decide(0), None);
+        });
+        let mut reasons = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).expect("log directory") {
+            let data = std::fs::read_to_string(entry.expect("log file").path()).expect("read log");
+            for line in data.lines() {
+                let event: serde_json::Value = serde_json::from_str(line).expect("log event");
+                if event["message_key"] == "diag.event.dnsegress-secondary-unavailable" {
+                    reasons.push(
+                        event["payload"]["reason"]
+                            .as_str()
+                            .expect("reason")
+                            .to_owned(),
+                    );
+                    assert!(!line.contains("rule.example"));
+                }
+            }
+        }
+        assert_eq!(reasons, ["source_unavailable", "cooldown", "owner_unknown"]);
+    }
+
+    #[test]
+    fn scoped_dns_uses_only_the_requested_principals_live_binding() {
+        let sources = Arc::new(Mutex::new(std::collections::HashMap::from([
+            (
+                "alice".to_owned(),
+                SecondarySource {
+                    address: Ipv4Addr::new(10, 0, 0, 1),
+                    interface_index: NonZeroU32::new(11).expect("index"),
+                },
+            ),
+            (
+                "bob".to_owned(),
+                SecondarySource {
+                    address: Ipv4Addr::new(10, 0, 0, 2),
+                    interface_index: NonZeroU32::new(12).expect("index"),
+                },
+            ),
+        ])));
+        let live = Arc::clone(&sources);
+        let lookup = Arc::new(move |sid: &str| {
+            live.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(sid)
+                .copied()
+        });
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, DNS_PORT));
+        let alice =
+            ScopedSecondaryEgress::new("alice".into(), lookup.clone()).with_test_server(server);
+        let bob = ScopedSecondaryEgress::new("bob".into(), lookup).with_test_server(server);
+        let a = alice.decide_bound(Some("example.com"), 0);
+        let b = bob.decide_bound(Some("example.com"), 0);
+        let NamedDnsEgress::Secondary(a_egress) = a.decision else {
+            panic!("alice unavailable")
+        };
+        let NamedDnsEgress::Secondary(b_egress) = b.decision else {
+            panic!("bob unavailable")
+        };
+        assert_ne!(a_egress.bind, b_egress.bind);
+        assert_eq!(b.owner.as_deref(), Some("bob"));
+        assert!(!bob.bound_binding_is_current(&a_egress, Some("alice")));
+        assert!(bob.bound_binding_is_current(&b_egress, b.owner.as_deref()));
+        sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove("bob");
+        assert!(!bob.bound_binding_is_current(&b_egress, b.owner.as_deref()));
+        assert_eq!(
+            bob.decide_bound(Some("example.com"), 0).decision,
+            NamedDnsEgress::SecondaryUnavailable
+        );
+    }
 
     fn source(address: Ipv4Addr) -> SecondarySource {
         SecondarySource {

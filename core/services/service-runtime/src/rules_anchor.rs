@@ -346,6 +346,9 @@ impl RulesAnchor {
     /// administrator's acknowledgement accepts.
     pub fn re_record(&self, conn: &Mutex<Connection>) -> Result<(), String> {
         let mut state = self.lock();
+        if state.every_in_flight > 0 || !state.in_flight.is_empty() {
+            return Err("rules changes are in flight".into());
+        }
         let found = read_active(conn).map_err(|e| e.to_string())?;
         let generation = state.record.as_ref().map_or(0, |r| r.generation);
         let mut record = AnchorRecord::of(found);

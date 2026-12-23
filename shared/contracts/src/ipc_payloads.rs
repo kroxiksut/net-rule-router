@@ -474,6 +474,32 @@ pub struct LogsListRequest {
 
 pub type LogsListResponse = PageResult<LogEntryDto>;
 
+/// Security observations scoped to the caller; `None` means not established.
+/// The count is audience-scoped and is not an exact machine-wide total.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlSecuritySummaryResponse {
+    pub alerts_readable: Option<bool>,
+    pub audit_chain_ok: Option<bool>,
+    pub active_alert_count: Option<u32>,
+}
+
+/// Minimal machine-wide active alert record for an elevated caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlSecurityAlert {
+    pub id: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlSecurityAlertsResponse {
+    pub alerts: Vec<CtlSecurityAlert>,
+    pub audit_chain_ok: Option<bool>,
+}
+
 /// A bounded page of fixed diagnostic summaries for the automation client.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -1689,6 +1715,8 @@ mod conn_history;
 pub use conn_history::*;
 mod site_check;
 pub use site_check::*;
+mod managed_policy;
+pub use managed_policy::*;
 mod app_path_coverage;
 pub use app_path_coverage::*;
 mod rule_override;

@@ -129,6 +129,7 @@ jobs:
       # GitHub-hosted runner, the pump cost is a measurement, and the real WFP
       # replacement test needs a dedicated external listener and capture on the
       # Windows test laptop.
+      # The unbound-route comparison also requires dedicated lab listeners.
       - name: Run privileged tests
         shell: bash
         run: >-
@@ -137,6 +138,7 @@ jobs:
           --skip a_hop_limit_of_one_is_answered_by_the_first_router
           --skip the_pump_cost_at_scale
           --skip a_failed_replacement_keeps_the_previous_block_on_real_wfp
+          --skip the_live_unbound_route_matches_lab_tcp_connections
 
   # The C++ Qt host and the whole Windows package, installers included, exactly
   # as release.yml builds them: a script or C++ break otherwise shows only on

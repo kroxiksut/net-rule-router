@@ -10,10 +10,17 @@ use super::*;
 use nrr_platform_api::types::WfpFilterRecord;
 use nrr_platform_api::wfp::{RetireHeld, WfpReplaceError, WfpReplaceOutcome};
 
+struct ReconcileContext<'a> {
+    book: Option<&'a crate::enforced_addresses::ReadbackBook>,
+    audit_note: &'a str,
+    audit_no_op: bool,
+}
+
 /// Compare the fields available in WFP readback. The app ID cannot be decoded
 /// to a path, so an app-scoped spec cannot establish address evidence here.
 fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool {
-    spec.app_pattern.is_none()
+    record.address_projection_complete
+        && spec.app_pattern.is_none()
         && record.app_pattern.is_none()
         && record.id.raw == spec.id.raw
         && record.layer == spec.layer
@@ -33,63 +40,6 @@ fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool
         && record.remote_subnet_v6 == spec.remote_subnet_v6
         && record.remote_subnet_set == spec.remote_subnet_set
         && record.ip_protocol == spec.ip_protocol
-}
-
-#[cfg(test)]
-mod readback_condition_tests {
-    use super::*;
-    use nrr_platform_api::types::{WfpAction, WfpFilterId, WfpLayerKey};
-
-    #[test]
-    fn same_id_does_not_confirm_a_different_interface_or_user() {
-        let spec = WfpFilterSpec {
-            id: WfpFilterId { raw: 1 },
-            layer: WfpLayerKey::AleAuthConnectV4,
-            action: WfpAction::Permit,
-            remote_ip: Some(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-            remote_ip_set: Vec::new(),
-            remote_ip_set_v6: Vec::new(),
-            remote_port: None,
-            weight: 10,
-            user_sid: Some("user-a".into()),
-            app_pattern: None,
-            local_interface_luid: Some(7),
-            remote_subnet: None,
-            remote_subnet_v6: None,
-            remote_subnet_set: Vec::new(),
-            ip_protocol: None,
-        };
-        let record = WfpFilterRecord {
-            id: spec.id,
-            layer: spec.layer,
-            action: spec.action,
-            remote_ip: spec.remote_ip,
-            remote_ip_set: Vec::new(),
-            remote_ip_set_v6: Vec::new(),
-            remote_port: None,
-            weight: spec.weight,
-            user_sid: spec.user_sid.clone(),
-            app_pattern: None,
-            local_interface_luid: Some(7),
-            remote_subnet: None,
-            remote_subnet_v6: None,
-            remote_subnet_set: Vec::new(),
-            ip_protocol: None,
-        };
-        assert!(readback_matches_spec(&record, &spec));
-        let mut other = record.clone();
-        other.local_interface_luid = Some(8);
-        assert!(!readback_matches_spec(&other, &spec));
-        other = record.clone();
-        other.user_sid = Some("user-b".into());
-        assert!(!readback_matches_spec(&other, &spec));
-        other = record.clone();
-        other.ip_protocol = Some(17);
-        assert!(!readback_matches_spec(&other, &spec));
-        let mut app_scoped = spec;
-        app_scoped.app_pattern = Some("app.exe".into());
-        assert!(!readback_matches_spec(&record, &app_scoped));
-    }
 }
 
 impl PerSidApplyOrchestrator {
@@ -175,6 +125,7 @@ impl PerSidApplyOrchestrator {
         sid: &str,
         ids: &[WfpFilterId],
         specs: &[WfpFilterSpec],
+        book: Option<&crate::enforced_addresses::ReadbackBook>,
     ) {
         // This is diagnostic only. App conditions cannot be represented by the
         // address readback record, and must never publish address evidence.
@@ -207,12 +158,12 @@ impl PerSidApplyOrchestrator {
             }
         }
         let register = crate::enforced_addresses::global_enforced_addresses();
-        let ticket = register.begin_readback(sid);
+        let ticket = register.begin_readback_for_book(sid, book);
         if let Some(mut records) = self.verify_installed_filters_live(sid, ids) {
             let by_id: std::collections::HashMap<_, _> =
                 specs.iter().map(|spec| (spec.id.raw, spec)).collect();
             if by_id.len() != specs.len() {
-                register.complete_readback(ticket, []);
+                register.cancel_readback(ticket);
                 return;
             }
             let before = records.len();
@@ -230,7 +181,7 @@ impl PerSidApplyOrchestrator {
             );
             Self::publish_enforced_addresses(ticket, &records);
         } else {
-            register.complete_readback(ticket, []);
+            register.cancel_readback(ticket);
         }
     }
 
@@ -527,7 +478,9 @@ impl PerSidApplyOrchestrator {
             && apply_outcome.skipped.is_empty()
             && apply_outcome.retire_held.is_none()
         {
-            self.verify_and_publish_address_evidence(sid, &installed_ids, &filters);
+            let book =
+                crate::enforced_addresses::ReadbackBook::new(&book_source, book_decode_generation);
+            self.verify_and_publish_address_evidence(sid, &installed_ids, &filters, book.as_ref());
         }
         // Destinations this set scopes to, deduplicated. Compared against the
         // previous install BEFORE the state is replaced.
@@ -698,13 +651,20 @@ impl PerSidApplyOrchestrator {
                 ));
             }
         };
+        let book = crate::enforced_addresses::ReadbackBook::new(
+            &desired.book_source,
+            desired.book_decode_generation,
+        );
         let outcome = self.reconcile_to_desired_with_disposition(
             sid,
             tracked,
             desired.filters,
             desired.without_route_policy,
-            "LUID-aware permit refresh",
-            false,
+            ReconcileContext {
+                book: book.as_ref(),
+                audit_note: "LUID-aware permit refresh",
+                audit_no_op: false,
+            },
         )?;
         Ok(SidFilterReconcileReport::from_book(
             sid,
@@ -733,8 +693,11 @@ impl PerSidApplyOrchestrator {
             tracked,
             desired,
             without_route_policy,
-            audit_note,
-            audit_no_op,
+            ReconcileContext {
+                book: None,
+                audit_note,
+                audit_no_op,
+            },
         )
         .map(|report| (report.added, report.live_total))
     }
@@ -745,9 +708,13 @@ impl PerSidApplyOrchestrator {
         tracked: Vec<WfpFilterId>,
         desired: Vec<WfpFilterSpec>,
         without_route_policy: bool,
-        audit_note: &str,
-        audit_no_op: bool,
+        context: ReconcileContext<'_>,
     ) -> Result<FilterDiffReport, OrchestratorError> {
+        let ReconcileContext {
+            book,
+            audit_note,
+            audit_no_op,
+        } = context;
         // Entered before the latch flipped, still running after it. Leave the
         // tracked set exactly as it is: the stop strip deletes by tracked id.
         if self.adds_refused(sid, "reconcile-to-desired") {
@@ -778,12 +745,15 @@ impl PerSidApplyOrchestrator {
             .collect();
 
         if to_add.is_empty() && to_remove.is_empty() {
+            let register = crate::enforced_addresses::global_enforced_addresses();
+            let book_changed = !register.book_matches(sid, book);
+            if book_changed {
+                register.forget(sid);
+            }
             if without_route_policy {
-                crate::enforced_addresses::global_enforced_addresses().forget(sid);
+                register.forget(sid);
                 self.publish_withdrawn_route_policy(sid, &desired);
-            } else if crate::enforced_addresses::global_enforced_addresses()
-                .snapshot(sid)
-                .is_empty()
+            } else if (book_changed || register.snapshot(sid).is_empty())
                 && desired.iter().any(|spec| {
                     spec.action == WfpAction::Permit
                         && spec.user_sid.as_deref() == Some(sid)
@@ -796,7 +766,7 @@ impl PerSidApplyOrchestrator {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 if !self.adds_refused(sid, "reconcile-address-evidence") {
-                    self.verify_and_publish_address_evidence(sid, &tracked, &desired);
+                    self.verify_and_publish_address_evidence(sid, &tracked, &desired, book);
                 }
             }
             // Once per run of passes that changed nothing.
@@ -926,7 +896,7 @@ impl PerSidApplyOrchestrator {
         );
         if !without_route_policy && replaced.skipped.is_empty() && !retirement_held {
             let expected: Vec<_> = desired.iter().map(|spec| spec.id).collect();
-            self.verify_and_publish_address_evidence(sid, &expected, &desired);
+            self.verify_and_publish_address_evidence(sid, &expected, &desired, book);
         }
         let live_total = {
             let removed_ids: std::collections::HashSet<u64> =
@@ -1516,13 +1486,20 @@ impl PerSidApplyOrchestrator {
                 Ok(report)
             }
             ComputedFilterSet::Install(desired) => {
+                let book = crate::enforced_addresses::ReadbackBook::new(
+                    &desired.book_source,
+                    desired.book_decode_generation,
+                );
                 let report = self.reconcile_to_desired_with_disposition(
                     sid,
                     tracked,
                     desired.filters,
                     desired.without_route_policy,
-                    "window-free recompile",
-                    true,
+                    ReconcileContext {
+                        book: book.as_ref(),
+                        audit_note: "window-free recompile",
+                        audit_no_op: true,
+                    },
                 )?;
                 Ok(SidFilterReconcileReport::from_book(
                     sid,
@@ -2298,5 +2275,66 @@ fn run_route_sync(route_sync: &RouteSyncHook) {
             error = %error,
             "route sync before installing new destination pins failed",
         );
+    }
+}
+
+#[cfg(test)]
+mod readback_condition_tests {
+    use super::*;
+    use nrr_platform_api::types::{WfpAction, WfpFilterId, WfpLayerKey};
+
+    #[test]
+    fn same_id_does_not_confirm_a_different_interface_or_user() {
+        let spec = WfpFilterSpec {
+            id: WfpFilterId { raw: 1 },
+            layer: WfpLayerKey::AleAuthConnectV4,
+            action: WfpAction::Permit,
+            remote_ip: Some(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            remote_ip_set: Vec::new(),
+            remote_ip_set_v6: Vec::new(),
+            remote_port: None,
+            weight: 10,
+            user_sid: Some("user-a".into()),
+            app_pattern: None,
+            local_interface_luid: Some(7),
+            remote_subnet: None,
+            remote_subnet_v6: None,
+            remote_subnet_set: Vec::new(),
+            ip_protocol: None,
+        };
+        let record = WfpFilterRecord {
+            id: spec.id,
+            layer: spec.layer,
+            action: spec.action,
+            address_projection_complete: true,
+            remote_ip: spec.remote_ip,
+            remote_ip_set: Vec::new(),
+            remote_ip_set_v6: Vec::new(),
+            remote_port: None,
+            weight: spec.weight,
+            user_sid: spec.user_sid.clone(),
+            app_pattern: None,
+            local_interface_luid: Some(7),
+            remote_subnet: None,
+            remote_subnet_v6: None,
+            remote_subnet_set: Vec::new(),
+            ip_protocol: None,
+        };
+        assert!(readback_matches_spec(&record, &spec));
+        let mut other = record.clone();
+        other.address_projection_complete = false;
+        assert!(!readback_matches_spec(&other, &spec));
+        other = record.clone();
+        other.local_interface_luid = Some(8);
+        assert!(!readback_matches_spec(&other, &spec));
+        other = record.clone();
+        other.user_sid = Some("user-b".into());
+        assert!(!readback_matches_spec(&other, &spec));
+        other = record.clone();
+        other.ip_protocol = Some(17);
+        assert!(!readback_matches_spec(&other, &spec));
+        let mut app_scoped = spec;
+        app_scoped.app_pattern = Some("app.exe".into());
+        assert!(!readback_matches_spec(&record, &app_scoped));
     }
 }

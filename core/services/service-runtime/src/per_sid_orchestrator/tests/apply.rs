@@ -1,6 +1,106 @@
 use super::*;
 
 #[test]
+fn unreadable_principal_cache_rejects_filter_computation() {
+    use crate::fqdn_cache_lookup::{FqdnCacheLookup, FqdnCacheSnapshot};
+    struct UnreadableCache;
+    impl FqdnCacheLookup for UnreadableCache {
+        fn ips_for_hostname(&self, _: &str) -> Vec<IpAddr> {
+            Vec::new()
+        }
+        fn hostnames_under_suffix(&self, _: &str, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn snapshot_for_principal(
+            &self,
+            _: &str,
+        ) -> Result<Option<Arc<FqdnCacheSnapshot>>, String> {
+            Err("test read failure".into())
+        }
+    }
+    let (_, mut orch, policies, rules, _) = fixture();
+    let sid = "S-1-5-21-cache-failure";
+    policies.set(sid, snap_full("Wi-Fi", "TAP"));
+    rules.set(rules_with_n_primary_ips(2));
+    Arc::get_mut(&mut orch).expect("exclusive fixture").fqdn_cache = Arc::new(UnreadableCache);
+    assert!(matches!(
+        orch.compute_filters_for_sid(sid, false, None, ComputeIntent::Preview),
+        Err(OrchestratorError::CacheUnreadable(_))
+    ));
+}
+
+#[test]
+fn filter_compute_requests_the_target_principals_cache() {
+    use crate::fqdn_cache_lookup::{FqdnCacheLookup, FqdnCacheSnapshot};
+    use std::sync::Mutex;
+
+    struct ObservedCache(Mutex<Vec<String>>);
+    impl FqdnCacheLookup for ObservedCache {
+        fn ips_for_hostname(&self, _: &str) -> Vec<IpAddr> {
+            Vec::new()
+        }
+        fn hostnames_under_suffix(&self, _: &str, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn snapshot_for_principal(
+            &self,
+            principal: &str,
+        ) -> Result<Option<Arc<FqdnCacheSnapshot>>, String> {
+            self.0.lock().expect("observations").push(principal.to_owned());
+            Ok(None)
+        }
+    }
+
+    let (_, mut orch, policies, rules, _) = fixture();
+    let sid = "S-1-5-21-cache-owner";
+    policies.set(sid, snap_full("Wi-Fi", "TAP"));
+    rules.set(rules_with_n_primary_ips(2));
+    let cache = Arc::new(ObservedCache(Mutex::new(Vec::new())));
+    Arc::get_mut(&mut orch).expect("exclusive fixture").fqdn_cache = cache.clone();
+    orch
+        .compute_filters_for_sid(sid, false, None, ComputeIntent::Preview)
+        .expect("compute");
+    assert_eq!(*cache.0.lock().expect("observations"), [sid]);
+}
+
+#[test]
+fn unchanged_filter_ids_require_fresh_readback_for_a_new_book() {
+    let sid = "S-1-5-21-book-readback-generation";
+    let dest = Ipv4Addr::new(192, 0, 2, 44);
+    let (api, orch, policies, rules) = fixture_with_luid(Some(KS_LUID));
+    policies.set(sid, snap_full("Wi-Fi", "TAP"));
+    rules.set(rules_with_secondary_ip(dest));
+    let book = BookSource::Applying {
+        owner: sid.to_owned(),
+        generation: 1,
+        activation: None,
+    };
+    *rules.source.lock().unwrap() = Some((book.clone(), 1));
+    orch.install_for_sid(sid).expect("install first book");
+    let register = crate::enforced_addresses::global_enforced_addresses();
+    assert!(register.is_enforced(sid, dest));
+    let ids = orch.installed_filter_ids(sid);
+
+    *rules.source.lock().unwrap() = Some((book.clone(), 2));
+    api.set_incomplete_wfp_enumeration(true);
+    orch.reconcile_secondary_coverage(sid)
+        .expect("reconcile same filters");
+    assert_eq!(orch.installed_filter_ids(sid), ids);
+    assert!(
+        !register.is_enforced(sid, dest),
+        "old readback survived a new book"
+    );
+
+    api.set_incomplete_wfp_enumeration(false);
+    orch.reconcile_secondary_coverage(sid)
+        .expect("retry readback");
+    assert!(register.is_enforced(sid, dest));
+    let current = crate::enforced_addresses::ReadbackBook::new(&book, 2).expect("book");
+    assert!(register.book_matches(sid, Some(&current)));
+    register.forget(sid);
+}
+
+#[test]
 fn install_and_supplied_recompile_report_their_own_filter_inputs() {
     let (_, orch, policies, rules, _) = fixture();
     let sid = "S-1-5-21-filter-report-a";

@@ -26,6 +26,7 @@ fn only_permitted_addresses_are_published_as_enforced() {
     let record = |action, ip, set| WfpFilterRecord {
         layer: nrr_platform_api::types::WfpLayerKey::AleAuthConnectV4,
         action,
+        address_projection_complete: true,
         remote_ip: ip,
         remote_ip_set: set,
         remote_ip_set_v6: Vec::new(),

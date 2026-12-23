@@ -1154,6 +1154,98 @@ fn ctl_rules_preview_is_available_for_an_explicit_rule_change() {
 }
 
 #[test]
+fn ctl_machine_alerts_dispatch_denies_unelevated_and_foreign_payloads() {
+    let router = make_router(deps_default());
+    let mut caller = unprivileged_gui_ctx();
+    caller.client_profile = IpcClientProfile::CtlReadOnly;
+    let request = |payload| read_envelope(IpcOperationName::CtlSecurityAlertsList, payload);
+    assert!(
+        !router
+            .dispatch(request(serde_json::json!({})), caller.clone())
+            .ok
+    );
+    caller.caller_is_elevated = true;
+    assert!(
+        !router
+            .dispatch(
+                request(serde_json::json!({"principal":"other"})),
+                caller.clone()
+            )
+            .ok
+    );
+    caller.client_profile = IpcClientProfile::BrowserNative;
+    assert!(!router.dispatch(request(serde_json::json!({})), caller).ok);
+}
+
+#[test]
+fn ctl_security_summary_dispatch_is_narrow_and_refuses_foreign_payloads() {
+    let router = make_router(deps_default());
+    let mut caller = unprivileged_gui_ctx();
+    caller.client_profile = IpcClientProfile::CtlReadOnly;
+    let response = router.dispatch(
+        read_envelope(IpcOperationName::CtlSecuritySummary, serde_json::json!({})),
+        caller.clone(),
+    );
+    assert!(
+        response.ok,
+        "security summary refused: {:?}",
+        response.error
+    );
+    let payload = response.payload.expect("security summary");
+    assert_eq!(payload.as_object().expect("summary object").len(), 3);
+    let encoded = payload.to_string();
+    for private in ["principal", "alert-id", "raised-file", "reason-code"] {
+        assert!(!encoded.contains(private));
+    }
+    for payload in [
+        serde_json::json!(null),
+        serde_json::json!({"principal":"other"}),
+    ] {
+        assert!(
+            !router
+                .dispatch(
+                    read_envelope(IpcOperationName::CtlSecuritySummary, payload),
+                    caller.clone()
+                )
+                .ok
+        );
+    }
+    for writer in [
+        IpcClientProfile::CtlRulesWriter,
+        IpcClientProfile::CtlConnectionWriter,
+        IpcClientProfile::CtlAutomation,
+    ] {
+        caller.client_profile = writer;
+        assert!(
+            !router
+                .dispatch(
+                    read_envelope(IpcOperationName::CtlSecuritySummary, serde_json::json!({})),
+                    caller.clone()
+                )
+                .ok
+        );
+        caller.client_profile = writer.narrowed_by(IpcClientProfile::CtlReadOnly);
+        assert!(
+            router
+                .dispatch(
+                    read_envelope(IpcOperationName::CtlSecuritySummary, serde_json::json!({})),
+                    caller.clone()
+                )
+                .ok
+        );
+    }
+    caller.client_profile = IpcClientProfile::BrowserNative;
+    assert!(
+        !router
+            .dispatch(
+                read_envelope(IpcOperationName::CtlSecuritySummary, serde_json::json!({})),
+                caller
+            )
+            .ok
+    );
+}
+
+#[test]
 fn ctl_writer_cannot_request_baseline_rules_or_refresh_interfaces() {
     let router = make_router(deps_default());
     let mut ctx = unprivileged_gui_ctx();
@@ -1608,6 +1700,10 @@ fn production_handlers_register_every_operation_in_catalog() {
                 serde_json::json!({"provider":"ip2location.io", "expected_revision":"0000000000000000000000000000000000000000000000000000000000000000", "allowed":false}),
                 None,
             ),
+            IpcOperationName::ManagedPolicyRequestsSubmit => (
+                serde_json::json!({"expected-revision":"0", "address":"site.example", "desired-route":"secondary", "reason":"manual-access-needed"}),
+                None,
+            ),
             // ExplainGet requires exactly one of
             // decision-id / input-sample. Synthetic with empty fields
             // is a valid request — the facade returns Unavailable.
@@ -1619,7 +1715,11 @@ fn production_handlers_register_every_operation_in_catalog() {
             env.operation_class = class;
             env.confirmation_token = token.map(|t: &str| t.to_string());
         }
-        let resp = router.dispatch(env, elevated_gui_ctx());
+        let mut context = elevated_gui_ctx();
+        if matches!(op, IpcOperationName::ManagedPolicyStatusGet | IpcOperationName::ManagedPolicyRequestsList | IpcOperationName::ManagedPolicyRequestsSubmit) {
+            context.caller_principal = Some(nrr_service_runtime::UserPrincipal::from_linux_uid(1000));
+        }
+        let resp = router.dispatch(env, context);
 
         if matches!(
             op,

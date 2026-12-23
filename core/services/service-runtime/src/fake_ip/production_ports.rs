@@ -56,6 +56,10 @@ impl UpstreamAddressResolver for CacheUpstreamResolver {
     }
 }
 
+type NameMemoEntry = (Vec<IpAddr>, Instant, Duration);
+pub type ScopedSecondaryLookup =
+    dyn Fn(&str, &str) -> Option<nrr_platform_api::dns::ResolvedRecord> + Send + Sync;
+
 /// [`RelayNameResolver`] over the same confirmed resolver the rest of the
 /// service uses, with the answer written back to the FQDN cache.
 ///
@@ -66,7 +70,11 @@ impl UpstreamAddressResolver for CacheUpstreamResolver {
 pub struct ConfirmedNameResolver {
     resolver: Arc<dyn DnsResolverPort>,
     cache: Arc<Mutex<dyn CacheRepository + Send>>,
-    memo: Mutex<HashMap<NameMemoKey, (Vec<IpAddr>, Instant, Duration)>>,
+    memo: Mutex<HashMap<NameMemoKey, NameMemoEntry>>,
+    policy_stamp: Arc<dyn Fn() -> u64 + Send + Sync>,
+    scoped_secondary: Option<Arc<ScopedSecondaryLookup>>,
+    secondary_source: Option<Arc<crate::dns_egress::PrincipalSourceLookup>>,
+    scoped_principal_cache: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -76,6 +84,9 @@ enum NameMemoKey {
         sid: String,
         route: RouteRole,
         hostname: String,
+        policy_stamp: u64,
+        binding: Option<crate::dns_egress::SecondarySource>,
+        secondary_dns_enabled: bool,
     },
 }
 
@@ -97,7 +108,37 @@ impl ConfirmedNameResolver {
             resolver,
             cache,
             memo: Mutex::new(HashMap::new()),
+            policy_stamp: Arc::new(|| 0),
+            scoped_secondary: None,
+            secondary_source: None,
+            scoped_principal_cache: false,
         }
+    }
+
+    /// Enable only together with the service's principal-scoped DNS cache.
+    #[must_use]
+    pub fn with_principal_cache(mut self) -> Self {
+        self.scoped_principal_cache = true;
+        self
+    }
+
+    /// Resolve a secondary flow using its own principal's DNS binding.
+    #[must_use]
+    pub fn with_scoped_secondary(
+        mut self,
+        source: Arc<crate::dns_egress::PrincipalSourceLookup>,
+        lookup: Arc<ScopedSecondaryLookup>,
+    ) -> Self {
+        self.secondary_source = Some(source);
+        self.scoped_secondary = Some(lookup);
+        self
+    }
+
+    /// Observe the same policy generation as the relay's route selector.
+    #[must_use]
+    pub fn with_policy_stamp(mut self, stamp: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.policy_stamp = stamp;
+        self
     }
 
     fn remembered(&self, key: &NameMemoKey) -> Option<Vec<IpAddr>> {
@@ -125,6 +166,9 @@ impl ConfirmedNameResolver {
 
 impl RelayNameResolver for ConfirmedNameResolver {
     fn resolve(&self, hostname: &str) -> Vec<IpAddr> {
+        if self.scoped_principal_cache {
+            return Vec::new();
+        }
         let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
         let key = NameMemoKey::Legacy(hostname.clone());
         if let Some(known) = self.remembered(&key) {
@@ -167,24 +211,124 @@ impl RelayNameResolver for ConfirmedNameResolver {
     fn resolve_for(&self, hostname: &str, owner: Option<&str>, route: RouteRole) -> Vec<IpAddr> {
         let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
         let Some(sid) = owner.filter(|sid| !sid.is_empty()) else {
-            // An unknown owner must not consume or populate a personal memo.
+            if self.scoped_principal_cache {
+                return Vec::new();
+            }
+            // A secondary flow cannot choose another user's DNS or fall back
+            // to the shared resolver when its owner is unknown.
+            if route == RouteRole::Secondary {
+                return Vec::new();
+            }
             return self
                 .resolver
                 .resolve(&hostname, AddressFamily::Ipv4)
                 .map(|record| record.addresses)
                 .unwrap_or_default();
         };
+        // There is no principal-bound primary resolver wired here yet.
+        if self.scoped_principal_cache && route != RouteRole::Secondary {
+            return Vec::new();
+        }
+        let stamp = (self.policy_stamp)();
+        let binding = if route == RouteRole::Secondary {
+            let Some(binding) = self
+                .secondary_source
+                .as_ref()
+                .and_then(|source| source(sid))
+            else {
+                return Vec::new();
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        let secondary_dns_enabled = route == RouteRole::Secondary
+            && crate::dns_egress::global_dns_via_secondary().load(Ordering::Relaxed);
+        let binding_is_current = || {
+            binding.is_none()
+                || (self
+                    .secondary_source
+                    .as_ref()
+                    .and_then(|source| source(sid))
+                    == binding
+                    && crate::dns_egress::global_dns_via_secondary().load(Ordering::Relaxed)
+                        == secondary_dns_enabled)
+        };
         let key = NameMemoKey::Owner {
             sid: sid.to_ascii_uppercase(),
             route,
             hostname: hostname.clone(),
+            policy_stamp: stamp,
+            binding,
+            secondary_dns_enabled,
         };
         if let Some(known) = self.remembered(&key) {
-            return known;
+            if (self.policy_stamp)() != stamp || !binding_is_current() {
+                return Vec::new();
+            }
+            if !self.scoped_principal_cache || route != RouteRole::Secondary {
+                return known;
+            }
+            // A cache clear can occur while the short memo is still live.
+            let persisted = self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.resolutions_for(sid, &hostname).ok())
+                .map(|rows| {
+                    rows.into_iter()
+                        .flat_map(|row| row.resolved_ips)
+                        .collect::<Vec<_>>()
+                });
+            if persisted
+                .as_ref()
+                .is_some_and(|ips| known.iter().all(|ip| ips.contains(ip)))
+            {
+                return known;
+            }
         }
-        let Ok(record) = self.resolver.resolve(&hostname, AddressFamily::Ipv4) else {
-            return Vec::new();
+        let record = if route == RouteRole::Secondary {
+            let Some(record) = self
+                .scoped_secondary
+                .as_ref()
+                .and_then(|lookup| lookup(&hostname, sid))
+            else {
+                return Vec::new();
+            };
+            record
+        } else {
+            let Ok(record) = self.resolver.resolve(&hostname, AddressFamily::Ipv4) else {
+                return Vec::new();
+            };
+            record
         };
+        // A lookup started under the previous policy must not supply a new flow.
+        if (self.policy_stamp)() != stamp || !binding_is_current() {
+            return Vec::new();
+        }
+        // Only the secondary lookup above is bound to this principal's
+        // verified egress. Never adopt a shared resolver's primary answer.
+        if self.scoped_principal_cache
+            && route == RouteRole::Secondary
+            && !record.addresses.is_empty()
+        {
+            let entry = nrr_storage::dto::ResolutionEntry {
+                canonical_hostname: hostname.clone(),
+                raw_hostname_sample: None,
+                resolved_ips: record.addresses.clone(),
+                ttl_seconds: record.ttl_seconds,
+                source: nrr_storage::resolution_source::StorageResolutionSource::Dns,
+                resolved_at: SystemTime::now(),
+                active_revision_id: None,
+            };
+            let Ok(cache) = self.cache.lock() else {
+                return Vec::new();
+            };
+            if let Err(error) = cache.upsert_resolution_for(sid, entry) {
+                tracing::warn!(target: "nrr::fake_ip", error = %error, "could not store principal DNS answer");
+                return Vec::new();
+            }
+        }
         if !record.addresses.is_empty()
             && record.ttl_seconds.is_some()
             && hostname.len() <= 253
@@ -199,8 +343,7 @@ impl RelayNameResolver for ConfirmedNameResolver {
             self.remember(key, &addresses, record.ttl_seconds);
             return addresses;
         }
-        // The resolver and its egress are still shared. Do not write a
-        // flow-scoped answer to the common persistent FQDN cache.
+        // Do not write a flow-scoped answer to the common persistent FQDN cache.
         record.addresses
     }
 }
@@ -731,8 +874,48 @@ mod tests {
             Arc::clone(&cache),
             FreshnessThresholds::default_production(),
         );
-        let resolver = ConfirmedNameResolver::new(dns.clone(), cache);
+        let scoped_dns = Arc::clone(&dns);
+        let resolver = ConfirmedNameResolver::new(dns.clone(), cache).with_scoped_secondary(
+            Arc::new(|_| {
+                Some(crate::dns_egress::SecondarySource {
+                    address: Ipv4Addr::new(10, 0, 0, 1),
+                    interface_index: std::num::NonZeroU32::new(1).expect("index"),
+                })
+            }),
+            Arc::new(move |hostname, _| scoped_dns.resolve(hostname, AddressFamily::Ipv4).ok()),
+        );
         (dns, resolver, lookup)
+    }
+
+    #[test]
+    fn confirmed_secondary_answers_are_stored_only_for_their_owner() {
+        let (_, resolver, _) = memo_fixture(60);
+        let resolver = resolver.with_principal_cache();
+        let alice = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        let bob = resolver.resolve_for("example.com", Some("S-1-5-21-2"), RouteRole::Secondary);
+        let cache = resolver.cache.lock().expect("cache");
+        for (sid, expected) in [("S-1-5-21-1", alice), ("S-1-5-21-2", bob)] {
+            let rows = cache
+                .resolutions_for(sid, "example.com")
+                .expect("scoped read");
+            let actual: Vec<_> = rows.into_iter().flat_map(|row| row.resolved_ips).collect();
+            assert!(!expected.is_empty());
+            assert_eq!(actual, expected);
+        }
+        assert!(cache.snapshot_resolutions().expect("legacy").is_empty());
+    }
+
+    #[test]
+    fn scoped_resolution_without_a_bound_provider_never_uses_shared_dns() {
+        let (dns, resolver, _) = memo_fixture(60);
+        let resolver = resolver.with_principal_cache();
+        assert!(resolver
+            .resolve_for("example.com", None, RouteRole::Primary)
+            .is_empty());
+        assert!(resolver
+            .resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Primary)
+            .is_empty());
+        assert_eq!(dns.0.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -764,15 +947,99 @@ mod tests {
     }
 
     #[test]
-    fn owner_memo_never_reuses_a_personal_answer_without_an_owner() {
+    fn owner_memo_does_not_reuse_answers_after_policy_changes() {
+        let (dns, resolver, _) = memo_fixture(60);
+        let generation = Arc::new(AtomicU64::new(1));
+        let stamp = Arc::clone(&generation);
+        let resolver = resolver.with_policy_stamp(Arc::new(move || stamp.load(Ordering::SeqCst)));
+        let first = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        generation.store(2, Ordering::SeqCst);
+        let second = resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
+        assert_ne!(first, second, "a changed policy must trigger a new lookup");
+        assert_eq!(dns.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn owner_answer_is_discarded_when_policy_changes_during_lookup() {
+        struct ChangingPolicyDns(Arc<AtomicU64>);
+        impl DnsResolverPort for ChangingPolicyDns {
+            fn resolve(
+                &self,
+                hostname: &str,
+                _: AddressFamily,
+            ) -> Result<
+                nrr_platform_api::dns::ResolvedRecord,
+                nrr_platform_api::dns::DnsResolverError,
+            > {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(nrr_platform_api::dns::ResolvedRecord {
+                    canonical_hostname: hostname.to_owned(),
+                    addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+                    ttl_seconds: Some(60),
+                })
+            }
+        }
+        let (_, mut resolver, _) = memo_fixture(60);
+        let generation = Arc::new(AtomicU64::new(1));
+        let dns = Arc::new(ChangingPolicyDns(Arc::clone(&generation)));
+        resolver.resolver = dns.clone();
+        resolver.scoped_secondary = Some(Arc::new(move |hostname, _| {
+            dns.resolve(hostname, AddressFamily::Ipv4).ok()
+        }));
+        let stamp = Arc::clone(&generation);
+        let resolver = resolver.with_policy_stamp(Arc::new(move || stamp.load(Ordering::SeqCst)));
+        assert!(resolver
+            .resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary)
+            .is_empty());
+    }
+
+    #[test]
+    fn owner_memo_does_not_reuse_an_answer_after_secondary_changes() {
+        let (dns, mut resolver, _) = memo_fixture(60);
+        let source = Arc::new(Mutex::new(Some(crate::dns_egress::SecondarySource {
+            address: Ipv4Addr::new(10, 0, 0, 1),
+            interface_index: std::num::NonZeroU32::new(1).expect("index"),
+        })));
+        let live = Arc::clone(&source);
+        resolver.secondary_source = Some(Arc::new(move |_| {
+            *live.lock().unwrap_or_else(|p| p.into_inner())
+        }));
+        let first = resolver.resolve_for("example.com", Some("alice"), RouteRole::Secondary);
+        *source.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(crate::dns_egress::SecondarySource {
+                address: Ipv4Addr::new(10, 0, 0, 2),
+                interface_index: std::num::NonZeroU32::new(2).expect("index"),
+            });
+        let second = resolver.resolve_for("example.com", Some("alice"), RouteRole::Secondary);
+        assert_ne!(first, second);
+        *source.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        assert!(resolver
+            .resolve_for("example.com", Some("alice"), RouteRole::Secondary)
+            .is_empty());
+        assert_eq!(dns.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn secondary_without_scoped_resolver_never_uses_shared_dns() {
+        let (dns, mut resolver, _) = memo_fixture(60);
+        resolver.scoped_secondary = None;
+        assert!(resolver
+            .resolve_for("example.com", Some("alice"), RouteRole::Secondary)
+            .is_empty());
+        assert_eq!(dns.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn secondary_without_an_owner_never_uses_shared_dns() {
         let (dns, resolver, _) = memo_fixture(60);
         let personal =
             resolver.resolve_for("example.com", Some("S-1-5-21-1"), RouteRole::Secondary);
         let unknown = resolver.resolve_for("example.com", None, RouteRole::Secondary);
         let again = resolver.resolve_for("example.com", None, RouteRole::Secondary);
-        assert_ne!(personal, unknown);
-        assert_ne!(unknown, again);
-        assert_eq!(dns.0.load(Ordering::SeqCst), 3);
+        assert!(!personal.is_empty());
+        assert!(unknown.is_empty());
+        assert!(again.is_empty());
+        assert_eq!(dns.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

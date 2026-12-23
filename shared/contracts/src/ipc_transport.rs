@@ -658,6 +658,8 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // The caller's own connection history.
         | IpcOperationName::ConnHistoryList
         | IpcOperationName::BrowserPolicyGet
+        | IpcOperationName::ManagedPolicyStatusGet
+        | IpcOperationName::ManagedPolicyRequestsList
         | IpcOperationName::IpInsightConsentGet => IpcOperationClass::ReadSnapshot,
         // StatusUpdatesSubscribe sets up a long-lived push channel —
         // classified as DiagnosticQuery (no mutation queue, no elevation).
@@ -673,7 +675,7 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         IpcOperationName::InterfacesRefreshRequest => IpcOperationClass::DiagnosticQuery,
         IpcOperationName::DnsCompatibilityRecheck => IpcOperationClass::DiagnosticAction,
         IpcOperationName::DnsObservationStart => IpcOperationClass::DiagnosticAction,
-        IpcOperationName::DnsObservationGet | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlConnectionPropose => IpcOperationClass::ReadSnapshot,
+        IpcOperationName::DnsObservationGet | IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlConnectionPropose => IpcOperationClass::ReadSnapshot,
         // The baseline form; the payload branch above picks between the two.
         IpcOperationName::RollbackRequest => IpcOperationClass::MutationRequest,
         IpcOperationName::ProductImpactDisableTemporary => IpcOperationClass::SafeDisable,
@@ -739,6 +741,8 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         // configuration commands.
         IpcOperationName::AutoRuleCandidatesProbe => IpcOperationClass::UserScopedConfiguration,
         IpcOperationName::AutoRuleDiscoveryFeedback => IpcOperationClass::UserScopedConfiguration,
+        IpcOperationName::ManagedPolicyRequestsSubmit
+        | IpcOperationName::ManagedPolicyRequestsReject => IpcOperationClass::UserScopedConfiguration,
         // Marking a site as refusing main-link addresses records the caller's
         // own observation about their own site: per-SID configuration.
         IpcOperationName::RefusingAnchorSet => IpcOperationClass::UserScopedConfiguration,

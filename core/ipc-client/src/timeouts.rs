@@ -29,7 +29,7 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         IpcOperationName::DnsCompatibilityRecheck
         | IpcOperationName::DnsObservationStart
         | IpcOperationName::DnsObservationGet => Duration::from_secs(2),
-        IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionPropose | IpcOperationName::CtlConnectionConfirm => Duration::from_secs(5),
+        IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionPropose | IpcOperationName::CtlConnectionConfirm => Duration::from_secs(5),
         IpcOperationName::LogsList | IpcOperationName::AuditList => Duration::from_secs(5),
         IpcOperationName::SecurityAlertsList => Duration::from_secs(1),
         // `rules.list` shares the state-DB connection mutex with the mutation
@@ -41,6 +41,10 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         IpcOperationName::IpInsightConsentGet
         | IpcOperationName::IpInsightConsentPrepare
         | IpcOperationName::IpInsightConsentSet => Duration::from_secs(5),
+        IpcOperationName::ManagedPolicyStatusGet
+        | IpcOperationName::ManagedPolicyRequestsList
+        | IpcOperationName::ManagedPolicyRequestsSubmit
+        | IpcOperationName::ManagedPolicyRequestsReject => Duration::from_secs(5),
         // MutationSubmit confirm does the real work — parse + canonicalise
         // a preset, persist the revision, and apply per-SID WFP filters.
         // For a large rule set on a debug build this routinely exceeds a 5s

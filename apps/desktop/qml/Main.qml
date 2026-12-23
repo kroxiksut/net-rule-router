@@ -6192,9 +6192,19 @@ ApplicationWindow {
     /// setting can never lock the section by omission.
     property bool allowUserRuleEdits: true
 
-    /// The lock as it applies to this window: the service lets an elevated
-    /// administrator through it, so an elevated window is not locked.
-    readonly property bool ruleEditsLocked: allowUserRuleEdits === false && !_windowElevated
+    property var managedPolicyStatus: null
+    property bool managedPolicyStatusAvailable: false
+    property int _managedPolicyStatusSerial: 0
+    readonly property var managedPolicyView: Pure.managedPolicyView(
+        managedPolicyStatusAvailable && _routingBackendConnected() ? managedPolicyStatus : null)
+    readonly property bool managedPolicyRulesLocked: Pure.managedPolicyView(managedPolicyStatus).rulesLocked
+    readonly property bool managedPolicyRecoveryRequired: Pure.managedPolicyView(managedPolicyStatus).recoveryRequired
+    readonly property string managedPolicyRecoveryText: tr("managed-policy.recovery-required", "Managed policy recovery is required. Rule changes, new requests and request decisions are paused until recovery completes.")
+
+    /// The existing machine-wide lock admits an elevated administrator.
+    /// Managed-policy ownership is checked separately, including for admins.
+    readonly property bool ruleEditsLocked: (allowUserRuleEdits === false && !_windowElevated)
+        || managedPolicyRulesLocked
 
     readonly property bool _windowElevated: typeof nrrNativeBridge !== "undefined"
         && nrrNativeBridge !== null && typeof nrrNativeBridge.isElevated === "function"
@@ -6235,6 +6245,7 @@ ApplicationWindow {
     /// read itself at cold start and on every reconnect edge. Read-only op —
     /// no elevation, works for an ordinary user.
     function refreshRuleEditPermission() {
+        refreshManagedPolicyStatus()
         var bridge = (typeof nrrNativeBridge !== "undefined") ? nrrNativeBridge : null
         var corr = (bridgeAvailable && bridge !== null
                 && typeof bridge.rpcServiceStabilityConfigGet === "function")
@@ -6252,12 +6263,42 @@ ApplicationWindow {
         })
     }
 
+    function refreshManagedPolicyStatus() {
+        var serial = reserveManagedPolicyStatusRead()
+        var corr = rpcTransport.rpcManagedPolicyStatusGet()
+        if (!corr) {
+            managedPolicyStatusAvailable = false
+            return
+        }
+        rpcTransport.registerRpcCallback(corr, function(ok, payload, code, msg) {
+            if (serial !== window._managedPolicyStatusSerial) return
+            if (!ok || Pure.managedPolicyView(payload).mode === "unknown") {
+                window.managedPolicyStatusAvailable = false
+                return
+            }
+            window.adoptManagedPolicyStatus(payload, serial)
+        })
+    }
+
+    // Both status and request-list reads carry the current policy. An older
+    // reply from either endpoint must not override a newer read.
+    function reserveManagedPolicyStatusRead() {
+        return ++_managedPolicyStatusSerial
+    }
+
+    function adoptManagedPolicyStatus(payload, serial) {
+        if (serial !== _managedPolicyStatusSerial || Pure.managedPolicyView(payload).mode === "unknown") return false
+        managedPolicyStatus = payload
+        managedPolicyStatusAvailable = true
+        return true
+    }
+
     /// Guarded entry to the rules import window. The File menu, Ctrl+O and the
     /// Rules toolbar all come through here, so a locked section cannot be
     /// walked around with a keyboard shortcut.
     function openLoadRuleListWindow() {
         if (ruleEditsLocked) {
-            statusLine = tr("errors.rules-locked",
+            statusLine = managedPolicyRecoveryRequired ? managedPolicyRecoveryText : tr("errors.rules-locked",
                 "Your administrator manages the routing rules on this computer, so they cannot be changed here.")
             return
         }
@@ -6671,7 +6712,7 @@ ApplicationWindow {
             // form already open is the user's work in progress and stays.
             requestSectionChange("rules")
             if (ruleEditsLocked) {
-                statusLine = tr("errors.rules-locked",
+                statusLine = managedPolicyRecoveryRequired ? managedPolicyRecoveryText : tr("errors.rules-locked",
                     "Your administrator manages the routing rules on this computer, so they cannot be changed here.")
                 return
             }

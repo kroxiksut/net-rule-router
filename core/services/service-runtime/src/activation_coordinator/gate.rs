@@ -46,7 +46,7 @@ impl ActivationGate {
 
 /// Held for the whole activation; releases on drop, panics included.
 #[must_use = "dropping the pass ends the activation's exclusive window"]
-pub(super) struct ActivationPass<'a> {
+pub(crate) struct ActivationPass<'a> {
     gate: &'a ActivationGate,
 }
 

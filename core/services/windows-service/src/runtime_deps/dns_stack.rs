@@ -354,25 +354,57 @@ pub(super) fn build_fake_ip_stack_factory(
         // durable fact, so the dial thread — where a lookup is affordable —
         // finds the address through the same confirmed resolver the rest of the
         // service uses, and writes it to the cache the routes read from.
-        let names = Arc::new(nrr_service_runtime::fake_ip::ConfirmedNameResolver::new(
-            build_hosts_bypass_resolver(
-                Some(Arc::clone(&settings_conn)),
-                Some(Arc::clone(&served_principals)),
-                route_coordinator.as_ref().map(|coord| {
-                    build_dns_egress_policy(
-                        coord,
-                        Arc::clone(&active_sid),
-                        Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
-                            Arc::clone(&settings_conn),
+        let name_policy = Arc::clone(&routes);
+        let dns_coordinator = route_coordinator.clone();
+        let dns_principals = Arc::clone(&served_principals);
+        let hosts = nrr_platform_api::hosts_file::OsHostsFileReader::new();
+        let secondary_source: Arc<nrr_service_runtime::dns_egress::PrincipalSourceLookup> =
+            Arc::new(move |sid| {
+                if !dns_principals()
+                    .iter()
+                    .any(|served| served.eq_ignore_ascii_case(sid))
+                {
+                    return None;
+                }
+                dns_coordinator.as_ref()?.resolve_secondary_dns_source(sid)
+            });
+        let lookup_source = Arc::clone(&secondary_source);
+        let names = Arc::new(
+            nrr_service_runtime::fake_ip::ConfirmedNameResolver::new(
+                build_hosts_bypass_resolver(
+                    Some(Arc::clone(&settings_conn)),
+                    Some(Arc::clone(&served_principals)),
+                    route_coordinator.as_ref().map(|coord| {
+                        build_dns_egress_policy(
+                            coord,
                             Arc::clone(&active_sid),
-                            Some(Arc::clone(&served_principals)),
-                            paused.clone(),
-                        )),
+                            Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
+                                Arc::clone(&settings_conn),
+                                Arc::clone(&active_sid),
+                                Some(Arc::clone(&served_principals)),
+                                paused.clone(),
+                            )),
+                        )
+                    }),
+                ),
+                Arc::clone(&cache),
+            )
+            .with_scoped_secondary(
+                secondary_source,
+                Arc::new(move |hostname, sid| {
+                    nrr_service_runtime::dns_resolver_ports::resolve_secondary_for_owner(
+                        hostname,
+                        nrr_platform_api::dns::AddressFamily::Ipv4,
+                        sid,
+                        Arc::clone(&lookup_source),
+                        &hosts,
                     )
                 }),
-            ),
-            Arc::clone(&cache),
-        ));
+            )
+            .with_policy_stamp(Arc::new(move || {
+                nrr_service_runtime::fake_ip::RouteSelector::policy_stamp(name_policy.as_ref())
+            })),
+        );
         let dialer = Arc::new(dialer.with_name_resolver(names));
         // VPN self-heal: notice a VPN client reaching its own server through the
         // relay (an extra hop that hides its real remote), exclude that server

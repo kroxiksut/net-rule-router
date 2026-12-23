@@ -174,6 +174,17 @@ pub trait MutationExecutor: Send + Sync {
     /// from the envelope class + `IpcRequestContext.caller_stored()`.
     fn execute(&self, payload: StoredMutation, principal: &str) -> MutationOutcome;
 
+    /// Execute an owner approval only under the exact appointment reviewed by
+    /// the request. Implementations without an epoch-aware gate refuse it.
+    fn execute_managed_approval(
+        &self,
+        _payload: StoredMutation,
+        _principal: &str,
+        _expected: &nrr_domain::managed_policy::ManagedPolicySnapshot,
+    ) -> MutationOutcome {
+        MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable())
+    }
+
     /// The refusal [`Self::execute`] would open with — the administrator's
     /// rules lock or the tamper gate — read without logging or progress
     /// events, so a background writer can skip a submission the gate refuses.

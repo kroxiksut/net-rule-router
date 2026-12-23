@@ -131,7 +131,7 @@ impl SecondaryRouteCoordinator {
             ownership
                 .get_or_init(|| {
                     let rules = self.rules_provider.active_rules_for(sid)?;
-                    let snapshot = self.fqdn_cache.snapshot_for_compute();
+                    let snapshot = self.fqdn_cache.snapshot_for_principal(sid).ok()?;
                     let cache = super::liveness::snapshot_or_live(
                         snapshot.as_deref(),
                         self.fqdn_cache.as_ref(),
@@ -142,7 +142,8 @@ impl SecondaryRouteCoordinator {
                     ))
                 })
                 .as_ref()
-                .is_some_and(|o: &crate::address_ownership::AddressOwnership| o.names_inside(block))
+                // An unreadable rule/cache must not open a local exemption.
+                .is_none_or(|o: &crate::address_ownership::AddressOwnership| o.names_inside(block))
         };
         crate::local_network_source::public_v6_networks(
             routes,

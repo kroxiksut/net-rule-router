@@ -548,6 +548,7 @@ impl WfpEnginePort for MockWindowsApi {
             id,
             layer: spec.layer,
             action: spec.action,
+            address_projection_complete: spec.app_pattern.is_none(),
             remote_ip: spec.remote_ip,
             remote_ip_set: spec.remote_ip_set.clone(),
             remote_ip_set_v6: spec.remote_ip_set_v6.clone(),

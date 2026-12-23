@@ -159,3 +159,188 @@ fn the_same_incident_keeps_its_alert_id_across_starts() {
         "a new incident, a new id"
     );
 }
+struct RefuseUnexpectedAnchorWrite(std::sync::atomic::AtomicUsize);
+
+impl KeyStore for RefuseUnexpectedAnchorWrite {
+    fn load(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(None)
+    }
+    fn save(&self, _: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn delete(&self) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn save_resign_marker(&self, _: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn load_resign_marker(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(None)
+    }
+    fn delete_resign_marker(&self) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn save_rules_anchor(&self, _: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn load_rules_anchor(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn rerecord_must_not_accept_rules_while_another_principal_is_in_flight() {
+    let conn = Connection::open_in_memory().expect("sqlite");
+    conn.execute_batch("CREATE TABLE revisions (principal TEXT, revision_id TEXT, content_hash TEXT, status TEXT); INSERT INTO revisions VALUES ('S-1','r1','h-r1','active');").expect("fixture");
+    let conn = Mutex::new(conn);
+    let store = Arc::new(RefuseUnexpectedAnchorWrite(0.into()));
+    let anchor = RulesAnchor::new(
+        store.clone(),
+        KEY.to_vec(),
+        Some(AnchorRecord::of(set(&[("S-1", "r1")]))),
+    );
+    anchor.lock().in_flight.insert("S-2".into(), 1);
+    let outcome = anchor.re_record(&conn);
+    assert!(
+        outcome.is_err(),
+        "an in-flight change must prevent acceptance"
+    );
+    assert_eq!(
+        store.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no anchor write is permitted"
+    );
+}
+
+#[test]
+fn rerecord_must_not_accept_rules_while_all_principals_are_in_flight() {
+    let conn = Connection::open_in_memory().expect("sqlite");
+    conn.execute_batch("CREATE TABLE revisions (principal TEXT, revision_id TEXT, content_hash TEXT, status TEXT); INSERT INTO revisions VALUES ('S-1','r1','h-r1','active');").expect("fixture");
+    let conn = Mutex::new(conn);
+    let store = Arc::new(RefuseUnexpectedAnchorWrite(0.into()));
+    let anchor = RulesAnchor::new(
+        store.clone(),
+        KEY.to_vec(),
+        Some(AnchorRecord::of(set(&[("S-1", "r1")]))),
+    );
+    anchor.lock().every_in_flight = 1;
+    let outcome = anchor.re_record(&conn);
+    assert!(
+        outcome.is_err(),
+        "an all-principal change must prevent acceptance"
+    );
+    assert_eq!(
+        store.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no anchor write is permitted"
+    );
+}
+struct ConcurrentAnchorStore(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl KeyStore for ConcurrentAnchorStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(None)
+    }
+    fn save(&self, _: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn delete(&self) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn save_resign_marker(&self, _: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn load_resign_marker(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(None)
+    }
+    fn delete_resign_marker(&self) -> Result<(), nrr_platform_api::PlatformError> {
+        Ok(())
+    }
+    fn save_rules_anchor(&self, bytes: &[u8]) -> Result<(), nrr_platform_api::PlatformError> {
+        self.0.lock().expect("store lock").push(bytes.to_vec());
+        Ok(())
+    }
+    fn load_rules_anchor(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
+        Ok(self.0.lock().expect("store lock").last().cloned())
+    }
+}
+
+#[test]
+fn rerecord_refuses_real_concurrent_other_principal_commit_then_recovers() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let db = Connection::open_in_memory().expect("sqlite");
+    db.execute_batch("CREATE TABLE revisions (principal TEXT, revision_id TEXT, content_hash TEXT, status TEXT); INSERT INTO revisions VALUES ('S-1','r1','h-r1','active'); INSERT INTO revisions VALUES ('S-2','r2','h-r2','active');").expect("fixture");
+    let conn = Arc::new(Mutex::new(db));
+    let store = Arc::new(ConcurrentAnchorStore(Mutex::new(Vec::new())));
+    let anchor = Arc::new(RulesAnchor::new(
+        store.clone(),
+        KEY.to_vec(),
+        Some(AnchorRecord::of(set(&[("S-1", "r1"), ("S-2", "r2")]))),
+    ));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_anchor = anchor.clone();
+    let worker_conn = conn.clone();
+    let worker = std::thread::spawn(move || {
+        let out: Result<(), String> = worker_anchor.change(&worker_conn, &AnchorScope::one("S-2"), || {
+            entered_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+            worker_conn.lock().map_err(|e| e.to_string())?.execute("UPDATE revisions SET revision_id='r3', content_hash='h-r3' WHERE principal='S-2'", []).map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        done_tx.send(out).expect("report worker result");
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the real change closure must start");
+    let writes_before = store.0.lock().expect("store lock").len();
+    assert!(
+        writes_before >= 1,
+        "the real change must save its pending anchor before entering the closure"
+    );
+    let (review_tx, review_rx) = mpsc::channel();
+    let review_anchor = anchor.clone();
+    let review_conn = conn.clone();
+    let review_store = store.clone();
+    let reviewer = std::thread::spawn(move || {
+        let result = review_anchor.re_record(&review_conn);
+        let writes_after = review_store.0.lock().expect("store lock").len();
+        review_tx
+            .send((result, writes_after))
+            .expect("report review result");
+    });
+    let during = review_rx.recv_timeout(Duration::from_secs(3));
+    // Always release the worker before asserting, including timeout/RED paths.
+    release_tx.send(()).expect("release worker");
+    let completed = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("change must finish");
+    worker.join().expect("change thread must not panic");
+    reviewer.join().expect("review thread must not panic");
+    completed.expect("change must successfully commit");
+    let (result, writes_after) = during.expect("review must refuse without waiting for commit");
+    assert!(result.is_err(), "in-flight review must fail");
+    assert_eq!(
+        writes_after, writes_before,
+        "refused review must not write the anchor"
+    );
+    anchor
+        .re_record(&conn)
+        .expect("review must recover after completed change");
+    let bytes = store
+        .0
+        .lock()
+        .expect("store lock")
+        .last()
+        .cloned()
+        .expect("anchor saved");
+    let record = AnchorRecord::decode(&bytes, &KEY).expect("anchor authentic");
+    assert_eq!(
+        record.active.get("S-2"),
+        Some(&rules("r3")),
+        "retry must record the completed change"
+    );
+}

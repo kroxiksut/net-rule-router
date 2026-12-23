@@ -136,8 +136,7 @@ fn connections_response(snapshot: Option<CtlSnapshotInterfacesResponse>) -> Resp
                 primary.is_some_and(|binding| matches_binding(binding, &adapter.persistent_id));
             let is_secondary =
                 secondary.is_some_and(|binding| matches_binding(binding, &adapter.persistent_id));
-            let ambiguous = (is_primary && is_secondary)
-                || (is_primary && primary_count != 1)
+            let ambiguous = (is_primary && (is_secondary || primary_count != 1))
                 || (is_secondary && secondary_count != 1);
             let role = if ambiguous {
                 None
@@ -245,14 +244,25 @@ fn dns_response(
     }
 }
 
+fn build_source_ref(value: Option<&str>) -> Option<&str> {
+    let value = value?;
+    if value.len() > 256 || value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    let value = value.strip_prefix("refs/heads/").unwrap_or(value);
+    (!value.is_empty() && value != "unknown").then_some(value)
+}
+
 fn build_info(commit: Option<&str>, dirty: Option<&str>) -> Response {
     let commit = commit.filter(|value| {
         matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     });
     let dirty = commit.and_then(|_| dirty.and_then(|value| value.parse::<bool>().ok()));
+    let source_ref = commit.and_then(|_| build_source_ref(option_env!("NRR_BUILD_REF")));
     Response::success(
         "build-info",
-        json!({ "version": env!("CARGO_PKG_VERSION"), "commit": commit, "dirty": dirty }),
+        json!({ "version": env!("CARGO_PKG_VERSION"), "commit": commit, "dirty": dirty, "source_ref": source_ref }),
     )
 }
 
@@ -410,14 +420,66 @@ fn rules_preview_response(route: &str, kind: &str, value: &str, base_revision: &
     }
 }
 
+fn alerts_failure_label(error: platform::DnsObservationError) -> &'static str {
+    match error {
+        platform::DnsObservationError::Denied => "access-denied",
+        _ => "security-alerts-unavailable",
+    }
+}
+
 fn run(
     args: &[String],
     query: impl FnOnce() -> Result<Option<ServiceStatusReport>, ServiceControlError>,
 ) -> Response {
+    run_with_summary(args, query, platform::read_security_summary)
+}
+
+fn run_with_summary(
+    args: &[String],
+    query: impl FnOnce() -> Result<Option<ServiceStatusReport>, ServiceControlError>,
+    query_summary: impl FnOnce() -> Result<
+        nrr_shared::ipc_payloads::CtlSecuritySummaryResponse,
+        platform::DnsObservationError,
+    >,
+) -> Response {
     match args {
+        [command, subcommand] if command == "security" && subcommand == "alerts" => {
+            match platform::read_security_alerts() {
+                Ok(alerts) => Response::success("security.alerts", json!(alerts)),
+                Err(error) => {
+                    let code = alerts_failure_label(error);
+                    Response::error(
+                        "security.alerts",
+                        if code == "access-denied" { 3 } else { 5 },
+                        code,
+                    )
+                }
+            }
+        }
+        [command, subcommand] if command == "security" && subcommand == "status" => {
+            match query_summary() {
+                Ok(summary) => Response::success("security.status", json!(summary)),
+                Err(error) => {
+                    let code = match error {
+                        platform::DnsObservationError::Denied => "access-denied",
+                        _ => "security-status-unavailable",
+                    };
+                    Response::error(
+                        "security.status",
+                        if code == "access-denied" { 3 } else { 5 },
+                        code,
+                    )
+                }
+            }
+        }
         [command] if command == "status" => status_response(query()),
         [command, subcommand] if command == "connections" && subcommand == "list" => {
-            connections_response(platform::read_interfaces())
+            match platform::read_interfaces() {
+                Ok(snapshot) => connections_response(snapshot),
+                Err(platform::InterfacesError::PeerIdentityUnsupported) => {
+                    Response::error("connections.list", 5, "peer-identity-unsupported")
+                }
+            }
         }
         [command, subcommand, role, adapter]
             if command == "connections" && subcommand == "preview" =>
@@ -494,7 +556,7 @@ fn run(
         ),
         [command] if command == "help" || command == "--help" => Response::success(
             "help",
-            json!({ "commands": ["status", "build-info", "connections list", "connections preview <primary|secondary> <adapter-id>", "connections preview <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections propose <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections unbind-propose <primary|secondary> [--expect-fingerprint <fingerprint>]", "connections confirm (token on stdin)", "rules list", "rules preview <primary|secondary> domain <domain> (--base-revision <revision>|--no-rules)", "rules preview <primary|secondary> delete <rule-id> --base-revision <revision>", "rules confirm (token on stdin)", "dns check", "events list", "events list --cursor <cursor>", "help"] }),
+            json!({ "commands": ["status", "security status", "security alerts", "build-info", "connections list", "connections preview <primary|secondary> <adapter-id>", "connections preview <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections propose <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections unbind-propose <primary|secondary> [--expect-fingerprint <fingerprint>]", "connections confirm (token on stdin)", "rules list", "rules preview <primary|secondary> domain <domain> (--base-revision <revision>|--no-rules)", "rules preview <primary|secondary> delete <rule-id> --base-revision <revision>", "rules confirm (token on stdin)", "dns check", "events list", "events list --cursor <cursor>", "help"] }),
         ),
         _ => Response::error("unknown", 2, "invalid-command"),
     }
@@ -568,6 +630,17 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn security_alerts_distinguish_denial_from_service_failure() {
+        assert_eq!(
+            super::alerts_failure_label(super::platform::DnsObservationError::Denied),
+            "access-denied"
+        );
+        assert_eq!(
+            super::alerts_failure_label(super::platform::DnsObservationError::Unavailable),
+            "security-alerts-unavailable"
+        );
+    }
     use super::*;
     use nrr_platform_api::service_control::{ServiceRunState, ServiceStartMode};
 
@@ -703,10 +776,36 @@ mod tests {
         let response = build_info(Some("private-value"), Some("false"));
         assert!(response.body["result"]["commit"].is_null());
         assert!(response.body["result"]["dirty"].is_null());
+        assert!(response.body["result"]["source_ref"].is_null());
         let sha = "a".repeat(40);
         let response = build_info(Some(&sha), Some("true"));
         assert_eq!(response.body["result"]["commit"], sha);
         assert_eq!(response.body["result"]["dirty"], true);
+    }
+
+    #[test]
+    fn source_ref_is_bounded_and_control_free() {
+        assert_eq!(
+            build_source_ref(Some("refs/heads/feature/dns")),
+            Some("feature/dns")
+        );
+        assert_eq!(
+            build_source_ref(Some("ветка/quoted\"slash\\test")),
+            Some("ветка/quoted\"slash\\test")
+        );
+        for value in ["", "refs/heads/", "bad\nname", "unknown"] {
+            assert_eq!(build_source_ref(Some(value)), None);
+        }
+        assert_eq!(build_source_ref(Some(&"a".repeat(257))), None);
+    }
+
+    #[test]
+    fn build_info_reports_the_branch_embedded_in_the_binary() {
+        let response = build_info(Some(&"a".repeat(40)), Some("true"));
+        assert!(response.body["result"].get("source_ref").is_some());
+        if option_env!("NRR_BUILD_REF") == Some("refs/heads/feature/dns") {
+            assert_eq!(response.body["result"]["source_ref"], "feature/dns");
+        }
     }
 
     #[test]
@@ -793,5 +892,19 @@ mod tests {
         assert_eq!(decoded["command"], "rules.list");
         assert_eq!(decoded["error"]["code"], "snapshot-too-large");
         assert!(decoded.get("result").is_none());
+    }
+    #[test]
+    fn security_status_denial_is_reported_without_private_details() {
+        let args = vec!["security".to_owned(), "status".to_owned()];
+        let response = run_with_summary(
+            &args,
+            || panic!("unrelated backend"),
+            || Err(platform::DnsObservationError::Denied),
+        );
+        let (exit, bytes) = response.encode().expect("json");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(exit, 3);
+        assert_eq!(body["error"]["code"], "access-denied");
+        assert!(!String::from_utf8_lossy(&bytes).contains("private diagnostic"));
     }
 }

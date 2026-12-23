@@ -321,6 +321,10 @@ impl ProductionMutationExecutor {
         principal: &str,
         correlation: &str,
     ) -> MutationOutcome {
+        let targets = match self.coordinator.policy_change_targets(principal) {
+            Ok(targets) => targets,
+            Err(error) => return policy_error_outcome(&error),
+        };
         let deleted = match self
             .coordinator
             .reset_principal_to_baseline(principal, correlation)
@@ -332,7 +336,9 @@ impl ProductionMutationExecutor {
         // baseline rules. Best-effort: the durable state is already reset,
         // and an inactive SID picks the baseline up on its next connect.
         if let Some(trigger) = self.apply_trigger.as_ref() {
-            trigger.on_policy_changed(principal);
+            for subject in targets {
+                trigger.on_policy_changed(&subject);
+            }
         }
         MutationOutcome::Completed(serde_json::json!({
             "outcome": "reset-to-baseline",

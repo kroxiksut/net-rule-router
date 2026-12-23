@@ -10,5 +10,8 @@ fn peer_worker_rejects_invalid_descriptor_without_entering_cli_parser() {
         .output()
         .expect("start nrr-ctl peer worker");
     assert!(!output.status.success(), "invalid peer must be rejected");
-    assert!(output.stdout.is_empty(), "worker must not emit a CLI response");
+    assert!(
+        output.stdout.is_empty(),
+        "worker must not emit a CLI response"
+    );
 }

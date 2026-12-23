@@ -374,6 +374,8 @@ pub enum OrchestratorError {
     /// The principal's route policy could not be read. Nothing was touched:
     /// the guard installed stays until the policy reads again.
     PolicyUnreadable(String),
+    /// The scoped DNS cache could not be read. Keep the installed protection.
+    CacheUnreadable(String),
 }
 
 impl std::fmt::Display for OrchestratorError {
@@ -388,6 +390,7 @@ impl std::fmt::Display for OrchestratorError {
             Self::PolicyUnreadable(m) => {
                 write!(f, "route policy unreadable, nothing changed: {m}")
             }
+            Self::CacheUnreadable(m) => write!(f, "DNS cache unreadable, nothing changed: {m}"),
             Self::MembershipUnknown(m) => {
                 write!(f, "who holds a filter set could not be decided: {m}")
             }

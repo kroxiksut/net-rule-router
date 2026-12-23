@@ -572,9 +572,11 @@ impl IpcAcceptor for WindowsNamedPipeAcceptor {
                     worker_shutdown_clone,
                     registry_clone,
                     event_bus_clone,
-                    &per_sid_clone,
-                    first_frame_closed_reported,
-                    first_frame_invalid_reported,
+                    ConnectionGuardState {
+                        per_sid: per_sid_clone,
+                        first_frame_closed_reported,
+                        first_frame_invalid_reported,
+                    },
                 );
             });
 
@@ -757,6 +759,12 @@ fn write_busy_response(pipe: HANDLE) -> Result<(), WireError> {
     write_frame(&mut writer, &env)
 }
 
+struct ConnectionGuardState {
+    per_sid: Arc<PerPrincipalSlots<String>>,
+    first_frame_closed_reported: Arc<AtomicBool>,
+    first_frame_invalid_reported: Arc<AtomicBool>,
+}
+
 /// Worker per-connection loop: identity check, then frame-by-frame dispatch.
 fn handle_connection(
     pipe: SendableHandle,
@@ -765,10 +773,13 @@ fn handle_connection(
     shutdown: Arc<AtomicBool>,
     active_sids: Option<Arc<ActiveSidRegistry>>,
     event_bus: Option<Arc<EventBus>>,
-    per_sid: &Arc<PerPrincipalSlots<String>>,
-    first_frame_closed_reported: Arc<AtomicBool>,
-    first_frame_invalid_reported: Arc<AtomicBool>,
+    guards: ConnectionGuardState,
 ) {
+    let ConnectionGuardState {
+        per_sid,
+        first_frame_closed_reported,
+        first_frame_invalid_reported,
+    } = guards;
     let pipe = pipe.0;
     // TODO: `audit` is unused; a rejected client (svc-ipc-client-rejected) is
     // only logged, and a transport-level emitter would put it in the audit trail.
@@ -828,6 +839,7 @@ fn handle_connection(
     // uses recv_timeout to alternate between dispatching requests and
     // flushing push frames.
     let reader_pipe = SendableHandle(pipe);
+    let reader_identity = identity.message_identity.clone();
     let (reader_tx, reader_rx) = std::sync::mpsc::sync_channel::<ReaderMsg>(8);
     let wake_tx = reader_tx.clone();
     // Helper fn boundary defeats Rust 2021 disjoint capture, which would
@@ -838,6 +850,7 @@ fn handle_connection(
         .spawn(move || {
             run_reader_loop(
                 reader_pipe,
+                reader_identity,
                 reader_tx,
                 first_frame_closed_reported,
                 first_frame_invalid_reported,
@@ -1090,6 +1103,7 @@ fn attach_waker(
 /// `!Send` when it accesses the `HANDLE` field of `SendableHandle`.
 fn run_reader_loop(
     pipe: SendableHandle,
+    expected_identity: Option<crate::named_pipe_identity::MessageIdentity>,
     reader_tx: std::sync::mpsc::SyncSender<ReaderMsg>,
     first_frame_closed_reported: Arc<AtomicBool>,
     first_frame_invalid_reported: Arc<AtomicBool>,
@@ -1114,7 +1128,24 @@ fn run_reader_loop(
         let msg = match read_request_within(&mut io, idle, FRAME_READ_DEADLINE, |io, t| {
             io.set_timeout(t)
         }) {
-            Ok(InboundFrame::Request(req)) => ReaderMsg::Request(req),
+            Ok(InboundFrame::Request(req)) => {
+                let needs_identity = matches!(
+                    req.operation,
+                    nrr_shared::ipc::IpcOperationName::DnsObservationStart
+                        | nrr_shared::ipc::IpcOperationName::DnsObservationGet
+                );
+                if needs_identity
+                    && !crate::named_pipe_identity::verify_pipe_message(
+                        pipe.0,
+                        expected_identity.as_ref(),
+                    )
+                {
+                    tracing::warn!(target: "nrr::ipc", "DNS request message identity was not confirmed");
+                    ReaderMsg::Closed
+                } else {
+                    ReaderMsg::Request(req)
+                }
+            }
             Ok(InboundFrame::UnsupportedOperation(answer)) => ReaderMsg::Unsupported(answer),
             Err(e) if first && e.is_transport_dead() => {
                 if !first_frame_closed_reported.swap(true, Ordering::Relaxed) {
@@ -1457,6 +1488,7 @@ mod tests {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(8);
                 run_reader_loop(
                     SendableHandle(server),
+                    None,
                     tx,
                     Arc::clone(&reported),
                     Arc::new(AtomicBool::new(false)),
@@ -1497,6 +1529,7 @@ mod tests {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(8);
                 run_reader_loop(
                     SendableHandle(server),
+                    None,
                     tx,
                     Arc::new(AtomicBool::new(false)),
                     Arc::clone(&reported),
@@ -1695,6 +1728,16 @@ mod tests {
     /// A private overlapped pipe pair, so the deadline can be exercised without
     /// the connection worker's identity check writing a frame first.
     fn overlapped_pipe_pair(suffix: &str) -> (HANDLE, HANDLE) {
+        overlapped_pipe_pair_with_flags(
+            suffix,
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+        )
+    }
+
+    fn overlapped_pipe_pair_with_flags(
+        suffix: &str,
+        flags: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    ) -> (HANDLE, HANDLE) {
         let name = format!(
             r"\\.\pipe\NetRuleRouter\test-{suffix}-{}",
             std::process::id()
@@ -1723,12 +1766,47 @@ mod tests {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                flags,
                 HANDLE::default(),
             )
         }
         .expect("test client connects");
         (server, client)
+    }
+
+    #[test]
+    fn dns_message_identity_is_read_from_the_real_pipe() {
+        use windows::Win32::Storage::FileSystem::{
+            SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+        let expected =
+            crate::named_pipe_identity::current_process_message_identity().expect("process token");
+        let (server, client) = overlapped_pipe_pair_with_flags(
+            "message-identity",
+            FILE_FLAG_OVERLAPPED
+                | SECURITY_SQOS_PRESENT
+                | SECURITY_IDENTIFICATION
+                | SECURITY_CONTEXT_TRACKING,
+        );
+        let mut peer = PipeIo::new(client).expect("client io");
+        peer.write_all(b"request").expect("write");
+        let mut reader = PipeIo::new(server).expect("server io");
+        let mut bytes = [0; 7];
+        reader.read_exact(&mut bytes).expect("read");
+        assert!(crate::named_pipe_identity::verify_pipe_message(
+            server,
+            Some(&expected)
+        ));
+        assert!(!crate::named_pipe_identity::verify_pipe_message(
+            server, None
+        ));
+        drop(reader);
+        drop(peer);
+        // SAFETY: both handles are owned by this test and closed once.
+        unsafe {
+            let _ = CloseHandle(client);
+            let _ = CloseHandle(server);
+        }
     }
 
     /// A request longer than the pipe buffer arrives whole: a rule set of a few

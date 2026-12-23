@@ -481,20 +481,32 @@ impl MutationSubmitHandler {
             // silently blessing another's rows.
             // Resolving an already acknowledged tamper / key-reset alert adopts
             // rows just the same, with no active alert left to trip the check.
-            let targets_blocking_alert = || {
-                body.payload
+            let target = if is_alert_mutation {
+                match body
+                    .payload
                     .get("alert-id")
                     .and_then(serde_json::Value::as_str)
-                    .and_then(|id| repo.find_by_id(id).ok().flatten())
+                {
+                    Some(id) => repo.find_by_id(id).map_err(|_| IpcError {
+                        code: IpcErrorCode::PreconditionFailed,
+                        message: "Security alert could not be read; retry the request".into(),
+                        diagnostics_id: None,
+                    })?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let targets_blocking_alert = || {
+                target
+                    .as_ref()
                     .is_some_and(|a| is_blocking_alert_kind(&a.kind))
             };
             // Accepting rules that went back records every user's rules as they
             // are now, whoever else holds any.
             let targets_rules_store_alert = || {
-                body.payload
-                    .get("alert-id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|id| repo.find_by_id(id).ok().flatten())
+                target
+                    .as_ref()
                     .is_some_and(|a| a.kind == AuditEventKind::RulesStoreRolledBack.as_str())
             };
             if is_alert_mutation && !ctx.caller_is_elevated && targets_rules_store_alert() {
@@ -2005,5 +2017,116 @@ mod tests {
         )
         .expect("matching sets confirm");
         assert_eq!(exec.executed_count(), 1);
+    }
+
+    struct TargetLookupFailureStore {
+        fail: bool,
+        finds: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    impl nrr_diagnostics::audit::alert::SecurityAlertsRepository for TargetLookupFailureStore {
+        fn insert(
+            &self,
+            _: &nrr_diagnostics::audit::alert::SecurityAlert,
+        ) -> nrr_diagnostics::error::DiagnosticsResult<()> {
+            unreachable!()
+        }
+        fn update_state(
+            &self,
+            _: &str,
+            _: nrr_diagnostics::audit::alert::SecurityAlertState,
+            _: u64,
+            _: &str,
+            _: i64,
+        ) -> nrr_diagnostics::error::DiagnosticsResult<()> {
+            unreachable!()
+        }
+        fn list_by_state(
+            &self,
+            _: nrr_diagnostics::audit::alert::SecurityAlertState,
+        ) -> nrr_diagnostics::error::DiagnosticsResult<
+            Vec<nrr_diagnostics::audit::alert::SecurityAlert>,
+        > {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn list_open(
+            &self,
+        ) -> nrr_diagnostics::error::DiagnosticsResult<
+            Vec<nrr_diagnostics::audit::alert::SecurityAlert>,
+        > {
+            unreachable!()
+        }
+        fn find_by_id(
+            &self,
+            _: &str,
+        ) -> nrr_diagnostics::error::DiagnosticsResult<
+            Option<nrr_diagnostics::audit::alert::SecurityAlert>,
+        > {
+            self.finds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                Err(nrr_diagnostics::error::DiagnosticsError::AuditWriteFailed {
+                    reason: "injected target lookup failure".into(),
+                })
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn alert_preview_must_not_mint_token_when_target_lookup_fails_after_successful_list() {
+        use std::sync::atomic::Ordering;
+        let payload = serde_json::json!({"mutation-kind":"security-alert-ack", "payload":{"alert-id":"alert-test"}, "dry-run":true});
+        let caller = ctx_sid("S-1-5-21-1000-1000-1000-1001");
+        let control = Arc::new(TargetLookupFailureStore {
+            fail: false,
+            finds: 0.into(),
+            lists: 0.into(),
+        });
+        let (h, tokens, _, _) = make_handler();
+        let result = h
+            .with_alerts_repo(control.clone())
+            .handle(&dry_run_envelope(payload.clone()), &caller);
+        assert!(
+            result.is_ok(),
+            "fixture control must produce preview: {result:?}"
+        );
+        assert_eq!(tokens.len(), 1, "control must mint a real token");
+        assert!(control.lists.load(Ordering::SeqCst) > 0);
+        assert!(control.finds.load(Ordering::SeqCst) > 0);
+
+        let faulty = Arc::new(TargetLookupFailureStore {
+            fail: true,
+            finds: 0.into(),
+            lists: 0.into(),
+        });
+        nrr_diagnostics::audit::alert::SecurityAlertsRepository::list_by_state(
+            faulty.as_ref(),
+            nrr_diagnostics::audit::alert::SecurityAlertState::Active,
+        )
+        .expect("control list must succeed before request");
+        let (h, tokens, _, _) = make_handler();
+        let result = h
+            .with_alerts_repo(faulty.clone())
+            .handle(&dry_run_envelope(payload), &caller);
+        assert!(
+            faulty.lists.load(Ordering::SeqCst) > 0,
+            "successful list must be reached"
+        );
+        assert!(
+            faulty.finds.load(Ordering::SeqCst) > 0,
+            "injected lookup must be reached"
+        );
+        assert!(
+            result.is_err(),
+            "lookup failure must refuse preview, got {result:?}"
+        );
+        assert_eq!(
+            tokens.len(),
+            0,
+            "no token may be issued after lookup failure"
+        );
     }
 }

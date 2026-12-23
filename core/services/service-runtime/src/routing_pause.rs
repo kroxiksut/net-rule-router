@@ -204,6 +204,7 @@ pub struct RoutingPauseCoordinator {
     /// and the route coordinator.
     presence: Option<Arc<dyn ActivePrincipalSource>>,
     paused: Arc<PausedPrincipals>,
+    transition: Mutex<()>,
 }
 
 /// When a pause asked for with `term` at `now_ms` ends.
@@ -289,6 +290,7 @@ impl RoutingPauseCoordinator {
             route_coord: None,
             presence: None,
             paused,
+            transition: Mutex::new(()),
         }
     }
 
@@ -296,6 +298,31 @@ impl RoutingPauseCoordinator {
     #[must_use]
     pub fn paused_view(&self) -> Arc<PausedPrincipals> {
         Arc::clone(&self.paused)
+    }
+
+    /// Keep a pause or resume from entering while managed mode checks both
+    /// the durable flags and the view used by the traffic path.
+    #[cfg(test)]
+    pub(crate) fn guard_managed_mode_readiness(&self) -> Result<std::sync::MutexGuard<'_, ()>, PauseError> {
+        let guard = self.transition.try_lock().map_err(|error| PauseError::Storage {
+            operation: "managed_mode_readiness",
+            message: match error {
+                std::sync::TryLockError::WouldBlock => "a routing pause or resume is in progress; wait for routing to resume and retry".into(),
+                std::sync::TryLockError::Poisoned(_) => "the routing pause transition state is unreadable; restart the service and verify routing before retrying".into(),
+            },
+        })?;
+        let paused_in_memory = self.paused.sids.read().map_err(|_| PauseError::Storage {
+            operation: "managed_mode_readiness",
+            message: "the effective pause state is unreadable".into(),
+        })?;
+        if !self.paused_sids()?.is_empty() || !paused_in_memory.is_empty() {
+            return Err(PauseError::Storage {
+                operation: "managed_mode_readiness",
+                message: "resume every paused user's routing before enabling managed policy".into(),
+            });
+        }
+        drop(paused_in_memory);
+        Ok(guard)
     }
 
     /// Count a principal the platform authority names as live, so a pause
@@ -476,12 +503,23 @@ impl RoutingPauseCoordinator {
         if sid.is_empty() {
             return Err(PauseError::EmptySid);
         }
+        let _transition = self.transition.lock().unwrap_or_else(|error| error.into_inner());
         let now = self.clock.now_secs();
         let previous = self.record(sid);
         // Storage write first: a platform whose pass reads the flag learns the
         // pause from here, and the write is undone below if it refuses.
         {
             let conn = lock_state(&self.conn);
+            let configuration = crate::managed_policy_authority::load_for_write(&conn).map_err(|message| PauseError::Storage {
+                operation: "managed_policy.get",
+                message,
+            })?;
+            if configuration.enabled() {
+                return Err(PauseError::Storage {
+                    operation: "pause_managed_policy",
+                    message: "an administrator must disable managed policy before routing may be paused".into(),
+                });
+            }
             RoutingPauseStateRepository::new(&conn)
                 .set_paused_until(sid, true, reason, now, end)
                 .map_err(|e| PauseError::Storage {
@@ -528,6 +566,7 @@ impl RoutingPauseCoordinator {
         if sid.is_empty() {
             return Err(PauseError::EmptySid);
         }
+        let _transition = self.transition.lock().unwrap_or_else(|error| error.into_inner());
         let now = self.clock.now_secs();
         let previous = self.record(sid);
         {

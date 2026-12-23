@@ -8,6 +8,11 @@ impl DnsObservationConsumer {
     /// Shared OS cache entries carry no user's visit attribution.
     pub fn seed_from_os_cache(&self, now: SystemTime) -> ConsumeSummary {
         let mut summary = ConsumeSummary::default();
+        // The OS cache has no requester identity. It cannot populate a user's
+        // partition when principal-scoped enforcement is enabled.
+        if self.principal_cache {
+            return summary;
+        }
         let books = self.present_rule_books();
         if books.is_empty() {
             return summary;
@@ -86,6 +91,10 @@ impl DnsObservationConsumer {
         addresses: &[Ipv4Addr],
         now: SystemTime,
     ) -> bool {
+        // A dropped address alone does not establish a DNS request owner.
+        if self.principal_cache {
+            return false;
+        }
         let books = self.present_rule_books();
         if books.is_empty() {
             return false;

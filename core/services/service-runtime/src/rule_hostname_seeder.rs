@@ -124,6 +124,7 @@ const SEED_APEX_ABSENT_CONFIRMATIONS: u32 = 3;
 /// cache so domain-rule fan-out has IPs to work with.
 pub struct RuleHostnameSeeder {
     resolver: Arc<dyn DnsResolverPort>,
+    secondary: Option<SecondarySeed>,
     cache: Arc<Mutex<dyn CacheRepository + Send>>,
     fqdn_lookup: Arc<dyn FqdnCacheLookup>,
     rules_provider: Arc<dyn RulesProvider>,
@@ -192,6 +193,49 @@ pub enum SeedWait {
     Detached,
 }
 
+/// Resolves only on the supplied owner's protected path. Failure must not
+/// trigger a second attempt through the OS resolver.
+pub type SecondarySeedLookup = dyn Fn(&str, AddressFamily, &str) -> Option<nrr_platform_api::dns::ResolvedRecord>
+    + Send
+    + Sync;
+
+struct SecondarySeed {
+    source: Arc<crate::dns_egress::PrincipalSourceLookup>,
+    lookup: Arc<SecondarySeedLookup>,
+}
+
+/// Resolve seed names with the owner's own hosts-file preference.
+pub fn secondary_seed_lookup(
+    source: Arc<crate::dns_egress::PrincipalSourceLookup>,
+    hosts: Arc<dyn nrr_platform_api::hosts_file::HostsFileReader>,
+    bypass: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
+) -> Arc<SecondarySeedLookup> {
+    // The local pin is considered exactly once below. The network step must
+    // not re-read it after this owner elected to bypass it.
+    let network_only = nrr_platform_api::hosts_file::StaticHostsFileReader::new(HashMap::new());
+    Arc::new(move |name, family, sid| {
+        if let Some(ip) = hosts
+            .lookup(name)
+            .and_then(|pin| pin.address_of(matches!(family, AddressFamily::Ipv6)))
+        {
+            if !bypass(sid)? {
+                return Some(nrr_platform_api::dns::ResolvedRecord {
+                    canonical_hostname: name.to_owned(),
+                    addresses: vec![ip],
+                    ttl_seconds: None,
+                });
+            }
+        }
+        crate::dns_resolver_ports::resolve_secondary_for_owner(
+            name,
+            family,
+            sid,
+            Arc::clone(&source),
+            &network_only,
+        )
+    })
+}
+
 enum Handoff {
     Waiting,
     Abandoned,
@@ -207,6 +251,7 @@ impl RuleHostnameSeeder {
     ) -> Self {
         Self {
             resolver,
+            secondary: None,
             cache,
             fqdn_lookup,
             rules_provider,
@@ -238,6 +283,18 @@ impl RuleHostnameSeeder {
         posture: Arc<dyn crate::dns_resolver::LeakGuardPosture>,
     ) -> Self {
         self.leak_guard = Some(posture);
+        self
+    }
+
+    /// Opt in together with an owner-scoped lookup. The resolver is responsible
+    /// for binding every query to the specified user's live secondary adapter.
+    #[must_use]
+    pub fn with_scoped_secondary(
+        mut self,
+        source: Arc<crate::dns_egress::PrincipalSourceLookup>,
+        lookup: Arc<SecondarySeedLookup>,
+    ) -> Self {
+        self.secondary = Some(SecondarySeed { source, lookup });
         self
     }
 
@@ -525,6 +582,13 @@ impl RuleHostnameSeeder {
     /// cached IPs are skipped (the DNS refresh task keeps those warm).
     pub fn seed_for_principal(&self, principal: &str, now: SystemTime) -> SeedSummary {
         let mut summary = SeedSummary::default();
+        if self.secondary.is_some()
+            && (principal.trim().is_empty()
+                || principal.trim() != principal
+                || principal == nrr_storage::BASELINE_PRINCIPAL)
+        {
+            return summary;
+        }
         // Another pass is already resolving this rule book — let it finish.
         // See `pass_gate`: overlapping passes multiplied query load and raced
         // the per-host retry backoff.
@@ -539,28 +603,61 @@ impl RuleHostnameSeeder {
         collect_rule_hostnames(&snapshot.rule_book.secondary, &mut hostnames);
         // A reloaded rule book invalidates every "this apex has no address"
         // observation — the rules that made parking safe may have changed.
-        self.retire_stale_apex_parking(principal, &hostnames);
+        let scoped = if self.secondary.is_some() {
+            use crate::rule_host_index::RuleHostIndex;
+            let Ok(Some(view)) = self.fqdn_lookup.snapshot_for_principal(principal) else {
+                summary.failed = 1;
+                return summary;
+            };
+            let primary = RuleHostIndex::build(&snapshot.rule_book.primary);
+            let secondary = RuleHostIndex::build(&snapshot.rule_book.secondary);
+            Some((view, primary, secondary))
+        } else {
+            None
+        };
+        let key_for = |host: &str| {
+            if scoped.is_some() {
+                format!("{principal}\0{host}")
+            } else {
+                host.to_owned()
+            }
+        };
+        let keys = hostnames
+            .iter()
+            .map(|(host, suffix)| (key_for(host), *suffix))
+            .collect();
+        self.retire_stale_apex_parking(principal, &keys);
         let ask_v6 = self.ipv6.names_ipv6(principal);
 
         for (host, covered_by_suffix) in hostnames {
             // Already cached (any IPs present) → leave it to the DNS
             // refresh task to keep warm; don't re-resolve on every pass.
-            if !self.fqdn_lookup.ips_for_hostname(&host).is_empty() {
+            let key = key_for(&host);
+            let protected = scoped.as_ref().is_some_and(|(_, primary, secondary)| {
+                secondary.requires_secondary(&host, &snapshot.rule_book, primary)
+                    || crate::dns_egress::global_dns_via_secondary().load(AtomicOrdering::Relaxed)
+            });
+            let cached = match &scoped {
+                Some((view, _, _)) if protected => view.ips_for_hostname(&host),
+                _ => self.fqdn_lookup.ips_for_hostname(&host),
+            };
+            if !cached.is_empty() {
                 summary.already_cached = summary.already_cached.saturating_add(1);
                 continue;
             }
             // Confirmed to publish no address record — off the rotation until
             // the rule book changes. Reported as its own outcome so it never
             // shows up as a DNS failure.
-            if self.apex_absent(&host) {
+            if self.apex_absent(&key) {
                 summary.apex_absent = summary.apex_absent.saturating_add(1);
                 continue;
             }
             // Still inside the wait after a failed attempt — skip silently.
-            if self.retry_suppressed(&host) {
+            if self.retry_suppressed(&key) {
                 continue;
             }
-            match self.resolve_union(&host, ask_v6) {
+            let owner = protected.then_some(principal);
+            match self.resolve_union(&host, ask_v6, owner) {
                 Ok(SeedResolve {
                     record: Some(mut record),
                     ..
@@ -579,7 +676,7 @@ impl RuleHostnameSeeder {
                     // nonsensical /32 route out the secondary (VPN) link.
                     record.addresses.retain(|ip| !is_non_routable(ip));
                     if record.addresses.is_empty() && fake_intercepted {
-                        let wait = self.note_fake_intercepted(&host);
+                        let wait = self.note_fake_intercepted(&key);
                         tracing::debug!(
                             target: "nrr::rule-seed",
                             hostname = %host,
@@ -596,8 +693,8 @@ impl RuleHostnameSeeder {
                         // full of provider-poisoned hosts re-queried every pass
                         // and the retry chatter drowned the operational log
                         // (one 44-minute session kept only its last 9 minutes).
-                        let wait = self.note_resolve_failed(&host);
-                        if self.note_loopback_warn_once(&host) {
+                        let wait = self.note_resolve_failed(&key);
+                        if self.note_loopback_warn_once(&key) {
                             tracing::info!(
                                 target: "nrr::rule-seed",
                                 msg_key = "hostseed-loopback-only-resolution",
@@ -615,10 +712,10 @@ impl RuleHostnameSeeder {
                         }
                         continue;
                     }
-                    self.clear_loopback_warn(&host);
-                    self.clear_resolve_failed(&host);
-                    self.clear_apex_negative(&host);
-                    if self.upsert(record, now) {
+                    self.clear_loopback_warn(&key);
+                    self.clear_resolve_failed(&key);
+                    self.clear_apex_negative(&key);
+                    if self.upsert(record, now, owner) {
                         summary.resolved = summary.resolved.saturating_add(1);
                     } else {
                         summary.failed = summary.failed.saturating_add(1);
@@ -633,7 +730,7 @@ impl RuleHostnameSeeder {
                     // rule really exists for stay covered. A bare `ExactFqdn`
                     // rule IS its hostname: parking that would silently kill
                     // the rule, so it keeps riding the (rare) retry ceiling.
-                    if authoritative_negative && covered_by_suffix && self.note_apex_negative(&host)
+                    if authoritative_negative && covered_by_suffix && self.note_apex_negative(&key)
                     {
                         summary.apex_absent = summary.apex_absent.saturating_add(1);
                         tracing::info!(
@@ -645,7 +742,7 @@ impl RuleHostnameSeeder {
                         );
                         continue;
                     }
-                    let wait = self.note_resolve_failed(&host);
+                    let wait = self.note_resolve_failed(&key);
                     tracing::debug!(
                         target: "nrr::rule-seed",
                         hostname = %host,
@@ -684,7 +781,12 @@ impl RuleHostnameSeeder {
     ///
     /// With `ask_v6`, one `AAAA` query joins the union: an IPv6 address the
     /// plan pins or routes is only enforced once the cache knows it.
-    fn resolve_union(&self, host: &str, ask_v6: bool) -> Result<SeedResolve, String> {
+    fn resolve_union(
+        &self,
+        host: &str,
+        ask_v6: bool,
+        owner: Option<&str>,
+    ) -> Result<SeedResolve, String> {
         let mut merged: Option<nrr_platform_api::dns::ResolvedRecord> = None;
         let mut seen: BTreeSet<std::net::IpAddr> = BTreeSet::new();
         // Downgraded by the first attempt that either answered or failed for a
@@ -693,8 +795,37 @@ impl RuleHostnameSeeder {
         let mut authoritative_negative = true;
         let v4_attempts = std::iter::repeat_n(AddressFamily::Ipv4, SEED_RESOLVE_ATTEMPTS);
         let v6_attempt = ask_v6.then_some(AddressFamily::Ipv6);
+        let unavailable = || SeedResolve {
+            record: None,
+            authoritative_negative: false,
+        };
+        let binding = if let Some(sid) = owner {
+            let Some(provider) = self.secondary.as_ref() else {
+                return Ok(unavailable());
+            };
+            let Some(source) = (provider.source)(sid) else {
+                return Ok(unavailable());
+            };
+            Some((provider, sid, source))
+        } else {
+            None
+        };
         for family in v4_attempts.chain(v6_attempt) {
-            match self.resolver.resolve(host, family) {
+            let answer = match binding {
+                Some((provider, sid, source)) => {
+                    let record = (provider.lookup)(host, family, sid);
+                    if (provider.source)(sid) != Some(source) {
+                        return Ok(unavailable());
+                    }
+                    record
+                        .filter(|r| r.canonical_hostname == host)
+                        .ok_or_else(|| DnsResolverError::Timeout {
+                            hostname: host.into(),
+                        })
+                }
+                None => self.resolver.resolve(host, family),
+            };
+            match answer {
                 Ok(record) => {
                     authoritative_negative = false;
                     match merged.as_mut() {
@@ -728,7 +859,12 @@ impl RuleHostnameSeeder {
         })
     }
 
-    fn upsert(&self, record: nrr_platform_api::dns::ResolvedRecord, now: SystemTime) -> bool {
+    fn upsert(
+        &self,
+        record: nrr_platform_api::dns::ResolvedRecord,
+        now: SystemTime,
+        owner: Option<&str>,
+    ) -> bool {
         let entry = ResolutionEntry {
             canonical_hostname: record.canonical_hostname,
             raw_hostname_sample: None,
@@ -742,7 +878,11 @@ impl RuleHostnameSeeder {
             Ok(g) => g,
             Err(_) => return false,
         };
-        if let Err(e) = guard.upsert_resolution(entry) {
+        let result = match owner {
+            Some(sid) => guard.upsert_resolution_for(sid, entry),
+            None => guard.upsert_resolution(entry),
+        };
+        if let Err(e) = result {
             tracing::warn!(
                 target: "nrr::rule-seed",
                 msg_key = "hostseed-upsert-failed",

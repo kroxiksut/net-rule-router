@@ -27,6 +27,66 @@ pub struct SecurityAlertsHandler {
     diagnostics: Arc<dyn DiagnosticsFacade>,
 }
 
+/// An explicitly elevated, bounded view for the automation client.
+pub struct CtlSecurityAlertsHandler {
+    pub diagnostics: Arc<dyn DiagnosticsFacade>,
+}
+
+impl IpcHandler for CtlSecurityAlertsHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        use nrr_shared::ipc::IpcClientProfile;
+        use nrr_shared::ipc_payloads::{CtlSecurityAlert, CtlSecurityAlertsResponse};
+        let err = |code, message: &str| IpcError {
+            code,
+            message: message.into(),
+            diagnostics_id: None,
+        };
+        if ctx.client_profile != IpcClientProfile::CtlReadOnly
+            || !ctx.caller_is_elevated
+            || ctx.caller_stored().is_empty()
+        {
+            return Err(err(
+                IpcErrorCode::Forbidden,
+                "elevated identified caller required",
+            ));
+        }
+        if request.payload != serde_json::json!({}) {
+            return Err(err(
+                IpcErrorCode::MalformedRequest,
+                "invalid alerts request",
+            ));
+        }
+        let alerts = self
+            .diagnostics
+            .ctl_active_alerts_bounded()
+            .map_err(|_| err(IpcErrorCode::Internal, "security alerts unavailable"))?;
+        if alerts.len() > 256
+            || alerts
+                .iter()
+                .any(|a| a.alert_id.len() > 1024 || a.kind.len() > 256 || a.reason_code.len() > 256)
+        {
+            return Err(err(IpcErrorCode::Internal, "security alerts exceed limit"));
+        }
+        let response = CtlSecurityAlertsResponse {
+            alerts: alerts
+                .into_iter()
+                .map(|a| CtlSecurityAlert {
+                    id: a.alert_id,
+                    kind: a.kind,
+                    reason: a.reason_code,
+                })
+                .collect(),
+            audit_chain_ok: None,
+        };
+        serde_json::to_value(response).map_err(|_| {
+            err(
+                IpcErrorCode::Internal,
+                "security alerts serialization failed",
+            )
+        })
+    }
+}
+
 impl SecurityAlertsHandler {
     pub fn new(diagnostics: Arc<dyn DiagnosticsFacade>) -> Self {
         Self { diagnostics }
@@ -169,6 +229,72 @@ mod tests {
         payload: serde_json::Value,
     ) -> SecurityAlertsResponse {
         dispatch_as(handler, payload, &caller(None, false))
+    }
+
+    #[test]
+    fn ctl_machine_alerts_require_elevated_identity_and_reject_payloads() {
+        let existing = handler(&[pointer_alert(BOB)]);
+        let ctl = CtlSecurityAlertsHandler {
+            diagnostics: existing.diagnostics.clone(),
+        };
+        let mut ctx = caller(Some(ALICE), false);
+        ctx.client_profile = IpcClientProfile::CtlReadOnly;
+        assert!(ctl.handle(&envelope(serde_json::json!({})), &ctx).is_err());
+        ctx.caller_is_elevated = true;
+        assert!(ctl
+            .handle(&envelope(serde_json::json!({"principal": BOB})), &ctx)
+            .is_err());
+        let output = ctl
+            .handle(&envelope(serde_json::json!({})), &ctx)
+            .expect("elevated machine view");
+        assert_eq!(output["alerts"].as_array().expect("alerts").len(), 1);
+        assert!(output["alerts"][0].get("raised_file").is_none());
+        assert!(output["audit-chain-ok"].is_null());
+        let many: Vec<_> = (0..257)
+            .map(|i| sample(&format!("alert-{i}"), SecurityAlertState::Active))
+            .collect();
+        let many_handler = handler(&many);
+        let many_ctl = CtlSecurityAlertsHandler {
+            diagnostics: many_handler.diagnostics.clone(),
+        };
+        ctx.client_profile = IpcClientProfile::CtlReadOnly;
+        assert!(
+            many_ctl
+                .handle(&envelope(serde_json::json!({})), &ctx)
+                .is_err(),
+            "overflow must not be silently truncated"
+        );
+    }
+
+    #[test]
+    fn ctl_machine_alerts_reject_direct_ceiling_profiles_even_when_elevated() {
+        use nrr_shared::ipc::IpcClientProfile;
+        let existing = handler(&[pointer_alert(BOB)]);
+        let ctl = CtlSecurityAlertsHandler {
+            diagnostics: existing.diagnostics.clone(),
+        };
+        let mut ctx = caller(Some(ALICE), true);
+        for profile in [
+            IpcClientProfile::CtlAutomation,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+        ] {
+            ctx.client_profile = profile;
+            assert_eq!(
+                ctl.handle(&envelope(serde_json::json!({})), &ctx)
+                    .expect_err("direct ceiling is not effective read-only")
+                    .code,
+                IpcErrorCode::Forbidden
+            );
+        }
+        ctx.client_profile = IpcClientProfile::CtlReadOnly;
+        ctx.caller_is_elevated = false;
+        assert_eq!(
+            ctl.handle(&envelope(serde_json::json!({})), &ctx)
+                .expect_err("read-only caller still needs OS elevation")
+                .code,
+            IpcErrorCode::Forbidden
+        );
     }
 
     #[test]

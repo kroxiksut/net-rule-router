@@ -105,19 +105,12 @@ see [Help and community](#help-and-community).
 |---|---|---|---|---|---|
 | Windows 10, 11 | x64 | portable ZIP, EXE installer, MSI | yes | yes | tested on Windows 10 and Windows 11 |
 | Windows 11 on ARM | ARM64 | portable ZIP, EXE installer, MSI | yes | yes | built, not tested yet |
-| Linux, `.deb`: Ubuntu 22.04+, Debian 11+ and derivatives (Linux Mint, Astra Linux 1.7+) | x86_64, ARM64 | `.deb` | with Qt 6.6+: Ubuntu 24.10+, Debian 13, Astra Linux 1.8 | yes | tested on Ubuntu 26.04 LTS; on Astra Linux 1.7 and 1.8 without the window; the rest expected to work |
-| Linux, `.rpm`: Fedora, RHEL / AlmaLinux / Rocky Linux 8+ and relatives (e.g. RED OS 7.3+) | x86_64, ARM64 | `.rpm` | with Qt 6.6+: Fedora, RHEL 10 family, RED OS 8 if its Qt is new enough | yes | tested on a RHEL-family system (RED OS 8) without the window; Fedora and RHEL expected to work |
-| Other Linux with systemd, nftables and glibc 2.28+ (openSUSE, ALT and others) | x86_64, ARM64 | `.tar.gz` | with Qt 6.6+ | yes | expected to work, not tested yet |
+| Linux | x86_64; ARM64 unverified | `.deb`, `.rpm`, `.tar.gz` | requires Qt 6.6+ | available | Earlier runs: Ubuntu 26.04 LTS with the window; Astra Linux 1.8 and RED OS 8 without it. Other systems and current network guarantees need verification; see [Linux status](docs/en/supported-systems.md#linux). |
 | 32-bit Windows | x86 | — | — | — | not supported |
 | macOS | — | — | — | — | not supported yet, planned after Linux |
 
-- **Tested** means installed, used with real rules and removed again on that
-  system; **expected to work** means the system meets the requirements but has
-  not been checked on a real machine. The ARM64 builds have not been run on
-  real hardware yet.
-- On Linux the service, `nrr-cli` and `nrr-tui` need systemd, nftables 0.9.6
-  or newer and glibc 2.28 or newer. The window needs the system's own Qt 6.6
-  or newer; where Qt is older, everything else works without the window.
+- Previous runs establish only the scenarios exercised at the time, not every function of the current build. ARM64 builds have not been run on real hardware yet.
+- Linux requires systemd, nftables and compatible libraries; a glibc version alone does not establish that it works. The window needs the system's own Qt 6.6 or newer.
 - Where the window does not run, the terminal UI covers the same features
   from a terminal.
 - Besides the checks above, the automated test suite runs on every change on

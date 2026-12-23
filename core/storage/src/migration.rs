@@ -28,6 +28,7 @@ use crate::backup::{backup_database, BackupReason};
 use crate::dto::{MigrationSummary, SchemaVerification};
 use crate::error::{StorageError, StorageResult};
 use crate::repository::MigrationRunner;
+use crate::schema::CACHE_DB_V5_DDL;
 use crate::schema::CONN_HISTORY_DB_V1_DDL;
 use crate::schema::STATE_DB_V77_DDL;
 use crate::schema::STATE_DB_V78_DDL;
@@ -91,6 +92,11 @@ pub(crate) const CACHE_MIGRATIONS: &[MigrationDef] = &[
         version: 4,
         name: "add_shared_ip_census_primary_ruled",
         stmts: CACHE_DB_V4_DDL,
+    },
+    MigrationDef {
+        version: 5,
+        name: "add_principal_resolutions",
+        stmts: CACHE_DB_V5_DDL,
     },
 ];
 
@@ -730,6 +736,38 @@ pub(crate) const STATE_MIGRATIONS: &[MigrationDef] = &[
         name: "add_ip_insight_source_consents",
         stmts: &["CREATE TABLE ip_insight_source_consents (sid TEXT NOT NULL, provider TEXT NOT NULL, revision TEXT NOT NULL CHECK (length(revision) = 64), allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)), PRIMARY KEY (sid, provider))"],
     },
+    MigrationDef {
+        version: 90,
+        name: "add_managed_policy_configuration",
+        stmts: &[
+            "CREATE TABLE managed_policy_configuration (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), owner_principal TEXT CHECK (owner_principal IS NULL OR (length(CAST(owner_principal AS BLOB)) BETWEEN 1 AND 184 AND instr(owner_principal, char(0)) = 0 AND owner_principal != '__baseline__')), updated_at INTEGER NOT NULL, revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0), CHECK (enabled = 0 OR owner_principal IS NOT NULL))",
+            "INSERT INTO managed_policy_configuration (id, enabled, owner_principal, updated_at, revision) VALUES (1, 0, NULL, 0, 0)",
+        ],
+    },
+    MigrationDef {
+        version: 91,
+        name: "add_managed_policy_requests",
+        stmts: &[
+            "CREATE TABLE managed_policy_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, requester_principal TEXT NOT NULL CHECK (length(CAST(requester_principal AS BLOB)) BETWEEN 1 AND 184 AND requester_principal != '__baseline__' AND instr(requester_principal, char(0)) = 0), owner_principal TEXT NOT NULL CHECK (length(CAST(owner_principal AS BLOB)) BETWEEN 1 AND 184 AND owner_principal != '__baseline__' AND instr(owner_principal, char(0)) = 0 AND owner_principal != requester_principal), owner_revision INTEGER NOT NULL CHECK (typeof(owner_revision) = 'integer' AND owner_revision >= 0), address_kind TEXT NOT NULL CHECK (address_kind IN ('host', 'ip')), address TEXT NOT NULL CHECK (length(CAST(address AS BLOB)) BETWEEN 1 AND 253 AND instr(address, char(0)) = 0), desired_route TEXT NOT NULL CHECK (desired_route IN ('primary', 'secondary')), reason TEXT NOT NULL, evidence TEXT NOT NULL, http_status INTEGER, created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at >= 0), expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at > created_at), status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected', 'expired', 'owner-changed')), status_at INTEGER NOT NULL CHECK (typeof(status_at) = 'integer' AND status_at >= created_at), CHECK ((reason IN ('manual-access-needed', 'manual-work-study', 'manual-unavailable', 'manual-connection-quality') AND evidence = 'none' AND http_status IS NULL) OR (reason = 'diagnostic-site-unavailable' AND ((evidence IN ('unverified-hypothesis', 'current-route-no-answer', 'alternate-transport-answered') AND http_status IS NULL) OR (evidence = 'alternate-verified-http' AND typeof(http_status) = 'integer' AND http_status BETWEEN 100 AND 599)))))",
+            "CREATE UNIQUE INDEX idx_managed_policy_requests_pending ON managed_policy_requests (requester_principal, owner_principal, owner_revision, address_kind, address, desired_route) WHERE status = 'pending'",
+            "CREATE INDEX idx_managed_policy_requests_owner ON managed_policy_requests (owner_principal, owner_revision, id)",
+            "CREATE INDEX idx_managed_policy_requests_requester ON managed_policy_requests (requester_principal, id)",
+        ],
+    },
+    MigrationDef {
+        version: 92,
+        name: "add_managed_policy_transition",
+        stmts: &[
+            "CREATE TABLE managed_policy_transition (id INTEGER PRIMARY KEY AUTOINCREMENT, singleton INTEGER NOT NULL UNIQUE CHECK (singleton = 1), administrator_principal TEXT NOT NULL CHECK (length(CAST(administrator_principal AS BLOB)) BETWEEN 1 AND 184 AND instr(administrator_principal, char(0)) = 0 AND administrator_principal != '__baseline__'), previous_enabled INTEGER NOT NULL CHECK (previous_enabled IN (0, 1)), previous_owner TEXT CHECK (previous_owner IS NULL OR (length(CAST(previous_owner AS BLOB)) BETWEEN 1 AND 184 AND instr(previous_owner, char(0)) = 0 AND previous_owner != '__baseline__')), previous_revision INTEGER NOT NULL CHECK (typeof(previous_revision) = 'integer' AND previous_revision >= 0 AND previous_revision < 9223372036854775807), next_enabled INTEGER NOT NULL CHECK (next_enabled IN (0, 1)), next_owner TEXT CHECK (next_owner IS NULL OR (length(CAST(next_owner AS BLOB)) BETWEEN 1 AND 184 AND instr(next_owner, char(0)) = 0 AND next_owner != '__baseline__')), phase TEXT NOT NULL CHECK (phase IN ('prepared', 'guarded', 'applying', 'verified', 'committed', 'restored')), created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at >= 0), updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer' AND updated_at >= created_at), CHECK (previous_enabled = 0 OR previous_owner IS NOT NULL), CHECK (next_enabled = 0 OR next_owner IS NOT NULL), CHECK (previous_enabled != next_enabled OR previous_owner IS NOT next_owner))",
+        ],
+    },
+    MigrationDef {
+        version: 93,
+        name: "add_managed_policy_request_decisions",
+        stmts: &[
+            "CREATE TABLE managed_policy_request_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id INTEGER NOT NULL UNIQUE REFERENCES managed_policy_requests(id) ON DELETE CASCADE, reviewed_base TEXT NOT NULL CHECK (length(reviewed_base) IN (0, 64)), address_kind TEXT NOT NULL CHECK (address_kind IN ('host', 'ip')), address TEXT NOT NULL CHECK (length(CAST(address AS BLOB)) BETWEEN 1 AND 253 AND instr(address, char(0)) = 0), desired_route TEXT NOT NULL CHECK (desired_route IN ('primary', 'secondary')), claimed_at INTEGER NOT NULL CHECK (typeof(claimed_at) = 'integer' AND claimed_at >= 0), activated_revision TEXT CHECK (activated_revision IS NULL OR length(CAST(activated_revision AS BLOB)) BETWEEN 1 AND 128), activated_hash TEXT CHECK (activated_hash IS NULL OR length(activated_hash) = 64), decision_kind TEXT CHECK (decision_kind IN ('activated', 'already-fulfilled')), CHECK ((activated_revision IS NULL AND activated_hash IS NULL AND decision_kind IS NULL) OR (activated_revision IS NOT NULL AND activated_hash IS NOT NULL AND decision_kind IS NOT NULL)))",
+        ],
+    },
 ];
 
 // nrr_conn_history.db. Rebuildable and versioned on its own, like the traffic
@@ -747,6 +785,7 @@ const CACHE_REQUIRED_TABLES: &[&str] = &[
     "hostnames",
     "ip_addresses",
     "hostname_ip_resolutions",
+    "principal_resolutions",
     "shared_ip_direct_hosts",
     "fake_ip_bindings",
     "fake_ip_pool_meta",
@@ -791,6 +830,10 @@ const CONN_HISTORY_REQUIRED_INDEXES: &[&str] = &["idx_conn_history_hour"];
 
 const STATE_REQUIRED_TABLES: &[&str] = &[
     "schema_migrations",
+    "managed_policy_configuration",
+    "managed_policy_requests",
+    "managed_policy_transition",
+    "managed_policy_request_decisions",
     "ip_insight_observations",
     "ip_insight_source_consents",
     "browser_policy_profiles",
@@ -847,6 +890,9 @@ const STATE_REQUIRED_TABLES: &[&str] = &[
 ];
 
 const STATE_REQUIRED_INDEXES: &[&str] = &[
+    "idx_managed_policy_requests_pending",
+    "idx_managed_policy_requests_owner",
+    "idx_managed_policy_requests_requester",
     "idx_route_bindings_sid",
     "idx_revisions_status",
     "idx_revisions_created",

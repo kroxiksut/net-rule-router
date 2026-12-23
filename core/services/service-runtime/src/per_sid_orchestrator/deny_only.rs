@@ -27,7 +27,10 @@ impl PerSidApplyOrchestrator {
                 book_decode_generation,
             });
         }
-        let cache_snapshot = self.fqdn_cache.snapshot_for_compute();
+        let cache_snapshot = self
+            .fqdn_cache
+            .snapshot_for_principal(sid)
+            .map_err(OrchestratorError::CacheUnreadable)?;
         let fqdn_cache = crate::fqdn_cache_lookup::snapshot_or_live(
             cache_snapshot.as_deref(),
             self.fqdn_cache.as_ref(),

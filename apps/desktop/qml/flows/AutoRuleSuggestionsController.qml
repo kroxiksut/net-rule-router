@@ -196,9 +196,16 @@ QtObject {
     /// user has to reload it for the new route to show.
     property bool autoRuleReloadHint: false
 
+    function _managedMutationAllowed() {
+        if (root.managedPolicyRulesLocked !== true) return true
+        root.statusLine = root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText
+            : root.tr("managed-policy.member-help", "Only the appointed owner can change the managed rules. You can ask the owner to review an address.")
+        return false
+    }
     /// `asAnyZone` takes each offer that names a site in another zone as that
     /// site in every zone (`site.*`) instead of the one name offered.
     function acceptAutoRuleCandidates(ids, asAnyZone) {
+        if (!_managedMutationAllowed()) return
         if (!ids || ids.length === 0 || !root.bridgeAvailable) return
         var corr = root.rpc.rpcAutoRuleCandidatesAccept(
             { "ids": ids, "as-any-zone": asAnyZone === true })
@@ -213,6 +220,7 @@ QtObject {
     }
 
     function dismissAutoRuleCandidates(ids) {
+        if (!_managedMutationAllowed()) return
         if (!ids || ids.length === 0 || !root.bridgeAvailable) return
         var corr = root.rpc.rpcAutoRuleCandidatesDismiss({ "ids": ids })
         root.rpc.registerRpcCallback(corr, function(ok, p, code, msg) {
@@ -243,6 +251,7 @@ QtObject {
     /// Lifts a refusal and puts the offer back on the pending list, so both
     /// lists are re-read: the row moves from declined to waiting.
     function restoreAutoRuleDismissed(ids) {
+        if (!_managedMutationAllowed()) return
         if (!ids || ids.length === 0 || !root.bridgeAvailable) return
         var corr = root.rpc.rpcAutoRuleDismissedRestore({ "ids": ids })
         root.rpc.registerRpcCallback(corr, function(ok, p, code, msg) {
@@ -259,6 +268,7 @@ QtObject {
     /// is offered again from scratch. Both lists are re-read — the row can be
     /// leaving either one.
     function forgetAutoRuleCandidates(ids) {
+        if (!_managedMutationAllowed()) return
         if (!ids || ids.length === 0 || !root.bridgeAvailable) return
         var corr = root.rpc.rpcAutoRuleCandidatesForget({ "ids": ids })
         root.rpc.registerRpcCallback(corr, function(ok, p, code, msg) {

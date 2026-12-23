@@ -46,7 +46,13 @@ impl SecondaryRouteCoordinator {
             .map(|t| self.stamped_with_ownership(t));
         let adapters =
             adapters.map_or_else(|| Cow::Owned(self.adapters_for_facts()), Cow::Borrowed);
-        let snapshot = self.fqdn_cache.snapshot_for_compute();
+        let snapshot = self
+            .fqdn_cache
+            .snapshot_for_principal(sid)
+            .map_err(|detail| PlatformError::Transient {
+                operation: "read principal DNS cache",
+                detail,
+            })?;
         let cache = snapshot_or_live(snapshot.as_deref(), self.fqdn_cache.as_ref());
         let plan = self.plan_user_routes(sid, resolution, policy, &table, &adapters, cache);
         match resolution.secondary {

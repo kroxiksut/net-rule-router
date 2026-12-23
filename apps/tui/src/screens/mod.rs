@@ -6,6 +6,7 @@ pub(crate) mod binding;
 mod choice;
 pub mod inspect;
 pub mod interfaces;
+mod managed_policy;
 pub mod overlaps;
 pub mod rules;
 pub mod settings;

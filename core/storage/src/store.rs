@@ -235,7 +235,153 @@ impl SqliteCacheStore {
     }
 }
 
+fn require_cache_owner(principal: &str) -> StorageResult<()> {
+    if principal.trim().is_empty()
+        || principal != principal.trim()
+        || principal == crate::BASELINE_PRINCIPAL
+    {
+        return Err(StorageError::Internal("expected a cache owner".into()));
+    }
+    Ok(())
+}
+
+fn principal_resolution(
+    row: &rusqlite::Row<'_>,
+) -> StorageResult<crate::dto::ResolutionSnapshotRow> {
+    let host = row.get(0).map_err(db_err)?;
+    let ip = row
+        .get::<_, String>(1)
+        .map_err(db_err)?
+        .parse()
+        .map_err(|_| StorageError::CorruptCache("invalid personal cache address".into()))?;
+    let millis = u64::try_from(row.get::<_, i64>(2).map_err(db_err)?)
+        .map_err(|_| StorageError::CorruptCache("negative personal cache timestamp".into()))?;
+    let at = SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(millis))
+        .ok_or_else(|| StorageError::CorruptCache("invalid personal cache timestamp".into()))?;
+    let source = StorageResolutionSource::from_str(&row.get::<_, String>(3).map_err(db_err)?)
+        .ok_or_else(|| StorageError::CorruptCache("unknown personal cache source".into()))?;
+    Ok((host, ip, at, source))
+}
+
 impl CacheRepository for SqliteCacheStore {
+    fn upsert_resolution_for(&self, principal: &str, entry: ResolutionEntry) -> StorageResult<()> {
+        require_cache_owner(principal)?;
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction().map_err(db_err)?;
+        let at = system_time_to_ms(entry.resolved_at);
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO principal_resolutions
+                 (principal, canonical_host, address_family, canonical_ip, source,
+                  resolved_at, ttl_seconds, raw_sample, active_revision_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(principal, canonical_host, address_family, canonical_ip, source)
+                 DO UPDATE SET resolved_at = excluded.resolved_at,
+                               ttl_seconds = excluded.ttl_seconds,
+                               raw_sample = excluded.raw_sample,
+                               active_revision_id = excluded.active_revision_id",
+            )
+            .map_err(db_err)?;
+        for ip in entry.resolved_ips.iter().map(IpAddr::to_canonical) {
+            insert
+                .execute(params![
+                    principal,
+                    entry.canonical_hostname,
+                    AddressFamily::of(ip).as_str(),
+                    ip.to_string(),
+                    entry.source.as_str(),
+                    at,
+                    entry.ttl_seconds,
+                    entry.raw_hostname_sample,
+                    entry.active_revision_id,
+                ])
+                .map_err(db_err)?;
+        }
+        drop(insert);
+        tx.commit().map_err(db_err)?;
+        self.note_news();
+        Ok(())
+    }
+
+    fn resolutions_for(
+        &self,
+        principal: &str,
+        canonical_hostname: &str,
+    ) -> StorageResult<Vec<ResolutionEntry>> {
+        require_cache_owner(principal)?;
+        let conn = self.conn.borrow();
+        let mut stmt = conn
+            .prepare(
+                "SELECT canonical_host, canonical_ip, resolved_at, source,
+                        ttl_seconds, raw_sample, active_revision_id
+                 FROM principal_resolutions WHERE principal = ?1 AND canonical_host = ?2
+                 ORDER BY resolved_at DESC, canonical_ip, source",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![principal, canonical_hostname])
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let (canonical_hostname, ip, resolved_at, source) = principal_resolution(row)?;
+            out.push(ResolutionEntry {
+                canonical_hostname,
+                resolved_ips: vec![ip],
+                source,
+                resolved_at,
+                ttl_seconds: row.get(4).map_err(db_err)?,
+                raw_hostname_sample: row.get(5).map_err(db_err)?,
+                active_revision_id: row.get(6).map_err(db_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn snapshot_resolutions_for(
+        &self,
+        principal: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<crate::dto::ResolutionSnapshotRow>> {
+        require_cache_owner(principal)?;
+        let conn = self.conn.borrow();
+        let mut stmt = conn
+            .prepare(
+                "SELECT canonical_host, canonical_ip, resolved_at, source
+                 FROM principal_resolutions WHERE principal = ?1
+                 ORDER BY canonical_host, resolved_at DESC, canonical_ip, source LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut rows = stmt.query(params![principal, fetch]).map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            if out.len() == limit {
+                return Err(StorageError::Internal(
+                    "personal cache limit exceeded".into(),
+                ));
+            }
+            out.push(principal_resolution(row)?);
+        }
+        Ok(out)
+    }
+
+    fn clear_resolutions_for(&self, principal: &str) -> StorageResult<usize> {
+        require_cache_owner(principal)?;
+        let count = self
+            .conn
+            .borrow()
+            .execute(
+                "DELETE FROM principal_resolutions WHERE principal = ?1",
+                [principal],
+            )
+            .map_err(db_err)?;
+        if count > 0 {
+            self.note_news();
+        }
+        Ok(count)
+    }
+
     /// This store's own news plus any commit from another connection.
     fn change_generation(&self) -> Option<u64> {
         let conn = self.conn.borrow();

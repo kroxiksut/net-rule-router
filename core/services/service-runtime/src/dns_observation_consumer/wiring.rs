@@ -12,6 +12,7 @@ impl DnsObservationConsumer {
         Self {
             rules_provider,
             cache,
+            principal_cache: false,
             fqdn_lookup,
             active_sid,
             present_sids: None,
@@ -24,6 +25,13 @@ impl DnsObservationConsumer {
             census_purged: Mutex::new(BoundedRecentSet::new(WARNED_HOSTS_CAP)),
             observed_names: None,
         }
+    }
+
+    /// Use the owner's cache partition. Unknown owners are never adopted.
+    #[must_use]
+    pub fn with_principal_cache(mut self) -> Self {
+        self.principal_cache = true;
+        self
     }
 
     /// Serve every present principal, not only the first (see the field doc).

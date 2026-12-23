@@ -26,10 +26,10 @@ fn in_memory_cache() -> (
     let thresholds = FreshnessThresholds::default_production();
     let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
     let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
-    let lookup = Arc::new(crate::fqdn_cache_lookup::SqliteFqdnCacheLookup::new(
-        Arc::clone(&cache),
-        thresholds,
-    ));
+    let lookup = Arc::new(
+        crate::fqdn_cache_lookup::SqliteFqdnCacheLookup::new(Arc::clone(&cache), thresholds)
+            .with_principal_cache(),
+    );
     (cache, lookup)
 }
 
@@ -128,6 +128,121 @@ fn pre_seed(cache: &Arc<Mutex<dyn CacheRepository + Send>>, host: &str, ip: Ipv4
             active_revision_id: None,
         })
         .expect("pre-seed");
+}
+
+fn seed_source() -> crate::dns_egress::SecondarySource {
+    crate::dns_egress::SecondarySource {
+        address: Ipv4Addr::new(192, 0, 2, 20),
+        interface_index: std::num::NonZeroU32::MIN,
+    }
+}
+
+#[test]
+fn principal_seed_bypass_does_not_restore_the_other_users_hosts_pin() {
+    let host = "same.example";
+    let pin = Ipv4Addr::new(100, 64, 1, 2);
+    let hosts = nrr_platform_api::hosts_file::StaticHostsFileReader::from_pairs([(host, pin)]);
+    let lookup = secondary_seed_lookup(Arc::new(|_| None), Arc::new(hosts), |sid| match sid {
+        "S-A" => Some(false),
+        "S-B" => Some(true),
+        _ => None,
+    });
+    let pinned = lookup(host, AddressFamily::Ipv4, "S-A").expect("local pin");
+    assert_eq!(pinned.addresses, [pin]);
+    assert!(lookup(host, AddressFamily::Ipv4, "S-B").is_none());
+    assert!(lookup(host, AddressFamily::Ipv4, "unknown").is_none());
+}
+
+#[test]
+fn principal_seed_rejects_lost_binding_without_shared_fallback() {
+    let host = "same.example";
+    let resolver = Arc::new(MockDnsResolver::new());
+    let (cache, lookup) = in_memory_cache();
+    let rules = Arc::new(FakeRules::new(
+        empty(),
+        CanonicalRuleSet::from_rules(vec![fqdn_rule("r1", host)]),
+    ));
+    let online = Arc::new(AtomicBool::new(true));
+    let source = online.clone();
+    let s = seeder(resolver.clone(), cache.clone(), lookup, rules).with_scoped_secondary(
+        Arc::new(move |_| source.load(Ordering::SeqCst).then(seed_source)),
+        Arc::new(move |name, _, _| {
+            online.store(false, Ordering::SeqCst);
+            Some(record(name, &[Ipv4Addr::new(192, 0, 2, 1)]))
+        }),
+    );
+    for owner in ["S-A", "S-B"] {
+        assert_eq!(s.seed_for_principal(owner, SystemTime::now()).resolved, 0);
+        assert!(cache
+            .lock()
+            .unwrap()
+            .resolutions_for(owner, host)
+            .expect("owner")
+            .is_empty());
+    }
+    assert!(resolver.observed_queries().is_empty());
+}
+
+#[test]
+fn principal_seed_same_rule_does_not_skip_or_publish_another_users_answer() {
+    let host = "same.example";
+    let resolver = Arc::new(MockDnsResolver::new());
+    let (cache, lookup) = in_memory_cache();
+    let rules = Arc::new(FakeRules::new(
+        empty(),
+        CanonicalRuleSet::from_rules(vec![fqdn_rule("r1", host)]),
+    ));
+    let s = seeder(resolver.clone(), cache.clone(), lookup.clone(), rules).with_scoped_secondary(
+        Arc::new(|_| Some(seed_source())),
+        Arc::new(|name, _, owner| {
+            let octet = if owner == "S-A" { 1 } else { 2 };
+            Some(record(name, &[Ipv4Addr::new(100, 64, 1, octet)]))
+        }),
+    );
+    for owner in ["S-A", "S-B"] {
+        let summary = s.seed_for_principal(owner, SystemTime::now());
+        assert_eq!(summary.resolved, 1, "{owner} needs its own answer");
+        assert!(
+            lookup.ips_for_hostname(host).is_empty(),
+            "global publication"
+        );
+        assert_eq!(
+            s.seed_for_principal(owner, SystemTime::now())
+                .already_cached,
+            1
+        );
+    }
+    assert!(resolver.observed_queries().is_empty());
+    let guard = cache.lock().unwrap();
+    for (owner, octet) in [("S-A", 1), ("S-B", 2)] {
+        let rows = guard.resolutions_for(owner, host).expect("personal lookup");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].resolved_ips, [Ipv4Addr::new(100, 64, 1, octet)]);
+    }
+}
+
+#[test]
+fn principal_seed_ignores_legacy_answers_and_refuses_unattributed_requests() {
+    let host = "same.example";
+    let resolver = Arc::new(MockDnsResolver::new());
+    let (cache, lookup) = in_memory_cache();
+    let rules = Arc::new(FakeRules::new(
+        empty(),
+        CanonicalRuleSet::from_rules(vec![fqdn_rule("r1", host)]),
+    ));
+    let s = seeder(resolver.clone(), cache.clone(), lookup, rules).with_scoped_secondary(
+        Arc::new(|_| Some(seed_source())),
+        Arc::new(move |name, _, sid| {
+            assert_eq!(sid, "S-A");
+            Some(record(name, &[Ipv4Addr::new(192, 0, 2, 2)]))
+        }),
+    );
+    for owner in ["", nrr_storage::BASELINE_PRINCIPAL] {
+        s.seed_for_principal(owner, SystemTime::now());
+    }
+    assert!(resolver.observed_queries().is_empty());
+    pre_seed(&cache, host, Ipv4Addr::new(100, 64, 1, 1));
+    assert_eq!(s.seed_for_principal("S-A", SystemTime::now()).resolved, 1);
 }
 
 #[test]

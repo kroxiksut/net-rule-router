@@ -282,7 +282,10 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
             // Opened once everything that holds it exists: routes, the DNS
             // path and the seeders never wait on the filtering engine.
             let session = Arc::new(WfpSession::unopened(Arc::clone(&api)));
-            let fqdn_cache: Arc<dyn FqdnCacheLookup> = Arc::new(SqliteFqdnCacheLookup::new(
+            // Switch the planner and seed writer together only once the other
+            // producers (including refresh) supply owner-scoped records too.
+            const PRINCIPAL_CACHE_READY: bool = false;
+            let lookup = SqliteFqdnCacheLookup::new(
                 Arc::clone(cache_arc),
                 FreshnessThresholds {
                     // Same refresh-cadence floor as the store.
@@ -291,7 +294,12 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
                     ),
                     ..FreshnessThresholds::default_production()
                 },
-            ));
+            );
+            let fqdn_cache: Arc<dyn FqdnCacheLookup> = Arc::new(if PRINCIPAL_CACHE_READY {
+                lookup.with_principal_cache()
+            } else {
+                lookup
+            });
             nrr_service_runtime::doh_seed::seed_shared_baseline(state_conn);
             // The policy source resolves DoH-resolver HOST entries
             // through the FQDN cache (IP entries need no cache).
@@ -495,32 +503,59 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
                 let coord = Arc::clone(&route_coord);
                 Arc::new(move || coord.served_sids(&reg.active_sids()))
             };
-            let route_seeder = Arc::new(
-                nrr_service_runtime::rule_hostname_seeder::RuleHostnameSeeder::new(
-                    build_hosts_bypass_resolver(
-                        Some(Arc::clone(state_conn)),
-                        Some(Arc::clone(&seeder_served)),
-                        Some(build_dns_egress_policy(
-                            &route_coord,
+            let seeder = nrr_service_runtime::rule_hostname_seeder::RuleHostnameSeeder::new(
+                build_hosts_bypass_resolver(
+                    Some(Arc::clone(state_conn)),
+                    Some(Arc::clone(&seeder_served)),
+                    Some(build_dns_egress_policy(
+                        &route_coord,
+                        Arc::clone(&seeder_active_sid),
+                        // The pause registry is built later: a paused
+                        // user's host still asks through the tunnel here.
+                        Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
+                            Arc::clone(state_conn),
                             Arc::clone(&seeder_active_sid),
-                            // The pause registry is built later: a paused
-                            // user's host still asks through the tunnel here.
-                            Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
-                                Arc::clone(state_conn),
-                                Arc::clone(&seeder_active_sid),
-                                Some(seeder_served),
-                                None,
-                            )),
+                            Some(Arc::clone(&seeder_served)),
+                            None,
                         )),
-                    ),
-                    Arc::clone(cache_arc),
-                    Arc::clone(&fqdn_cache),
-                    Arc::clone(&rules_provider),
-                )
+                    )),
+                ),
+                Arc::clone(cache_arc),
+                Arc::clone(&fqdn_cache),
+                Arc::clone(&rules_provider),
+            );
+            let seeder = if PRINCIPAL_CACHE_READY {
+                use nrr_platform_api::hosts_file::OsHostsFileReader;
+                use nrr_service_runtime::dns_egress::PrincipalSourceLookup;
+                use nrr_service_runtime::rule_hostname_seeder::secondary_seed_lookup;
+
+                let coordinator = Arc::clone(&route_coord);
+                let source: Arc<PrincipalSourceLookup> = Arc::new(move |sid| {
+                    if !seeder_served().iter().any(|owner| owner == sid) {
+                        return None;
+                    }
+                    coordinator.resolve_secondary_dns_source(sid)
+                });
+                let settings = Arc::clone(state_conn);
+                let lookup = secondary_seed_lookup(
+                    Arc::clone(&source),
+                    Arc::new(OsHostsFileReader::new()),
+                    move |sid| {
+                        let conn = settings.lock().ok()?;
+                        let bindings =
+                            nrr_storage::route_bindings::RouteBindingsRepository::new(&conn);
+                        Some(bindings.load_for_sid(sid).ok()?.resolve_hosts_bypass)
+                    },
+                );
+                seeder.with_scoped_secondary(source, lookup)
+            } else {
+                seeder
+            };
+            let route_seeder = Arc::new(
                 // While the guard blocks an unresolved link, a rule host
                 // with no cached address is an unprotected one — retry in
                 // seconds instead of minutes until it has one.
-                .with_leak_guard_posture(Arc::clone(&seed_leak_guard)),
+                seeder.with_leak_guard_posture(Arc::clone(&seed_leak_guard)),
             );
             // Carry the destinations of applications routed over the
             // additional link across restarts. An application rule is

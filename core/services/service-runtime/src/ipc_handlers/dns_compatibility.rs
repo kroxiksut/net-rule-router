@@ -170,7 +170,7 @@ impl CheckedIpcHandler for DnsCompatibilityRecheckHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{IPC_PROTOCOL_VERSION, IpcOperationClass};
+    use crate::ipc::{IpcOperationClass, IPC_PROTOCOL_VERSION};
     use nrr_shared::ipc::{IpcClientProfile, IpcOperationName};
     use serde_json::json;
 

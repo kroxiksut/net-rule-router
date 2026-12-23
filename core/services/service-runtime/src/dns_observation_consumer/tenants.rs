@@ -137,6 +137,18 @@ impl DnsObservationConsumer {
         source: StorageResolutionSource,
         summary: &mut ConsumeSummary,
     ) {
+        self.upsert_counted_for(None, hostname, ips, now, source, summary);
+    }
+
+    pub(super) fn upsert_counted_for(
+        &self,
+        principal: Option<&str>,
+        hostname: &str,
+        ips: impl IntoIterator<Item = IpAddr>,
+        now: SystemTime,
+        source: StorageResolutionSource,
+        summary: &mut ConsumeSummary,
+    ) {
         // DNS and OS-cache answers can contain provider placeholders. Keep
         // their IPv4 address policy here so those addresses cannot become
         // cached resolutions, while the observer can still recognize the
@@ -158,19 +170,40 @@ impl DnsObservationConsumer {
         if ips.peek().is_none() {
             return;
         }
-        let before: HashSet<IpAddr> = self
-            .fqdn_lookup
-            .ips_for_hostname(hostname)
-            .into_iter()
-            .collect();
-        if !self.upsert(hostname, ips, now, source) {
+        let current = || -> HashSet<IpAddr> {
+            let Some(principal) = principal else {
+                return self
+                    .fqdn_lookup
+                    .ips_for_hostname(hostname)
+                    .into_iter()
+                    .collect();
+            };
+            let cutoff = crate::power_resume::process_sleeps().awake_cutoff(
+                now,
+                crate::fqdn_cache_lookup::ENFORCEMENT_CONFIRMATION_WINDOW,
+            );
+            let Ok(guard) = self.cache.lock() else {
+                return HashSet::new();
+            };
+            guard
+                .resolutions_for(principal, hostname)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| {
+                    crate::fqdn_cache_lookup::confirmed_since(Some(entry.resolved_at), cutoff)
+                })
+                .flat_map(|entry| {
+                    entry.resolved_ips.into_iter().filter(move |ip| {
+                        crate::fqdn_cache_lookup::usable_cached_address(*ip, &entry.source)
+                    })
+                })
+                .collect()
+        };
+        let before = current();
+        if !self.upsert_for(principal, hostname, ips, now, source) {
             return;
         }
-        let after: HashSet<IpAddr> = self
-            .fqdn_lookup
-            .ips_for_hostname(hostname)
-            .into_iter()
-            .collect();
+        let after = current();
         if after == before {
             summary.refreshed = summary.refreshed.saturating_add(1);
         } else {
@@ -180,6 +213,17 @@ impl DnsObservationConsumer {
 
     pub(super) fn upsert(
         &self,
+        hostname: &str,
+        ips: impl IntoIterator<Item = IpAddr>,
+        now: SystemTime,
+        source: StorageResolutionSource,
+    ) -> bool {
+        self.upsert_for(None, hostname, ips, now, source)
+    }
+
+    fn upsert_for(
+        &self,
+        principal: Option<&str>,
         hostname: &str,
         ips: impl IntoIterator<Item = IpAddr>,
         now: SystemTime,
@@ -198,7 +242,11 @@ impl DnsObservationConsumer {
             Ok(g) => g,
             Err(_) => return false,
         };
-        if let Err(e) = guard.upsert_resolution(entry) {
+        let result = match principal {
+            Some(principal) => guard.upsert_resolution_for(principal, entry),
+            None => guard.upsert_resolution(entry),
+        };
+        if let Err(e) = result {
             tracing::warn!(
                 target: "nrr::dns-observe",
                 msg_key = "dnsobs-upsert-failed",

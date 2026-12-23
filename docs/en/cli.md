@@ -120,6 +120,8 @@ The separate `nrr-ctl` client provides a versioned JSON interface for a matching
 | Command | Result |
 |---|---|
 | `nrr-ctl status` | Service registration and run state reported by the service manager. |
+| `nrr-ctl security status` | A restricted summary of alert availability and audit verification for the calling user. |
+| `nrr-ctl security alerts` | Active machine-wide security alerts; requires an elevated administrator. An empty list does not verify store integrity or authorize changes; audit verification remains unknown. |
 | `nrr-ctl build-info` | Client version; commit and dirty status may be `null` when unavailable. |
 | `nrr-ctl connections list` | Observed adapter states, assigned roles and reported Fail-Closed state. |
 | `nrr-ctl rules list` | The current user's visible rules and revision. Application paths and comments are omitted. |
@@ -136,6 +138,8 @@ The separate `nrr-ctl` client provides a versioned JSON interface for a matching
 Each response contains `schema_version`, `command`, `ok` and either `result` or `error.code`. Exit code `0` indicates a successful operation, `1` a failed or invalidated observation, `2` invalid arguments, `3` denied access, `5` an unavailable service or observation, and `6` an unsupported operation. For DNS checks, `result.status: "complete"` indicates that the observation finished. Inspect the readiness fields for the actual outcome. The diagnostic does not change resolver settings; it does not certify the routing path or absence of leaks. The existing operating system permissions and service authentication apply throughout.
 
 A snapshot beyond 4096 rows, or a JSON result beyond 4 MiB, returns `snapshot-too-large` instead of a partial list. A busy DNS check returns `observation-busy`; allow the existing check to finish before making another request. A valid commit and dirty status supplied at build time can be embedded in the client's response. Missing or invalid provenance is reported as `null`.
+
+The security summary is scoped to the caller's audience: its alert count is not an exact machine-wide count. The current verifier cannot distinguish an unavailable audit source from a broken chain, so `audit-chain-ok` is always `null` in this summary; it does not establish whether the chain is intact or broken. Other unknown values are also `null`; the count is unknown when alert storage cannot be read. Use the existing administrative interfaces to review or acknowledge individual alerts.
 
 Event summaries contain only a timestamp and a fixed event kind; each page examines at most 50 source entries using the caller's diagnostic audience, even for an elevated client. Connection previews report the selected adapter, current binding, and a fingerprint of the observed stored policy. Supply that fingerprint to detect a changed policy on a later preview. The fingerprint is not an approval or a durable compare-and-swap revision. All previews require review and leave the policy unchanged.
 

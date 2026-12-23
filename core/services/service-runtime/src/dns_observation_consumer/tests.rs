@@ -1468,3 +1468,77 @@ fn every_present_principal_gets_their_rule_hosts_cached() {
     assert!(!lookup.ips_for_hostname("www.b.example").is_empty());
     assert!(lookup.ips_for_hostname("www.c.example").is_empty());
 }
+
+#[test]
+fn same_hostname_observed_by_two_users_never_shares_cached_answers() {
+    const A: &str = "S-1-5-21-1-2-3-1001";
+    const B: &str = "S-1-5-21-1-2-3-1002";
+    let (cache, lookup) = in_memory_cache();
+    let rules = CanonicalRuleSet::from_rules(vec![suffix_rule("r", "example.com")]);
+    let books = HashMap::from([(A.to_owned(), rules.clone()), (B.to_owned(), rules)]);
+    let consumer = DnsObservationConsumer::new(
+        Arc::new(RulesPerSid(books)),
+        Arc::clone(&cache),
+        Arc::clone(&lookup) as Arc<dyn FqdnCacheLookup>,
+        active_sid(A),
+    )
+    .with_present_principals(Arc::new(|| vec![A.to_owned(), B.to_owned()]))
+    .with_principal_cache();
+    consumer.consume(
+        &[
+            DnsObservation {
+                owner: Some(A.to_owned()),
+                ..obs("same.example.com", [10, 1, 1, 1])
+            },
+            DnsObservation {
+                owner: Some(B.to_owned()),
+                ..obs("same.example.com", [10, 1, 1, 2])
+            },
+            obs("same.example.com", [10, 1, 1, 3]),
+        ],
+        SystemTime::now(),
+    );
+    let guard = cache.lock().expect("cache");
+    let addresses = |sid: &str| {
+        guard
+            .resolutions_for(sid, "same.example.com")
+            .expect("read scoped answers")
+            .into_iter()
+            .flat_map(|entry| entry.resolved_ips)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(addresses(A), [IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))]);
+    assert_eq!(addresses(B), [IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2))]);
+    assert!(guard.snapshot_resolutions().expect("legacy").is_empty());
+}
+
+#[test]
+fn scoped_cache_does_not_assign_unknown_or_foreign_queries_to_the_only_user() {
+    const A: &str = "S-1-5-21-1-2-3-1001";
+    const B: &str = "S-1-5-21-1-2-3-1002";
+    let (cache, lookup) = in_memory_cache();
+    let consumer = consumer(
+        vec![suffix_rule("r", "example.com")],
+        Arc::clone(&cache),
+        lookup as Arc<dyn FqdnCacheLookup>,
+        active_sid(A),
+    )
+    .with_principal_cache();
+    consumer.consume(
+        &[
+            obs("unknown.example.com", [10, 1, 1, 1]),
+            DnsObservation {
+                owner: Some(B.to_owned()),
+                ..obs("foreign.example.com", [10, 1, 1, 2])
+            },
+        ],
+        SystemTime::now(),
+    );
+    let guard = cache.lock().expect("cache");
+    for sid in [A, B] {
+        for host in ["unknown.example.com", "foreign.example.com"] {
+            assert!(guard.resolutions_for(sid, host).expect("read").is_empty());
+        }
+    }
+    assert!(guard.snapshot_resolutions().expect("legacy").is_empty());
+}

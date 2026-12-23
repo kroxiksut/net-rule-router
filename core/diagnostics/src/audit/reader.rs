@@ -240,7 +240,20 @@ impl AuditChainVerifier {
         reader: &AuditReader,
         anchor: Option<&AuditChainAnchor>,
     ) -> AuditChainVerification {
-        let files = reader.list_files();
+        let files = match try_list_audit_files(&reader.audit_dir) {
+            Ok(files) => files,
+            Err(_) => {
+                self.last = None;
+                let mut breaks = BreakLog::default();
+                breaks.push(AuditChainBreak::unreadable("audit directory"));
+                let mut verdict = AuditChainVerification::ok(0);
+                verdict.chain_ok = false;
+                verdict.break_count = breaks.count;
+                verdict.breaks_digest = Some(breaks.fingerprint());
+                verdict.breaks = breaks.listed;
+                return verdict;
+            }
+        };
         let mut digests: Vec<Option<FileDigest>> = files.iter().map(|p| file_digest(p)).collect();
         if let Some(last) = &self.last {
             let unchanged = last.files == files
@@ -694,21 +707,29 @@ fn named_principal(event: &AuditEvent) -> Option<String> {
 }
 
 fn list_audit_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    try_list_audit_files(dir).unwrap_or_default()
+}
+
+fn try_list_audit_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("nrr_audit_") && n.ends_with(".ndjson"))
-                .unwrap_or(false)
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("nrr_audit_") && n.ends_with(".ndjson"))
+            .unwrap_or(false)
+        {
+            files.push(path);
+        }
+    }
     crate::rotation::sort_chronologically(&mut files);
-    files
+    Ok(files)
 }
 
 /// Returns the `event_hash` of the last well-formed event in the
@@ -1210,6 +1231,44 @@ mod tests {
             None => AuditChainVerifier::new(),
         };
         verifier.verify(&AuditReader::new(dir), None)
+    }
+
+    #[test]
+    fn an_unreadable_audit_directory_is_not_an_intact_empty_chain() {
+        let parent = tempfile::tempdir().expect("temporary directory");
+        let not_a_directory = parent.path().join("audit");
+        std::fs::write(&not_a_directory, b"not a directory").expect("write file");
+        let verdict = verify_with(&not_a_directory, None);
+        assert!(
+            !verdict.chain_ok,
+            "failed directory enumeration must not verify an empty trail"
+        );
+        assert_eq!(verdict.breaks[0].kind, AuditChainBreakKind::UnreadableFile);
+        std::fs::remove_file(&not_a_directory).expect("remove file");
+        assert!(
+            verify_with(&not_a_directory, None).chain_ok,
+            "a new absent audit directory stays empty"
+        );
+        std::fs::create_dir(&not_a_directory).expect("create directory");
+        assert!(
+            verify_with(&not_a_directory, None).chain_ok,
+            "an accessible empty directory stays empty"
+        );
+        let reader = AuditReader::new(&not_a_directory);
+        let mut verifier = AuditChainVerifier::new();
+        assert!(verifier.verify(&reader, None).chain_ok);
+        std::fs::remove_dir(&not_a_directory).expect("remove directory");
+        std::fs::write(&not_a_directory, b"not a directory").expect("replace with file");
+        assert!(
+            !verifier.verify(&reader, None).chain_ok,
+            "a cached empty verdict must not hide a later enumeration error"
+        );
+        std::fs::remove_file(&not_a_directory).expect("remove file");
+        std::fs::create_dir(&not_a_directory).expect("restore directory");
+        assert!(
+            verifier.verify(&reader, None).chain_ok,
+            "verification recovers after access returns"
+        );
     }
 
     /// Three sessions with the oldest file edited: the break an old edit leaves.

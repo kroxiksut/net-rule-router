@@ -79,14 +79,12 @@ NetRuleRouter 是一款桌面网络策略管理工具，可通过你*已经拥�
 |---|---|---|---|---|---|
 | Windows 10、11 | x64 | 便携 ZIP、EXE 安装程序、MSI | 支持 | 支持 | 已在 Windows 10 和 Windows 11 上测试 |
 | Windows 11 on ARM | ARM64 | 便携 ZIP、EXE 安装程序、MSI | 支持 | 支持 | 已构建，尚未测试 |
-| Linux，`.deb`：Ubuntu 22.04+、Debian 11+ 及其衍生版（Linux Mint、Astra Linux 1.7+） | x86_64、ARM64 | `.deb` | Qt 6.6+：Ubuntu 24.10+、Debian 13、Astra Linux 1.8 | 支持 | 已在 Ubuntu 26.04 LTS 上测试；在 Astra Linux 1.7 和 1.8 上无窗口测试；其余预计可用 |
-| Linux，`.rpm`：Fedora、RHEL / AlmaLinux / Rocky Linux 8+ 及相关发行版（如 RED OS 7.3+） | x86_64、ARM64 | `.rpm` | Qt 6.6+：Fedora、RHEL 10 系列、Qt 版本足够新的 RED OS 8 | 支持 | 已在 RHEL 系统（RED OS 8）上无窗口测试；预计 Fedora 和 RHEL 可用 |
-| 其他使用 systemd、nftables 和 glibc 2.28+ 的 Linux（openSUSE、ALT 等） | x86_64、ARM64 | `.tar.gz` | Qt 6.6+ | 支持 | 预计可用，尚未测试 |
+| Linux | x86_64；ARM64 未验证 | `.deb`、`.rpm`、`.tar.gz` | 需要 Qt 6.6+ | 可用 | 以往运行：Ubuntu 26.04 LTS 带窗口，Astra Linux 1.8 和 RED OS 8 无窗口。其他系统及当前构建的网络保障仍需验证；见 [Linux 状态](docs/en/supported-systems.md#linux)。 |
 | 32 位 Windows | x86 | — | — | — | 不支持 |
 | macOS | — | — | — | — | 暂不支持，计划在 Linux 之后推出 |
 
-- **已测试**表示已在该系统上安装、使用真实规则并卸载；**预计可用**表示系统满足要求，但尚未在真实机器上验证。ARM64 构建尚未在真实硬件上运行。
-- Linux 上的服务、`nrr-cli` 和 `nrr-tui` 需要 systemd、nftables 0.9.6 或更高版本，以及 glibc 2.28 或更高版本。图形窗口需要系统自带的 Qt 6.6 或更高版本；Qt 较旧时，其余功能仍可在没有窗口的情况下工作。
+- 以往测试只证明当时验证过的场景，不能证明当前构建的所有功能。ARM64 构建尚未在真实硬件上运行。
+- Linux 需要 systemd、nftables 和兼容的库；仅凭 glibc 版本不能确认功能可用。图形窗口需要系统自带的 Qt 6.6 或更高版本。
 - 如果图形窗口无法运行，可以通过终端界面使用相同功能。
 - 除上述验证外，每次更改都会在 GitHub 的 Windows Server 2025 和 Ubuntu runner 上运行自动化测试套件。
 

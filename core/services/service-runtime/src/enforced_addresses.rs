@@ -29,9 +29,30 @@
 //! readback leave the set empty. External changes after a readback are outside
 //! this snapshot.
 
+use crate::per_sid_orchestrator::BookSource;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Identity of the inputs used to compile a book. This is not a packet proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadbackBook {
+    source: BookSource,
+    generation: u64,
+}
+
+impl ReadbackBook {
+    pub(crate) fn new(source: &BookSource, generation: u64) -> Option<Self> {
+        matches!(
+            source,
+            BookSource::Stored { .. } | BookSource::Applying { .. }
+        )
+        .then(|| Self {
+            source: source.clone(),
+            generation,
+        })
+    }
+}
 
 /// What the last complete WFP readback confirmed as a permit, keyed by SID.
 #[derive(Default)]
@@ -42,6 +63,7 @@ pub struct EnforcedAddressRegister {
 #[derive(Default)]
 struct RegisterState {
     per_sid: HashMap<String, Arc<HashSet<Ipv4Addr>>>,
+    books: HashMap<String, ReadbackBook>,
     pending: HashMap<String, Arc<()>>,
 }
 
@@ -49,6 +71,7 @@ struct RegisterState {
 pub(crate) struct ReadbackTicket {
     sid: String,
     marker: Arc<()>,
+    book: Option<ReadbackBook>,
 }
 
 impl ReadbackTicket {
@@ -62,15 +85,36 @@ impl EnforcedAddressRegister {
         Self::default()
     }
 
+    pub(crate) fn begin_readback_for_book(
+        &self,
+        sid: &str,
+        book: Option<&ReadbackBook>,
+    ) -> ReadbackTicket {
+        let mut ticket = self.begin_readback(sid);
+        ticket.book = book.cloned();
+        ticket
+    }
+
+    pub(crate) fn book_matches(&self, sid: &str, book: Option<&ReadbackBook>) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .books
+            .get(sid)
+            == book
+    }
+
     /// Begin a readback and withdraw old evidence until it completes.
     pub(crate) fn begin_readback(&self, sid: &str) -> ReadbackTicket {
         let marker = Arc::new(());
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.per_sid.remove(sid);
+        state.books.remove(sid);
         state.pending.insert(sid.to_string(), Arc::clone(&marker));
         ReadbackTicket {
             sid: sid.to_string(),
             marker,
+            book: None,
         }
     }
 
@@ -90,8 +134,23 @@ impl EnforcedAddressRegister {
             return false;
         }
         state.pending.remove(&ticket.sid);
+        if let Some(book) = ticket.book {
+            state.books.insert(ticket.sid.clone(), book);
+        }
         state.per_sid.insert(ticket.sid, Arc::new(set));
         true
+    }
+
+    /// Discard a failed read without cancelling a newer read for the same SID.
+    pub(crate) fn cancel_readback(&self, ticket: ReadbackTicket) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .pending
+            .get(&ticket.sid)
+            .is_some_and(|marker| Arc::ptr_eq(marker, &ticket.marker))
+        {
+            state.pending.remove(&ticket.sid);
+        }
     }
 
     #[cfg(test)]
@@ -105,6 +164,7 @@ impl EnforcedAddressRegister {
     pub fn forget(&self, sid: &str) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.per_sid.remove(sid);
+        state.books.remove(sid);
         state.pending.remove(sid);
     }
 
@@ -149,9 +209,57 @@ pub fn global_enforced_addresses() -> Arc<EnforcedAddressRegister> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::per_sid_orchestrator::BookSource;
 
     fn ip(d: u8) -> Ipv4Addr {
         Ipv4Addr::new(203, 0, 113, d)
+    }
+
+    #[test]
+    fn unchanged_addresses_do_not_confirm_a_different_book_generation() {
+        let reg = EnforcedAddressRegister::new();
+        let source = BookSource::Stored {
+            owner: "owner".into(),
+            revision_id: "revision".into(),
+            content_hash: "hash".into(),
+            include_subdomains: true,
+            verify_generation: 1,
+            any_zone_generation: 1,
+            override_generation: 1,
+        };
+        let book = ReadbackBook::new(&source, 7).expect("stored book");
+        let ticket = reg.begin_readback_for_book("A", Some(&book));
+        assert!(reg.complete_readback(ticket, [ip(50)]));
+        assert!(reg.book_matches("A", Some(&book)));
+        let next = ReadbackBook::new(&source, 8).expect("stored book");
+        assert!(!reg.book_matches("A", Some(&next)));
+        reg.forget("A");
+        assert!(!reg.book_matches("A", Some(&book)));
+    }
+
+    #[test]
+    fn a_failed_old_readback_cannot_cancel_a_new_book() {
+        let reg = EnforcedAddressRegister::new();
+        let source = BookSource::Applying {
+            owner: "owner".into(),
+            generation: 1,
+            activation: None,
+        };
+        let old = ReadbackBook::new(&source, 1).expect("old book");
+        let new = ReadbackBook::new(&source, 2).expect("new book");
+        let old_ticket = reg.begin_readback_for_book("A", Some(&old));
+        let new_ticket = reg.begin_readback_for_book("A", Some(&new));
+        reg.cancel_readback(old_ticket);
+        assert!(reg.complete_readback(new_ticket, [ip(51)]));
+        assert!(reg.book_matches("A", Some(&new)));
+        assert!(!reg.book_matches("A", Some(&old)));
+        assert!(reg.is_enforced("A", ip(51)));
+    }
+
+    #[test]
+    fn untracked_books_cannot_label_a_readback() {
+        assert!(ReadbackBook::new(&BookSource::Untracked, 1).is_none());
+        assert!(ReadbackBook::new(&BookSource::NoPolicy, 1).is_none());
     }
 
     #[test]

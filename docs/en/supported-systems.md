@@ -9,11 +9,13 @@ Every system gets one of two variants:
 - **full** — the window and the tray, the background service, the `nrr-cli` console and the `nrr-tui` terminal interface;
 - **without the window** — the service, `nrr-cli` and `nrr-tui`, which covers the same features from a terminal.
 
-The "Checked" column says how we know it works:
+For Windows, the "Checked" column describes the evidence:
 
 - **on a machine** — installed, used with real rules and removed again on that system;
 - **by documentation** — compatible according to the distribution's own documentation and package repositories; we do not keep a test machine for it;
-- **not yet** — should work for the reasons given, and a check on a real system is planned.
+- **not yet** — a check on a real system is planned; compatibility is not established.
+
+Linux evidence is described separately below and does not inherit these labels.
 
 If you run it somewhere not checked on a machine, a word on how it went helps more than anything else: in an [issue](https://github.com/kroxiksut/net-rule-router/issues) or in the Telegram channel [t.me/netrulerouter](https://t.me/netrulerouter).
 
@@ -30,27 +32,22 @@ Installing the background service takes administrator rights once; everyday use 
 
 ## Linux
 
-The service needs **systemd** and **nftables**, as every current mainstream distribution has. Each signed-in user gets their own rules on Linux 4.10 and newer; an older kernel applies one user's rules for everybody. The window needs **Qt 6.6 or newer** from the system; where the system has an older Qt, the service, the `nrr-cli` console and the `nrr-tui` terminal interface work without it.
+The service needs **systemd** and **nftables**. The window needs **Qt 6.6 or newer**; packages without the window do not require Qt. Version numbers and successful installation alone do not establish that service authentication, rules or Fail-Closed work. Checks below describe only the scenarios actually exercised, not a guarantee for every package, architecture or network configuration.
 
-| System | Architecture | Variant | Delivered as | Checked |
-|---|---|---|---|---|
-| Ubuntu 24.10 and newer | x86_64, ARM64 | full | `.deb` | Ubuntu 26.04 LTS: on a machine |
-| Ubuntu 22.04, 24.04 | x86_64, ARM64 | without the window (Qt too old) | `.deb` | not yet |
-| Debian 13 | x86_64, ARM64 | full | `.deb` | not yet |
-| Debian 11, 12 | x86_64, ARM64 | without the window (Qt too old) | `.deb` | not yet |
-| Astra Linux 1.8 | x86_64 | full | `.deb` | without the window: on a machine |
-| Astra Linux 1.7 | x86_64 | without the window (Qt too old) | `.deb` | on a machine |
-| RED OS 8 | x86_64 | full if its Qt is 6.6 or newer | `.rpm` | without the window: on a machine |
-| RED OS 7.3 | x86_64 | without the window (Qt too old) | `.rpm` | not yet |
-| Fedora | x86_64, ARM64 | full | `.rpm` | not yet |
-| RHEL 10, AlmaLinux 10, Rocky Linux 10 | x86_64, ARM64 | full | `.rpm` | by documentation |
-| RHEL 8 and 9, AlmaLinux 8 and 9, Rocky Linux 8 and 9 | x86_64, ARM64 | without the window | `.rpm` | by documentation |
-| openSUSE Tumbleweed, openSUSE Leap 16 | x86_64, ARM64 | full | `.tar.gz` | by documentation |
-| openSUSE Leap 15.6 | x86_64, ARM64 | without the window | `.tar.gz` | by documentation |
-| ALT p10, p11 | x86_64, ARM64 | full if its Qt is 6.6 or newer | `.tar.gz` | not yet |
-| Any other distribution with systemd and nftables | x86_64, ARM64 | full if its Qt is 6.6 or newer | `.tar.gz` | not yet |
+**`nrr-ctl` limitation on older Linux:** its service-backed commands require kernel `SO_PEERPIDFD` and systemd `GetUnitByPIDFD` to authenticate the service. In a Debian 10 guest with kernel 4.19 and systemd 241 the service started, but these APIs were unavailable and `nrr-ctl connections list` returned `ipc-observation-unavailable`. A compatible glibc version or a previous installation check does not establish that these commands or network policies work on an older system. Distributions may backport APIs, so verify the actual kernel and systemd capabilities.
 
-Where the system's Qt is older than 6.6, the package manager refuses the window's package and names what is missing; install a newer Qt from your distribution, or keep the variant without the window (see [Linux packages](packaging-linux.md)). For ARM64 the release carries the `.tar.gz` archives only, full and without the window; `.deb` and `.rpm` packages for ARM64 come later. No ARM64 build has been checked on a real system yet; every "on a machine" above is x86_64.
+| System | Evidence and status |
+|---|---|
+| Ubuntu 26.04 LTS, x86_64 | Previously run on a machine with the window. This does not by itself establish the current build's network guarantees. |
+| Astra Linux 1.8, x86_64 | Previously run without the window on a machine; the full variant and current network guarantees remain unverified. |
+| RED OS 8, x86_64 | Previously run without the window on a machine; the full variant and current network guarantees remain unverified. |
+| Ubuntu 24.04; Debian 13; Fedora; RHEL 10 family; openSUSE Leap 16 and Tumbleweed; ALT p10 and p11 | Candidates, not yet verified for the current alpha. Actual kernel and systemd capabilities and the required network scenarios must be checked. |
+
+Ubuntu 22.04, Astra Linux 1.7, RED OS 7.x, Debian 11 and 12, RHEL 8 and 9 and their derivatives, and openSUSE Leap 15.6 are outside the target support for this alpha. This decision does not mean that every component fails on them; prior runs on Astra 1.7 remain historical evidence only. Other distributions and ARM64 are unverified rather than supported by implication.
+
+On an offline Ubuntu 22.04.5 x86_64 cloud-image guest with kernel 5.15.0-208, systemd 249.11-0ubuntu3.23 and glibc 2.35, a headless test archive was installed and the service started. `nrr-ctl connections list` returned `ipc-observation-unavailable` (exit 5), and systemd did not expose `GetUnitByPIDFD`. The cause of the IPC error was not established. The guest had no network interfaces, so rules and Fail-Closed were not tested. This observation applies to that configuration and does not establish that all Ubuntu 22.04 variants or components behave alike.
+
+For package variants and architecture availability, see [Linux packages](packaging-linux.md). No ARM64 build has been checked on a real system yet.
 
 ## macOS
 

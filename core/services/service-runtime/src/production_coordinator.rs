@@ -898,10 +898,15 @@ impl ProductionRulesApplyDispatcher {
     ) -> Option<crate::per_sid_orchestrator::ActiveRulesSnapshot> {
         let mut snapshot =
             crate::production_rules_provider::decode_rules_snapshot(rules_json, origin)?;
-        let include_subdomains = self.settings_conn.as_ref().is_some_and(|conn| {
+        let mut include_subdomains = false;
+        if let Some(conn) = self.settings_conn.as_ref() {
             let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
-            crate::production_rules_provider::include_subdomains_for(&guard, sid)
-        });
+            let configuration = crate::managed_policy_authority::load(&guard).ok()?;
+            include_subdomains = crate::production_rules_provider::include_subdomains_for(&guard, sid);
+            if configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL {
+                snapshot.rule_book = crate::managed_policy_authority::without_temporary_overrides(snapshot.rule_book);
+            }
+        }
         snapshot.rule_book = dispatch_view(sid, snapshot.rule_book, include_subdomains);
         Some(snapshot)
     }

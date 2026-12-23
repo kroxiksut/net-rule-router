@@ -150,6 +150,7 @@ fi
 # No SELinux context is carried over from the extraction directory: a label
 # from /home would keep systemd from running the daemon.
 nrr_cyan "==> $NRR_SERVICE_INSTALL_DIR"
+mkdir -p -- "$(dirname -- "$NRR_SERVICE_INSTALL_DIR")"
 rm -rf -- "$NRR_SERVICE_INSTALL_DIR.new"
 cp -R -P --preserve=mode,timestamps,links -- "$payload" "$NRR_SERVICE_INSTALL_DIR.new"
 rm -rf -- "$NRR_SERVICE_INSTALL_DIR"

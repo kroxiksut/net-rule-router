@@ -18,6 +18,7 @@ import "../lib/pure.js" as Pure
 ColumnLayout {
     id: section
     property var root
+    readonly property bool managedRulesLocked: root.managedPolicyRulesLocked === true
     spacing: root.uiTheme.spacingMd
 
     /// `main-route` | `newest` | `consumers` | `name`. Defaults to the main-route
@@ -60,6 +61,7 @@ ColumnLayout {
     /// it back). The annotation does not overrule another host's own successful
     /// main-link evidence or certify what the browser received.
     function _toggleRefusingAnchor(host) {
+        if (managedRulesLocked) return
         var hostname = String(host || "")
         if (hostname === "") return
         if (!root.bridgeAvailable || typeof root.rpc.rpcRefusingAnchorSet !== "function") {
@@ -547,6 +549,18 @@ ColumnLayout {
         Accessible.name: text.replace(/<\/?[a-z]+>/gi, "")
     }
 
+    ManagedPolicyRequestsPanel { root: section.root }
+
+    Label {
+        Layout.fillWidth: true
+        Layout.preferredWidth: 0
+        visible: section.managedRulesLocked
+        wrapMode: Text.WordWrap
+        color: root.mutedTextColor
+        text: root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText
+            : root.tr("managed-policy.member-help", "Only the appointed owner can change the managed rules. You can ask the owner to review an address.")
+    }
+
     DiscoveryEpisodesPanel {
         root: section.root
         episodes: root.autoRuleSuggestionsController.discoveryEpisodes
@@ -740,6 +754,7 @@ ColumnLayout {
             }
             CheckBox {
                 visible: section.consumerFilter !== ""
+                enabled: !section.managedRulesLocked
                 checked: section._isRefusingAnchor(section.consumerFilter)
                 text: root.tr("rules.suggestions.inbox.mark-refusing",
                     "This site refuses addresses on the main connection")
@@ -776,6 +791,7 @@ ColumnLayout {
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("rules.suggestions.inbox.action-forget-all", "Clear all")
+                enabled: !section.managedRulesLocked
                 ToolTip.visible: hovered
                 ToolTip.text: root.tr("rules.suggestions.inbox.action-forget-all-tooltip",
                     "Removes every suggestion together with your answers, so these addresses can be offered again later.")
@@ -1017,6 +1033,7 @@ ColumnLayout {
                                     theme: root.uiTheme
                                     highlighted: true
                                     visible: modelData.pendingIds.length > 0
+                                    enabled: !section.managedRulesLocked
                                     text: root.tr("rules.action.send-over", "Send over {route}").replace("{route}", root.routeChoiceLabel("secondary"))
                                     Accessible.role: Accessible.Button
                                     Accessible.name: text
@@ -1029,6 +1046,7 @@ ColumnLayout {
                                     readonly property string site: Pure.autoRuleGroupAnyZoneSite(modelData)
                                     theme: root.uiTheme
                                     visible: modelData.pendingIds.length > 0 && site !== ""
+                                    enabled: !section.managedRulesLocked
                                     text: root.uiRevision >= 0
                                         ? root.tr("rules.suggestions.inbox.add-any-zone", "Add {site}.*")
                                             .replace("{site}", site)
@@ -1064,6 +1082,7 @@ ColumnLayout {
                                     theme: root.uiTheme
                                     visible: modelData.pendingIds.length > 0
                                     text: root.tr("rules.suggestions.inbox.action-never", "Don't suggest again")
+                                    enabled: !section.managedRulesLocked
                                     Accessible.role: Accessible.Button
                                     Accessible.name: text
                                     onClicked: section._dismissIds(modelData.pendingIds)
@@ -1072,6 +1091,7 @@ ColumnLayout {
                                     theme: root.uiTheme
                                     visible: modelData.dismissedIds.length > 0
                                     text: root.tr("rules.suggestions.rejected.restore", "Allow again")
+                                    enabled: !section.managedRulesLocked
                                     Accessible.role: Accessible.Button
                                     Accessible.name: text
                                     onClicked: section._restoreIds(modelData.dismissedIds)
@@ -1079,6 +1099,7 @@ ColumnLayout {
                                 ThemedButton {
                                     theme: root.uiTheme
                                     text: root.tr("rules.suggestions.inbox.action-forget", "Delete")
+                                    enabled: !section.managedRulesLocked
                                     ToolTip.visible: hovered
                                     ToolTip.text: root.tr("rules.suggestions.inbox.action-forget-tooltip",
                                         "Removes the record entirely, answer and all, so the address is offered again if it turns up next to your sites.")
@@ -1224,6 +1245,7 @@ ColumnLayout {
                 ThemedButton {
                     theme: root.uiTheme
                     text: root.tr("rules.suggestions.inbox.clear-all-confirm", "Clear all")
+                    enabled: !section.managedRulesLocked
                     onClicked: {
                         clearAllSuggestionsConfirm.close()
                         section._forgetIds(section._allIds())
@@ -1257,6 +1279,7 @@ ColumnLayout {
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("rules.suggestions.inbox.action-never", "Don't suggest again")
+                enabled: !section.managedRulesLocked
                 Accessible.role: Accessible.Button
                 Accessible.name: text
                 onClicked: section._dismissIds(section._checkedPendingIds())
@@ -1265,6 +1288,7 @@ ColumnLayout {
                 id: addSelectedButton
                 theme: root.uiTheme
                 highlighted: true
+                enabled: !section.managedRulesLocked
                 text: root.tr("rules.action.send-over", "Send over {route}").replace("{route}", root.routeChoiceLabel("secondary"))
                 Accessible.role: Accessible.Button
                 Accessible.name: text
@@ -1273,6 +1297,7 @@ ColumnLayout {
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("rules.suggestions.rejected.restore", "Allow again")
+                enabled: !section.managedRulesLocked
                 Accessible.role: Accessible.Button
                 Accessible.name: text
                 onClicked: section._restoreIds(section._checkedDismissedIds())
@@ -1280,6 +1305,7 @@ ColumnLayout {
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("rules.suggestions.inbox.action-forget", "Delete")
+                enabled: !section.managedRulesLocked
                 ToolTip.visible: hovered
                 ToolTip.text: root.tr("rules.suggestions.inbox.action-forget-tooltip",
                     "Removes the record entirely, answer and all, so the address is offered again if it turns up next to your sites.")

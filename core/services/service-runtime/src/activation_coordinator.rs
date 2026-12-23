@@ -62,6 +62,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 
 use nrr_domain::revision::{RevisionId, RiskLevel};
+use nrr_domain::managed_policy::{ManagedPolicyConfiguration, ManagedPolicySnapshot};
 use nrr_domain::rules_revision::{RevisionStatus, RulesRevisionSource};
 use nrr_storage::revision_hmac::HmacVerification;
 use nrr_storage::{
@@ -123,7 +124,42 @@ pub struct ActivationCoordinator {
     /// as routing-active as one with it, so an activation reaches them too.
     served_sids: Option<crate::per_sid_orchestrator::ServedSidsFn>,
     activation_gate: gate::ActivationGate,
+    managed_policy_gate: gate::ActivationGate,
     activation_wait: std::time::Duration,
+}
+
+/// A policy-setting change must recompile its consumers, even when the owner
+/// does not have an active session of their own.
+pub struct ManagedPolicyApplyTrigger {
+    coordinator: Arc<ActivationCoordinator>,
+    inner: Arc<dyn crate::ipc_handlers::providers::RoutePolicyApplyTrigger>,
+}
+
+impl ManagedPolicyApplyTrigger {
+    pub fn new(
+        coordinator: Arc<ActivationCoordinator>,
+        inner: Arc<dyn crate::ipc_handlers::providers::RoutePolicyApplyTrigger>,
+    ) -> Self {
+        Self { coordinator, inner }
+    }
+}
+
+impl crate::ipc_handlers::providers::RoutePolicyApplyTrigger for ManagedPolicyApplyTrigger {
+    fn on_policy_changed(&self, principal: &str) {
+        match self.coordinator.policy_change_targets(principal) {
+            Ok(targets) => {
+                for subject in targets {
+                    self.inner.on_policy_changed(&subject);
+                }
+            }
+            Err(error) => tracing::warn!(
+                target: "nrr::activation",
+                principal,
+                error = %error,
+                "the policy scope could not be read; retaining current enforcement",
+            ),
+        }
+    }
 }
 
 // The coordinator guards its state behind a `Mutex`; `lock().expect(...)`
@@ -160,8 +196,76 @@ impl ActivationCoordinator {
             fallback_routing_sid: None,
             served_sids: None,
             activation_gate: gate::ActivationGate::default(),
+            managed_policy_gate: gate::ActivationGate::default(),
             activation_wait: gate::ACTIVATION_GATE_WAIT,
         }
+    }
+
+    pub(crate) fn begin_managed_policy_write(&self) -> Result<gate::ActivationPass<'_>, PolicyError> {
+        self.managed_policy_gate.enter(self.activation_wait).ok_or(PolicyError::ActivationBusy)
+    }
+
+    pub(crate) fn managed_policy_configuration(&self) -> Result<ManagedPolicySnapshot, PolicyError> {
+        let conn = lock_state(&self.conn);
+        crate::managed_policy_authority::load(&conn).map_err(|message| PolicyError::StorageFailure {
+            operation: "managed_policy.get",
+            message,
+        })
+    }
+
+    pub(crate) fn managed_policy_mutation_configuration(&self) -> Result<ManagedPolicySnapshot, PolicyError> {
+        let conn = lock_state(&self.conn);
+        crate::managed_policy_authority::load_for_write(&conn).map_err(|message| PolicyError::StorageFailure {
+            operation: "managed_policy.get_for_write",
+            message,
+        })
+    }
+
+    /// Fixture transition used to exercise managed policy consumers. Production
+    /// activation must use the durable transition journal and verified OS guard.
+    #[cfg(test)]
+    fn compare_managed_policy_configuration(
+        &self,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+        now_ms: i64,
+        pause_coordinator: Option<&crate::routing_pause::RoutingPauseCoordinator>,
+    ) -> Result<bool, PolicyError> {
+        let _policy_write = self.begin_managed_policy_write()?;
+        let _activation = self.activation_gate.enter(self.activation_wait).ok_or(PolicyError::ActivationBusy)?;
+        let _pause_readiness = if next.enabled() {
+            let pause_coordinator = pause_coordinator.ok_or_else(|| PolicyError::StorageFailure {
+                operation: "managed_policy.pause_readiness",
+                message: "the effective routing pause state must be verified before enabling managed policy".into(),
+            })?;
+            Some(pause_coordinator.guard_managed_mode_readiness().map_err(|error| PolicyError::StorageFailure {
+                operation: "managed_policy.pause_readiness",
+                message: error.to_string(),
+            })?)
+        } else {
+            None
+        };
+        let conn = lock_state(&self.conn);
+        if next.enabled() && !nrr_storage::pause_state::RoutingPauseStateRepository::new(&conn).list_paused()
+            .map_err(|error| PolicyError::StorageFailure {
+                operation: "managed_policy.pause_readiness",
+                message: error.to_string(),
+            })?.is_empty() {
+            return Err(PolicyError::StorageFailure {
+                operation: "managed_policy.pause_readiness",
+                message: "resume every paused user's routing before enabling managed policy".into(),
+            });
+        }
+        let changed = nrr_storage::managed_policy::ManagedPolicyRepository::new(&conn)
+            .compare_and_set(expected, next, now_ms)
+            .map_err(|error| PolicyError::StorageFailure {
+                operation: "managed_policy.compare_and_set",
+                message: error.to_string(),
+            })?;
+        if changed {
+            crate::production_rules_provider::note_managed_policy_changed();
+        }
+        Ok(changed)
     }
 
     /// Attach the no-tray routing-user fallback
@@ -197,7 +301,7 @@ impl ActivationCoordinator {
     ///
     /// Shared by dry-run, Phase 1 and the pre-flight re-check so all three see
     /// the SAME set.
-    fn apply_target_sids(&self, principal: &str) -> Vec<String> {
+    fn apply_target_sids(&self, configuration: &ManagedPolicyConfiguration, principal: &str) -> Vec<String> {
         let mut active = self.sid_registry.active_sids();
         if let Some(served) = self.served_sids.as_ref() {
             for sid in served() {
@@ -208,18 +312,22 @@ impl ActivationCoordinator {
         } else if active.is_empty() {
             active.extend(self.fallback_routing_sid.as_ref().and_then(|f| f()));
         }
-        if principal != nrr_storage::BASELINE_PRINCIPAL {
+        if !configuration.enabled() && principal != nrr_storage::BASELINE_PRINCIPAL {
             return active.into_iter().filter(|s| s == principal).collect();
         }
-        active
-            .into_iter()
-            .filter(|sid| {
-                // Unreadable is treated as diverged: applying the baseline over
-                // a user whose own revision we could not read would replace
-                // their policy with somebody else's on a storage hiccup.
-                matches!(self.current_active_for(sid), Ok(None))
-            })
-            .collect()
+        self.still_inheriting(configuration, principal, &active)
+    }
+
+    /// Settings changes of the managed owner affect every served subject.
+    pub fn policy_change_targets(&self, principal: &str) -> Result<Vec<String>, PolicyError> {
+        let configuration = self.managed_policy_configuration()?;
+        if configuration.effective_owner().is_some_and(|owner| {
+            owner.as_stored() == principal || principal == nrr_storage::BASELINE_PRINCIPAL
+        }) {
+            Ok(self.apply_target_sids(configuration.configuration(), principal))
+        } else {
+            Ok(vec![principal.to_string()])
+        }
     }
 
     /// Enable HMAC signing of `revisions`
@@ -515,7 +623,21 @@ impl ActivationCoordinator {
     /// Shared body: per-SID action plans plus pre-flight warnings for
     /// `rules_json`, with no revision of its own.
     fn plan_rules(&self, principal: &str, rules_json: &str) -> DryRunSummary {
-        let sids: Vec<String> = self.apply_target_sids(principal);
+        let configuration = match self.managed_policy_configuration() {
+            Ok(configuration) => configuration,
+            Err(error) => return DryRunSummary {
+                revision_id: None,
+                action_plans: Vec::new(),
+                pre_flight_warnings: vec![PreFlightWarning {
+                    sid: principal.to_string(),
+                    category: PreFlightCategory::InvalidRulesContent,
+                    subjects: Vec::new(),
+                    message: error.to_string(),
+                }],
+                estimated_duration_ms: 0,
+            },
+        };
+        let sids = self.apply_target_sids(configuration.configuration(), principal);
         let mut action_plans: Vec<SidActionPlanSummary> = Vec::with_capacity(sids.len());
         let mut warnings: Vec<PreFlightWarning> = Vec::new();
         for sid in &sids {
@@ -643,7 +765,12 @@ impl ActivationCoordinator {
         let phase1 =
             self.phase1_consume_and_mark(&principal, revision_id, token, correlation_id, now)?;
 
-        let policy = self.failure_policy();
+        // A shared owner book cannot be committed for only part of its
+        // consumer set. Preserve the configured policy for independent books.
+        let policy = match (phase1.configuration.enabled(), self.failure_policy()) {
+            (true, ApplyFailurePolicy::BestEffort) => ApplyFailurePolicy::AllOrNothing,
+            (_, policy) => policy,
+        };
         self.audit.emit(ActivationAuditEvent::ActivationStarted {
             principal: principal.clone(),
             revision_id: revision_id.as_str().to_string(),
@@ -669,7 +796,7 @@ impl ActivationCoordinator {
                     &record.rules_json,
                 )
             };
-            let pre = self.run_pre_flight(&principal, &phase1.sids, &record.rules_json);
+            let pre = self.run_pre_flight(&phase1.configuration, &principal, &phase1.sids, &record.rules_json);
             drop(preview);
             if !pre.failures.is_empty() {
                 self.audit.emit(ActivationAuditEvent::PreFlightFailed {
@@ -698,7 +825,7 @@ impl ActivationCoordinator {
         // their policy with somebody else's — the same reasoning
         // `apply_target_sids` applies when it builds the set, applied again at
         // the moment it is used.
-        let targets = self.still_inheriting(&principal, &phase1.sids);
+        let targets = self.still_inheriting(&phase1.configuration, &principal, &phase1.sids);
         // From here until the pointer commits, every rules read — route hooks,
         // reconcile ticks, the Linux enforcement pass — must see the revision
         // being applied, not the one it replaces.
@@ -912,6 +1039,15 @@ impl ActivationCoordinator {
             .activation_gate
             .enter(self.activation_wait)
             .ok_or(PolicyError::ActivationBusy)?;
+        let configuration = self.managed_policy_mutation_configuration()?;
+        if configuration.effective_owner().is_some_and(|owner| owner.as_stored() == principal)
+            && self.current_active_for(nrr_storage::BASELINE_PRINCIPAL)?.is_none()
+        {
+            return Err(PolicyError::StorageFailure {
+                operation: "managed_policy.reset_to_baseline",
+                message: "the owner cannot reset the only effective managed-policy book".into(),
+            });
+        }
         let deleted = self.anchored(&crate::rules_anchor::AnchorScope::one(principal), || {
             let conn = lock_state(&self.conn);
             self.revisions_repo(&conn)
@@ -1275,6 +1411,8 @@ struct Phase1Outcome {
     attempt_id: String,
     sids: Vec<String>,
     previous_revision: Option<RevisionRecord>,
+    configuration: ManagedPolicyConfiguration,
+    previous_managed_rules: Option<String>,
 }
 
 struct Phase2Outcome {

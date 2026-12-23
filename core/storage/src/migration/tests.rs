@@ -91,20 +91,59 @@ fn version_zero_when_migrations_table_absent() {
 // ── cache DB migrations ───────────────────────────────────────────────────
 
 #[test]
+fn principal_cache_upgrade_preserves_unattributed_v4_rows_without_adopting_them() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut old = cache_runner(&dir);
+    old.migrations = &CACHE_MIGRATIONS[..4];
+    old.run_pending_migrations().expect("v4");
+    let conn = old.into_connection();
+    conn.execute_batch(
+        "INSERT INTO hostnames(id, canonical_host, first_seen_at, last_seen_at)
+         VALUES(1, 'legacy.example', 10, 20);
+         INSERT INTO ip_addresses(id, address_family, canonical_ip, first_seen_at, last_seen_at)
+         VALUES(1, 'ipv4', '192.0.2.1', 10, 20);
+         INSERT INTO hostname_ip_resolutions(hostname_id, ip_id, source, resolved_at,
+                                              expires_at, freshness_state)
+         VALUES(1, 1, 'dns', 20, 200, 'fresh');",
+    )
+    .expect("legacy cache");
+    let runner = SqliteMigrationRunner::for_cache_db(conn);
+    runner.run_pending_migrations().expect("upgrade");
+    let conn = runner.into_connection();
+    let legacy: i64 = conn
+        .query_row(
+            "SELECT expires_at FROM hostname_ip_resolutions
+             JOIN hostnames h ON h.id = hostname_id JOIN ip_addresses ip ON ip.id = ip_id
+             WHERE h.canonical_host = 'legacy.example' AND ip.canonical_ip = '192.0.2.1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("legacy resolution preserved");
+    assert_eq!(legacy, 200);
+    let adopted: i64 = conn
+        .query_row("SELECT COUNT(*) FROM principal_resolutions", [], |r| {
+            r.get(0)
+        })
+        .expect("separate personal cache");
+    assert_eq!(adopted, 0);
+}
+
+#[test]
 fn run_cache_migrations_empty_db() {
     let dir = tempfile::tempdir().expect("temp dir");
     let runner = cache_runner(&dir);
 
     let s = runner.run_pending_migrations().expect("migrate");
     assert_eq!(s.from_version, 0);
-    assert_eq!(s.to_version, 4);
+    assert_eq!(s.to_version, 5);
     assert_eq!(
         s.migrations_applied,
         [
             "initial_cache_schema",
             "add_shared_ip_census",
             "add_fake_ip_bindings",
-            "add_shared_ip_census_primary_ruled"
+            "add_shared_ip_census_primary_ruled",
+            "add_principal_resolutions"
         ]
     );
 }
@@ -116,8 +155,8 @@ fn cache_migration_idempotent() {
 
     runner.run_pending_migrations().expect("first run");
     let s = runner.run_pending_migrations().expect("second run");
-    assert_eq!(s.from_version, 4);
-    assert_eq!(s.to_version, 4);
+    assert_eq!(s.from_version, 5);
+    assert_eq!(s.to_version, 5);
     assert!(
         s.migrations_applied.is_empty(),
         "no migrations on second run"
@@ -125,11 +164,11 @@ fn cache_migration_idempotent() {
 }
 
 #[test]
-fn cache_schema_version_is_4_after_migration() {
+fn cache_schema_version_is_5_after_migration() {
     let dir = tempfile::tempdir().expect("temp dir");
     let runner = cache_runner(&dir);
     runner.run_pending_migrations().expect("migrate");
-    assert_eq!(runner.current_schema_version().expect("version"), 4);
+    assert_eq!(runner.current_schema_version().expect("version"), 5);
 }
 
 // ── state DB migrations ───────────────────────────────────────────────────
@@ -283,6 +322,10 @@ fn run_state_migrations_empty_db() {
             "add_browser_policy_country",
             "add_ip_insight_observations",
             "add_ip_insight_source_consents",
+            "add_managed_policy_configuration",
+            "add_managed_policy_requests",
+            "add_managed_policy_transition",
+            "add_managed_policy_request_decisions",
         ]
     );
 }
@@ -315,7 +358,100 @@ fn state_runner_stopped_at(dir: &tempfile::TempDir, count: usize) -> SqliteMigra
 }
 
 #[test]
-fn upgrade_to_v89_keeps_snapshot_and_refuses_v88_reader() {
+fn managed_policy_upgrade_preserves_independent_books_and_assigns_nobody() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = state_runner_stopped_at(&dir, 89);
+    old.run_pending_migrations().expect("migrate old database");
+    {
+        let conn = old.into_connection();
+        for (principal, revision) in [
+            ("S-1-5-21-11-22-33-1001", "book-a"),
+            ("S-1-5-21-11-22-33-1002", "book-b"),
+        ] {
+            conn.execute(
+                "INSERT INTO revisions (principal, revision_id, content_hash, rules_json, status, source, correlation_id, created_at)
+                 VALUES (?1, ?2, 'sha256:aa', '{}', 'active', 'gui-rules-edit', 'corr', 1)",
+                rusqlite::params![principal, revision],
+            )
+            .expect("existing personal book");
+        }
+    }
+    let updated = state_runner(&dir);
+    updated.run_pending_migrations().expect("upgrade");
+    assert!(updated.verify_schema().expect("verify schema").is_ok());
+    let conn = updated.into_connection();
+    let mode: (i64, Option<String>, i64) = conn.query_row(
+        "SELECT enabled, owner_principal, revision FROM managed_policy_configuration WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).expect("managed mode must have an explicit disabled state");
+    assert_eq!(mode, (0, None, 0));
+    let books: Vec<(String, String)> = conn.prepare(
+        "SELECT principal, revision_id FROM revisions ORDER BY principal",
+    ).expect("books query").query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("personal books").collect::<rusqlite::Result<_>>().expect("read books");
+    assert_eq!(books, vec![
+        ("S-1-5-21-11-22-33-1001".to_owned(), "book-a".to_owned()),
+        ("S-1-5-21-11-22-33-1002".to_owned(), "book-b".to_owned()),
+    ]);
+}
+
+#[test]
+fn managed_policy_schema_rejects_enabling_without_a_selected_owner() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runner = state_runner(&dir);
+    runner.run_pending_migrations().expect("migrate fresh database");
+    let conn = runner.into_connection();
+    for (enabled, owner) in [(1, None), (1, Some("")), (1, Some("__baseline__")), (2, None)] {
+        assert!(conn.execute(
+            "UPDATE managed_policy_configuration SET enabled = ?1, owner_principal = ?2 WHERE id = 1",
+            rusqlite::params![enabled, owner],
+        ).is_err());
+    }
+    let mode: (i64, Option<String>) = conn.query_row(
+        "SELECT enabled, owner_principal FROM managed_policy_configuration WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).expect("invalid writes must preserve the initial state");
+    assert_eq!(mode, (0, None));
+}
+
+#[test]
+fn managed_request_upgrade_keeps_automatic_candidates_separate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = state_runner_stopped_at(&dir, 90);
+    old.run_pending_migrations().expect("old schema");
+    old.into_connection()
+        .execute(
+            "INSERT INTO auto_rule_pending_candidates (sid, candidate_id, route, match_kind, dto_json, parked_at)
+             VALUES ('author', 'automatic-1', 'secondary', 'exact', '{}', 100)",
+            [],
+        )
+        .expect("existing automatic candidate");
+    let current = state_runner(&dir);
+    current.run_pending_migrations().expect("upgrade");
+    assert!(current.verify_schema().expect("schema").is_ok());
+    let conn = current.into_connection();
+    let request_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM managed_policy_requests", [], |r| r.get(0),
+    ).expect("new review-only queue");
+    assert_eq!(request_count, 0);
+    conn.execute(
+        "INSERT INTO managed_policy_requests (requester_principal, owner_principal, owner_revision, address_kind,
+          address, desired_route, reason, evidence, http_status, created_at, expires_at, status, status_at)
+         VALUES ('S-1-5-21-1-2-3-1001', 'S-1-5-21-1-2-3-1002', 1, 'host', 'site.example',
+          'secondary', 'manual-access-needed', 'none', NULL, 101, 102, 'pending', 101)",
+        [],
+    ).expect("one review-only request");
+    let candidates: Vec<String> = conn.prepare(
+        "SELECT candidate_id FROM auto_rule_pending_candidates",
+    ).expect("automatic candidates").query_map([], |r| r.get(0))
+        .expect("query candidates").collect::<rusqlite::Result<_>>().expect("read candidates");
+    assert_eq!(candidates, vec!["automatic-1".to_owned()]);
+}
+
+#[test]
+fn upgrade_from_v88_keeps_snapshot_and_refuses_v88_reader() {
     let dir = tempfile::tempdir().expect("temp dir");
     let old = state_runner_stopped_at(&dir, 88);
     old.run_pending_migrations().expect("v88");
@@ -323,18 +459,19 @@ fn upgrade_to_v89_keeps_snapshot_and_refuses_v88_reader() {
         "INSERT INTO browser_policy_profiles (sid, scope_kind, scope_key, language) VALUES ('alice', 'global', '', 'en-US')", [],
     ).expect("old preference");
     let upgraded = state_runner(&dir);
+    let latest = STATE_MIGRATIONS.last().expect("catalog").version;
     assert_eq!(
-        upgraded.run_pending_migrations().expect("v89").to_version,
-        89
+        upgraded.run_pending_migrations().expect("upgrade").to_version,
+        latest
     );
     drop(upgraded);
     let old_again = state_runner_stopped_at(&dir, 88);
     assert!(matches!(
         old_again.run_pending_migrations(),
         Err(StorageError::UnsupportedSchemaVersion {
-            found: 89,
+            found,
             max_supported: 88
-        })
+        }) if found == latest
     ));
     drop(old_again);
     let backups = dir.path().join("backups").join("migrations");
@@ -530,7 +667,7 @@ fn verify_cache_schema_after_migration() {
 
     let v = runner.verify_schema().expect("verify");
     assert!(v.is_ok(), "cache schema verification failed: {v:?}");
-    assert_eq!(v.version, 4);
+    assert_eq!(v.version, 5);
 }
 
 #[test]
@@ -599,8 +736,8 @@ fn into_connection_returns_working_connection() {
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("query");
     assert_eq!(
-        count, 4,
-        "schema_migrations must have one row per applied cache migration (v1..v4)"
+        count, 5,
+        "schema_migrations must have one row per applied cache migration (v1..v5)"
     );
 }
 
@@ -738,6 +875,10 @@ fn shipped_state_checksums_are_unchanged() {
             (87, "17706223c847b0e3"),
             (88, "72f8ac8a1bda518b"),
             (89, "a3f4e2bb78592fb6"),
+            (90, "672a014290777f3f"),
+            (91, "998e8a67aa716dda"),
+            (92, "a6cd2855fb833dad"),
+            (93, "d679ab42ddfb319c"),
         ],
     );
 }
@@ -756,6 +897,7 @@ fn shipped_cache_checksums_are_unchanged() {
             (2, "3391406fc5c00490"),
             (3, "041490419242ec35"),
             (4, "a160c37c152a7687"),
+            (5, "d00b3b173a2d3b65"),
         ],
     );
 }
@@ -1283,6 +1425,10 @@ fn upgrade_state_db_from_v1_to_v2() {
             "add_browser_policy_country",
             "add_ip_insight_observations",
             "add_ip_insight_source_consents",
+            "add_managed_policy_configuration",
+            "add_managed_policy_requests",
+            "add_managed_policy_transition",
+            "add_managed_policy_request_decisions",
         ]
     );
 
@@ -1414,6 +1560,10 @@ fn upgrade_state_db_from_v2_to_v3() {
             "add_browser_policy_country",
             "add_ip_insight_observations",
             "add_ip_insight_source_consents",
+            "add_managed_policy_configuration",
+            "add_managed_policy_requests",
+            "add_managed_policy_transition",
+            "add_managed_policy_request_decisions",
         ]
     );
 

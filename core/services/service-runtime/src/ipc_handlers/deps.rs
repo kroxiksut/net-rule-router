@@ -25,6 +25,7 @@ pub struct IpcHandlerDeps {
     pub route_policy: Arc<dyn RoutePolicyProvider>,
     pub route_policy_writer: Arc<dyn RoutePolicyWriter>,
     pub(super) browser_policy: Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    pub(super) managed_policy_requests: Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
     pub(super) ip_insight_consent_verifier: Option<Arc<IpInsightConsentVerifier>>,
     pub migration_status: Arc<dyn MigrationStatusProvider>,
     pub migration_completion: Arc<dyn MigrationCompletionWriter>,
@@ -289,6 +290,7 @@ impl IpcHandlerDeps {
             route_policy,
             route_policy_writer,
             browser_policy: None,
+            managed_policy_requests: None,
             ip_insight_consent_verifier: None,
             migration_status,
             migration_completion,
@@ -541,6 +543,14 @@ impl IpcHandlerDeps {
         conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
     ) -> Self {
         self.browser_policy = Some(conn);
+        self
+    }
+
+    pub fn with_managed_policy_requests(
+        mut self,
+        conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ) -> Self {
+        self.managed_policy_requests = Some(conn);
         self
     }
 

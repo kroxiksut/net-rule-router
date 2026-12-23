@@ -761,6 +761,7 @@ pub(crate) fn build_ipc_server(
             audit,
             nrr_service_runtime::ipc::MUTATION_QUEUE_CAPACITY,
         )
+        .with_managed_policy_storage(stack.map(|stack| Arc::clone(&stack.state_conn)))
         .with_authority(Arc::new(nrr_platform_linux::polkit::PolkitAuthority)),
     );
     let server = UnixDomainSocketServer::new(router)

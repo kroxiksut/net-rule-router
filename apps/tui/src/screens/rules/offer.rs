@@ -142,7 +142,7 @@ pub fn due(app: &AppState) -> bool {
         user_bound: rules.offer.user_bound,
         set_name: &set.label,
         answered: rules.offer.answered,
-        edits_locked: rules.admin_locked,
+        edits_locked: rules.permission_locked(),
     })
 }
 

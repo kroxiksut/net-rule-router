@@ -333,11 +333,13 @@ pub struct SystemRelayDialer {
     failed: Arc<FailedAddresses>,
 }
 
+type FailedAddressKey = (Option<String>, RouteRole, IpAddr);
+
 /// Addresses that recently did not answer, per owner and route. Different
 /// principals can use different links for the same route role.
 #[derive(Default)]
 struct FailedAddresses {
-    at: Mutex<HashMap<(Option<String>, RouteRole, IpAddr), Instant>>,
+    at: Mutex<HashMap<FailedAddressKey, Instant>>,
 }
 
 impl FailedAddresses {

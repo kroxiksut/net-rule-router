@@ -80,7 +80,35 @@ const CLIENTS_POLICY_OBSERVATION: [IpcClientProfile; 7] = [
     IpcClientProfile::CtlAutomation,
 ];
 
-const IPC_OPERATION_CATALOG: [IpcOperationSpec; 102] = [
+const IPC_OPERATION_CATALOG: [IpcOperationSpec; 108] = [
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyStatusGet,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_POLICY_SURFACES,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyRequestsList,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_POLICY_SURFACES,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyRequestsSubmit,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyRequestsReject,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: false,
+    },
     IpcOperationSpec {
         name: IpcOperationName::IpInsightConsentPrepare,
         class: IpcInteractionClass::Command,
@@ -155,6 +183,32 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 102] = [
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
+        name: IpcOperationName::CtlSecurityAlertsList,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        // The automation and writer ceilings contain the read-only profile.
+        // The handler still requires the read-only profile and OS elevation.
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlSecuritySummary,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
         name: IpcOperationName::CtlDiagnosticEventsList,
         class: IpcInteractionClass::Query,
         execution: IpcExecutionModel::SyncReply,
@@ -194,21 +248,32 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 102] = [
         name: IpcOperationName::CtlRulesConfirm,
         class: IpcInteractionClass::Command,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &[IpcClientProfile::CtlRulesWriter, IpcClientProfile::CtlAutomation],
+        allowed_clients: &[
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
         name: IpcOperationName::CtlConnectionPropose,
         class: IpcInteractionClass::Query,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &[IpcClientProfile::CtlReadOnly, IpcClientProfile::CtlRulesWriter, IpcClientProfile::CtlConnectionWriter, IpcClientProfile::CtlAutomation],
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {
         name: IpcOperationName::CtlConnectionConfirm,
         class: IpcInteractionClass::Command,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &[IpcClientProfile::CtlConnectionWriter, IpcClientProfile::CtlAutomation],
+        allowed_clients: &[
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {

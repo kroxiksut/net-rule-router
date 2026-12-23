@@ -67,4 +67,3 @@ mod sampling_tests {
         assert_eq!(counts[1].skipped, 3);
     }
 }
-

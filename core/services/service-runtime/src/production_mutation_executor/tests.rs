@@ -1767,6 +1767,254 @@ fn a_linux_service_stores_app_names_without_the_windows_suffix() {
 
 // ── Administrative rules lock (defence in depth) ─────────────────────
 
+#[test]
+fn managed_policy_refuses_background_rule_writes_for_other_principals() {
+    use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+    use nrr_domain::user_principal::UserPrincipal;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+
+    const OWNER: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+    let (exec, conn) = build_test_executor();
+    let mut previous = rules_update_of(&gui_book("personal.example"));
+    previous.issuer_sid = OTHER.to_owned();
+    assert!(matches!(exec.execute(previous, OTHER), MutationOutcome::Completed(_)));
+    let managed = ManagedPolicyConfiguration::new(
+        true,
+        Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+    )
+    .expect("configuration");
+    {
+        let guard = conn.lock().expect("state DB");
+        let repo = ManagedPolicyRepository::new(&guard);
+        let initial = repo.get().expect("initial mode");
+        assert!(repo
+            .compare_and_set(&initial, &managed, 1)
+            .expect("enable managed mode"));
+    }
+    for (issuer, target, elevated) in [
+        (OTHER, OTHER, false),
+        (OTHER, OWNER, false),
+        (OTHER, OWNER, true),
+        (OWNER, OTHER, false),
+        (OWNER, nrr_storage::BASELINE_PRINCIPAL, true),
+    ] {
+        let mut mutation = rules_update_of(&gui_book("new.example"));
+        mutation.issuer_sid = issuer.to_owned();
+        mutation.caller_is_elevated = elevated;
+        let result = exec.execute(mutation, target);
+        assert!(
+            matches!(&result, MutationOutcome::Failed(error) if error.code == "rules-locked"),
+            "{issuer} -> {target} (elevated={elevated}): {result:?}"
+        );
+    }
+    let mut mutation = rules_update_of(&gui_book("owner.example"));
+    mutation.issuer_sid = OWNER.to_owned();
+    mutation.caller_is_elevated = false;
+    assert!(matches!(
+        exec.execute(mutation, OWNER),
+        MutationOutcome::Completed(_)
+    ));
+    for kind in [MutationKind::PresetImport, MutationKind::RulesResetToBaseline] {
+        let denied = exec.execute(StoredMutation {
+            kind,
+            payload: serde_json::json!({}),
+            correlation_id: None,
+            issuer_sid: OTHER.to_owned(),
+            caller_is_elevated: false,
+        }, OTHER);
+        assert!(matches!(&denied, MutationOutcome::Failed(error) if error.code == "rules-locked"), "{denied:?}");
+    }
+    assert!(matches!(exec.rollback(OTHER, None), MutationOutcome::Failed(error) if error.code == "rules-locked"));
+    let mut erased = false;
+    assert_eq!(exec.erase_every_users_rules(&mut || erased = true).expect_err("managed history must stay").code, "rules-locked");
+    assert!(!erased);
+    let guard = conn.lock().expect("state DB");
+    let repo = nrr_storage::revisions::RevisionsRepository::new(&guard);
+    assert!(repo.get_active_for(OTHER).expect("query").expect("retained book").rules_json.contains("personal.example"));
+    assert!(repo.get_active_for(OWNER).expect("query").is_some());
+}
+
+#[test]
+fn pending_managed_transition_stops_background_author_before_any_revision_write() {
+    use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+    use nrr_domain::user_principal::UserPrincipal;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+    use nrr_storage::managed_policy_transition::{BeginManagedPolicyTransition, ManagedPolicyTransitionRepository};
+    let subject = UserPrincipal::from_linux_uid(1001);
+    let (exec, conn) = build_test_executor();
+    {
+        let guard = conn.lock().expect("DB lock");
+        let current = ManagedPolicyRepository::new(&guard).get().expect("independent");
+        let next = ManagedPolicyConfiguration::new(true, Some(subject.clone())).expect("mode");
+        assert!(matches!(ManagedPolicyTransitionRepository::new(&guard).prepare(
+            &UserPrincipal::from_linux_uid(0), &current, &next, 1,
+        ).expect("pending transition"), BeginManagedPolicyTransition::Prepared(_)));
+    }
+    let mut mutation = rules_update_of(&gui_book("during-transition.example"));
+    mutation.issuer_sid = subject.as_stored().to_string();
+    let outcome = exec.execute(mutation, subject.as_stored());
+    assert!(matches!(&outcome, MutationOutcome::Failed(error) if error.code == "recovery-required"), "{outcome:?}");
+    let guard = conn.lock().expect("DB");
+    let revisions = nrr_storage::revisions::RevisionsRepository::new(&guard);
+    assert!(revisions.get_active_for(subject.as_stored()).expect("no active rules").is_none());
+    assert!(revisions.revision_counts().expect("no candidates").is_empty());
+}
+
+/// A durable request can become accepted only after the actual owner book is
+/// committed through the existing mutation executor. A retry never authors it again.
+#[test]
+fn managed_request_approval_uses_normal_activation_and_is_idempotent() {
+    use crate::managed_policy_request_decision::{ApprovalPermit, ManagedPolicyApprovalGate, ManagedRequestDecisionService};
+    use nrr_domain::managed_policy::{ManagedPolicyConfiguration, ManagedPolicySnapshot};
+    use nrr_domain::managed_policy_request::{ManagedRequestAddress, ManagedRequestDraft, ManagedRequestManualReason, ManagedRequestReason, ManagedRequestStatus};
+    use nrr_domain::user_principal::UserPrincipal;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+    use nrr_storage::managed_policy_request_decisions::{ManagedRequestApprovalDraft, ManagedRequestDecisionOutcome};
+    use nrr_storage::managed_policy_requests::{ManagedPolicyRequestsRepository, SubmitManagedRequestOutcome};
+
+    struct FixturePermit;
+    impl ApprovalPermit for FixturePermit {}
+    struct FixtureGate(bool);
+    impl ManagedPolicyApprovalGate for FixtureGate {
+        fn enter(&self, _: &ManagedPolicySnapshot) -> Result<Box<dyn ApprovalPermit + '_>, OperationError> {
+            if self.0 { Ok(Box::new(FixturePermit)) } else {
+                Err(OperationError { args: Default::default(), code: "recovery-required".into(), message: "fixture has no verified lifecycle".into() })
+            }
+        }
+    }
+    struct FaultedExecutor {
+        inner: Arc<ProductionMutationExecutor>,
+        crash_after_commit: bool,
+    }
+    impl MutationExecutor for FaultedExecutor {
+        fn preview(&self, kind: MutationKind, payload: &serde_json::Value, principal: &str) -> ReviewSummaryResponse {
+            self.inner.preview(kind, payload, principal)
+        }
+        fn execute(&self, payload: StoredMutation, principal: &str) -> MutationOutcome {
+            self.inner.execute(payload, principal)
+        }
+        fn execute_managed_approval(&self, payload: StoredMutation, principal: &str, expected: &ManagedPolicySnapshot) -> MutationOutcome {
+            if self.crash_after_commit {
+                assert!(matches!(self.inner.execute_managed_approval(payload, principal, expected), MutationOutcome::Completed(_)));
+                panic!("lost process after activation commit, before inbox commit");
+            }
+            MutationOutcome::Failed(OperationError { args: Default::default(), code: "storage-failure".into(), message: "unknown activation result".into() })
+        }
+        fn rollback(&self, principal: &str, target: Option<&str>) -> MutationOutcome {
+            self.inner.rollback(principal, target)
+        }
+        fn rollback_target(&self, principal: &str, target: Option<&str>) -> Result<Option<RollbackTargetDto>, OperationError> {
+            self.inner.rollback_target(principal, target)
+        }
+        fn safe_disable(&self, principal: &str, reason: &str, term: nrr_shared::ipc_payloads::SafeDisableTerm) -> MutationOutcome {
+            self.inner.safe_disable(principal, reason, term)
+        }
+    }
+    let (executor, state) = build_test_executor();
+    let owner = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("owner");
+    let applicant = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1002").expect("applicant");
+    let mut previous = rules_update_of(&gui_book("retained.example"));
+    previous.issuer_sid = owner.as_stored().to_owned();
+    assert!(matches!(executor.execute(previous, owner.as_stored()), MutationOutcome::Completed(_)));
+    let address = ManagedRequestAddress::parse("reviewed.example").expect("host");
+    let draft = ManagedRequestDraft::new(address.clone(), RouteRole::Secondary,
+        ManagedRequestReason::Manual(ManagedRequestManualReason::AccessNeeded)).expect("draft");
+    let (expected, approval) = {
+        let conn = state.lock().expect("state");
+        let repo = ManagedPolicyRepository::new(&conn);
+        let old = repo.get().expect("initial");
+        let configured = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("owner mode");
+        assert!(repo.compare_and_set(&old, &configured, 1).expect("test configure"));
+        let expected = repo.get().expect("managed");
+        let SubmitManagedRequestOutcome::Queued(request) = ManagedPolicyRequestsRepository::new(&conn)
+            .submit(&applicant, &expected, &draft, 2).expect("submit") else { panic!("queued request expected"); };
+        let reviewed_base = crate::production_rules_provider::base_revision_for(&conn, owner.as_stored()).expect("base");
+        let approval = ManagedRequestApprovalDraft { request_id: request.id, reviewed_base, address, route: RouteRole::Secondary };
+        (expected, approval)
+    };
+    let executor = Arc::new(executor);
+    let unavailable = ManagedRequestDecisionService::new(Arc::clone(&state), executor.clone(), Arc::new(FixtureGate(false)));
+    assert_eq!(unavailable.approve(&owner, &expected, &approval, 3).expect_err("unverified lifecycle").code, "recovery-required");
+    let service = ManagedRequestDecisionService::new(Arc::clone(&state), executor.clone(), Arc::new(FixtureGate(true)));
+    let result = service.approve(&owner, &expected, &approval, 4).expect("approval");
+    let ManagedRequestDecisionOutcome::Decided(record) = &result else { panic!("expected committed decision, got {result:?}"); };
+    assert_eq!(record.status, ManagedRequestStatus::Accepted);
+    let before = {
+        let conn = state.lock().expect("state");
+        let revisions = nrr_storage::revisions::RevisionsRepository::new(&conn);
+        let active = revisions.get_active_for(owner.as_stored()).expect("read").expect("active");
+        assert!(active.rules_json.contains("retained.example"));
+        assert!(active.rules_json.contains("reviewed.example"));
+        assert!(active.correlation_id.starts_with("managed-request-"));
+        assert!(revisions.get_active_for(applicant.as_stored()).expect("subject unchanged").is_none());
+        active.revision_id
+    };
+    let restarted = ManagedRequestDecisionService::new(Arc::clone(&state), executor.clone(), Arc::new(FixtureGate(true)));
+    assert_eq!(restarted.approve(&owner, &expected, &approval, 5).expect("retry"), result);
+    {
+        let conn = state.lock().expect("state");
+        assert_eq!(nrr_storage::revisions::RevisionsRepository::new(&conn).get_active_for(owner.as_stored()).expect("read").expect("active").revision_id, before);
+    }
+    let new_request = |host: &str, now: i64| {
+        let address = ManagedRequestAddress::parse(host).expect("host");
+        let draft = ManagedRequestDraft::new(address.clone(), RouteRole::Secondary,
+            ManagedRequestReason::Manual(ManagedRequestManualReason::AccessNeeded)).expect("draft");
+        let conn = state.lock().expect("state");
+        let SubmitManagedRequestOutcome::Queued(request) = ManagedPolicyRequestsRepository::new(&conn)
+            .submit(&applicant, &expected, &draft, now).expect("submit") else { panic!("queued request expected"); };
+        ManagedRequestApprovalDraft { request_id: request.id,
+            reviewed_base: crate::production_rules_provider::base_revision_for(&conn, owner.as_stored()).expect("base"),
+            address, route: RouteRole::Secondary }
+    };
+    let crash = new_request("committed-before-crash.example", 6);
+    let faulted = ManagedRequestDecisionService::new(Arc::clone(&state), Arc::new(FaultedExecutor { inner: executor.clone(), crash_after_commit: true }), Arc::new(FixtureGate(true)));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| faulted.approve(&owner, &expected, &crash, 7))).is_err());
+    let after_crash = {
+        let conn = state.lock().expect("state");
+        nrr_storage::revisions::RevisionsRepository::new(&conn).get_active_for(owner.as_stored()).expect("read").expect("committed").revision_id
+    };
+    let result = restarted.approve(&owner, &expected, &crash, 8).expect("reconcile after restart");
+    assert!(matches!(&result, ManagedRequestDecisionOutcome::Decided(record) if record.status == ManagedRequestStatus::Accepted), "{result:?}");
+    {
+        let conn = state.lock().expect("state");
+        assert_eq!(nrr_storage::revisions::RevisionsRepository::new(&conn).get_active_for(owner.as_stored()).expect("read").expect("active").revision_id, after_crash);
+    }
+
+    let unknown = new_request("unknown-activation.example", 9);
+    let faulted = ManagedRequestDecisionService::new(Arc::clone(&state), Arc::new(FaultedExecutor { inner: executor, crash_after_commit: false }), Arc::new(FixtureGate(true)));
+    assert!(matches!(faulted.approve(&owner, &expected, &unknown, 10), Ok(ManagedRequestDecisionOutcome::InFlight(_))));
+    assert!(matches!(restarted.approve(&owner, &expected, &unknown, 11), Ok(ManagedRequestDecisionOutcome::InFlight(_))), "an unknown failure may not re-author the approval");
+}
+
+#[test]
+fn managed_approval_writer_refuses_stale_appointment_even_if_owner_returns() {
+    use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+    use nrr_domain::user_principal::UserPrincipal;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+    let (executor, state) = build_test_executor();
+    let owner = UserPrincipal::from_linux_uid(1000);
+    let another = UserPrincipal::from_linux_uid(1001);
+    let reviewed = {
+        let conn = state.lock().expect("state");
+        let repo = ManagedPolicyRepository::new(&conn);
+        let initial = repo.get().expect("initial");
+        let configured = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("owner mode");
+        assert!(repo.compare_and_set(&initial, &configured, 1).expect("first appointment"));
+        let reviewed = repo.get().expect("reviewed epoch");
+        assert!(repo.compare_and_set(&reviewed, &ManagedPolicyConfiguration::new(true, Some(another)).expect("other mode"), 2).expect("other appointment"));
+        let changed = repo.get().expect("other epoch");
+        assert!(repo.compare_and_set(&changed, &configured, 3).expect("owner returns"));
+        reviewed
+    };
+    let mut stale = rules_update_of(&gui_book("stale-review.example"));
+    stale.issuer_sid = owner.as_stored().to_string();
+    let result = executor.execute_managed_approval(stale, owner.as_stored(), &reviewed);
+    assert!(matches!(&result, MutationOutcome::Failed(error) if error.code == "rules-locked"), "{result:?}");
+    let conn = state.lock().expect("state");
+    assert!(nrr_storage::revisions::RevisionsRepository::new(&conn).revision_counts().expect("no stale write").is_empty());
+}
+
 /// The IPC handler refuses a locked user's submission first, so this test
 /// exists for everything that does not pass a handler: the
 /// companion-domain rule author, and any future in-process caller. If

@@ -105,6 +105,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "managed_request_address"
+path = "fuzz_targets/managed_request_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_correlation"
 path = "fuzz_targets/archive_correlation.rs"
 test = false

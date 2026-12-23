@@ -330,6 +330,7 @@ pub const EPISODES_TOGGLE: Key = key(
 );
 
 pub const HELP_KEYS: &[Key] = &[
+    super::managed_requests::OPEN,
     EPISODES_TOGGLE,
     key("tui.suggestions.help.check-entered-site", "h: enter a domain to check, even when no suggestion exists"),
     key(
@@ -387,6 +388,7 @@ pub const HELP_KEYS: &[Key] = &[
 ];
 
 pub const PLAIN_KEYS: &[Key] = &[
+    super::managed_requests::OPEN,
     EPISODES_TOGGLE,
     key("tui.suggestions.plain.check-entered-site", "h and a domain: check that site, even when no suggestion exists"),
     key(

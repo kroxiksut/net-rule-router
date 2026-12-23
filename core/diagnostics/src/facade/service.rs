@@ -58,6 +58,15 @@ impl AlertListFilter {
 /// Implemented by `RealDiagnosticsFacade` (wired to the
 /// service) and by [`super::mock::MockDiagnosticsFacade`] for scaffold.
 pub trait DiagnosticsFacade: Send + Sync {
+    /// Bounded machine-wide active alert view. Implementations without a
+    /// genuinely bounded backing query must fail closed.
+    fn ctl_active_alerts_bounded(
+        &self,
+    ) -> DiagnosticsResult<Vec<crate::audit::alert::MinimalSecurityAlert>> {
+        Err(crate::error::DiagnosticsError::AuditWriteFailed {
+            reason: "bounded alerts unavailable".into(),
+        })
+    }
     /// Returns the top-level health and status overview. Its alerts are the
     /// ones `audience` may see — see [`Self::list_alerts`].
     fn get_status(&self, audience: &DiagnosticsAudience) -> DiagnosticsStatusDto;

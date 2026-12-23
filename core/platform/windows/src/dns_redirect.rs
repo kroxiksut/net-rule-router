@@ -585,18 +585,17 @@ pub fn sweep_orphan_dns_state<S: NrptRuleStore>(
 /// Echo the namespace our redirect governs iff the OS is ACTUALLY resolving
 /// through `listener_ip` (empty stdout otherwise).
 ///
-/// Reads `Get-DnsClientNrptPolicy` — the table in force — and deliberately not
-/// `Get-DnsClientNrptRule`, which reads back the very configuration we just
-/// wrote and therefore can only ever answer "present", never "in effect".
+/// Reads `Get-DnsClientNrptPolicy -Effective` — the table in force — and
+/// deliberately not `Get-DnsClientNrptRule`, which reads the configured rules.
 /// Windows accepts the write and evaluates the table afterwards; a rule it
 /// rejects stays listed as configured, and the rejection surfaces nowhere except
 /// a DNS-Client event.
 fn effective_policy_script(listener_ip: &str) -> String {
     format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         Get-DnsClientNrptPolicy | \
+        "$ErrorActionPreference='Stop'; \
+         Get-DnsClientNrptPolicy -Effective | \
          Where-Object {{ $_.NameServers -contains '{listener_ip}' }} | \
-         Select-Object -First 1 -ExpandProperty Namespace"
+         Select-Object -ExpandProperty Namespace"
     )
 }
 
@@ -919,10 +918,13 @@ impl<R: CommandRunner, S: NrptRuleStore> SystemDnsRedirectPort for NrptDnsRedire
                 detail: format!("NRPT policy query failed: {}", out.stderr.trim()),
             });
         }
-        Ok(if out.stdout.trim().is_empty() {
-            RedirectState::Inactive
-        } else {
+        // A more-specific rule can point at the same listener while the
+        // catch-all is absent. Only the effective root namespace confirms
+        // the redirect we installed.
+        Ok(if out.stdout.lines().any(|line| line.trim() == ".") {
             RedirectState::Active
+        } else {
+            RedirectState::Inactive
         })
     }
 

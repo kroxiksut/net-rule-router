@@ -227,6 +227,182 @@ fn on_screen(fake: &FakeService) -> AppState {
 }
 
 #[test]
+fn managed_requests_tui_sends_only_review_intent_and_preserves_exact_revision() {
+    let fake = service();
+    let revision = "9007199254740993";
+    fake.answer(IpcOperationName::ManagedPolicyRequestsList, json!({
+        "policy": {"enabled": true, "revision": revision, "selected-owner": "unix:uid:1000",
+            "caller-is-owner": false, "configuration-supported": false, "enforcement-confirmed": false},
+        "own-requests": [], "owner-inbox": null,
+    }));
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsSubmit,
+        json!({"outcome":"queued", "request":null}),
+    );
+    let mut app = on_screen(&fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "u"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "a site.example s 2"));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyRequestsSubmit),
+        vec![json!({
+            "expected-revision": revision, "address":"site.example", "desired-route":"secondary",
+            "reason":"manual-work-study",
+        })]
+    );
+    assert!(fake
+        .sent(IpcOperationName::AutoRuleCandidatesAccept)
+        .is_empty());
+    assert!(SuggestionsScreen.on_line(&mut app, "u"));
+    assert!(SuggestionsScreen.on_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+    ));
+    assert!(matches!(&app.suggestions.note, Some(Note::ManagedLocked)));
+    drain(&mut app, &fake);
+    assert!(fake
+        .sent(IpcOperationName::AutoRuleCandidatesAccept)
+        .is_empty());
+    assert!(SuggestionsScreen.on_line(&mut app, "u"));
+    drain(&mut app, &fake);
+    fake.answer(IpcOperationName::ManagedPolicyRequestsList, json!({
+        "policy": {"enabled": false, "revision": "9007199254740994", "selected-owner": null,
+            "caller-is-owner": false, "configuration-supported": false, "enforcement-confirmed": false},
+        "own-requests": [], "owner-inbox": null,
+    }));
+    assert!(SuggestionsScreen.on_line(&mut app, "r"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "a another.example p 1"));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyRequestsSubmit)
+            .len(),
+        1
+    );
+    assert!(render(&app, 120, 35).contains("Managed mode must be active"));
+}
+
+#[test]
+fn managed_requests_tui_owner_declines_only_a_displayed_pending_request() {
+    let fake = service();
+    let revision = "9007199254740993";
+    let id = "9007199254740995";
+    let pending = json!({
+        "id":id, "requester":"unix:uid:1001", "owner":"unix:uid:1000", "owner-revision":revision,
+        "address-kind":"host", "address":"site.example", "desired-route":"secondary",
+        "reason":"manual-access-needed", "evidence":null, "http-status":null,
+        "created-at-ms":1, "expires-at-ms":1000, "status":"pending", "status-at-ms":1,
+    });
+    let policy = json!({"enabled":true, "revision":revision, "selected-owner":"unix:uid:1000",
+        "caller-is-owner":true, "configuration-supported":false, "enforcement-confirmed":false});
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsList,
+        json!({
+            "policy":policy.clone(), "own-requests":[], "owner-inbox":[pending.clone()],
+        }),
+    );
+    let mut decided = pending.clone();
+    decided["status"] = json!("rejected");
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsReject,
+        json!({"outcome":"decided", "request":decided.clone()}),
+    );
+    let mut app = on_screen(&fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "u"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "d 7"));
+    drain(&mut app, &fake);
+    assert!(fake
+        .sent(IpcOperationName::ManagedPolicyRequestsReject)
+        .is_empty());
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsList,
+        json!({
+            "policy":policy.clone(), "own-requests":[], "owner-inbox":[decided],
+        }),
+    );
+    assert!(SuggestionsScreen.on_line(&mut app, &format!("d {id}")));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyRequestsReject),
+        vec![json!({"request-id":id, "expected-policy-revision":revision})]
+    );
+    assert!(render(&app, 120, 35).contains("The service confirmed the request was declined."));
+    assert!(SuggestionsScreen.on_line(&mut app, &format!("d {id}")));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyRequestsReject)
+            .len(),
+        1
+    );
+    let mut other_policy = policy;
+    other_policy["caller-is-owner"] = json!(false);
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsList,
+        json!({
+            "policy":other_policy, "own-requests":[pending], "owner-inbox":null,
+        }),
+    );
+    assert!(SuggestionsScreen.on_line(&mut app, "r"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, &format!("d {id}")));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyRequestsReject)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn managed_requests_tui_recovery_blocks_request_mutation() {
+    let fake = service();
+    let mut policy = json!({
+        "enabled": true, "revision": "2", "selected-owner": "unix:uid:1000",
+        "caller-is-owner": false, "configuration-supported": false,
+        "enforcement-confirmed": false, "recovery-required": true,
+    });
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsList,
+        json!({
+            "policy": policy.clone(), "own-requests": [], "owner-inbox": null,
+        }),
+    );
+    let mut app = on_screen(&fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "u"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "a site.example s 2"));
+    drain(&mut app, &fake);
+    assert!(fake
+        .sent(IpcOperationName::ManagedPolicyRequestsSubmit)
+        .is_empty());
+    assert!(render(&app, 120, 35).contains("Managed policy recovery is required."));
+
+    policy["caller-is-owner"] = json!(true);
+    fake.answer(
+        IpcOperationName::ManagedPolicyRequestsList,
+        json!({
+            "policy": policy, "own-requests": [], "owner-inbox": [{
+                "id": "1", "requester": "unix:uid:1001", "owner": "unix:uid:1000",
+                "owner-revision": "2", "address-kind": "host", "address": "site.example",
+                "desired-route": "secondary", "reason": "manual-access-needed", "evidence": null,
+                "http-status": null, "created-at-ms": 1, "expires-at-ms": 1000,
+                "status": "pending", "status-at-ms": 1,
+            }],
+        }),
+    );
+    assert!(SuggestionsScreen.on_line(&mut app, "r"));
+    drain(&mut app, &fake);
+    assert!(SuggestionsScreen.on_line(&mut app, "d 1"));
+    drain(&mut app, &fake);
+    assert!(fake
+        .sent(IpcOperationName::ManagedPolicyRequestsReject)
+        .is_empty());
+    assert!(render(&app, 120, 35).contains("Managed policy recovery is required."));
+}
+
+#[test]
 fn an_empty_offer_list_still_explains_an_unidentified_connection() {
     let fake = service();
     fake.answer(
@@ -292,6 +468,7 @@ fn the_list_groups_by_domain_with_the_main_route_verdict() {
     assert_eq!(
         fake.operations(),
         vec![
+            IpcOperationName::ManagedPolicyStatusGet,
             IpcOperationName::AutoRuleCandidatesList,
             IpcOperationName::AutoRuleDismissedList
         ]

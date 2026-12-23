@@ -1061,6 +1061,47 @@ impl DirectUdpUpstreamResolver {
     }
 }
 
+/// Resolve through the explicitly selected principal's secondary interface.
+/// The ordinary shared resolver and primary upstream are never used here.
+pub fn resolve_secondary_for_owner(
+    hostname: &str,
+    family: AddressFamily,
+    sid: &str,
+    source: Arc<crate::dns_egress::PrincipalSourceLookup>,
+    hosts: &dyn nrr_platform_api::hosts_file::HostsFileReader,
+) -> Option<ResolvedRecord> {
+    let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
+    if hostname.is_empty() || hostname.len() > 253 || sid.is_empty() || sid.len() > 256 {
+        return None;
+    }
+    if let Some(address) = hosts
+        .lookup(&hostname)
+        .and_then(|pin| pin.address_of(matches!(family, AddressFamily::Ipv6)))
+        .filter(|address| !is_non_routable(address))
+    {
+        return Some(ResolvedRecord {
+            canonical_hostname: hostname,
+            addresses: vec![address],
+            ttl_seconds: None,
+        });
+    }
+    let server = std::net::SocketAddr::from((
+        crate::dns_egress::RULE_HOST_RESOLVER,
+        crate::dns_egress::DNS_PORT,
+    ));
+    let policy = crate::dns_egress::ScopedSecondaryEgress::new(sid.to_owned(), source);
+    let resolver = DirectUdpUpstreamResolver::new(server, Duration::from_millis(750), 2)
+        .with_egress(Arc::new(policy));
+    let record = resolver
+        .resolve_tunnel_only_within(&hostname, family, Duration::from_millis(1500))
+        .ok()?;
+    Some(ResolvedRecord {
+        canonical_hostname: hostname,
+        addresses: record.addresses,
+        ttl_seconds: Some(record.ttl_seconds),
+    })
+}
+
 /// The `Unavailable` reason a truncated datagram carries.
 const TRUNCATED: &str = "truncated (TC=1)";
 const SECONDARY_BINDING_CHANGED: &str = "secondary binding changed";

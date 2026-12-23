@@ -308,6 +308,10 @@ pub struct RulesState {
     /// An administrator turned rule editing off for this machine: the list
     /// is read-only here, as the service would refuse any change.
     pub admin_locked: bool,
+    /// Last service status, retained for the edit guard across failed reads.
+    pub managed_policy_status: Option<nrr_shared::ipc_payloads::ManagedPolicyStatusResponse>,
+    pub managed_policy_status_available: bool,
+    pub managed_policy_status_generation: u64,
     /// The quit question chose "apply, then quit".
     quit_after_apply: bool,
     /// The settings file shared with the GUI; `None` when this session has no
@@ -386,6 +390,19 @@ pub struct RulesState {
 }
 
 impl RulesState {
+    pub(super) fn managed_recovery_required(&self) -> bool {
+        self.managed_policy_status
+            .as_ref()
+            .is_some_and(|status| status.recovery_required)
+    }
+
+    fn managed_locked(&self) -> bool {
+        nrr_client_logic::managed_policy::managed_policy_view(self.managed_policy_status.as_ref()).rules_locked
+    }
+
+    fn permission_locked(&self) -> bool {
+        self.admin_locked || self.managed_locked()
+    }
     fn my_rules_name(&self) -> &str {
         if self.my_rules.is_empty() {
             text::MY_RULES.en
@@ -838,6 +855,7 @@ fn load(app: &mut AppState) {
     // Read the lock before a pending form opens. The Linux service exposes
     // it even though the full stability settings page is unavailable there.
     app.outbox.push(apply::edit_permission_job());
+    app.outbox.push(crate::screens::managed_policy::status_job(app.dns_connection_generation));
     app.outbox.push(apply::load_job(app.rules.baseline));
 }
 
@@ -854,8 +872,12 @@ pub fn adopt_edit_permission(
 /// Refuse a change to the rules while the administrator's lock is on, and
 /// say why. Viewing, searching, filtering and exporting stay open.
 fn refuse_when_admin_locked(app: &mut AppState) -> bool {
-    if app.rules.admin_locked {
-        app.rules.note = Some(Note::new(text::LOCKED));
+    if app.rules.permission_locked() {
+        app.rules.note = Some(Note::new(if app.rules.managed_recovery_required() {
+            crate::screens::managed_policy::RECOVERY_REQUIRED
+        } else {
+            text::LOCKED
+        }));
         return true;
     }
     false

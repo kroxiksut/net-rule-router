@@ -130,6 +130,13 @@ impl SecurityAlert {
 /// Implemented by `SqliteSecurityAlertsRepository` (wired to
 /// `nrr_service_state.db`).  For tests, use [`InMemorySecurityAlertsRepository`].
 pub trait SecurityAlertsRepository: Send + Sync {
+    /// Fetch at most 257 minimal active records without loading the complete store.
+    /// Unsupported repositories fail closed.
+    fn list_active_bounded(&self) -> DiagnosticsResult<Vec<MinimalSecurityAlert>> {
+        Err(DiagnosticsError::AuditWriteFailed {
+            reason: "bounded alerts unavailable".into(),
+        })
+    }
     /// Inserts a new alert (state = `Active`).
     fn insert(&self, alert: &SecurityAlert) -> DiagnosticsResult<()>;
 
@@ -151,6 +158,13 @@ pub trait SecurityAlertsRepository: Send + Sync {
 
     /// Looks up a single alert by id.
     fn find_by_id(&self, alert_id: &str) -> DiagnosticsResult<Option<SecurityAlert>>;
+}
+
+/// Minimal record used by the bounded elevated automation view.
+pub struct MinimalSecurityAlert {
+    pub alert_id: String,
+    pub kind: String,
+    pub reason_code: String,
 }
 
 // ── InMemorySecurityAlertsRepository ─────────────────────────────────────────
@@ -181,6 +195,37 @@ impl InMemorySecurityAlertsRepository {
 // In-memory test-support repo: lock-poisoning `expect()` is acceptable.
 #[allow(clippy::expect_used)]
 impl SecurityAlertsRepository for InMemorySecurityAlertsRepository {
+    fn list_active_bounded(&self) -> DiagnosticsResult<Vec<MinimalSecurityAlert>> {
+        let alerts = self
+            .alerts
+            .try_lock()
+            .map_err(|_| DiagnosticsError::AuditWriteFailed {
+                reason: "alerts store busy".into(),
+            })?;
+        alerts
+            .iter()
+            .filter(|a| a.state == SecurityAlertState::Active)
+            .take(257)
+            .map(|a| {
+                if a.alert_id.is_empty()
+                    || a.kind.is_empty()
+                    || a.reason_code.is_empty()
+                    || a.alert_id.len() > 1024
+                    || a.kind.len() > 256
+                    || a.reason_code.len() > 256
+                {
+                    return Err(DiagnosticsError::AuditWriteFailed {
+                        reason: "invalid alert field".into(),
+                    });
+                }
+                Ok(MinimalSecurityAlert {
+                    alert_id: a.alert_id.clone(),
+                    kind: a.kind.clone(),
+                    reason_code: a.reason_code.clone(),
+                })
+            })
+            .collect()
+    }
     fn insert(&self, alert: &SecurityAlert) -> DiagnosticsResult<()> {
         self.alerts.lock().expect("mutex").push(alert.clone());
         Ok(())

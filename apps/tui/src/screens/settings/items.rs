@@ -1452,6 +1452,26 @@ fn dns_compatibility_rows(app: &AppState) -> Vec<Item> {
 
 fn routing(app: &AppState) -> Vec<Item> {
     let mut v = dns_compatibility_rows(app);
+    let managed = crate::screens::managed_policy::view(app);
+    use crate::screens::managed_policy as mp;
+    v.push(heading(mp::TITLE));
+    v.push(info(Words::Key(mp::mode_key(managed.mode))));
+    if let Some(owner) = managed.owner.as_deref() {
+        v.push(info(Words::Fill(mp::OWNER, vec![("owner", display_text(owner).into_owned())])));
+    }
+    if managed.recovery_required {
+        v.push(info(Words::Key(mp::RECOVERY_REQUIRED)));
+    } else if managed.mode == "independent" {
+        v.push(info(Words::Key(mp::INDEPENDENT_HELP)));
+    } else if managed.mode == "managed" {
+        v.push(info(Words::Key(if managed.rules_locked { mp::MEMBER_HELP } else { mp::OWNER_HELP })));
+        if !managed.enforcement_confirmed {
+            v.push(info(Words::Key(mp::VERIFICATION_UNCONFIRMED)));
+        }
+    }
+    if managed.mode != "unknown" && !managed.configuration_supported {
+        v.push(info(Words::Key(mp::CONFIGURATION_UNAVAILABLE)));
+    }
     if let Some(file) = app.rules.settings_file.as_deref() {
         match super::super::rules::own_settings::read(file) {
             Ok(settings) => {

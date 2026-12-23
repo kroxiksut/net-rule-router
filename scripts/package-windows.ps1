@@ -115,6 +115,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib\package-contents.ps1')
+. (Join-Path $PSScriptRoot 'lib\portable-zip.ps1')
 $packageRoot = Join-Path $OutputRoot $(if ($Headless) { 'NetRuleRouter-headless' } else { 'NetRuleRouter' })
 # Binaries live in the package root: the user starts NetRuleRouter.exe
 # directly, with no wrapper script in between. Nothing collides there -
@@ -1374,7 +1375,7 @@ if ($Zip) {
         Remove-Item -Path $archivePath -Force
     }
     Write-Step 'compressing the package'
-    Compress-Archive -Path $packageRoot -DestinationPath $archivePath -CompressionLevel Optimal
+    Compress-NrrPortableArchive -PackageRoot $packageRoot -ArchivePath $archivePath
     $archiveBytes = (Get-Item $archivePath).Length
     Write-Host ("[package] archive: {0} ({1:N1} MB)" -f $archivePath, ($archiveBytes / 1MB)) -ForegroundColor Green
     $artifacts.Add($archivePath)

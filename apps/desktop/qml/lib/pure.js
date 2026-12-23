@@ -5015,3 +5015,28 @@ function fullResetNext(canElevate, done) {
     out.restarted = ok("restart-service")
     return out
 }
+// Derived solely from the current service status; the caller's OS elevation
+// is never evidence that they own the managed policy.
+function managedPolicyView(status) {
+    var unknown = {mode: "unknown", owner: null, canRequest: false,
+        rulesLocked: false, configurationSupported: false, enforcementConfirmed: false,
+        recoveryRequired: false}
+    if (!status || typeof status.enabled !== "boolean"
+            || typeof status.revision !== "string"
+            || typeof status["caller-is-owner"] !== "boolean"
+            || typeof status["configuration-supported"] !== "boolean"
+            || typeof status["enforcement-confirmed"] !== "boolean"
+            || (status["recovery-required"] !== undefined
+                && typeof status["recovery-required"] !== "boolean")) return unknown
+    var selected = status["selected-owner"]
+    if (selected !== null && selected !== undefined && typeof selected !== "string") return unknown
+    var owner = typeof selected === "string" && selected !== "" ? selected : null
+    if ((status.enabled && owner === null) || (!status.enabled && status["caller-is-owner"])) return unknown
+    var restricted = status.enabled && !status["caller-is-owner"]
+    var recovery = status["recovery-required"] === true
+    return {mode: status.enabled ? "managed" : "independent", owner: owner,
+        canRequest: restricted && !recovery, rulesLocked: restricted || recovery,
+        configurationSupported: status["configuration-supported"] && !recovery,
+        enforcementConfirmed: status["enforcement-confirmed"] && !recovery,
+        recoveryRequired: recovery}
+}

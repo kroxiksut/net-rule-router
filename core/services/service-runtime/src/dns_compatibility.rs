@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use nrr_domain::dns_compatibility::{Ledger, Observation};
 use nrr_platform_api::dns::{AddressFamily, DnsResolverError, DnsResolverPort};
 use nrr_shared::ipc_payloads::{
-    DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus, DnsResolverReadinessDto,
-    DnsObservationGetResponse, DnsObservationStatus, DnsObservationTicket, StatusUpdateEvent,
-    SystemDnsIsolationStatus, SystemDnsPathStatus,
+    DnsCompatibilityDto, DnsCompatibilityIssueDto, DnsCompatibilityStatus,
+    DnsObservationGetResponse, DnsObservationStatus, DnsObservationTicket, DnsResolverReadinessDto,
+    StatusUpdateEvent, SystemDnsIsolationStatus, SystemDnsPathStatus,
 };
 
 const MAX_PRINCIPALS: usize = 16;
@@ -1502,12 +1502,19 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         center.attach_secondary_status(Arc::new(move |_| {
             let _ = entered_tx.send(());
-            let _ = release_rx.lock().expect("release").recv_timeout(Duration::from_secs(3));
+            let _ = release_rx
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(3));
             Some(false)
         }));
         let ticket = center.request_observation("owner").expect("ticket");
-        entered_rx.recv_timeout(Duration::from_secs(3)).expect("observation entered");
-        let pending = center.observation_status("owner", &ticket).expect("pending");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("observation entered");
+        let pending = center
+            .observation_status("owner", &ticket)
+            .expect("pending");
         assert_eq!(pending.status, DnsObservationStatus::Pending);
         assert!(pending.readiness.is_none());
         assert!(pending.secondary_readiness.is_none());
@@ -1522,7 +1529,9 @@ mod tests {
         release_tx.send(()).expect("release probe");
         let deadline = Instant::now() + Duration::from_secs(3);
         let completed = loop {
-            let response = center.observation_status("owner", &ticket).expect("observation");
+            let response = center
+                .observation_status("owner", &ticket)
+                .expect("observation");
             if response.status != DnsObservationStatus::Pending {
                 break response;
             }
@@ -1532,16 +1541,29 @@ mod tests {
         assert_eq!(completed.status, DnsObservationStatus::Complete);
         assert!(completed.readiness.is_some());
         assert_eq!(completed.secondary_readiness, Some(false));
-        assert!(center.last_recovery.lock().expect("recovery timestamp").is_none());
+        assert!(center
+            .last_recovery
+            .lock()
+            .expect("recovery timestamp")
+            .is_none());
 
         network.fire();
-        let invalid = center.observation_status("owner", &ticket).expect("invalidated");
+        let invalid = center
+            .observation_status("owner", &ticket)
+            .expect("invalidated");
         assert_eq!(invalid.status, DnsObservationStatus::Invalidated);
         assert!(invalid.readiness.is_none());
         assert!(invalid.secondary_readiness.is_none());
-        center.principals.lock().expect("principals").get_mut("owner")
-            .expect("owner").observation.as_mut().expect("record").started =
-            Instant::now() - OBSERVATION_TTL - Duration::from_secs(1);
+        center
+            .principals
+            .lock()
+            .expect("principals")
+            .get_mut("owner")
+            .expect("owner")
+            .observation
+            .as_mut()
+            .expect("record")
+            .started = Instant::now() - OBSERVATION_TTL - Duration::from_secs(1);
         assert!(center.observation_status("owner", &ticket).is_none());
     }
 
@@ -1848,19 +1870,23 @@ mod tests {
         // Scoped tracing subscribers share callsite interest caches across
         // parallel tests. Run this log assertion in its own process.
         const CHILD: &str = "NRR_DNS_LOG_TEST_CHILD";
-        const TEST: &str = "dns_compatibility::tests::a_discarded_dns_recheck_explains_why_readiness_is_unchecked";
+        const TEST: &str =
+            "dns_compatibility::tests::a_discarded_dns_recheck_explains_why_readiness_is_unchecked";
         if std::env::var(CHILD).as_deref() != Ok(TEST) {
-            let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, TEST)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("start isolated DNS log test");
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, TEST)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("start isolated DNS log test");
             let start = std::time::Instant::now();
             loop {
                 if let Some(status) = child.try_wait().expect("check isolated DNS log test") {
-                    let output = child.wait_with_output().expect("read isolated DNS log test");
+                    let output = child
+                        .wait_with_output()
+                        .expect("read isolated DNS log test");
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     assert!(
                         status.success() && stdout.contains("test result: ok. 1 passed;"),

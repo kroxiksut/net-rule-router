@@ -2,7 +2,7 @@
 
 **English** · [Русский](../ru/packaging-linux.md)
 
-`scripts/package-linux.sh` turns a release build into packages that install on a machine with no Rust toolchain and no repository: `.deb` for Debian, Ubuntu and Astra Linux, `.rpm` for the Red Hat family (Fedora, RHEL, AlmaLinux, Rocky, RED OS), and `.tar.gz` archives for everything else. How to build the programs themselves is on [Building from source (Linux)](building-linux.md).
+`scripts/package-linux.sh` packages a release build for installation without the Rust toolchain or repository: `.deb` for Debian-family systems, `.rpm` for Red Hat-family systems, and `.tar.gz` archives. Producing a package does not establish support for a distribution or architecture; see [Linux status](supported-systems.md#linux). How to build the programs themselves is on [Building from source (Linux)](building-linux.md).
 
 ## What you get
 
@@ -51,13 +51,15 @@ Full set, on a system with Qt 6.6 or newer (Ubuntu 24.10 and later, Debian 13, A
 ./scripts/package-linux.sh --build
 ```
 
-Without the GUI, which needs no Qt at all — the way to build on Astra Linux 1.7, RED OS 7.3 or a RHEL 8 relative:
+Without the GUI, which needs no Qt:
 
 ```bash
 ./scripts/package-linux.sh --headless --build
 ```
 
 Without `--build` the script packages the release binaries already in the Cargo target directory. The packages land in `target/packages/`.
+
+The package records the commit, dirty state and source branch reported by its `nrr-ctl` binary, not by the checkout used to package it. When building an exported source tree without Git, set `NRR_BUILD_COMMIT` to the full 40- or 64-digit commit SHA, `NRR_BUILD_DIRTY` to `true` or `false`, and `NRR_BUILD_REF` to the branch before building. Without a reliable stamp the corresponding fields are unknown. If the target binary cannot run on the packaging machine or its response is unsupported, the metadata remains unknown; older binaries that do not report a branch retain their commit and dirty state. A stamp on `nrr-ctl` does not prove that the other packaged binaries came from the same build.
 
 | Option | What it does |
 |---|---|
@@ -71,12 +73,14 @@ Without `--build` the script packages the release binaries already in the Cargo 
 
 ### Which machine to build on
 
-A Linux program runs on the C library (glibc) it was built with and on any newer one, never on an older one. Build on the oldest system you want the packages to install on:
+A binary's glibc requirement is one constraint on deployment, not a complete compatibility guarantee. Build with an appropriate baseline and verify the actual target systems:
 
-- the packages without a GUI built on a glibc 2.28 system (Astra Linux 1.7, RED OS 7.3, RHEL 8 and its relatives) install on every newer system as well;
-- the GUI needs Qt 6.6 or newer, so it is built on a system that has it, and installs on systems at least as new.
+- a build against glibc 2.28 can provide a low glibc ABI floor, but does not establish that its dependencies or service work on any particular distribution;
+- the GUI also needs a compatible Qt 6.6 or newer and its other runtime dependencies.
 
-The script prints the oldest glibc the binaries accept, writes it into `build-info.json` inside the package, and the package itself declares it, so an older system refuses the package instead of failing at start.
+The script reports the glibc baseline inferred from the binaries and records it in `build-info.json`; package dependencies also express that baseline where applicable. This cannot account for every runtime dependency or kernel and systemd capability.
+
+The glibc floor only describes binary compatibility. In particular, service-backed `nrr-ctl` commands also require kernel and systemd identity APIs that are absent on the tested Debian 10 kernel 4.19 / systemd 241 combination; see [Supported systems](supported-systems.md#linux).
 
 The GUI has to be built against the distribution's own Qt packages. A build against a Qt kit unpacked into a home folder is refused: the installed program would look for its libraries in the build machine's folders.
 

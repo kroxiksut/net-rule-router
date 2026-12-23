@@ -119,6 +119,35 @@ impl UserPrincipal {
         matches!(self, Self::Baseline)
     }
 
+    /// Validate the stored identity's representation independently of whether
+    /// the corresponding OS account still exists. Account verification belongs
+    /// to the trusted caller, not to the storage or domain layers.
+    pub fn has_valid_os_user_key(&self) -> bool {
+        let key = self.as_stored();
+        if self.is_baseline() || key.len() > 184 {
+            return false;
+        }
+        if let Some(sid) = key.strip_prefix("S-1-") {
+            let Some((authority, subauthorities)) = sid.split_once('-') else {
+                return false;
+            };
+            let valid_authority = authority
+                .parse::<u64>()
+                .is_ok_and(|value| value < (1u64 << 48) && value.to_string() == authority);
+            let mut parts = subauthorities.split('-');
+            return valid_authority
+                && (1..=15).contains(&parts.clone().count())
+                && parts.all(|part| {
+                    part.parse::<u32>()
+                        .is_ok_and(|value| value.to_string() == part)
+                });
+        }
+        self.as_unix_uid().is_some_and(|uid| {
+            key == format!("{LINUX_PRINCIPAL_SCHEME}{uid}")
+                || key == format!("{MACOS_PRINCIPAL_SCHEME}{uid}")
+        })
+    }
+
     /// The numeric uid, when this principal is a Unix user.
     ///
     /// `None` for the baseline and for a Windows SID — the caller must decide

@@ -207,6 +207,32 @@ fn connect_service(path: &str) -> io::Result<UnixStream> {
     Ok(UnixStream::from(fd))
 }
 
+#[derive(Debug)]
+struct PeerPidfdUnsupported;
+
+impl std::fmt::Display for PeerPidfdUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SO_PEERPIDFD unavailable")
+    }
+}
+
+impl std::error::Error for PeerPidfdUnsupported {}
+
+/// Whether this error came specifically from an unsupported SO_PEERPIDFD.
+pub fn is_peer_pidfd_unsupported(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PeerPidfdUnsupported>())
+}
+
+fn classify_peer_pidfd_error(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::ENOPROTOOPT) {
+        io::Error::new(io::ErrorKind::Unsupported, PeerPidfdUnsupported)
+    } else {
+        error
+    }
+}
+
 fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     let mut fd = -1_i32;
     let mut size = size_of::<i32>() as libc::socklen_t;
@@ -221,7 +247,7 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
         )
     };
     if rc != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(classify_peer_pidfd_error(io::Error::last_os_error()));
     }
     if fd < 0 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -441,10 +467,21 @@ pub fn connect_verified(deadline: Instant) -> io::Result<VerifiedPeer> {
     )
 }
 
+fn parent_error(error: Box<dyn std::error::Error>) -> io::Error {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(is_peer_pidfd_unsupported)
+    {
+        io::Error::new(io::ErrorKind::Unsupported, PeerPidfdUnsupported)
+    } else {
+        io::Error::other(error.to_string())
+    }
+}
+
 fn connect_verified_at(service_path: &str, deadline: Instant) -> io::Result<VerifiedPeer> {
     // Only the initial endpoint-open error may indicate endpoint absence.
     let stream = connect_service(service_path)?;
-    parent(stream, service_path, deadline).map_err(|error| io::Error::other(error.to_string()))
+    parent(stream, service_path, deadline).map_err(parent_error)
 }
 
 /// Entry point for the isolated helper, invoked only by the native host.
@@ -456,6 +493,27 @@ pub fn run_worker() -> bool {
 mod tests {
     use super::*;
     static TEST_WORKER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_the_peer_pidfd_marker_reports_unsupported() {
+        let marked = classify_peer_pidfd_error(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+        assert!(is_peer_pidfd_unsupported(&marked));
+        assert!(!is_peer_pidfd_unsupported(&io::Error::from_raw_os_error(
+            libc::ENOPROTOOPT
+        )));
+        assert!(!is_peer_pidfd_unsupported(&classify_peer_pidfd_error(
+            io::Error::from_raw_os_error(libc::EACCES)
+        )));
+        assert!(!is_peer_pidfd_unsupported(&io::Error::other(
+            "worker failed"
+        )));
+        let absent = parent_error(Box::new(io::Error::from(io::ErrorKind::NotFound)));
+        assert_eq!(absent.kind(), io::ErrorKind::Other);
+        let unrelated = parent_error(Box::new(io::Error::from_raw_os_error(libc::ENOPROTOOPT)));
+        assert_eq!(unrelated.kind(), io::ErrorKind::Other);
+        assert!(!is_peer_pidfd_unsupported(&unrelated));
+        assert!(is_peer_pidfd_unsupported(&parent_error(Box::new(marked))));
+    }
 
     #[test]
     fn fake_local_listener_receives_no_protocol_bytes() {

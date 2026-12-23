@@ -20,7 +20,7 @@ impl DnsObservationConsumer {
                 ..ConsumeSummary::default()
             };
         };
-        if others.is_empty() {
+        if others.is_empty() && !self.principal_cache {
             return self.consume_for(lead, observations, now, None);
         }
         // With several users served, only a lookup known to be the lead's
@@ -79,7 +79,8 @@ impl DnsObservationConsumer {
             {
                 kept[index] = true;
                 summary.ignored = summary.ignored.saturating_sub(1);
-                self.upsert_counted(
+                self.upsert_counted_for(
+                    self.principal_cache.then_some(sid),
                     &obs.hostname,
                     routable
                         .iter()
@@ -308,7 +309,8 @@ impl DnsObservationConsumer {
                 if let Some(engine) = self.auto_rules.as_ref().filter(|_| teaches) {
                     engine.note_verify_candidate(&sid, &obs.hostname, &routable);
                 }
-                self.upsert_counted(
+                self.upsert_counted_for(
+                    self.principal_cache.then_some(sid.as_str()),
                     &obs.hostname,
                     routable
                         .iter()
@@ -323,7 +325,7 @@ impl DnsObservationConsumer {
                 if crate::any_zone_sites::opens_a_zone(&snapshot.rule_book, &obs.hostname) {
                     crate::any_zone_sites::note_new_zone();
                 }
-                if in_secondary {
+                if in_secondary && !self.principal_cache {
                     self.note_earlier_tenants(&obs.hostname, &routable, &snapshot.rule_book, now);
                 }
             } else {
@@ -343,7 +345,7 @@ impl DnsObservationConsumer {
             // counter-overlay, so this host silently rides the secondary
             // route — IP-level routing cannot separate two hostnames sharing
             // one IP. Pure-secondary hosts are skipped (they belong there).
-            if !in_secondary {
+            if !in_secondary && !self.principal_cache {
                 let owners = secondary_owners.get_or_insert_with(|| {
                     build_secondary_ip_owners(
                         &snapshot.rule_book.secondary,

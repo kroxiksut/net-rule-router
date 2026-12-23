@@ -79,6 +79,7 @@ pub mod first_run;
 pub mod forwarded;
 pub mod full_reset;
 mod js;
+pub mod managed_policy;
 pub mod notice_mutes;
 pub mod passthrough;
 pub mod placeholders;

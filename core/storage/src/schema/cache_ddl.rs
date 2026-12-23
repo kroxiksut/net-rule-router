@@ -190,6 +190,21 @@ const ALTER_SHARED_IP_DIRECT_HOSTS_PRIMARY_RULED: &str =
 /// main-route rule.
 pub const CACHE_DB_V4_DDL: &[&str] = &[ALTER_SHARED_IP_DIRECT_HOSTS_PRIMARY_RULED];
 
+/// Existing rows have no owner. Keep them in their original tables, including
+/// their timestamps. A legacy cache reset must not cascade into personal data.
+pub const CACHE_DB_V5_DDL: &[&str] = &["CREATE TABLE principal_resolutions (
+    principal          TEXT NOT NULL CHECK (trim(principal) <> '' AND principal <> '__baseline__'),
+    canonical_host     TEXT NOT NULL,
+    address_family     TEXT NOT NULL,
+    canonical_ip       TEXT NOT NULL,
+    source             TEXT NOT NULL,
+    resolved_at        INTEGER NOT NULL,
+    ttl_seconds        INTEGER,
+    raw_sample         TEXT,
+    active_revision_id TEXT,
+    PRIMARY KEY (principal, canonical_host, address_family, canonical_ip, source)
+) WITHOUT ROWID"];
+
 /// Persistent `domain -> pool index` fake-IP bindings. A hostname's fake
 /// address is its stable identity across service restarts; without this table
 /// the in-memory allocator restarts from index 0 and re-deals the same

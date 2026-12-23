@@ -16,7 +16,9 @@ use base64::Engine as _;
 use nrr_domain::rules_file::{HostPlatform, PassthroughSection, RulesFileSection};
 use nrr_shared::ipc_payloads::SettingsExportFullRequest;
 use nrr_shared::RouteRole;
-use nrr_storage::route_bindings::{RouteBindingsRepository, RoutePolicyRecord};
+use nrr_storage::route_bindings::RoutePolicyRecord;
+#[cfg(test)]
+use nrr_storage::route_bindings::RouteBindingsRepository;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
@@ -114,10 +116,8 @@ impl SettingsExportSource for ProductionSettingsExporter {
             .conn
             .lock()
             .map_err(|_| SettingsExportError::LockPoisoned)?;
-        let repo = RouteBindingsRepository::new(&guard);
-        let record = repo
-            .load_for_sid(sid)
-            .map_err(|e| SettingsExportError::StorageError(e.to_string()))?;
+        let (record, _) = crate::production_handlers_misc::effective_route_policy_record(&guard, sid)
+            .map_err(SettingsExportError::StorageError)?;
         let section = default_host_app_section();
         let rules = rules_in_force(&guard, sid, section)?;
         drop(guard);

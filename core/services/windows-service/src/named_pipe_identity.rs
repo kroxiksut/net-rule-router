@@ -33,12 +33,14 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenIntegrityLevel, TokenUser, PSID, TOKEN_ELEVATION,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    GetTokenInformation, RevertToSelf, TokenElevation, TokenIntegrityLevel, TokenSessionId,
+    TokenStatistics, TokenUser, PSID, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_STATISTICS, TOKEN_USER,
 };
-use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use nrr_shared::ipc::IpcClientProfile;
@@ -53,6 +55,113 @@ pub struct ClientIdentity {
     /// per-SID storage and policy application. Extracted via
     /// `GetTokenInformation(TokenUser) + ConvertSidToStringSidW`.
     pub caller_sid: String,
+    /// Captured while the connecting process token is still open. DNS
+    /// observation requests additionally require a matching message token.
+    pub message_identity: Option<MessageIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageIdentity {
+    sid: String,
+    logon_id: (u32, i32),
+    session_id: u32,
+    elevated: bool,
+}
+
+fn same_message_identity(expected: &MessageIdentity, actual: &MessageIdentity) -> bool {
+    expected.sid.eq_ignore_ascii_case(&actual.sid)
+        && expected.logon_id == actual.logon_id
+        && expected.session_id == actual.session_id
+        && expected.elevated == actual.elevated
+}
+
+/// Read only the token attributes needed to bind a request to its connection.
+fn message_identity(token: HANDLE) -> Result<MessageIdentity, ClientRejectReason> {
+    let mut statistics = TOKEN_STATISTICS::default();
+    let mut session_id = 0u32;
+    let mut returned = 0u32;
+    // SAFETY: both output buffers have the exact size required by their
+    // respective information classes and live throughout the calls.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenStatistics,
+            Some(&mut statistics as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+            &mut returned,
+        )
+        .map_err(|e| ClientRejectReason::TokenQueryFailed {
+            code: e.code().0 as u32,
+        })?;
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            Some(&mut session_id as *mut _ as *mut _),
+            std::mem::size_of::<u32>() as u32,
+            &mut returned,
+        )
+        .map_err(|e| ClientRejectReason::TokenQueryFailed {
+            code: e.code().0 as u32,
+        })?;
+    }
+    if is_low_integrity(token)? {
+        return Err(ClientRejectReason::LowIntegrityLevel);
+    }
+    Ok(MessageIdentity {
+        sid: query_user_sid(token)?,
+        logon_id: (
+            statistics.AuthenticationId.LowPart,
+            statistics.AuthenticationId.HighPart,
+        ),
+        session_id,
+        elevated: is_elevated(token)?,
+    })
+}
+
+/// Revert before doing any further work. Windows requires terminating the
+/// process if reverting fails, since its thread may still be impersonating.
+struct RevertOnDrop;
+
+impl Drop for RevertOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: this guard is created on the reader thread immediately after
+        // that thread successfully impersonates the last pipe message.
+        if unsafe { RevertToSelf() }.is_err() {
+            std::process::abort();
+        }
+    }
+}
+
+/// Call on the sole reader thread immediately after reading a complete frame,
+/// before reading another frame. No handler executes while impersonating.
+pub fn verify_pipe_message(pipe: HANDLE, expected: Option<&MessageIdentity>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    // SAFETY: pipe is the connected server handle, and this thread has just
+    // completed the read of the message being checked.
+    if unsafe { ImpersonateNamedPipeClient(pipe) }.is_err() {
+        return false;
+    }
+    let revert = RevertOnDrop;
+    let mut token = HANDLE::default();
+    // SAFETY: the current thread is impersonating and token is a valid output
+    // pointer. OpenAsSelf checks access using the service's own context.
+    let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, BOOL(1), &mut token) };
+    drop(revert);
+    if opened.is_err() {
+        return false;
+    }
+    let token = HandleGuard(token);
+    message_identity(token.0).is_ok_and(|actual| same_message_identity(expected, &actual))
+}
+
+#[cfg(test)]
+pub(crate) fn current_process_message_identity() -> Result<MessageIdentity, ClientRejectReason> {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for this process.
+    let process = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    let token = HandleGuard(open_process_token(process)?);
+    message_identity(token.0)
 }
 
 /// Why a connection was rejected during identity check.
@@ -176,6 +285,7 @@ pub fn classify_pipe_client(pipe: HANDLE) -> Result<ClientIdentity, ClientReject
         caller_is_elevated: elevated,
         process_id: pid,
         caller_sid,
+        message_identity: message_identity(token_guard.0).ok(),
     })
 }
 
@@ -435,6 +545,46 @@ impl Drop for HandleGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_logon_of_the_same_user_cannot_use_the_connection_identity() {
+        let expected = MessageIdentity {
+            sid: "S-1-5-21-1".into(),
+            logon_id: (10, 0),
+            session_id: 2,
+            elevated: false,
+        };
+        let other_logon = MessageIdentity {
+            logon_id: (11, 0),
+            ..expected.clone()
+        };
+        assert!(!same_message_identity(&expected, &other_logon));
+        assert!(same_message_identity(&expected, &expected));
+    }
+
+    #[test]
+    fn a_different_session_or_elevation_cannot_use_the_connection_identity() {
+        let expected = MessageIdentity {
+            sid: "S-1-5-21-1".into(),
+            logon_id: (10, 0),
+            session_id: 2,
+            elevated: false,
+        };
+        assert!(!same_message_identity(
+            &expected,
+            &MessageIdentity {
+                session_id: 3,
+                ..expected.clone()
+            }
+        ));
+        assert!(!same_message_identity(
+            &expected,
+            &MessageIdentity {
+                elevated: true,
+                ..expected.clone()
+            }
+        ));
+    }
 
     #[test]
     fn only_a_confirmed_session_zero_counts_as_the_service_session() {

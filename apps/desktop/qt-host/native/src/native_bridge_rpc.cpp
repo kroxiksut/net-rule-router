@@ -34,6 +34,24 @@ QString NrrNativeBridge::rpcAutoRuleCandidatesList() {
                           QJsonObject());
 }
 
+QString NrrNativeBridge::rpcManagedPolicyStatusGet() {
+    return emitRpcRequest(QStringLiteral("managed-policy.status.get"), QJsonObject());
+}
+
+QString NrrNativeBridge::rpcManagedPolicyRequestsList() {
+    return emitRpcRequest(QStringLiteral("managed-policy.requests.list"), QJsonObject());
+}
+
+QString NrrNativeBridge::rpcManagedPolicyRequestsSubmit(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("managed-policy.requests.submit"),
+                          QJsonObject::fromVariantMap(payload));
+}
+
+QString NrrNativeBridge::rpcManagedPolicyRequestsReject(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("managed-policy.requests.reject"),
+                          QJsonObject::fromVariantMap(payload));
+}
+
 QString NrrNativeBridge::rpcAutoRuleCandidatesAccept(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("autorules.candidates.accept"),
                           QJsonObject::fromVariantMap(payload));

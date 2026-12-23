@@ -1,12 +1,19 @@
 #[cfg(any(windows, target_os = "linux"))]
 pub use nrr_ipc_client::ctl_probe::DnsObservationError;
 use nrr_platform_api::service_control::{ServiceControlError, ServiceStatusReport};
+use nrr_shared::ipc_payloads::CtlSecurityAlertsResponse;
+use nrr_shared::ipc_payloads::CtlSecuritySummaryResponse;
 use nrr_shared::ipc_payloads::{
     CtlConnectionPreviewRequest, CtlConnectionPreviewResponse, CtlConnectionProposeRequest,
     CtlConnectionProposeResponse, CtlDiagnosticEventsRequest, CtlDiagnosticEventsResponse,
     CtlRulesPreviewRequest, CtlRulesPreviewResponse, CtlSnapshotInterfacesResponse,
     DnsObservationGetResponse, RulesListResponse,
 };
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum InterfacesError {
+    PeerIdentityUnsupported,
+}
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub enum DnsObservationError {
@@ -34,13 +41,23 @@ pub fn query_status() -> Result<Option<ServiceStatusReport>, ServiceControlError
 }
 
 #[cfg(windows)]
-pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
-    nrr_ipc_client::ctl_probe::read_interfaces()
+pub fn read_interfaces() -> Result<Option<CtlSnapshotInterfacesResponse>, InterfacesError> {
+    Ok(nrr_ipc_client::ctl_probe::read_interfaces())
 }
 
 #[cfg(windows)]
 pub fn read_rules() -> Option<RulesListResponse> {
     nrr_ipc_client::ctl_probe::read_rules()
+}
+
+#[cfg(windows)]
+pub fn read_security_summary() -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    nrr_ipc_client::ctl_probe::read_security_summary_detailed()
+}
+
+#[cfg(windows)]
+pub fn read_security_alerts() -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    nrr_ipc_client::ctl_probe::read_security_alerts()
 }
 
 #[cfg(windows)]
@@ -87,12 +104,21 @@ pub fn check_dns() -> Result<DnsObservationGetResponse, DnsObservationError> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
+pub fn read_interfaces() -> Result<Option<CtlSnapshotInterfacesResponse>, InterfacesError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
-        .ok()?
-        .into_parts();
-    nrr_ipc_client::ctl_probe::read_interfaces_verified(stream, deadline, || lease.is_alive())
+    let peer = match nrr_platform_linux::browser_peer::connect_verified(deadline) {
+        Ok(peer) => peer,
+        Err(error) if nrr_platform_linux::browser_peer::is_peer_pidfd_unsupported(&error) => {
+            return Err(InterfacesError::PeerIdentityUnsupported);
+        }
+        Err(_) => return Ok(None),
+    };
+    let (stream, lease) = peer.into_parts();
+    Ok(nrr_ipc_client::ctl_probe::read_interfaces_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -102,6 +128,26 @@ pub fn read_rules() -> Option<RulesListResponse> {
         .ok()?
         .into_parts();
     nrr_ipc_client::ctl_probe::read_rules_verified(stream, deadline, || lease.is_alive())
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_security_summary() -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| DnsObservationError::Unavailable)?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::read_security_summary_verified_detailed(stream, deadline, || {
+        lease.is_alive()
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_security_alerts() -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| DnsObservationError::Unavailable)?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::read_security_alerts_verified(stream, deadline, || lease.is_alive())
 }
 
 #[cfg(target_os = "linux")]
@@ -201,13 +247,23 @@ pub fn confirm_connection(token: &str) -> Result<(), &'static str> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn read_interfaces() -> Option<CtlSnapshotInterfacesResponse> {
-    None
+pub fn read_interfaces() -> Result<Option<CtlSnapshotInterfacesResponse>, InterfacesError> {
+    Ok(None)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_rules() -> Option<RulesListResponse> {
     None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn read_security_summary() -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
+    Err(DnsObservationError::Unavailable)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn read_security_alerts() -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
+    Err(DnsObservationError::Unavailable)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

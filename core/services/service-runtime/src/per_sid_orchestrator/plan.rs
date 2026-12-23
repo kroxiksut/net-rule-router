@@ -81,7 +81,10 @@ impl PerSidApplyOrchestrator {
         // also means the pass now sees ONE state of the cache instead of a
         // slightly newer one at every lookup.
         timings.mark("policy");
-        let cache_snapshot = self.fqdn_cache.snapshot_for_compute();
+        let cache_snapshot = self
+            .fqdn_cache
+            .snapshot_for_principal(sid)
+            .map_err(OrchestratorError::CacheUnreadable)?;
         let fqdn_cache: &dyn crate::fqdn_cache_lookup::FqdnCacheLookup = match &cache_snapshot {
             Some(snapshot) => snapshot.as_ref(),
             None => self.fqdn_cache.as_ref(),

@@ -167,6 +167,12 @@ impl DiagnosticsFacade for ProductionDiagnosticsFacade {
         Ok(AuditReader::new(self.audit_dir.clone()).recent_raw_lines(max_bytes, audience))
     }
 
+    fn ctl_active_alerts_bounded(
+        &self,
+    ) -> DiagnosticsResult<Vec<nrr_diagnostics::audit::alert::MinimalSecurityAlert>> {
+        self.alerts_repo.list_active_bounded()
+    }
+
     fn list_alerts(
         &self,
         filter: AlertListFilter,

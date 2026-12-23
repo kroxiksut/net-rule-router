@@ -827,6 +827,33 @@ fn inspect_reads_our_configuration_and_the_table_around_it() {
 }
 
 #[test]
+fn configured_nrpt_does_not_confirm_a_redirect_absent_from_effective_policy() {
+    let redirect = NrptDnsRedirect::new(
+        ScriptedRunner::new(vec![
+            ("Get-DnsClientNrptPolicy -Effective", ok("")),
+            ("Get-DnsClientNrptPolicy", ok(".\n")),
+        ]),
+        FakeStore::default(),
+    );
+    assert_eq!(
+        redirect.verify(&handle()).expect("verify"),
+        RedirectState::Inactive,
+        "a configured rule rejected by the effective policy cannot protect DNS"
+    );
+}
+
+#[test]
+fn a_namespace_only_redirect_does_not_confirm_the_catch_all() {
+    let redirect =
+        NrptDnsRedirect::new(FakeRunner::new(ok(".example.com\n")), FakeStore::default());
+    assert_eq!(
+        redirect.verify(&handle()).expect("verify"),
+        RedirectState::Inactive,
+        "a narrower rule cannot confirm the catch-all redirect"
+    );
+}
+
+#[test]
 fn verify_asks_the_effective_policy_table_not_our_own_write() {
     let redirect = NrptDnsRedirect::new(FakeRunner::new(ok(".\n")), FakeStore::default());
     assert_eq!(

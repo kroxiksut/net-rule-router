@@ -79,14 +79,12 @@ Die vollständige Anleitung einschließlich der Wiederherstellung des Netzwerkzu
 |---|---|---|---|---|---|
 | Windows 10, 11 | x64 | portables ZIP, EXE-Installer, MSI | ja | ja | unter Windows 10 und Windows 11 getestet |
 | Windows 11 auf ARM | ARM64 | portables ZIP, EXE-Installer, MSI | ja | ja | erstellt, noch nicht getestet |
-| Linux, `.deb`: Ubuntu 22.04+, Debian 11+ und Derivate (Linux Mint, Astra Linux 1.7+) | x86_64, ARM64 | `.deb` | mit Qt 6.6+: Ubuntu 24.10+, Debian 13, Astra Linux 1.8 | ja | unter Ubuntu 26.04 LTS getestet; unter Astra Linux 1.7 und 1.8 ohne Fenster; die übrigen Systeme sollten funktionieren |
-| Linux, `.rpm`: Fedora, RHEL / AlmaLinux / Rocky Linux 8+ und verwandte Systeme (z. B. RED OS 7.3+) | x86_64, ARM64 | `.rpm` | mit Qt 6.6+: Fedora, RHEL-10-Familie, RED OS 8, sofern dessen Qt-Version ausreicht | ja | auf einem RHEL-System (RED OS 8) ohne Fenster getestet; Fedora und RHEL sollten funktionieren |
-| Sonstiges Linux mit systemd, nftables und glibc 2.28+ (openSUSE, ALT und weitere) | x86_64, ARM64 | `.tar.gz` | mit Qt 6.6+ | ja | sollte funktionieren, noch nicht getestet |
+| Linux | x86_64; ARM64 ungeprüft | `.deb`, `.rpm`, `.tar.gz` | benötigt Qt 6.6+ | verfügbar | Frühere Tests: Ubuntu 26.04 LTS mit Fenster, Astra Linux 1.8 und RED OS 8 ohne Fenster. Andere Systeme und Netzwerkeigenschaften des aktuellen Builds müssen geprüft werden; siehe [Linux-Status](docs/en/supported-systems.md#linux). |
 | 32-Bit-Windows | x86 | — | — | — | nicht unterstützt |
 | macOS | — | — | — | — | noch nicht unterstützt, nach Linux geplant |
 
-- **Getestet** bedeutet, dass die App auf diesem System installiert, mit echten Regeln verwendet und wieder entfernt wurde. **Sollte funktionieren** bedeutet, dass das System die Anforderungen erfüllt, aber noch nicht auf einem realen Gerät geprüft wurde. Die ARM64-Versionen wurden noch nicht auf echter Hardware ausgeführt.
-- Unter Linux benötigen der Dienst, `nrr-cli` und `nrr-tui` systemd, nftables 0.9.6 oder neuer und glibc 2.28 oder neuer. Das Fenster benötigt das systemeigene Qt 6.6 oder neuer; mit einer älteren Qt-Version funktioniert alles andere ohne Fenster.
+- Frühere Tests belegen nur die damals geprüften Szenarien, nicht alle Funktionen des aktuellen Builds. ARM64-Versionen wurden noch nicht auf echter Hardware ausgeführt.
+- Linux benötigt systemd, nftables und kompatible Bibliotheken; die glibc-Version allein bestätigt keine Funktionsfähigkeit. Das Fenster benötigt das systemeigene Qt 6.6 oder neuer.
 - Wenn das Fenster nicht läuft, bietet die Terminaloberfläche dieselben Funktionen im Terminal.
 - Zusätzlich zu den genannten Prüfungen wird die automatisierte Testsuite bei jeder Änderung auf den GitHub-Runnern mit Windows Server 2025 und Ubuntu ausgeführt.
 

@@ -146,7 +146,7 @@ missing=()
 need_tool() {
   command -v "$1" >/dev/null 2>&1 || missing+=("$1 - $2")
 }
-for tool in tar gzip sha256sum find sort comm awk sed install; do
+for tool in tar gzip sha256sum find sort comm awk sed install timeout; do
   need_tool "$tool" "coreutils/findutils/tar/gzip/sed/gawk from the distribution"
 done
 objcopy_bin="${NRR_OBJCOPY:-objcopy}"
@@ -189,12 +189,19 @@ deb_version="$package_version-$release"
 
 commit="unknown"
 commit_date=""
-uncommitted=false
+uncommitted=null
+source_ref='"unknown"'
 if command -v git >/dev/null 2>&1 && git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
-  commit="$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-  commit_date="$(git -C "$repo_root" log -1 --format=%cI 2>/dev/null || true)"
-  if [ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    uncommitted=true
+  # Stamp a fresh build only; existing binaries may have come from elsewhere.
+  if [ "$do_build" -eq 1 ] && [ -z "${NRR_BUILD_COMMIT:-}" ]; then
+    NRR_BUILD_COMMIT="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
+    NRR_BUILD_REF="$(git -C "$repo_root" symbolic-ref --quiet HEAD 2>/dev/null || echo detached)"
+    if status="$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null)"; then
+      if [ -n "$status" ]; then NRR_BUILD_DIRTY=true; else NRR_BUILD_DIRTY=false; fi
+    else
+      NRR_BUILD_DIRTY=unknown
+    fi
+    export NRR_BUILD_COMMIT NRR_BUILD_REF NRR_BUILD_DIRTY
   fi
   : "${SOURCE_DATE_EPOCH:=$(git -C "$repo_root" log -1 --format=%ct 2>/dev/null || date +%s)}"
 fi
@@ -362,6 +369,15 @@ require_binary "$browser_host_bin" "-p nrr-browser-native-host"
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
   require_binary "$bin_dir/$name" "-p nrr-cli -p nrr-tui -p nrr-ctl"
 done
+# This also covers --build from an exported source tree. Never label an older
+# prebuilt executable with the revision of the current checkout.
+mapfile -t revision_fields < <(bash "$script_dir/lib/linux-package-revision.sh" "$bin_dir/nrr-ctl")
+commit="${revision_fields[0]:-unknown}"
+uncommitted="${revision_fields[1]:-null}"
+source_ref="${revision_fields[2]:-\"unknown\"}"
+if [ "$commit" != unknown ] && command -v git >/dev/null 2>&1; then
+  commit_date="$(git -C "$repo_root" show -s --format=%cI "$commit" 2>/dev/null || true)"
+fi
 base_elves=("$service_bin" "$browser_host_bin")
 for name in "${NRR_CONSOLE_EXE_NAMES[@]}"; do
   base_elves+=("$bin_dir/$name")
@@ -493,6 +509,7 @@ write_build_info() {
   "version": "$version",
   "commit": "$commit",
   "commit_date": "$commit_date",
+  "source_ref": $source_ref,
   "uncommitted": $uncommitted,
   "built_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "profile": "release",

@@ -217,8 +217,8 @@ impl ActiveSidRegistry {
                 | IpcClientProfile::BrowserNative
                 | IpcClientProfile::CtlReadOnly
                 | IpcClientProfile::CtlRulesWriter
-            | IpcClientProfile::CtlConnectionWriter
-            | IpcClientProfile::CtlAutomation
+                | IpcClientProfile::CtlConnectionWriter
+                | IpcClientProfile::CtlAutomation
                 | IpcClientProfile::Denied => {}
             }
             entry.last_event_at = now;

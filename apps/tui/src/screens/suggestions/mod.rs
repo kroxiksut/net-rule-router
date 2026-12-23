@@ -9,6 +9,7 @@
 
 mod episodes;
 mod keys;
+mod managed_requests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -113,6 +114,8 @@ enum Note {
     Offline,
     /// The baseline is on the Rules screen; additions go to the caller's own.
     OwnRulesOnly,
+    ManagedLocked,
+    ManagedRecoveryRequired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +133,7 @@ enum Action {
 
 #[derive(Debug, Default)]
 pub struct Suggestions {
+    managed_requests: managed_requests::ManagedRequests,
     candidates: Vec<AutoRuleCandidateDto>,
     dismissed: Vec<AutoRuleDismissedEntryDto>,
     inert_dropped: u64,
@@ -220,6 +224,13 @@ fn group_key(group: &SuggestionGroup) -> String {
 
 pub struct SuggestionsScreen;
 
+pub(crate) fn managed_policy_status_changed(
+    app: &mut AppState,
+    status: Option<&nrr_shared::ipc_payloads::ManagedPolicyStatusResponse>,
+) {
+    managed_requests::invalidate_for_status(app, status);
+}
+
 /// The service's count, the one the tray menu and the window's sidebar show.
 fn list_title(app: &AppState, texts: &Texts) -> String {
     match app.suggestions.pending_count {
@@ -230,6 +241,16 @@ fn list_title(app: &AppState, texts: &Texts) -> String {
 
 impl Screen for SuggestionsScreen {
     fn view(&self, app: &AppState, texts: &Texts) -> ScreenView {
+        if app.suggestions.managed_requests.open {
+            return ScreenView {
+                title: texts.get(ScreenId::Suggestions.title()),
+                panels: vec![Panel {
+                    title: texts.get(managed_requests::TITLE),
+                    lines: managed_requests::lines(app, texts),
+                    feed: true,
+                }],
+            };
+        }
         ScreenView {
             title: texts.get(ScreenId::Suggestions.title()),
             panels: vec![
@@ -270,6 +291,9 @@ impl Screen for SuggestionsScreen {
 
     fn on_show(&self, app: &mut AppState) {
         if app.link.is_connected() {
+            app.outbox.push(crate::screens::managed_policy::status_job(
+                app.dns_connection_generation,
+            ));
             load(app);
         }
     }
@@ -280,11 +304,14 @@ impl Screen for SuggestionsScreen {
 
     fn captures_keys(&self, app: &AppState) -> bool {
         let s = &app.suggestions;
-        s.confirm.is_some() || s.clearing || s.typing.is_some()
+        s.confirm.is_some()
+            || s.clearing
+            || s.typing.is_some()
+            || s.managed_requests.input.is_some()
     }
 
     fn text_target(&self, app: &AppState) -> crate::paste::TextTarget {
-        if app.suggestions.typing.is_some() {
+        if app.suggestions.typing.is_some() || app.suggestions.managed_requests.input.is_some() {
             crate::paste::TextTarget::Line
         } else {
             crate::paste::TextTarget::None
@@ -292,6 +319,9 @@ impl Screen for SuggestionsScreen {
     }
 
     fn on_key(&self, app: &mut AppState, key: KeyEvent) -> bool {
+        if app.suggestions.managed_requests.open {
+            return managed_requests::on_key(app, key);
+        }
         let typing_host = app.suggestions.typing_host;
         if let Some(buffer) = app.suggestions.typing.as_mut() {
             if typing_host && buffer.len() >= 253 && matches!(key.code, KeyCode::Char(_)) {
@@ -313,6 +343,13 @@ impl Screen for SuggestionsScreen {
                     app.suggestions.typing_host = false;
                 }
             }
+            return true;
+        }
+        if key.code == KeyCode::Char('u')
+            && !app.suggestions.clearing
+            && app.suggestions.confirm.is_none()
+        {
+            managed_requests::toggle(app);
             return true;
         }
         if app.suggestions.episodes_open
@@ -378,7 +415,14 @@ impl Screen for SuggestionsScreen {
     }
 
     fn on_line(&self, app: &mut AppState, line: &str) -> bool {
+        if app.suggestions.managed_requests.open {
+            return managed_requests::on_line(app, line);
+        }
         if !app.suggestions.clearing && app.suggestions.confirm.is_none() {
+            if line.trim() == "u" {
+                managed_requests::toggle(app);
+                return true;
+            }
             if line.trim() == "e" {
                 return command(app, 'e', 0);
             }
@@ -452,6 +496,9 @@ impl Screen for SuggestionsScreen {
     }
 
     fn plain_prompt(&self, app: &AppState) -> Option<Key> {
+        if app.suggestions.managed_requests.open {
+            return managed_requests::prompt(app);
+        }
         if app.suggestions.clearing {
             return Some(keys::CLEAR_PROMPT);
         }
@@ -462,11 +509,12 @@ impl Screen for SuggestionsScreen {
     }
 
     fn on_printed(&self, app: &mut AppState) {
-        app.suggestions.printed = if app.suggestions.episodes_open {
-            Vec::new()
-        } else {
-            app.suggestions.shown().iter().map(group_key).collect()
-        };
+        app.suggestions.printed =
+            if app.suggestions.episodes_open || app.suggestions.managed_requests.open {
+                Vec::new()
+            } else {
+                app.suggestions.shown().iter().map(group_key).collect()
+            };
     }
 }
 
@@ -592,6 +640,9 @@ fn reselect(app: &mut AppState) {
 }
 
 fn act(app: &mut AppState, action: Action, index: usize) {
+    if refuse_managed_mutation(app) {
+        return;
+    }
     if !app.link.is_connected() {
         app.suggestions.note = Some(Note::Offline);
         return;
@@ -643,6 +694,23 @@ fn act(app: &mut AppState, action: Action, index: usize) {
     app.suggestions.marked.clear();
 }
 
+fn managed_locked(app: &AppState) -> bool {
+    nrr_client_logic::managed_policy::managed_policy_view(app.rules.managed_policy_status.as_ref())
+        .rules_locked
+}
+
+fn refuse_managed_mutation(app: &mut AppState) -> bool {
+    if managed_locked(app) {
+        app.suggestions.note = Some(if app.rules.managed_recovery_required() {
+            Note::ManagedRecoveryRequired
+        } else {
+            Note::ManagedLocked
+        });
+        return true;
+    }
+    false
+}
+
 /// The ids one answer sends for a group.
 fn ids_for(action: Action, group: &SuggestionGroup) -> Vec<String> {
     match action {
@@ -686,6 +754,9 @@ fn set_query(app: &mut AppState, query: &str) {
 /// "Forget them all" asks first: every suggestion the service holds goes,
 /// not only what a search or a filter shows.
 fn start_clearing(app: &mut AppState) {
+    if refuse_managed_mutation(app) {
+        return;
+    }
     if !app.link.is_connected() {
         app.suggestions.note = Some(Note::Offline);
         return;
@@ -707,6 +778,9 @@ fn all_ids(state: &Suggestions) -> Vec<String> {
 
 fn forget_all(app: &mut AppState) {
     app.suggestions.clearing = false;
+    if refuse_managed_mutation(app) {
+        return;
+    }
     let ids = all_ids(&app.suggestions);
     if ids.is_empty() || !app.link.is_connected() {
         app.suggestions.note = Some(Note::Offline);
@@ -719,6 +793,9 @@ fn confirm_always(app: &mut AppState) {
     let Some(domain) = app.suggestions.confirm.take() else {
         return;
     };
+    if refuse_managed_mutation(app) {
+        return;
+    }
     let ids = app
         .suggestions
         .shown()
@@ -742,6 +819,9 @@ fn cancel_always(app: &mut AppState) {
 
 /// Re-read both lists; a request while one is in flight is owed, not dropped.
 pub fn load(app: &mut AppState) {
+    if app.suggestions.managed_requests.open {
+        managed_requests::load(app);
+    }
     let state = &mut app.suggestions;
     if state.loading {
         state.reload_owed = true;
@@ -1333,6 +1413,14 @@ fn head_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
     if let Some(note) = &state.note {
         lines.push(ViewLine::new(vec![Segment::strong(note_text(note, texts))]));
     }
+    if managed_locked(app) {
+        let label = if app.rules.managed_recovery_required() {
+            crate::screens::managed_policy::RECOVERY_REQUIRED
+        } else {
+            crate::screens::managed_policy::MEMBER_HELP
+        };
+        lines.push(ViewLine::text(texts.get(label)));
+    }
     if state.reload_hint {
         lines.push(ViewLine::text(texts.get(keys::RELOAD_PAGE)));
     }
@@ -1417,6 +1505,10 @@ fn note_text(note: &Note, texts: &Texts) -> String {
         Note::Cancelled => texts.get(keys::CANCELLED),
         Note::Offline => texts.get(common::ROUTING_DISCONNECTED),
         Note::OwnRulesOnly => texts.get(crate::screens::rules::OWN_RULES_ONLY),
+        Note::ManagedLocked => texts.get(crate::screens::managed_policy::MEMBER_HELP),
+        Note::ManagedRecoveryRequired => {
+            texts.get(crate::screens::managed_policy::RECOVERY_REQUIRED)
+        }
     }
 }
 

@@ -93,6 +93,8 @@ impl ConsumeSummary {
 pub struct DnsObservationConsumer {
     rules_provider: Arc<dyn RulesProvider>,
     cache: Arc<Mutex<dyn CacheRepository + Send>>,
+    /// Only enabled with a complete principal-bound DNS and planning pipeline.
+    principal_cache: bool,
     /// Read-only reverse port used by the collateral detector to learn which
     /// IPs the secondary rules currently resolve to. Shares the same FQDN
     /// cache the codegen reads, so it sees exactly the IPs that become `/32`

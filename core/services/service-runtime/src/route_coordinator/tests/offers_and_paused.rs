@@ -1089,6 +1089,38 @@ fn a_public_v6_prefix_opens_only_on_a_yes_and_never_over_a_rule_address() {
     );
 }
 
+#[test]
+fn missing_rule_book_cannot_open_an_approved_public_v6_prefix() {
+    let api = Arc::new(MockWindowsApi::new());
+    let vpn = adapter("examplevpnvpn", 78, true, true, Some([10, 0, 0, 1]));
+    let eth = adapter("eth0", 12, true, true, Some([192, 168, 1, 1]));
+    let policy = Arc::new(FakePolicy::new());
+    policy.bind_primary("S-IVANOV", &eth.stable_id());
+    policy.bind_secondary("S-IVANOV", &vpn.stable_id());
+    api.set_adapter_infos(vec![vpn, eth]);
+    let home: std::net::Ipv6Addr = "2001:db8:5:7::".parse().expect("prefix");
+    let block = nrr_shared::ip_block::IpBlock::new(IpAddr::V6(home), 64).expect("block");
+    let routes = vec![RouteEntry {
+        destination: IpAddr::V6(home),
+        prefix_length: 64,
+        next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        interface_index: 12,
+        metric: 5,
+        is_ours: false,
+        table: nrr_platform_api::RouteTableRef::Main,
+    }];
+    api.set_route_table(routes.clone());
+    let coord = coordinator_with_policy(api, Arc::new(FakeRules::new()), policy)
+        .with_local_network_policy(Arc::new(move |_sid: &str| LocalNetworkPolicy {
+            answers_v6: vec![(block, true)],
+            ..LocalNetworkPolicy::default()
+        }));
+    let listed = coord.public_v6_local_networks("S-IVANOV", &routes, 12, true);
+    assert!(listed[0].names_rule && !listed[0].allowed, "{listed:?}");
+    let exempt = coord.fail_closed_exemptions("S-IVANOV", &coord.read_machine());
+    assert!(!exempt.local_subnets_v6.contains(&(home, 64)));
+}
+
 /// The settings list shows the home prefix as a question, and an answer is
 /// taken only about a public prefix the main link carries right now: a typed
 /// public range is refused, and the stored answer names no adapter, so it
@@ -1119,11 +1151,9 @@ fn a_public_v6_answer_is_stored_only_for_a_prefix_the_main_link_carries() {
     let policy = Arc::new(FakePolicy::new());
     policy.bind_primary("S-IVANOV", &eth_id);
     policy.bind_secondary("S-IVANOV", &vpn_id);
-    let coord = Arc::new(coordinator_with_policy(
-        Arc::clone(&api),
-        Arc::new(FakeRules::new()),
-        policy,
-    ));
+    let rules = Arc::new(FakeRules::new());
+    rules.set_secondary("S-IVANOV", CanonicalRuleSet::from_rules(vec![]));
+    let coord = Arc::new(coordinator_with_policy(Arc::clone(&api), rules, policy));
     let state = {
         use nrr_storage::migration::SqliteMigrationRunner;
         use nrr_storage::repository::MigrationRunner;

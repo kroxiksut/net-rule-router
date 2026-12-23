@@ -1587,6 +1587,72 @@ fn direct_udp_resolves_answers_and_ttl_from_fake_server() {
     assert_eq!(resolved.ttl_seconds, 90);
 }
 
+#[test]
+fn scoped_secondary_resolves_a_and_aaaa_without_using_the_primary() {
+    use crate::dns_egress::{ScopedSecondaryEgress, SecondarySource};
+    use crate::dns_wire::build_aaaa_response;
+    use std::net::Ipv6Addr;
+    use std::num::NonZeroU32;
+
+    for (sid, family, expected) in [
+        ("alice", AddressFamily::Ipv4, IpAddr::V4(ip(192, 0, 2, 1))),
+        (
+            "bob",
+            AddressFamily::Ipv6,
+            IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().expect("ipv6")),
+        ),
+    ] {
+        let server = spawn_fake_dns(move |query| match family {
+            AddressFamily::Ipv4 => {
+                vec![build_a_response(query, &[ip(192, 0, 2, 1)], 60).expect("A")]
+            }
+            AddressFamily::Ipv6 => {
+                vec![
+                    build_aaaa_response(query, &["2001:db8::2".parse().expect("ipv6")], 60)
+                        .expect("AAAA"),
+                ]
+            }
+        });
+        let (primary, primary_addr) = listening_dns();
+        let source = Arc::new(|owner: &str| {
+            matches!(owner, "alice" | "bob").then_some(SecondarySource {
+                address: Ipv4Addr::LOCALHOST,
+                interface_index: NonZeroU32::MIN,
+            })
+        });
+        let policy = ScopedSecondaryEgress::new(sid.to_owned(), source).with_test_server(server);
+        let mut resolver = DirectUdpUpstreamResolver::new(primary_addr, Duration::from_secs(2), 1)
+            .with_egress(Arc::new(policy));
+        resolver.pin_interface = |_, _, _| Ok(());
+        let answer = resolver
+            .resolve_tunnel_only_within("example.com", family, Duration::from_secs(2))
+            .expect("scoped answer");
+        assert_eq!(answer.addresses, vec![expected]);
+        assert!(
+            !heard_a_query(&primary),
+            "the primary must not receive the query"
+        );
+    }
+}
+
+#[test]
+fn scoped_secondary_preserves_routable_hosts_file_entries() {
+    let hosts = nrr_platform_api::hosts_file::StaticHostsFileReader::from_pairs([(
+        "example.com",
+        Ipv4Addr::new(192, 0, 2, 8),
+    )]);
+    let answer = resolve_secondary_for_owner(
+        "Example.COM.",
+        AddressFamily::Ipv4,
+        "alice",
+        Arc::new(|_| panic!("a hosts-file answer must not start DNS")),
+        &hosts,
+    )
+    .expect("hosts entry");
+    assert_eq!(answer.addresses, vec![ip(192, 0, 2, 8)]);
+    assert_eq!(answer.ttl_seconds, None);
+}
+
 /// An answer far larger than a classic datagram is read whole, not failed
 /// against the server (which would rotate the machine off a working resolver).
 #[test]

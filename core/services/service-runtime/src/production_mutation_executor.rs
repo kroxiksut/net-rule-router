@@ -653,100 +653,40 @@ fn mutation_kind_slug(kind: MutationKind) -> &'static str {
 }
 
 #[allow(deprecated)] // PresetExport / SettingsExport variants are wire-stable but deprecated
-impl MutationExecutor for ProductionMutationExecutor {
-    fn preview(
+impl ProductionMutationExecutor {
+    fn execute_with_policy_snapshot(
         &self,
-        kind: MutationKind,
-        payload: &serde_json::Value,
+        stored: StoredMutation,
         principal: &str,
-    ) -> ReviewSummaryResponse {
-        // Demoted info → debug: a preview runs on every "Save and
-        // review" click. Operationally interesting events live on
-        // the `execute` boundary (started / completed / warn-failed)
-        // which already log via the bus and via tracing below.
-        // The correlation id names the CALL SITE (the client prefixes it), and
-        // two flows can preview a byte-identical payload at the same moment —
-        // without this, a log of two previews cannot say who asked for either.
-        tracing::debug!(
-            target: "nrr::mutation::preview",
-            kind = ?kind,
-            principal = %principal,
-            payload_size = payload.to_string().len(),
-            correlation_id = payload
-                .get("correlation-id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(""),
-            "mutation preview requested",
-        );
-        let mut summary = match kind {
-            MutationKind::RulesUpdate => self.preview_rules_update(payload, principal),
-            // RouteBindingsUpdate goes through the dedicated
-            // `RoutePolicyUpdate` IPC op — not routed via
-            // this executor.
-            MutationKind::RouteBindingsUpdate => {
-                not_implemented_summary("use RoutePolicyUpdate IPC op for per-SID route policy")
+        expected: Option<&nrr_domain::managed_policy::ManagedPolicySnapshot>,
+    ) -> MutationOutcome {
+        let recovery = matches!(stored.kind, MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve);
+        let _policy_write = if stored.kind.changes_rules() || recovery {
+            let pass = match self.coordinator.begin_managed_policy_write() {
+                Ok(pass) => pass,
+                Err(error) => return policy_error_outcome(&error),
+            };
+            let configuration = match self.coordinator.managed_policy_mutation_configuration() {
+                Ok(configuration) => configuration,
+                Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+            };
+            if expected.is_some_and(|expected| expected != &configuration) {
+                return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
             }
-            MutationKind::PresetImport => self.preview_preset_import(payload, principal),
-            MutationKind::RulesResetToBaseline => self.preview_reset_to_baseline(principal),
-            MutationKind::PresetExport | MutationKind::SettingsExport => not_implemented_summary(
-                "use PresetExportGet / SettingsExportFull read-only IPC ops",
-            ),
-            MutationKind::SecurityAlertAck => {
-                self.alert_review_summary(payload, SecurityAlertState::Acknowledged)
+            let allowed = if recovery {
+                stored.caller_is_elevated || crate::managed_policy_authority::permits_write(
+                    configuration.configuration(), &stored.issuer_sid, &stored.issuer_sid,
+                )
+            } else {
+                crate::managed_policy_authority::permits_write(configuration.configuration(), &stored.issuer_sid, principal)
+            };
+            if !allowed {
+                return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
             }
-            MutationKind::SecurityAlertResolve => {
-                self.alert_review_summary(payload, SecurityAlertState::Resolved)
-            }
-            MutationKind::AuditChainRestart => self.audit_chain_restart_summary(),
+            Some(pass)
+        } else {
+            None
         };
-        if let Some(provenance) = review_provenance(kind) {
-            summary.provenance = provenance.to_string();
-        }
-        summary
-    }
-
-    fn unverified_rows(
-        &self,
-        kind: MutationKind,
-        payload: &serde_json::Value,
-    ) -> Vec<nrr_shared::ipc_payloads::UnverifiedRowDto> {
-        match kind {
-            MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve => {
-                self.alert_unverified_rows(payload)
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn audit_chain_preview(
-        &self,
-        kind: MutationKind,
-    ) -> Option<nrr_shared::ipc_payloads::AuditChainRestartPreviewDto> {
-        match kind {
-            MutationKind::AuditChainRestart => self.audit_chain_restart_preview(),
-            _ => None,
-        }
-    }
-
-    fn closed_gate(&self, kind: MutationKind, caller_is_elevated: bool) -> Option<OperationError> {
-        self.refusal_at_gate(kind, caller_is_elevated)
-    }
-
-    fn erase_every_users_rules(&self, erase: &mut dyn FnMut()) -> Result<(), OperationError> {
-        let reset = self
-            .coordinator
-            .erase_every_users_rules(erase, "full-reset")
-            .map_err(|e| policy_error(&e))?;
-        // As after one user's reset: their filters follow the baseline now.
-        if let Some(trigger) = self.apply_trigger.as_ref() {
-            for principal in &reset {
-                trigger.on_policy_changed(principal);
-            }
-        }
-        Ok(())
-    }
-
-    fn execute(&self, stored: StoredMutation, principal: &str) -> MutationOutcome {
         tracing::info!(
             target: "nrr::mutation::execute",
             msg_key = "prod-mutation-execute-started",
@@ -834,8 +774,138 @@ impl MutationExecutor for ProductionMutationExecutor {
         }
         outcome
     }
+}
+
+#[allow(deprecated)] // PresetExport / SettingsExport variants remain wire-stable
+impl MutationExecutor for ProductionMutationExecutor {
+    fn preview(
+        &self,
+        kind: MutationKind,
+        payload: &serde_json::Value,
+        principal: &str,
+    ) -> ReviewSummaryResponse {
+        // Demoted info → debug: a preview runs on every "Save and
+        // review" click. Operationally interesting events live on
+        // the `execute` boundary (started / completed / warn-failed)
+        // which already log via the bus and via tracing below.
+        // The correlation id names the CALL SITE (the client prefixes it), and
+        // two flows can preview a byte-identical payload at the same moment —
+        // without this, a log of two previews cannot say who asked for either.
+        tracing::debug!(
+            target: "nrr::mutation::preview",
+            kind = ?kind,
+            principal = %principal,
+            payload_size = payload.to_string().len(),
+            correlation_id = payload
+                .get("correlation-id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            "mutation preview requested",
+        );
+        let mut summary = match kind {
+            MutationKind::RulesUpdate => self.preview_rules_update(payload, principal),
+            // RouteBindingsUpdate goes through the dedicated
+            // `RoutePolicyUpdate` IPC op — not routed via
+            // this executor.
+            MutationKind::RouteBindingsUpdate => {
+                not_implemented_summary("use RoutePolicyUpdate IPC op for per-SID route policy")
+            }
+            MutationKind::PresetImport => self.preview_preset_import(payload, principal),
+            MutationKind::RulesResetToBaseline => self.preview_reset_to_baseline(principal),
+            MutationKind::PresetExport | MutationKind::SettingsExport => not_implemented_summary(
+                "use PresetExportGet / SettingsExportFull read-only IPC ops",
+            ),
+            MutationKind::SecurityAlertAck => {
+                self.alert_review_summary(payload, SecurityAlertState::Acknowledged)
+            }
+            MutationKind::SecurityAlertResolve => {
+                self.alert_review_summary(payload, SecurityAlertState::Resolved)
+            }
+            MutationKind::AuditChainRestart => self.audit_chain_restart_summary(),
+        };
+        if let Some(provenance) = review_provenance(kind) {
+            summary.provenance = provenance.to_string();
+        }
+        summary
+    }
+
+    fn unverified_rows(
+        &self,
+        kind: MutationKind,
+        payload: &serde_json::Value,
+    ) -> Vec<nrr_shared::ipc_payloads::UnverifiedRowDto> {
+        match kind {
+            MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve => {
+                self.alert_unverified_rows(payload)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn audit_chain_preview(
+        &self,
+        kind: MutationKind,
+    ) -> Option<nrr_shared::ipc_payloads::AuditChainRestartPreviewDto> {
+        match kind {
+            MutationKind::AuditChainRestart => self.audit_chain_restart_preview(),
+            _ => None,
+        }
+    }
+
+    fn closed_gate(&self, kind: MutationKind, caller_is_elevated: bool) -> Option<OperationError> {
+        self.refusal_at_gate(kind, caller_is_elevated)
+    }
+
+    fn erase_every_users_rules(&self, erase: &mut dyn FnMut()) -> Result<(), OperationError> {
+        let _policy_write = self.coordinator.begin_managed_policy_write().map_err(|error| policy_error(&error))?;
+        let configuration = self.coordinator.managed_policy_mutation_configuration()
+            .map_err(|_| crate::managed_policy_authority::configuration_unavailable())?;
+        if configuration.enabled() {
+            return Err(crate::managed_policy_authority::rules_locked());
+        }
+        let reset = self
+            .coordinator
+            .erase_every_users_rules(erase, "full-reset")
+            .map_err(|e| policy_error(&e))?;
+        // As after one user's reset: their filters follow the baseline now.
+        if let Some(trigger) = self.apply_trigger.as_ref() {
+            for principal in &reset {
+                trigger.on_policy_changed(principal);
+            }
+        }
+        Ok(())
+    }
+
+    fn execute(&self, stored: StoredMutation, principal: &str) -> MutationOutcome {
+        self.execute_with_policy_snapshot(stored, principal, None)
+    }
+
+    fn execute_managed_approval(
+        &self,
+        stored: StoredMutation,
+        principal: &str,
+        expected: &nrr_domain::managed_policy::ManagedPolicySnapshot,
+    ) -> MutationOutcome {
+        if stored.kind != MutationKind::RulesUpdate || !expected.enabled()
+            || !crate::managed_policy_authority::permits_write(expected.configuration(), &stored.issuer_sid, principal)
+        {
+            return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
+        }
+        self.execute_with_policy_snapshot(stored, principal, Some(expected))
+    }
 
     fn rollback(&self, principal: &str, target_revision_id: Option<&str>) -> MutationOutcome {
+        let _policy_write = match self.coordinator.begin_managed_policy_write() {
+            Ok(pass) => pass,
+            Err(error) => return policy_error_outcome(&error),
+        };
+        let configuration = match self.coordinator.managed_policy_mutation_configuration() {
+            Ok(configuration) => configuration,
+            Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+        };
+        if !crate::managed_policy_authority::permits_write(configuration.configuration(), principal, principal) {
+            return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
+        }
         // A rules write like any other: an unacknowledged tamper alert holds it
         // (the rules lock is the rollback handler's, which knows the caller).
         if let Some(repo) = self.alerts_repo.as_ref() {
@@ -894,6 +964,17 @@ impl MutationExecutor for ProductionMutationExecutor {
         reason: &str,
         term: nrr_shared::ipc_payloads::SafeDisableTerm,
     ) -> MutationOutcome {
+        let _policy_write = match self.coordinator.begin_managed_policy_write() {
+            Ok(pass) => pass,
+            Err(error) => return policy_error_outcome(&error),
+        };
+        let configuration = match self.coordinator.managed_policy_mutation_configuration() {
+            Ok(configuration) => configuration,
+            Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+        };
+        if configuration.enabled() {
+            return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
+        }
         if principal.is_empty() {
             return MutationOutcome::Failed(OperationError {
                 args: Default::default(),

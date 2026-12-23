@@ -1,0 +1,242 @@
+{
+  "description": "Configured managed policy status and requester permissions shared by GUI and TUI",
+  "cases": [
+    {
+      "name": "status unavailable",
+      "input": {
+        "status": null
+      },
+      "expected": {
+        "mode": "unknown",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "independent",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": null,
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "independent",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "selected owner does not enable management",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "independent",
+        "owner": "unix:uid:1000",
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "ordinary managed requester",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "managed",
+        "owner": "unix:uid:1000",
+        "canRequest": true,
+        "rulesLocked": true,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "appointed owner",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": true,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "managed",
+        "owner": "unix:uid:1000",
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "missing owner cannot establish mode",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": null,
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "unknown",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "independent cannot claim active ownership",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": true,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "unknown",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "malformed mode cannot be coerced",
+      "input": {
+        "status": {
+          "enabled": "true",
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "unknown",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": false
+      }
+    },
+    {
+      "name": "recovering independent mode remains visible but cannot edit",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": null,
+          "caller-is-owner": false,
+          "configuration-supported": true,
+          "enforcement-confirmed": true,
+          "recovery-required": true
+        }
+      },
+      "expected": {
+        "mode": "independent",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": true,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": true
+      }
+    },
+    {
+      "name": "recovering managed mode blocks member requests",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "enforcement-confirmed": false,
+          "recovery-required": true
+        }
+      },
+      "expected": {
+        "mode": "managed",
+        "owner": "unix:uid:1000",
+        "canRequest": false,
+        "rulesLocked": true,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": true
+      }
+    },
+    {
+      "name": "future verified backend still scopes ownership",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": true,
+          "enforcement-confirmed": true
+        }
+      },
+      "expected": {
+        "mode": "managed",
+        "owner": "unix:uid:1000",
+        "canRequest": true,
+        "rulesLocked": true,
+        "configurationSupported": true,
+        "enforcementConfirmed": true,
+        "recoveryRequired": false
+      }
+    }
+  ]
+}

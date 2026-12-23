@@ -233,10 +233,7 @@ impl SecondaryRouteCoordinator {
             .map(|t| self.stamped_with_ownership(t));
         // One enumeration for every user's facts and the foreign-tunnel view.
         let adapters = self.adapters_for_facts();
-        // One cache reading for every user's plan: the book walks run in memory,
-        // not one SQLite query per host.
-        let snapshot = self.fqdn_cache.snapshot_for_compute();
-        let cache = snapshot_or_live(snapshot.as_deref(), self.fqdn_cache.as_ref());
+        // Each user's plan reads its own snapshot; book walks stay in memory.
         crate::kept_direct::retain_only(served);
         self.keep_machine_reads(served);
         let mut foreign: Vec<Vec<u32>> = Vec::with_capacity(served.len());
@@ -255,6 +252,14 @@ impl SecondaryRouteCoordinator {
             let routes = match disposition {
                 PausedRouteDisposition::Active => {
                     let resolution = self.resolve(sid);
+                    let snapshot =
+                        self.fqdn_cache
+                            .snapshot_for_principal(sid)
+                            .map_err(|detail| PlatformError::Transient {
+                                operation: "read principal DNS cache",
+                                detail,
+                            })?;
+                    let cache = snapshot_or_live(snapshot.as_deref(), self.fqdn_cache.as_ref());
                     let plan = self.plan_user_routes(
                         sid,
                         &resolution,

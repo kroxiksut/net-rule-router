@@ -34,6 +34,10 @@ impl MachineScopedSetting {
             Op::ServiceStabilityConfigSet => Some(Self::ServiceStability),
             Op::TrafficStatsSet => Some(Self::TrafficStats),
             Op::ContractNegotiate
+            | Op::ManagedPolicyStatusGet
+            | Op::ManagedPolicyRequestsList
+            | Op::ManagedPolicyRequestsSubmit
+            | Op::ManagedPolicyRequestsReject
             | Op::BrowserPolicyGet
             | Op::BrowserPolicySecondarySet
             | Op::IpInsightConsentGet
@@ -43,6 +47,8 @@ impl MachineScopedSetting {
             | Op::DnsObservationStart
             | Op::DnsObservationGet
             | Op::CtlDiagnosticEventsList
+            | Op::CtlSecuritySummary
+            | Op::CtlSecurityAlertsList
             | Op::CtlConnectionPreview
             | Op::CtlConnectionPropose
             | Op::CtlConnectionConfirm

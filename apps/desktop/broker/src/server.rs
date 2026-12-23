@@ -478,6 +478,21 @@ fn run_service_control(hint: Option<&str>, action: &str) -> BrokerResponse {
 /// Entry point for broker mode. Never returns until the parent dies, a
 /// shutdown control op arrives, or a fatal setup error occurs.
 pub fn run_broker_server(args: BrokerServerArgs) -> ExitCode {
+    run_broker_server_in_scope(args, BrokerScope::Desktop)
+}
+
+/// Entry point reserved for a future, narrowly scoped automation session.
+pub fn run_ctl_broker_server(args: BrokerServerArgs) -> ExitCode {
+    run_broker_server_in_scope(args, BrokerScope::Ctl)
+}
+
+#[derive(Clone, Copy)]
+enum BrokerScope {
+    Desktop,
+    Ctl,
+}
+
+fn run_broker_server_in_scope(args: BrokerServerArgs, scope: BrokerScope) -> ExitCode {
     if let Some(path) = broker_log_path() {
         rotate_broker_log(&path);
     }
@@ -545,7 +560,8 @@ pub fn run_broker_server(args: BrokerServerArgs) -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                let outcome = serve_connection(pending.raw(), &args, &nonce, &service, started);
+                let outcome =
+                    serve_connection(pending.raw(), &args, &nonce, &service, started, scope);
                 disconnect_and_close(pending.into_raw());
                 pending = next;
                 if let Served::Shutdown = outcome {
@@ -597,6 +613,7 @@ fn serve_connection(
     nonce: &str,
     service: &NamedPipeIpcClient,
     started: Instant,
+    scope: BrokerScope,
 ) -> Served {
     // Owner check #1 — connecting PID must be the parent launcher.
     match client_process_id(pipe) {
@@ -639,7 +656,7 @@ fn serve_connection(
         }
     };
     exchange(&mut io, nonce, CONNECTION_IO_BUDGET, |request| {
-        dispatch(request, service, started)
+        dispatch(request, service, started, scope)
     })
 }
 
@@ -701,11 +718,26 @@ fn deliver(io: &mut PipeIo, response: &BrokerResponse) {
     }
 }
 
+fn ctl_operation_allowed(operation: &str) -> bool {
+    matches!(operation, BROKER_PING | BROKER_SHUTDOWN)
+        || matches!(
+            IpcOperationName::from_slug(operation),
+            Some(IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList)
+        )
+}
+
 fn dispatch(
     request: &BrokerRequest,
     service: &NamedPipeIpcClient,
     started: Instant,
+    scope: BrokerScope,
 ) -> (BrokerResponse, Served) {
+    if matches!(scope, BrokerScope::Ctl) && !ctl_operation_allowed(&request.operation) {
+        return (
+            BrokerResponse::err(UNAUTHORIZED, "operation is outside this broker scope"),
+            Served::Continue,
+        );
+    }
     match request.operation.as_str() {
         BROKER_PING => {
             let payload = serde_json::json!({
@@ -758,6 +790,61 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctl_scope_allowlist_is_closed_and_desktop_service_control_still_dispatches() {
+        use super::{
+            ctl_operation_allowed, dispatch, BrokerRequest, BrokerScope, BROKER_PING,
+            BROKER_SERVICE_CONTROL, BROKER_SHUTDOWN, MALFORMED_REQUEST,
+        };
+        use nrr_ipc_client::NamedPipeIpcClient;
+        use std::time::Instant;
+
+        assert!(ctl_operation_allowed(BROKER_PING));
+        assert!(ctl_operation_allowed(BROKER_SHUTDOWN));
+        assert!(ctl_operation_allowed("ctl.security.summary"));
+        assert!(ctl_operation_allowed("ctl.security.alerts.list"));
+        assert!(!ctl_operation_allowed("ctl.security.alerts.list.extra"));
+        assert!(!ctl_operation_allowed(BROKER_SERVICE_CONTROL));
+        assert!(!ctl_operation_allowed("security.alerts.list"));
+        assert!(!ctl_operation_allowed("ctl.security.summary.extra"));
+        let client = NamedPipeIpcClient::start();
+        let request = BrokerRequest {
+            nonce: String::new(),
+            operation: BROKER_SERVICE_CONTROL.to_owned(),
+            payload: serde_json::json!({}),
+            timeout_ms: 10,
+        };
+        let (response, _) = dispatch(&request, &client, Instant::now(), BrokerScope::Desktop);
+        assert_eq!(response.error_code.as_deref(), Some(MALFORMED_REQUEST));
+    }
+
+    #[test]
+    fn ctl_scope_cannot_run_service_control_or_other_service_operations() {
+        use super::{dispatch, BrokerRequest, BrokerScope, BROKER_SERVICE_CONTROL, UNAUTHORIZED};
+        use nrr_ipc_client::NamedPipeIpcClient;
+        use std::time::Instant;
+
+        let client = NamedPipeIpcClient::start();
+        for operation in [
+            BROKER_SERVICE_CONTROL,
+            "security.alerts.list",
+            "future.operation",
+        ] {
+            let request = BrokerRequest {
+                nonce: String::new(),
+                operation: operation.to_owned(),
+                payload: serde_json::json!({}),
+                timeout_ms: 10,
+            };
+            let (response, _) = dispatch(&request, &client, Instant::now(), BrokerScope::Ctl);
+            assert_eq!(
+                response.error_code.as_deref(),
+                Some(UNAUTHORIZED),
+                "{operation}"
+            );
+        }
+    }
+
     #[test]
     fn the_reason_is_the_last_non_empty_stderr_line() {
         assert_eq!(

@@ -156,7 +156,7 @@ QtObject {
     // seconds on a real rule set.
     function registerLongRpcCallback(correlationId, callback) {
         if (!correlationId || correlationId === "") return
-        var longs = pendingLongRpc
+        var longs = Object.assign({}, pendingLongRpc)
         longs[correlationId] = true
         pendingLongRpc = longs
         registerRpcCallback(correlationId, callback)
@@ -165,7 +165,7 @@ QtObject {
     // Drop `correlationId` from the long-call set, if it was in it.
     function _forgetLongRpc(correlationId) {
         if (pendingLongRpc[correlationId] === undefined) return
-        var longs = pendingLongRpc
+        var longs = Object.assign({}, pendingLongRpc)
         delete longs[correlationId]
         pendingLongRpc = longs
     }
@@ -409,6 +409,23 @@ QtObject {
     function rpcAutoRuleCandidatesList() {
         return (bridgeAvailable && typeof bridge.rpcAutoRuleCandidatesList === "function")
             ? bridge.rpcAutoRuleCandidatesList()
+            : ""
+    }
+    function rpcManagedPolicyStatusGet() {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyStatusGet === "function")
+            ? bridge.rpcManagedPolicyStatusGet() : ""
+    }
+    function rpcManagedPolicyRequestsList() {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsList === "function")
+            ? bridge.rpcManagedPolicyRequestsList() : ""
+    }
+    function rpcManagedPolicyRequestsSubmit(payload) {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsSubmit === "function")
+            ? bridge.rpcManagedPolicyRequestsSubmit(payload) : ""
+    }
+    function rpcManagedPolicyRequestsReject(payload) {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsReject === "function")
+            ? bridge.rpcManagedPolicyRequestsReject(payload)
             : ""
     }
     function rpcAutoRuleCandidatesAccept(payload) {

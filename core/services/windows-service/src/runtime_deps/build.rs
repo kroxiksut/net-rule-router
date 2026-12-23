@@ -475,11 +475,14 @@ pub(crate) fn build_supervised_runtime_deps(
         ),
         None => Arc::new(NoopIpcAuditEmitter),
     };
-    let router = Arc::new(IpcRouter::new(
-        registry,
-        Arc::clone(&audit),
-        nrr_service_runtime::ipc::MUTATION_QUEUE_CAPACITY,
-    ));
+    let router = Arc::new(
+        IpcRouter::new(
+            registry,
+            Arc::clone(&audit),
+            nrr_service_runtime::ipc::MUTATION_QUEUE_CAPACITY,
+        )
+        .with_managed_policy_storage(settings_conn.clone()),
+    );
     // The pipe server MUST share the SAME
     // `ActiveSidRegistry` the route coordinator + WFP orchestrator read. With
     // the plain `::new` (active_sids = None) no connection ever called

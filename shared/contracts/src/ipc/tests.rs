@@ -36,6 +36,28 @@ fn open_to(item: &IpcOperationSpec, profile: IpcClientProfile) -> bool {
 }
 
 #[test]
+#[allow(clippy::expect_used)]
+fn managed_policy_review_queue_operations_do_not_grant_rule_mutation_authority() {
+    use crate::ipc_transport::{canonical_operation_class, IpcOperationClass};
+
+    for (slug, class, wire_class) in [
+        ("managed-policy.status.get", IpcInteractionClass::Query, IpcOperationClass::ReadSnapshot),
+        ("managed-policy.requests.list", IpcInteractionClass::Query, IpcOperationClass::ReadSnapshot),
+        ("managed-policy.requests.submit", IpcInteractionClass::Command, IpcOperationClass::UserScopedConfiguration),
+    ] {
+        let op = IpcOperationName::from_slug(slug).expect("managed policy operation");
+        let spec = ipc_operation_spec(op).expect("catalogued operation");
+        assert_eq!(spec.class, class);
+        assert_eq!(spec.execution, IpcExecutionModel::SyncReply);
+        assert!(open_to(spec, IpcClientProfile::GuiInteractive));
+        assert!(open_to(spec, IpcClientProfile::Tui));
+        assert!(!open_to(spec, IpcClientProfile::CtlAutomation));
+        assert!(!spec.requires_service_mutation_privilege);
+        assert_eq!(canonical_operation_class(op, &serde_json::json!({"admin-baseline": true})), wire_class);
+    }
+}
+
+#[test]
 fn automation_dns_start_is_explicit_and_never_grants_manual_recovery() {
     let profile = IpcClientProfile::CtlReadOnly;
     let start = IpcOperationName::from_slug("dns.observation.start").expect("observation start");
@@ -75,6 +97,8 @@ fn automation_profile_is_read_only_and_cannot_widen_at_negotiation() {
                     | IpcOperationName::DnsObservationStart
                     | IpcOperationName::DnsObservationGet
                     | IpcOperationName::CtlDiagnosticEventsList
+                    | IpcOperationName::CtlSecuritySummary
+                    | IpcOperationName::CtlSecurityAlertsList
                     | IpcOperationName::CtlConnectionPreview
                     | IpcOperationName::CtlConnectionPropose
                     | IpcOperationName::CtlRulesPreview
@@ -513,7 +537,8 @@ fn the_service_has_no_autostart_toggle() {
 fn ctl_connection_writer_is_a_separate_narrowed_automation_profile() {
     let observed = IpcClientProfile::from_str("ctl-automation").expect("automation ceiling");
     let rules = IpcClientProfile::from_str("ctl-rules-writer").expect("rules profile");
-    let connection = IpcClientProfile::from_str("ctl-connection-writer").expect("connection profile");
+    let connection =
+        IpcClientProfile::from_str("ctl-connection-writer").expect("connection profile");
     let read = IpcClientProfile::CtlReadOnly;
     assert_eq!(observed.narrowed_by(connection), connection);
     assert_eq!(observed.narrowed_by(rules), rules);
@@ -535,6 +560,54 @@ fn connection_confirm_is_restricted_to_its_own_writer_profile() {
 }
 
 #[test]
+fn ctl_can_list_security_alerts_without_general_diagnostics_access() {
+    let operation = IpcOperationName::from_slug("ctl.security.alerts.list")
+        .expect("an administrator must inspect active alerts without the graphical UI");
+    let spec = ipc_operation_spec(operation).expect("limited alerts catalog entry");
+    assert!(open_to(spec, IpcClientProfile::CtlReadOnly));
+    assert!(!open_to(spec, IpcClientProfile::BrowserNative));
+    assert!(!open_to(spec, IpcClientProfile::AdminConsole));
+    assert!(!open_to(
+        ipc_operation_spec(IpcOperationName::SecurityAlertsList).expect("alerts"),
+        IpcClientProfile::CtlReadOnly
+    ));
+}
+
+#[test]
+fn ctl_alert_readonly_narrowing_never_exceeds_proven_ceiling() {
+    let read = IpcClientProfile::CtlReadOnly;
+    let spec = ipc_operation_spec(IpcOperationName::CtlSecurityAlertsList).expect("alerts spec");
+    for ceiling in [
+        IpcClientProfile::CtlAutomation,
+        IpcClientProfile::CtlRulesWriter,
+        IpcClientProfile::CtlConnectionWriter,
+    ] {
+        assert_eq!(ceiling.narrowed_by(read), read);
+        assert!(
+            open_to(spec, ceiling),
+            "narrowed read-only cannot gain an operation absent from {ceiling:?}"
+        );
+    }
+}
+
+#[test]
+fn ctl_can_explain_security_review_without_access_to_full_diagnostics() {
+    let summary = IpcOperationName::from_slug("ctl.security.summary")
+        .expect("a security review must be explainable without the graphical UI");
+    let spec = ipc_operation_spec(summary).expect("security summary catalog entry");
+    assert!(open_to(spec, IpcClientProfile::CtlReadOnly));
+    assert!(!open_to(spec, IpcClientProfile::BrowserNative));
+    assert!(!open_to(spec, IpcClientProfile::AdminConsole));
+    for slug in ["snapshot.diagnostics.get", "security.alerts.list"] {
+        let full = IpcOperationName::from_slug(slug).expect("existing diagnostic operation");
+        assert!(!open_to(
+            ipc_operation_spec(full).expect("catalog"),
+            IpcClientProfile::CtlReadOnly
+        ));
+    }
+}
+
+#[test]
 fn connection_proposal_is_available_after_narrowing_to_each_ctl_surface() {
     let propose = IpcOperationName::from_slug("ctl.connection.propose")
         .expect("connection proposal operation");
@@ -545,7 +618,10 @@ fn connection_proposal_is_available_after_narrowing_to_each_ctl_surface() {
         IpcClientProfile::CtlConnectionWriter,
         IpcClientProfile::CtlAutomation,
     ] {
-        assert!(open_to(spec, profile), "{profile:?} cannot review a connection");
+        assert!(
+            open_to(spec, profile),
+            "{profile:?} cannot review a connection"
+        );
     }
     assert!(!open_to(spec, IpcClientProfile::AdminConsole));
 }

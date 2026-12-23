@@ -17,6 +17,11 @@ fn asking_again_waits_for_a_durable_revoke_and_does_not_restore_unknown_state() 
 }
 
 #[test]
+fn managed_requests_ui_requires_the_current_owner_and_confirmed_decision() {
+    run_qml_test("tst_managed_policy_requests.qml");
+}
+
+#[test]
 fn overlap_rule_columns_have_neutral_labels_in_both_locales() {
     for (source, first, second) in [
         (

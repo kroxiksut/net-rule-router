@@ -1,5 +1,62 @@
 use super::*;
 
+#[test]
+fn principal_cache_same_name_and_address_retain_independent_answers_and_clear() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = migrated_cache_store(&dir);
+    let cache: &dyn CacheRepository = &store;
+    let host = "same.example";
+    let a = "unix:uid:1000";
+    let b = "unix:uid:1001";
+    let legacy = sample_resolution(host, Ipv4Addr::LOCALHOST);
+    cache.upsert_resolution(legacy).expect("legacy");
+    assert!(cache.resolutions_for(a, host).expect("read").is_empty());
+
+    let mut entry = sample_resolution(host, Ipv4Addr::new(192, 0, 2, 1));
+    entry.resolved_ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    cache.upsert_resolution_for(a, entry.clone()).expect("a");
+    assert!(cache.resolutions_for(b, host).expect("b").is_empty());
+    entry.resolved_ips.truncate(1);
+    entry.ttl_seconds = Some(22);
+    cache.upsert_resolution_for(b, entry.clone()).expect("b");
+    entry.ttl_seconds = Some(33);
+    cache.upsert_resolution_for(b, entry).expect("refresh b");
+    let rows = cache.resolutions_for(a, host).expect("a");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.ttl_seconds == Some(300)));
+    assert!(rows
+        .iter()
+        .any(|r| r.resolved_ips == [IpAddr::V6(Ipv6Addr::LOCALHOST)]));
+    assert!(cache.snapshot_resolutions_for(a, 1).is_err());
+    let snapshot = cache.snapshot_resolutions_for(a, 2).expect("exact fit");
+    assert_eq!(snapshot.len(), 2);
+    assert!(snapshot
+        .iter()
+        .all(|(name, ip, _, _)| { name == host && *ip != IpAddr::V4(Ipv4Addr::LOCALHOST) }));
+    assert_eq!(cache.snapshot_resolutions_for(b, 1).expect("b").len(), 1);
+    assert_eq!(cache.clear_resolutions_for(a).expect("clear a"), 2);
+    assert!(cache.resolutions_for(a, host).expect("a").is_empty());
+    let rows = cache.resolutions_for(b, host).expect("b");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ttl_seconds, Some(33));
+    let global = cache.snapshot_resolutions().expect("legacy only");
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0].1, IpAddr::V4(Ipv4Addr::LOCALHOST));
+}
+
+#[test]
+fn principal_cache_refuses_missing_or_baseline_owner() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = migrated_cache_store(&dir);
+    for owner in ["", " ", crate::BASELINE_PRINCIPAL] {
+        let entry = sample_resolution("same.example", Ipv4Addr::LOCALHOST);
+        assert!(store.upsert_resolution_for(owner, entry).is_err());
+        assert!(store.resolutions_for(owner, "same.example").is_err());
+        assert!(store.snapshot_resolutions_for(owner, 5).is_err());
+        assert!(store.clear_resolutions_for(owner).is_err());
+    }
+}
+
 // ── upsert + get_by_hostname ──────────────────────────────────────────────
 
 #[test]

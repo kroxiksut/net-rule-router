@@ -59,12 +59,12 @@ fn on_screen(fake: &FakeService) -> AppState {
     app
 }
 
-/// The service calls made, without the administrator's lock the Rules screen
-/// reads beside its list.
+/// Rule-list and rule-change calls, excluding the two permission/status reads
+/// the Rules screen makes beside its list.
 fn rule_calls(fake: &FakeService) -> Vec<IpcOperationName> {
     fake.operations()
         .into_iter()
-        .filter(|op| *op != IpcOperationName::ServiceStabilityConfigGet)
+        .filter(|op| !matches!(op, IpcOperationName::ServiceStabilityConfigGet | IpcOperationName::ManagedPolicyStatusGet))
         .collect()
 }
 

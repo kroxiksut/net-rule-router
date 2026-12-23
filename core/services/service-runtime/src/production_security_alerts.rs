@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection};
 
-use nrr_diagnostics::audit::alert::{SecurityAlert, SecurityAlertState, SecurityAlertsRepository};
+use nrr_diagnostics::audit::alert::{
+    MinimalSecurityAlert, SecurityAlert, SecurityAlertState, SecurityAlertsRepository,
+};
 use nrr_diagnostics::error::{DiagnosticsError, DiagnosticsResult};
 
 pub struct ProductionSecurityAlertsRepository {
@@ -75,6 +77,41 @@ const SELECT_COLUMNS: &str = "alert_id, kind, state, raised_event_seq, raised_fi
      created_at, updated_at, reason_code";
 
 impl SecurityAlertsRepository for ProductionSecurityAlertsRepository {
+    fn list_active_bounded(&self) -> DiagnosticsResult<Vec<MinimalSecurityAlert>> {
+        let conn = self
+            .conn
+            .try_lock()
+            .map_err(|_| DiagnosticsError::AuditWriteFailed {
+                reason: "alerts store busy".into(),
+            })?;
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(|_| DiagnosticsError::AuditWriteFailed {
+                reason: "alerts timeout unavailable".into(),
+            })?;
+        if !(0..=5_000).contains(&busy_timeout) {
+            return Err(DiagnosticsError::AuditWriteFailed {
+                reason: "alerts timeout exceeds limit".into(),
+            });
+        }
+        let mut stmt = conn.prepare("SELECT CASE WHEN typeof(alert_id)='text' AND octet_length(alert_id) BETWEEN 1 AND 1024 THEN alert_id END, CASE WHEN typeof(kind)='text' AND octet_length(kind) BETWEEN 1 AND 256 THEN kind END, CASE WHEN typeof(reason_code)='text' AND octet_length(reason_code) BETWEEN 1 AND 256 THEN reason_code END FROM security_alerts INDEXED BY idx_security_alerts_state WHERE state='active' LIMIT 257")
+            .map_err(|_| DiagnosticsError::AuditWriteFailed { reason: "bounded alerts query failed".into() })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(MinimalSecurityAlert {
+                    alert_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    reason_code: row.get(2)?,
+                })
+            })
+            .map_err(|_| DiagnosticsError::AuditWriteFailed {
+                reason: "bounded alerts query failed".into(),
+            })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| DiagnosticsError::AuditWriteFailed {
+                reason: "invalid alert field".into(),
+            })
+    }
     fn insert(&self, alert: &SecurityAlert) -> DiagnosticsResult<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -267,6 +304,97 @@ mod tests {
             updated_at: 1_745_000_000_000,
             reason_code: "integrity.audit_chain_mismatch".into(),
         }
+    }
+
+    #[test]
+    fn bounded_active_query_returns_at_most_257_and_refuses_oversized_fields() {
+        let fx = build_fixture();
+        for n in 0..258 {
+            fx.repo
+                .insert(&sample_alert(&format!("alert-{n:03}")))
+                .expect("insert");
+        }
+        let rows = fx
+            .repo
+            .list_active_bounded()
+            .expect("bounded query supported");
+        assert_eq!(rows.len(), 257);
+        let second = build_fixture();
+        second
+            .repo
+            .insert(&sample_alert("normal"))
+            .expect("insert normal");
+        let mut oversized = sample_alert("oversized");
+        oversized.reason_code = "x".repeat(257);
+        second.repo.insert(&oversized).expect("insert oversized");
+        assert!(second.repo.list_active_bounded().is_err());
+        let invalid = build_fixture();
+        invalid
+            .repo
+            .insert(&sample_alert("invalid"))
+            .expect("insert");
+        invalid
+            .repo
+            .conn
+            .lock()
+            .expect("lock")
+            .execute("UPDATE security_alerts SET reason_code = x'ff'", [])
+            .expect("set invalid type");
+        assert!(
+            invalid.repo.list_active_bounded().is_err(),
+            "wrong type must not disappear"
+        );
+        let null = build_fixture();
+        null.repo.insert(&sample_alert("null")).expect("insert");
+        null.repo
+            .conn
+            .lock()
+            .expect("lock")
+            .execute("UPDATE security_alerts SET alert_id = NULL", [])
+            .expect("set null id");
+        assert!(
+            null.repo.list_active_bounded().is_err(),
+            "null id must not disappear"
+        );
+        let empty = build_fixture();
+        empty
+            .repo
+            .insert(&sample_alert(""))
+            .expect("insert empty id");
+        assert!(
+            empty.repo.list_active_bounded().is_err(),
+            "empty id must not be usable"
+        );
+        let busy = build_fixture();
+        let _held = busy.repo.conn.lock().expect("lock connection");
+        assert!(
+            busy.repo.list_active_bounded().is_err(),
+            "busy store must fail promptly"
+        );
+        let unavailable = build_fixture();
+        unavailable
+            .repo
+            .conn
+            .lock()
+            .expect("lock")
+            .execute("DROP TABLE security_alerts", [])
+            .expect("drop table");
+        assert!(
+            unavailable.repo.list_active_bounded().is_err(),
+            "unreadable store must not look empty"
+        );
+        let timeout = build_fixture();
+        timeout
+            .repo
+            .conn
+            .lock()
+            .expect("lock")
+            .busy_timeout(std::time::Duration::from_secs(6))
+            .expect("timeout");
+        assert!(
+            timeout.repo.list_active_bounded().is_err(),
+            "unbounded busy timeout must fail closed"
+        );
     }
 
     #[test]

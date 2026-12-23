@@ -48,6 +48,8 @@ pub mod ip_network_policy;
 pub mod ipv4_network;
 pub mod leak_protection;
 pub mod linked_source;
+pub mod managed_policy;
+pub mod managed_policy_request;
 pub mod merge;
 pub mod own_resolver;
 pub mod preset_canonicalize;

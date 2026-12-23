@@ -124,6 +124,7 @@ fn unreadable_health_message(accounts: usize) -> String {
 struct ReadKey {
     source: Source,
     include_subdomains: bool,
+    managed_policy_revision: u64,
     /// Generation of the principal's check verdicts (`verify_overlay`).
     verify_generation: u64,
     /// Generation of the sites `site.*` rules were seen under.
@@ -180,6 +181,7 @@ impl PartialEq for ReadKey {
     fn eq(&self, other: &Self) -> bool {
         self.source == other.source
             && self.include_subdomains == other.include_subdomains
+            && self.managed_policy_revision == other.managed_policy_revision
             && self.verify_generation == other.verify_generation
             && self.any_zone_generation == other.any_zone_generation
             && self.override_generation == other.override_generation
@@ -201,6 +203,12 @@ struct DecodedRead {
 // Several production providers may share the same DB. Their decode identities
 // must not collide merely because each instance starts its own decode count.
 static NEXT_DECODE_GENERATION: AtomicU64 = AtomicU64::new(1);
+static MANAGED_POLICY_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn note_managed_policy_changed() {
+    MANAGED_POLICY_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
 
 fn sourced_snapshot(
     snapshot: ActiveRulesSnapshot,
@@ -369,6 +377,14 @@ impl ProductionRulesProvider {
                 return self.unreadable(principal, "state DB mutex poisoned".to_owned());
             }
         };
+        let configuration = match crate::managed_policy_authority::load(&guard) {
+            Ok(configuration) => configuration,
+            Err(error) => return self.unreadable(principal, error),
+        };
+        let policy_principal = crate::managed_policy_authority::effective_principal(
+            configuration.configuration(), principal,
+        );
+        let managed_subject = configuration.enabled() && !principal.is_empty() && principal != BASELINE_PRINCIPAL;
         let repo = RevisionsRepository::new(&guard);
         // A revision mid-activation wins over the stored pointer, which still
         // names the previous one until phase 3a commits.
@@ -388,11 +404,12 @@ impl ProductionRulesProvider {
                 Err(e) => Err(format!("revisions.get_active_for({p}): {e}")),
             }
         };
-        let source = match resolve(principal) {
+        let source = match resolve(policy_principal) {
             Ok(Some(s)) => s,
             // No own revision → read through to the baseline principal.
-            Ok(None) if principal != BASELINE_PRINCIPAL => match resolve(BASELINE_PRINCIPAL) {
+            Ok(None) if policy_principal != BASELINE_PRINCIPAL => match resolve(BASELINE_PRINCIPAL) {
                 Ok(Some(s)) => s,
+                Ok(None) if managed_subject => return self.unreadable(principal, "the managed policy has no readable book".into()),
                 Ok(None) => {
                     self.readable(principal);
                     return RulesRead::NoPolicy;
@@ -405,13 +422,23 @@ impl ProductionRulesProvider {
             }
             Err(e) => return self.unreadable(principal, e),
         };
-        // Subdomain coverage and check verdicts are the CALLING principal's
-        // even when the rules read through to the baseline.
+        // Coverage belongs to the policy; route verdicts belong to the subject.
         let verify = for_enforcement.then(|| crate::verify_overlay::moved_for(principal));
+        let include_subdomains = if for_enforcement {
+            match nrr_storage::route_bindings::RouteBindingsRepository::new(&guard)
+                .load_for_sid(policy_principal)
+            {
+                Ok(record) => record.include_subdomains,
+                Err(error) if managed_subject => return self.unreadable(principal, error.to_string()),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         let key = ReadKey {
             source,
-            include_subdomains: for_enforcement
-                && Self::reads_include_subdomains(&guard, principal),
+            include_subdomains,
+            managed_policy_revision: configuration.revision(),
             verify_generation: verify.as_ref().map_or(0, |(generation, _)| *generation),
             any_zone_generation: if for_enforcement {
                 crate::any_zone_sites::generation()
@@ -476,12 +503,14 @@ impl ProductionRulesProvider {
                             content_hash: record.content_hash.clone(),
                         },
                         include_subdomains: key.include_subdomains,
+                        managed_policy_revision: key.managed_policy_revision,
                         verify_generation: key.verify_generation,
                         any_zone_generation: key.any_zone_generation,
                         override_generation: key.override_generation,
                     },
                     Self::snapshot_from_record(&record),
                 ),
+                Ok(None) if managed_subject => return self.unreadable(principal, "the managed policy book disappeared during its read".into()),
                 Ok(None) => {
                     self.readable(principal);
                     return RulesRead::NoPolicy;
@@ -508,6 +537,9 @@ impl ProductionRulesProvider {
         // a verdict; before the widening, so a twin lands with its rule.
         if let Some((_, moved)) = verify.as_ref() {
             snapshot.rule_book = snapshot.rule_book.with_verify_effective(moved);
+        }
+        if for_enforcement && managed_subject {
+            snapshot.rule_book = crate::managed_policy_authority::without_temporary_overrides(snapshot.rule_book);
         }
         if key.include_subdomains {
             snapshot.rule_book = snapshot.rule_book.with_subdomain_coverage();
@@ -675,6 +707,10 @@ pub(crate) fn book_in_force_for(
     guard: &Connection,
     principal: &str,
 ) -> Result<Option<BookInForce>, String> {
+    let configuration = crate::managed_policy_authority::load(guard)?;
+    let policy_principal = crate::managed_policy_authority::effective_principal(configuration.configuration(), principal);
+    let managed_consumer = policy_principal != principal;
+    let principal = policy_principal;
     let repo = RevisionsRepository::new(guard);
     let read = |p: &str| -> Result<Option<BookInForce>, String> {
         if let Some(json) = applying_revision_overlay::applying_for(guard, p) {
@@ -692,11 +728,15 @@ pub(crate) fn book_in_force_for(
             })
             .map_err(|e| format!("revisions.get_active_for({p}): {e}"))
     };
-    match read(principal)? {
+    let book = match read(principal)? {
         Some(book) => Ok(Some(book)),
         None if principal != BASELINE_PRINCIPAL => read(BASELINE_PRINCIPAL),
         None => Ok(None),
+    }?;
+    if managed_consumer && book.is_none() {
+        return Err("the managed policy has no readable book".into());
     }
+    Ok(book)
 }
 
 /// Moves whenever an input the enforcement books are read with moves, from
@@ -711,6 +751,7 @@ pub fn books_stamp() -> u64 {
         crate::verify_overlay::changes(),
         crate::override_grants::pass_generation(),
         crate::any_zone_sites::generation(),
+        MANAGED_POLICY_CHANGES.load(Ordering::Acquire),
     ]
     .into_iter()
     .fold(0u64, |stamp, part| {
@@ -824,6 +865,10 @@ impl RulesProvider for ProductionRulesProvider {
         let Ok(guard) = self.conn.lock() else {
             return false;
         };
+        let Ok(configuration) = crate::managed_policy_authority::load(&guard) else {
+            return false;
+        };
+        let principal = crate::managed_policy_authority::effective_principal(configuration.configuration(), principal);
         applying_revision_overlay::applying_for(&guard, principal).is_none()
             && matches!(
                 RevisionsRepository::new(&guard).active_identity_for(principal),
@@ -851,6 +896,8 @@ impl RulesProvider for ProductionRulesProvider {
 
     fn stored_revision_for(&self, principal: &str) -> Option<String> {
         let guard = self.conn.lock().ok()?;
+        let configuration = crate::managed_policy_authority::load(&guard).ok()?;
+        let principal = crate::managed_policy_authority::effective_principal(configuration.configuration(), principal);
         let repo = RevisionsRepository::new(&guard);
         // Outer `None`: no stable name. A revision mid-activation is known by
         // its published blob alone, and a failed read names nothing.
@@ -872,21 +919,19 @@ impl RulesProvider for ProductionRulesProvider {
     }
 }
 
-impl ProductionRulesProvider {
-    /// Read the per-SID `include_subdomains` flag from `secondary_block_policy`
-    /// (ON by default; a SID with no policy row gets the storage layer's
-    /// default). Degrades to `false` on a storage error — an unreadable policy
-    /// must not be guessed at.
-    fn reads_include_subdomains(guard: &Connection, principal: &str) -> bool {
-        include_subdomains_for(guard, principal)
-    }
-}
-
 /// The per-SID `include_subdomains` flag, shared with the activation dispatcher
 /// so a snapshot decoded from dispatched rules-JSON gets the SAME subdomain
 /// widening `active_rules_for` applies. ON by default; degrades to `false` on a
 /// storage error.
 pub fn include_subdomains_for(guard: &Connection, principal: &str) -> bool {
+    let Ok(configuration) = crate::managed_policy_authority::load(guard) else {
+        return false;
+    };
+    let principal = crate::managed_policy_authority::effective_principal(configuration.configuration(), principal);
+    include_subdomains_for_owner(guard, principal)
+}
+
+fn include_subdomains_for_owner(guard: &Connection, principal: &str) -> bool {
     nrr_storage::route_bindings::RouteBindingsRepository::new(guard)
         .load_for_sid(principal)
         .map(|p| p.include_subdomains)
@@ -906,6 +951,10 @@ pub fn keeps_names_off_main(record: &nrr_storage::route_bindings::RoutePolicyRec
 /// [`keeps_names_off_main`] for `principal`; a policy that cannot be read
 /// keeps them off.
 pub fn keeps_names_off_main_for(guard: &Connection, principal: &str) -> bool {
+    let Ok(configuration) = crate::managed_policy_authority::load(guard) else {
+        return true;
+    };
+    let principal = crate::managed_policy_authority::effective_principal(configuration.configuration(), principal);
     nrr_storage::route_bindings::RouteBindingsRepository::new(guard)
         .load_for_sid(principal)
         .map_or(true, |record| keeps_names_off_main(&record))
@@ -1848,6 +1897,169 @@ mod tests {
             secondary: vec![],
         };
         rules_json::to_canonical_string(&dto).expect("serialise")
+    }
+
+    #[test]
+    fn managed_book_is_read_through_to_owner_without_overwriting_personal_books() {
+        use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+        use nrr_domain::user_principal::UserPrincipal;
+        use nrr_storage::managed_policy::ManagedPolicyRepository;
+        const OWNER: &str = "S-1-5-21-14-15-16-1001";
+        const SUBJECT: &str = "S-1-5-21-14-15-16-1002";
+
+        let conn = make_state_conn();
+        let owner_book = single_rule_json("203.0.113.5");
+        let subject_book = single_rule_json("198.51.100.9");
+        insert_active_revision_for(&conn, OWNER, &owner_book);
+        insert_active_revision_for(&conn, SUBJECT, &subject_book);
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        let independent = provider.stored_book_for_review(SUBJECT).expect("personal book");
+        assert_eq!(independent.0.as_deref(), Some(subject_book.as_str()));
+        assert!(matches!(provider.rules_read_with_source_for(SUBJECT), RulesRead::Rules(SourcedRulesSnapshot { source: BookSource::Stored { owner, .. }, .. }) if owner == SUBJECT));
+
+        {
+            let guard = conn.lock().expect("DB");
+            guard.execute(
+                "INSERT INTO secondary_block_policy
+                    (sid, kill_switch_protocols, include_subdomains, updated_at)
+                 VALUES (?1, 127, 0, 1)",
+                rusqlite::params![OWNER],
+            ).expect("owner's subdomain policy");
+            assert!(include_subdomains_for(&guard, SUBJECT));
+            let repository = ManagedPolicyRepository::new(&guard);
+            let initial = repository.get().expect("independent mode");
+            let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+            assert!(repository.compare_and_set(&initial, &managed, 1).expect("enable"));
+            assert!(!include_subdomains_for(&guard, SUBJECT));
+        }
+        let RulesRead::Rules(subject) = provider.rules_read_with_source_for(SUBJECT) else {
+            panic!("effective owner book");
+        };
+        let RulesRead::Rules(owner) = provider.rules_read_with_source_for(OWNER) else {
+            panic!("owner book");
+        };
+        assert!(matches!(&subject.source, BookSource::Stored { owner, .. } if owner == OWNER));
+        assert_ne!(subject.decode_generation, owner.decode_generation, "separate subject cache entries");
+        let effective = provider.stored_book_for_review(SUBJECT).expect("managed book");
+        assert_eq!(effective.0.as_deref(), Some(owner_book.as_str()));
+        assert_eq!(provider.base_revision_for(SUBJECT), provider.base_revision_for(OWNER));
+        assert_eq!(provider.stored_revision_for(SUBJECT), provider.stored_revision_for(OWNER));
+
+        {
+            let guard = conn.lock().expect("DB");
+            let repository = ManagedPolicyRepository::new(&guard);
+            let managed = repository.get().expect("managed mode");
+            assert!(repository.compare_and_set(&managed, &ManagedPolicyConfiguration::default(), 2).expect("disable"));
+        }
+        assert_eq!(provider.stored_book_for_review(SUBJECT).expect("restored personal book"), independent);
+        assert!(matches!(provider.rules_read_with_source_for(SUBJECT), RulesRead::Rules(SourcedRulesSnapshot { source: BookSource::Stored { owner, .. }, .. }) if owner == SUBJECT));
+        conn.lock().expect("DB").execute_batch("DROP TABLE managed_policy_configuration").expect("unreadable configuration");
+        assert!(matches!(provider.rules_read_for(SUBJECT), RulesRead::Unreadable(_)));
+    }
+
+    #[test]
+    fn managed_book_keeps_route_verdicts_attributed_to_the_actual_subject() {
+        use nrr_domain::canonical::{CanonicalAddressMatch, VerifyKey, VerifyMove};
+        use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+        use nrr_domain::user_principal::UserPrincipal;
+        use nrr_shared::rules_json::{
+            AddressMatchDto, CanonicalRulesJsonV1, RuleDto, RULES_JSON_SCHEMA_VERSION,
+        };
+        use nrr_shared::RouteRole;
+        use nrr_storage::managed_policy::ManagedPolicyRepository;
+        const OWNER: &str = "S-1-5-21-99-98-97-1001";
+        const SUBJECT: &str = "S-1-5-21-99-98-97-1002";
+        let conn = make_state_conn();
+        let dto = CanonicalRulesJsonV1 {
+            schema_version: RULES_JSON_SCHEMA_VERSION,
+            primary: vec![],
+            secondary: vec![RuleDto {
+                id: "verify".into(),
+                enabled: true,
+                address_match: Some(AddressMatchDto::SuffixDomain { suffix: "managed.example".into() }),
+                app_match: None,
+                comment: String::new(),
+                action: nrr_shared::rules_json::RuleAction::VerifyPrimary,
+                origin: None,
+            }],
+        };
+        insert_active_revision_for(&conn, OWNER, &rules_json::to_canonical_string(&dto).expect("serialize"));
+        {
+            let guard = conn.lock().expect("DB");
+            let repo = ManagedPolicyRepository::new(&guard);
+            let initial = repo.get().expect("independent");
+            let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+            assert!(repo.compare_and_set(&initial, &managed, 1).expect("enable"));
+        }
+        let provider = ProductionRulesProvider::new(conn);
+        let owner_move = VerifyMove {
+            key: VerifyKey {
+                written: RouteRole::Secondary,
+                address: CanonicalAddressMatch::SuffixDomain("managed.example".into()),
+            },
+            host: "site.managed.example".into(),
+        };
+        crate::verify_overlay::set(OWNER, [owner_move.clone()].into_iter().collect());
+        let owner = provider.active_rules_for(OWNER).expect("effective book");
+        let subject = provider.active_rules_for(SUBJECT).expect("effective book");
+        crate::verify_overlay::set(OWNER, Default::default());
+        assert!(!owner.rule_book.primary.is_empty());
+        assert!(subject.rule_book.primary.is_empty());
+        crate::verify_overlay::set(SUBJECT, [owner_move].into_iter().collect());
+        let owner = provider.active_rules_for(OWNER).expect("effective book");
+        let subject = provider.active_rules_for(SUBJECT).expect("effective book");
+        crate::verify_overlay::set(SUBJECT, Default::default());
+        assert!(owner.rule_book.primary.is_empty());
+        assert!(!subject.rule_book.primary.is_empty());
+    }
+
+    #[test]
+    fn managed_book_does_not_inherit_the_temporary_override_request_flag() {
+        use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+        use nrr_domain::user_principal::UserPrincipal;
+        use nrr_shared::rules_json::{AppMatchDto, AppPatternDto, RuleDto, CanonicalRulesJsonV1, RULES_JSON_SCHEMA_VERSION};
+        use nrr_storage::managed_policy::ManagedPolicyRepository;
+        const OWNER: &str = "S-1-5-21-99-98-97-1019";
+        let conn = make_state_conn();
+        let dto = CanonicalRulesJsonV1 {
+            schema_version: RULES_JSON_SCHEMA_VERSION,
+            primary: vec![],
+            secondary: vec![RuleDto {
+                id: "old-override".into(),
+                enabled: true,
+                address_match: None,
+                app_match: Some(AppMatchDto {
+                    pattern: AppPatternDto::Exact { value: "managed-synthetic-application".into() },
+                    include_child_processes: false,
+                    override_requested: true,
+                }),
+                comment: String::new(),
+                action: nrr_shared::rules_json::RuleAction::Route,
+                origin: None,
+            }],
+        };
+        insert_active_revision_for(&conn, OWNER, &rules_json::to_canonical_string(&dto).expect("serialize"));
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        let override_requested = |snapshot: ActiveRulesSnapshot| {
+            snapshot.rule_book.secondary.rules()[0].app_match.as_ref().expect("application").override_requested
+        };
+        assert!(override_requested(provider.active_rules_for(OWNER).expect("independent enforcement")));
+        {
+            let guard = conn.lock().expect("DB");
+            let repo = ManagedPolicyRepository::new(&guard);
+            let initial = repo.get().expect("independent");
+            let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+            assert!(repo.compare_and_set(&initial, &managed, 1).expect("enable"));
+        }
+        assert!(!override_requested(provider.active_rules_for(OWNER).expect("managed enforcement")));
+        assert!(override_requested(provider.stored_rules_for(OWNER).expect("preserved stored book")));
+        {
+            let guard = conn.lock().expect("DB");
+            let repo = ManagedPolicyRepository::new(&guard);
+            let managed = repo.get().expect("managed");
+            assert!(repo.compare_and_set(&managed, &ManagedPolicyConfiguration::default(), 2).expect("disable"));
+        }
+        assert!(override_requested(provider.active_rules_for(OWNER).expect("restored enforcement")));
     }
 
     #[test]

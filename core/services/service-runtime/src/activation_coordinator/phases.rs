@@ -26,6 +26,15 @@ impl ActivationCoordinator {
         now: i64,
     ) -> Result<Phase1Outcome, PolicyError> {
         let conn = lock_state(&self.conn);
+        let configuration = crate::managed_policy_authority::load_for_write(&conn)
+            .map_err(|message| PolicyError::StorageFailure { operation: "managed_policy.get", message })?;
+        let previous_managed_rules = if configuration.enabled() {
+            crate::production_rules_provider::book_in_force_for(&conn, principal)
+                .map_err(|message| PolicyError::StorageFailure { operation: "managed_policy.previous_book", message })?
+                .map(|book| book.rules_json)
+        } else {
+            None
+        };
         let token_store = MutationTokenStoreSqlite::new(&conn);
         // Consume scoped to the principal AND to this revision: a token is
         // issued to activate ONE candidate and its payload says which, so both
@@ -66,7 +75,13 @@ impl ActivationCoordinator {
             message: e.to_string(),
         })?;
 
-        let sids = self.apply_target_sids(principal);
+        let sids = self.apply_target_sids(configuration.configuration(), principal);
+        if configuration.enabled() && !sids.is_empty() && previous_managed_rules.is_none() {
+            return Err(PolicyError::StorageFailure {
+                operation: "managed_policy.previous_book",
+                message: "the revision cannot be rolled back to any effective book for its subjects".into(),
+            });
+        }
         let attempt_id = self.ids.new_attempt_id();
         let marker = ApplyAttemptMarker {
             attempt_id: attempt_id.clone(),
@@ -85,6 +100,8 @@ impl ActivationCoordinator {
             attempt_id,
             sids,
             previous_revision,
+            configuration: configuration.configuration().clone(),
+            previous_managed_rules,
         })
     }
 
@@ -92,12 +109,13 @@ impl ActivationCoordinator {
     // now the caller.
     pub(super) fn run_pre_flight(
         &self,
+        configuration: &ManagedPolicyConfiguration,
         principal: &str,
         sids: &[String],
         rules_json: &str,
     ) -> PreFlightOutcome {
         let registered_now: std::collections::HashSet<String> =
-            self.apply_target_sids(principal).into_iter().collect();
+            self.apply_target_sids(configuration, principal).into_iter().collect();
         let mut warnings: Vec<PreFlightWarning> = Vec::new();
         let mut failures: Vec<(String, String)> = Vec::new();
         for sid in sids {
@@ -127,7 +145,12 @@ impl ActivationCoordinator {
     /// principals own their own revision, so the set is returned unchanged.
     // `pub(super)` because the impl is split across files and the parent is
     // now the caller.
-    pub(super) fn still_inheriting(&self, principal: &str, sids: &[String]) -> Vec<String> {
+    pub(super) fn still_inheriting(&self, configuration: &ManagedPolicyConfiguration, principal: &str, sids: &[String]) -> Vec<String> {
+        if let Some(owner) = configuration.effective_owner() {
+            let applies = principal == owner.as_stored()
+                || (principal == nrr_storage::BASELINE_PRINCIPAL && self.inherits_baseline(owner.as_stored()));
+            return if applies { sids.to_vec() } else { Vec::new() };
+        }
         if principal != nrr_storage::BASELINE_PRINCIPAL {
             return sids.to_vec();
         }
@@ -466,10 +489,10 @@ impl ActivationCoordinator {
         phase1: &Phase1Outcome,
         sids: &[String],
     ) -> (Vec<String>, Vec<(String, String)>) {
-        let previous_rules_json = phase1
+        let previous_rules_json = phase1.previous_managed_rules.clone().or_else(|| phase1
             .previous_revision
             .as_ref()
-            .map(|r| r.rules_json.clone())
+            .map(|r| r.rules_json.clone()))
             .unwrap_or_else(|| "{}".to_string());
         let mut reverted: Vec<String> = Vec::new();
         let mut failures: Vec<(String, String)> = Vec::new();

@@ -115,6 +115,8 @@ use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 
 use crate::error::PlatformError;
 mod readback_coverage;
+#[cfg(test)]
+mod transition_guard_experiment;
 use crate::types::{
     WfpAction, WfpEngineToken, WfpFilterId, WfpFilterRecord, WfpFilterSpec, WfpLayerKey,
     WfpPrincipal, SERVICE_ACCOUNTS_PRINCIPAL, SERVICE_ACCOUNT_SIDS,
@@ -854,19 +856,20 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
         return None;
     };
 
-    // Weight: only decode `FWP_UINT64`; everything else collapses to 0.
+    // Weight: only decode `FWP_UINT64`; another type or a missing value
+    // leaves this row usable for cleanup but disqualifies address evidence.
     let weight = if row.weight.r#type == FWP_UINT64 {
         // SAFETY: `r#type == FWP_UINT64` selects the `uint64: *mut u64`
         // arm; the pointer is Win32-owned and valid while `row` is.
         let p = unsafe { row.weight.Anonymous.uint64 };
         if p.is_null() {
-            0
+            None
         } else {
             // SAFETY: pointer valid per above.
-            unsafe { *p }
+            Some(unsafe { *p })
         }
     } else {
-        0
+        None
     };
 
     // No app_pattern: the NT-path blob does not reverse to the user's path.
@@ -891,15 +894,38 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
         0 | 1 => (decoded.remote_subnet, remote_subnet_v6, Vec::new()),
         _ => (None, None, decoded.subnets),
     };
+    // Count the conditions that survived the projection, not those visited by
+    // the decoder. An app predicate or another unsupported condition, repeated
+    // scalar condition, or truncated subnet set cannot silently disappear.
+    let represented = usize::from(remote_ip.is_some())
+        + remote_ip_set.len()
+        + remote_ip_set_v6.len()
+        + usize::from(remote_subnet.is_some())
+        + usize::from(remote_subnet_v6.is_some())
+        + remote_subnet_set.len()
+        + usize::from(decoded.remote_port.is_some())
+        + usize::from(decoded.user_sid.is_some())
+        + usize::from(decoded.local_interface_luid.is_some())
+        + usize::from(decoded.ip_protocol.is_some());
+    let expected_flags = match action {
+        WfpAction::Block => FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+        WfpAction::Permit => FWPM_FILTER_FLAGS(0),
+    };
+    let address_projection_complete = represented == row.numFilterConditions as usize
+        && row.subLayerKey == NRR_SUBLAYER_GUID
+        && row.flags == expected_flags
+        && row.providerKey.is_null()
+        && weight.is_some();
     Some(WfpFilterRecord {
         id,
         layer,
         action,
+        address_projection_complete,
         remote_ip,
         remote_ip_set,
         remote_ip_set_v6,
         remote_port: decoded.remote_port,
-        weight,
+        weight: weight.unwrap_or(0),
         user_sid: decoded.user_sid,
         app_pattern: None,
         local_interface_luid: decoded.local_interface_luid,
@@ -1123,13 +1149,6 @@ unsafe fn app_guard_row_matches(
         && app_pair_conditions_match(row, app, user, spec.local_interface_luid)
 }
 
-/// The address a filter names: remote at the local layers, destination at
-/// the forwarding ones.
-fn is_address_key(cond: &FWPM_FILTER_CONDITION0) -> bool {
-    cond.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS
-        || cond.fieldKey == FWPM_CONDITION_IP_DESTINATION_ADDRESS
-}
-
 fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
     let mut out = DecodedConditions::default();
     if row.numFilterConditions == 0 || row.filterCondition.is_null() {
@@ -1143,13 +1162,30 @@ fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
             row.numFilterConditions as usize,
         )
     };
+    // The local and forwarding layers use different address/interface keys.
+    // Only the key we would have emitted for this layer is representable.
+    let forwarding =
+        row.layerKey == FWPM_LAYER_IPFORWARD_V4 || row.layerKey == FWPM_LAYER_IPFORWARD_V6;
+    let address_key = if forwarding {
+        FWPM_CONDITION_IP_DESTINATION_ADDRESS
+    } else {
+        FWPM_CONDITION_IP_REMOTE_ADDRESS
+    };
+    let interface_key = if forwarding {
+        FWPM_CONDITION_IP_FORWARD_INTERFACE
+    } else {
+        FWPM_CONDITION_IP_LOCAL_INTERFACE
+    };
     for cond in slice {
-        if is_address_key(cond) && cond.conditionValue.r#type == FWP_UINT32 {
+        if cond.matchType != FWP_MATCH_EQUAL {
+            continue;
+        }
+        if cond.fieldKey == address_key && cond.conditionValue.r#type == FWP_UINT32 {
             // SAFETY: `r#type == FWP_UINT32` selects the `uint32: u32`
             // arm.
             let host_order = unsafe { cond.conditionValue.Anonymous.uint32 };
             out.v4_hosts.push(Ipv4Addr::from(host_order));
-        } else if is_address_key(cond) && cond.conditionValue.r#type == FWP_V4_ADDR_MASK {
+        } else if cond.fieldKey == address_key && cond.conditionValue.r#type == FWP_V4_ADDR_MASK {
             // Same field key as the exact-host arm above, distinguished by
             // value type. SAFETY: `r#type == FWP_V4_ADDR_MASK` selects the
             // `v4AddrMask: *mut FWP_V4_ADDR_AND_MASK` arm; Win32-owned,
@@ -1158,13 +1194,17 @@ fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
             if !p.is_null() {
                 // SAFETY: pointer valid per above.
                 let am = unsafe { *p };
-                let sub = (Ipv4Addr::from(am.addr), mask_to_prefix(am.mask));
+                let prefix = mask_to_prefix(am.mask);
+                if prefix_to_mask(prefix) != am.mask {
+                    continue;
+                }
+                let sub = (Ipv4Addr::from(am.addr), prefix);
                 out.remote_subnet = Some(sub);
                 if out.subnets.len() < crate::types::MAX_REMOTE_SUBNETS {
                     out.subnets.push((IpAddr::V4(sub.0), sub.1));
                 }
             }
-        } else if is_address_key(cond) && cond.conditionValue.r#type == FWP_V6_ADDR_MASK {
+        } else if cond.fieldKey == address_key && cond.conditionValue.r#type == FWP_V6_ADDR_MASK {
             // IPv6 twin of the subnet arm above (catch-all kill-switch). SAFETY:
             // `r#type == FWP_V6_ADDR_MASK` selects the
             // `v6AddrMask: *mut FWP_V6_ADDR_AND_MASK` arm; Win32-owned, valid
@@ -1173,6 +1213,9 @@ fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
             if !p.is_null() {
                 // SAFETY: pointer valid per above.
                 let am = unsafe { *p };
+                if am.prefixLength > 128 {
+                    continue;
+                }
                 if am.prefixLength == 128 {
                     out.v6_hosts.push(Ipv6Addr::from(am.addr));
                 } else {
@@ -1189,10 +1232,7 @@ fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
             // SAFETY: `r#type == FWP_UINT16` selects the `uint16: u16`
             // arm.
             out.remote_port = Some(unsafe { cond.conditionValue.Anonymous.uint16 });
-        } else if (cond.fieldKey == FWPM_CONDITION_IP_LOCAL_INTERFACE
-            || cond.fieldKey == FWPM_CONDITION_IP_FORWARD_INTERFACE)
-            && cond.conditionValue.r#type == FWP_UINT64
-        {
+        } else if cond.fieldKey == interface_key && cond.conditionValue.r#type == FWP_UINT64 {
             // SAFETY: `r#type == FWP_UINT64` selects the `uint64: *mut u64`
             // arm; the pointer is Win32-owned and valid while `row` is.
             let p = unsafe { cond.conditionValue.Anonymous.uint64 };
@@ -1214,7 +1254,7 @@ fn decode_conditions(row: &FWPM_FILTER0) -> DecodedConditions {
             if !blob.is_null() {
                 // SAFETY: pointer valid per above.
                 let blob = unsafe { *blob };
-                if !blob.data.is_null() {
+                if !blob.data.is_null() && blob.size <= 65536 {
                     // SAFETY: `data` holds `size` bytes for as long as `row`.
                     let sd = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) };
                     out.user_sid = principal_of_user_condition(sd);
@@ -1546,6 +1586,79 @@ fn descriptor_from_sddl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_non_equality_address_condition_never_reports_positive_host_coverage() {
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
+
+        let host = Ipv4Addr::new(192, 0, 2, 1);
+        let mut condition = condition_remote_ip_v4(host);
+        let mut weight = 1u64;
+        let mut row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(WfpFilterId::from_raw(1)),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: NRR_SUBLAYER_GUID,
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                ..FWPM_ACTION0::default()
+            },
+            flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut weight,
+                },
+            },
+            numFilterConditions: 1,
+            filterCondition: &mut condition,
+            ..FWPM_FILTER0::default()
+        };
+        let complete = decode_filter_row(&row).expect("owned filter");
+        assert!(complete.address_projection_complete);
+        assert!(complete.covers_v4(host));
+
+        condition.matchType = FWP_MATCH_NOT_EQUAL;
+        row.filterCondition = &mut condition;
+        let record = decode_filter_row(&row).expect("owned filter remains visible for cleanup");
+        assert!(!record.address_projection_complete);
+        assert!(
+            !record.covers_v4(host),
+            "a NOT_EQUAL condition cannot be observed as an exact-host block"
+        );
+    }
+
+    #[test]
+    fn an_unrepresented_app_condition_never_confirms_address_projection() {
+        let host = Ipv4Addr::new(192, 0, 2, 1);
+        let mut app_bytes = [1u8, 2, 3];
+        let mut app = FWP_BYTE_BLOB {
+            size: app_bytes.len() as u32,
+            data: app_bytes.as_mut_ptr(),
+        };
+        let mut conditions = [condition_remote_ip_v4(host), condition_app_id(&mut app)];
+        let mut weight = 1u64;
+        let row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(WfpFilterId::from_raw(2)),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: NRR_SUBLAYER_GUID,
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_PERMIT,
+                ..FWPM_ACTION0::default()
+            },
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut weight,
+                },
+            },
+            numFilterConditions: conditions.len() as u32,
+            filterCondition: conditions.as_mut_ptr(),
+            ..FWPM_FILTER0::default()
+        };
+        let record = decode_filter_row(&row).expect("owned filter remains visible for cleanup");
+        assert!(record.covers_v4(host));
+        assert!(!record.address_projection_complete);
+    }
 
     #[test]
     fn app_pair_readback_requires_exact_app_user_and_interface_conditions() {

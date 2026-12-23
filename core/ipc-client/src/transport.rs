@@ -34,6 +34,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe, WaitNamedPipeW};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -92,7 +93,10 @@ pub(crate) fn open_pipe(wide: &[u16]) -> Result<HANDLE, u32> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OVERLAPPED
+                | SECURITY_SQOS_PRESENT
+                | SECURITY_IDENTIFICATION
+                | SECURITY_CONTEXT_TRACKING,
             None,
         )
     };

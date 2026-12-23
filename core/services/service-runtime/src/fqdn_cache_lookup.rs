@@ -54,7 +54,7 @@ use nrr_storage::resolution_source::StorageResolutionSource;
 
 /// A DNS placeholder is not evidence that the hostname owns this address.
 /// Keep address literals and independently observed traffic eligible.
-fn usable_cached_address(addr: IpAddr, source: &StorageResolutionSource) -> bool {
+pub(crate) fn usable_cached_address(addr: IpAddr, source: &StorageResolutionSource) -> bool {
     match (addr, source) {
         (
             IpAddr::V4(ip),
@@ -228,6 +228,24 @@ pub trait FqdnCacheLookup: Send + Sync {
         None
     }
 
+    /// Production stores return a snapshot for this principal only. A lookup
+    /// without a snapshot implementation can continue to serve test doubles.
+    fn snapshot_for_principal(
+        &self,
+        _principal: &str,
+    ) -> Result<Option<Arc<FqdnCacheSnapshot>>, String> {
+        Ok(self.snapshot_for_compute())
+    }
+
+    /// A first-contact snapshot restricted to the requested addresses.
+    fn snapshot_for_principal_addresses(
+        &self,
+        _principal: &str,
+        addresses: &[IpAddr],
+    ) -> Result<Option<FqdnCacheSnapshot>, String> {
+        Ok(self.snapshot_for_addresses(addresses))
+    }
+
     /// [`Self::snapshot_for_compute`] cut down to `addresses`, as
     /// [`FqdnCacheSnapshot::scoped_to`] cuts it. An implementation that can
     /// read only those rows does: this is asked on the DNS path.
@@ -369,6 +387,7 @@ fn canonicalize_hostname(input: &str) -> String {
 /// the affected rules, matching the contract for cold-cache reads.
 pub struct SqliteFqdnCacheLookup {
     cache: Arc<Mutex<dyn CacheRepository + Send>>,
+    scoped_principal_cache: bool,
     thresholds: FreshnessThresholds,
     /// See [`ENFORCEMENT_CONFIRMATION_WINDOW`] — how recently an address must
     /// have been confirmed by a live resolution to reach enforcement.
@@ -401,11 +420,19 @@ impl SqliteFqdnCacheLookup {
     ) -> Self {
         Self {
             cache,
+            scoped_principal_cache: false,
             thresholds,
             confirmation_window: ENFORCEMENT_CONFIRMATION_WINDOW,
             sleeps: crate::power_resume::process_sleeps(),
             last_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Enable only with scoped DNS writers and resolvers wired for this service.
+    #[must_use]
+    pub fn with_principal_cache(mut self) -> Self {
+        self.scoped_principal_cache = true;
+        self
     }
 
     /// Read sleeps from `sleeps` instead of the process ledger.
@@ -481,7 +508,7 @@ impl SqliteFqdnCacheLookup {
 /// is unknown, and silently dropping a possibly-live address would thin the
 /// block set. Unknown age fails toward protection, never toward a leak.
 #[inline]
-fn confirmed_since(resolved_at: Option<SystemTime>, cutoff: Option<SystemTime>) -> bool {
+pub(crate) fn confirmed_since(resolved_at: Option<SystemTime>, cutoff: Option<SystemTime>) -> bool {
     match (cutoff, resolved_at) {
         (Some(cutoff), Some(at)) => at >= cutoff,
         _ => true,
@@ -489,6 +516,47 @@ fn confirmed_since(resolved_at: Option<SystemTime>, cutoff: Option<SystemTime>) 
 }
 
 impl FqdnCacheLookup for SqliteFqdnCacheLookup {
+    fn snapshot_for_principal_addresses(
+        &self,
+        principal: &str,
+        addresses: &[IpAddr],
+    ) -> Result<Option<FqdnCacheSnapshot>, String> {
+        if !self.scoped_principal_cache {
+            return Ok(self.snapshot_for_addresses(addresses));
+        }
+        Ok(self
+            .snapshot_for_principal(principal)?
+            .map(|snapshot| snapshot.scoped_to(addresses)))
+    }
+
+    fn snapshot_for_principal(
+        &self,
+        principal: &str,
+    ) -> Result<Option<Arc<FqdnCacheSnapshot>>, String> {
+        if !self.scoped_principal_cache {
+            return Ok(self.snapshot_for_compute());
+        }
+        // Never substitute the legacy shared cache when scoped reads fail.
+        // An oversized or unavailable snapshot is cold rather than partial.
+        const MAX_PRINCIPAL_SNAPSHOT_ROWS: usize = 100_000;
+        let rows = self
+            .cache
+            .lock()
+            .map_err(|_| "DNS cache lock poisoned".to_owned())?
+            .snapshot_resolutions_for(principal, MAX_PRINCIPAL_SNAPSHOT_ROWS)
+            .map_err(|error| error.to_string())?;
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut snapshot = FqdnCacheSnapshot::empty();
+        for (host, addr, resolved_at, source) in rows {
+            if confirmed_since(Some(resolved_at), cutoff) && usable_cached_address(addr, &source) {
+                snapshot.by_hostname.entry(host).or_default().push(addr);
+            }
+        }
+        snapshot.hostnames_by_recency = snapshot.by_hostname.keys().cloned().collect();
+        snapshot.hostnames_by_recency.sort_unstable();
+        Ok(Some(Arc::new(snapshot)))
+    }
+
     fn snapshot_for_compute(&self) -> Option<Arc<FqdnCacheSnapshot>> {
         // Read before the snapshot: a write in between leaves the kept one
         // fresher than its generation, never staler.
@@ -988,6 +1056,91 @@ mod suffix_index_tests {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn first_contact_snapshot_contains_only_requested_addresses() {
+        let store = confirmation_store();
+        let wanted = Ipv4Addr::new(10, 77, 0, 1);
+        seed(&store, "wanted.example", wanted, SystemTime::now());
+        seed(
+            &store,
+            "other.example",
+            Ipv4Addr::new(10, 77, 0, 2),
+            SystemTime::now(),
+        );
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let lookup = SqliteFqdnCacheLookup::new(cache, FreshnessThresholds::default_production());
+        let snapshot = lookup
+            .snapshot_for_principal_addresses("S-1-5-21-1", &[IpAddr::V4(wanted)])
+            .expect("read")
+            .expect("indexed snapshot");
+        assert_eq!(
+            snapshot.ips_for_hostname("wanted.example"),
+            [IpAddr::V4(wanted)]
+        );
+        assert!(snapshot.ips_for_hostname("other.example").is_empty());
+        let scoped = lookup.with_principal_cache();
+        assert!(scoped
+            .snapshot_for_principal_addresses("", &[IpAddr::V4(wanted)])
+            .is_err());
+        assert!(scoped
+            .snapshot_for_principal_addresses("S-1-5-21-1", &[IpAddr::V4(wanted)])
+            .expect("scoped read")
+            .expect("scoped snapshot")
+            .ips_for_hostname("wanted.example")
+            .is_empty());
+    }
+
+    #[test]
+    fn principal_snapshots_do_not_mix_answers_for_the_same_hostname() {
+        use nrr_storage::dto::ResolutionEntry;
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::resolution_source::StorageResolutionSource;
+        use nrr_storage::store::SqliteCacheStore;
+
+        let runner = SqliteMigrationRunner::for_cache_db(
+            rusqlite::Connection::open_in_memory().expect("open"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let thresholds = FreshnessThresholds::default_production();
+        let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
+        for (principal, last) in [("S-1-5-21-1", 1), ("S-1-5-21-2", 2)] {
+            store
+                .upsert_resolution_for(
+                    principal,
+                    ResolutionEntry {
+                        canonical_hostname: "same.example".into(),
+                        raw_hostname_sample: None,
+                        resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 1, 1, last))],
+                        ttl_seconds: Some(300),
+                        source: StorageResolutionSource::Dns,
+                        resolved_at: SystemTime::now(),
+                        active_revision_id: None,
+                    },
+                )
+                .expect("write scoped answer");
+        }
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let lookup = SqliteFqdnCacheLookup::new(cache, thresholds).with_principal_cache();
+        for (principal, last) in [("S-1-5-21-1", 1), ("S-1-5-21-2", 2)] {
+            let snapshot = lookup
+                .snapshot_for_principal(principal)
+                .expect("read")
+                .expect("scoped snapshot");
+            assert_eq!(
+                snapshot.ips_for_hostname("same.example"),
+                vec![IpAddr::V4(Ipv4Addr::new(10, 1, 1, last))]
+            );
+        }
+        assert!(lookup
+            .snapshot_for_principal("S-1-5-21-3")
+            .expect("read")
+            .expect("empty scoped snapshot")
+            .ips_for_hostname("same.example")
+            .is_empty());
+        assert!(lookup.snapshot_for_principal("").is_err());
+    }
 
     #[test]
     fn mock_returns_empty_for_unknown_hostname() {

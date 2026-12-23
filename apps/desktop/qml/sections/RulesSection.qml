@@ -230,7 +230,7 @@ ColumnLayout {
     /// disabling the buttons is a courtesy rather than the only barrier.
     function _refuseWhenLocked() {
         if (!section.rulesLocked) return false
-        root.statusLine = root.tr("errors.rules-locked",
+        root.statusLine = root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText : root.tr("errors.rules-locked",
             "Your administrator manages the routing rules on this computer, so they cannot be changed here.")
         return true
     }
@@ -1222,7 +1222,7 @@ ColumnLayout {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: root.tr("rules.locked.banner-title",
+                    text: root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText : root.tr("rules.locked.banner-title",
                         "Rules are managed by your administrator")
                     color: root.textColor
                     font.bold: true
@@ -1231,6 +1231,7 @@ ColumnLayout {
             }
             Label {
                 Layout.fillWidth: true
+                visible: !root.managedPolicyRecoveryRequired
                 text: root.tr("rules.locked.banner-body",
                     "Changing rules is turned off on this computer. You can still view, search and save them to a file.")
                 color: root.mutedTextColor
@@ -1630,8 +1631,8 @@ ColumnLayout {
             enabled: !root.mutationsModel.hasInFlight && !section.rulesLocked
             ToolTip.visible: hovered && !enabled
             ToolTip.text: section.rulesLocked
-                ? root.tr("rules.locked.banner-body",
-                    "Changing rules is turned off on this computer. You can still view, search and save them to a file.")
+                ? (root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText : root.tr("rules.locked.banner-body",
+                    "Changing rules is turned off on this computer. You can still view, search and save them to a file."))
                 : root.tr(
                     "mutations.in-progress-tooltip",
                     "Another operation is in progress. Wait for it to finish.")

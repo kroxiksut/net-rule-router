@@ -372,7 +372,11 @@ impl ProductionPrincipalPlanSource {
         principal: &UserPrincipal,
         availability: ChannelAvailability,
     ) -> Option<(EnforcementPlan, PlanCoverage)> {
-        self.plan_over(principal, availability, || {
+        let snapshot = self
+            .fqdn_cache
+            .snapshot_for_principal(principal.as_stored())
+            .ok()?;
+        self.plan_over(principal, availability, snapshot, || {
             self.rules.active_rules_for(principal.as_stored())
         })
     }
@@ -384,6 +388,7 @@ impl ProductionPrincipalPlanSource {
         &self,
         principal: &UserPrincipal,
         availability: ChannelAvailability,
+        snapshot: Option<Arc<crate::fqdn_cache_lookup::FqdnCacheSnapshot>>,
         read_rules: impl FnOnce() -> Option<ActiveRulesSnapshot>,
     ) -> Option<(EnforcementPlan, PlanCoverage)> {
         let stored = principal.as_stored();
@@ -399,7 +404,7 @@ impl ProductionPrincipalPlanSource {
             }
             publish_ipv6_disposition(stored, None);
             // Routing needs connections; a deny does not.
-            return self.plan_denies_without_policy(principal, read_rules);
+            return self.plan_denies_without_policy(principal, snapshot, read_rules);
         };
         timings.mark("policy");
         self.note_pass_links(stored, &policy);
@@ -427,7 +432,6 @@ impl ProductionPrincipalPlanSource {
         );
         // One reading of the cache for the whole plan: the book walks below ask
         // it per host, and against SQLite each ask is a locked query.
-        let snapshot = self.fqdn_cache.snapshot_for_compute();
         let cache = crate::fqdn_cache_lookup::snapshot_or_live(
             snapshot.as_deref(),
             self.fqdn_cache.as_ref(),
@@ -709,6 +713,7 @@ impl ProductionPrincipalPlanSource {
     fn plan_denies_without_policy(
         &self,
         principal: &UserPrincipal,
+        snapshot: Option<Arc<crate::fqdn_cache_lookup::FqdnCacheSnapshot>>,
         read_rules: impl FnOnce() -> Option<ActiveRulesSnapshot>,
     ) -> Option<(EnforcementPlan, PlanCoverage)> {
         let stored = principal.as_stored();
@@ -718,7 +723,6 @@ impl ProductionPrincipalPlanSource {
             self.publish_conflicts(stored, None);
             return None;
         };
-        let snapshot = self.fqdn_cache.snapshot_for_compute();
         let cache = crate::fqdn_cache_lookup::snapshot_or_live(
             snapshot.as_deref(),
             self.fqdn_cache.as_ref(),
@@ -1203,7 +1207,16 @@ impl ProductionPrincipalPlanSource {
         }
         // Only the rows on these addresses: the plan decides about them as
         // over the whole cache, at the cost of the few hosts on them.
-        let scoped = self.fqdn_cache.snapshot_for_addresses(addresses);
+        let scoped = match self
+            .fqdn_cache
+            .snapshot_for_principal_addresses(stored, addresses)
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(target: "nrr::enforcement", error = %error, "first-contact DNS cache unavailable");
+                return Vec::new();
+            }
+        };
         let cache =
             crate::fqdn_cache_lookup::snapshot_or_live(scoped.as_ref(), self.fqdn_cache.as_ref());
         let denied = crate::secondary_ip_policy::secondary_ip_denylist(
@@ -1979,8 +1992,18 @@ impl PrincipalPlanSource for ProductionPrincipalPlanSource {
                 0,
             ),
         };
+        let snapshot = match self
+            .fqdn_cache
+            .snapshot_for_principal(principal.as_stored())
+        {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                self.pass_inputs.carry(principal.as_stored());
+                return PlanRead::Unreadable(reason);
+            }
+        };
         let planned = self
-            .plan_over(principal, availability, || rules)
+            .plan_over(principal, availability, snapshot, || rules)
             .map(planned_policy);
         // A policy that could not be read answered like an absent one, and the
         // denies-only plan it produced would withdraw the rest.

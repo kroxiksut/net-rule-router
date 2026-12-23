@@ -276,7 +276,8 @@ ColumnLayout {
                                 wrapMode: Text.Wrap
                                 color: root.mutedTextColor
                                 text: root.uiRevision >= 0
-                                    ? root.tr("rules.locked.banner-title", "Rules are managed by your administrator")
+                                    ? (root.managedPolicyRecoveryRequired ? root.managedPolicyRecoveryText
+                                        : root.tr("rules.locked.banner-title", "Rules are managed by your administrator"))
                                     : ""
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: text
