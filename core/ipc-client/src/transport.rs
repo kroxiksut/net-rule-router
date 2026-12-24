@@ -240,7 +240,7 @@ impl PipeIo {
                 let wait = unsafe { WaitForSingleObject(self.event, wait_ms) };
                 if wait == WAIT_OBJECT_0 {
                     // A completed wait can resume after the deadline under load.
-                    if !deadline.is_some_and(|d| Instant::now() >= d) && !self.aborted() {
+                    if deadline.is_none_or(|d| Instant::now() < d) && !self.aborted() {
                         // SAFETY: the operation completed; `overlapped` is still alive.
                         unsafe {
                             return GetOverlappedResult(self.handle, overlapped, bytes, false)
