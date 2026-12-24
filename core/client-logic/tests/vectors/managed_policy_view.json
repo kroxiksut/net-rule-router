@@ -13,7 +13,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -35,7 +35,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -57,7 +57,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -79,7 +79,7 @@
         "rulesLocked": true,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -101,7 +101,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -123,7 +123,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -145,7 +145,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -167,7 +167,7 @@
         "rulesLocked": false,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     },
     {
@@ -190,7 +190,7 @@
         "rulesLocked": true,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": true
+        "recoveryRequired": true, "lastTransitionPhase": null
       }
     },
     {
@@ -213,7 +213,31 @@
         "rulesLocked": true,
         "configurationSupported": false,
         "enforcementConfirmed": false,
-        "recoveryRequired": true
+        "recoveryRequired": true, "lastTransitionPhase": null
+      }
+    },
+    {
+      "name": "a committed journal step still requires recovery and proves no live enforcement",
+      "input": {
+        "status": {
+          "enabled": true,
+          "revision": "2",
+          "selected-owner": "unix:uid:1000",
+          "caller-is-owner": false,
+          "configuration-supported": true,
+          "enforcement-confirmed": true,
+          "recovery-required": true,
+          "last-transition-phase": "committed"
+        }
+      },
+      "expected": {
+        "mode": "managed",
+        "owner": "unix:uid:1000",
+        "canRequest": false,
+        "rulesLocked": true,
+        "configurationSupported": false,
+        "enforcementConfirmed": false,
+        "recoveryRequired": true, "lastTransitionPhase": "committed"
       }
     },
     {
@@ -235,7 +259,7 @@
         "rulesLocked": true,
         "configurationSupported": true,
         "enforcementConfirmed": true,
-        "recoveryRequired": false
+        "recoveryRequired": false, "lastTransitionPhase": null
       }
     }
   ]

@@ -9,6 +9,7 @@ GroupBox {
     property var answer: null
     property bool expanded: false
     property bool loading: false
+    property bool loadFailed: false
     property bool submitting: false
     property int serial: 0
     property string lastRootPolicy: ""
@@ -25,6 +26,7 @@ GroupBox {
         serial += 1
         answer = null
         loading = false
+        loadFailed = false
         submitting = false
         if (addressField) addressField.text = ""
         if (routeBox) routeBox.currentIndex = -1
@@ -41,17 +43,19 @@ GroupBox {
     function refresh() {
         if (loading || submitting || !serviceOnline || typeof root.rpc.rpcManagedPolicyRequestsList !== "function") return
         var corr = root.rpc.rpcManagedPolicyRequestsList()
-        if (!corr) { answer = null; return }
+        if (!corr) { answer = null; loadFailed = true; return }
         var statusSerial = typeof root.reserveManagedPolicyStatusRead === "function"
             ? root.reserveManagedPolicyStatusRead() : 0
         var current = ++serial
         loading = true
+        loadFailed = false
         answer = null
         root.rpc.registerRpcCallback(corr, function(ok, payload, code, msg) {
             if (current !== panel.serial) return
             panel.loading = false
             panel.answer = ok && payload && Pure.managedPolicyView(payload.policy).mode !== "unknown"
                 ? payload : null
+            panel.loadFailed = panel.answer === null
             if (panel.answer !== null && typeof root.adoptManagedPolicyStatus === "function") {
                 var previousIdentity = panel.lastRootPolicy
                 panel.lastRootPolicy = panel.policyIdentity(payload.policy)
@@ -271,6 +275,15 @@ GroupBox {
                 text: expanded ? root.tr("action.hide-details", "Hide details") : root.tr("action.show-details", "Show details")
                 onClicked: panel.expanded = !panel.expanded
             }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            visible: panel.loadFailed
+            wrapMode: Text.WordWrap
+            color: root.mutedTextColor
+            text: root.tr("managed-policy.requests.load-failed", "Could not read managed policy requests. Try Refresh.")
         }
 
         ColumnLayout {

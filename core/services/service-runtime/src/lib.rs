@@ -140,6 +140,7 @@ pub mod machine_scoped;
 pub mod main_route_verdicts;
 mod managed_policy_authority;
 pub mod managed_policy_request_decision;
+pub mod managed_policy_transition;
 pub mod managers;
 pub mod navigation_registry;
 mod net_filter;

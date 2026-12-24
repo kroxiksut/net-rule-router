@@ -19,6 +19,22 @@ pub struct ManagedPolicyStatusResponse {
     /// configuration was already committed.
     #[serde(default)]
     pub recovery_required: bool,
+    /// Last durable journal step. This is not evidence of live OS protection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transition_phase: Option<ManagedPolicyTransitionPhaseDto>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedPolicyTransitionPhaseDto {
+    Prepared,
+    Guarded,
+    Applying,
+    Verified,
+    Committed,
+    Restored,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

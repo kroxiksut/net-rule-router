@@ -64,7 +64,13 @@ fn on_screen(fake: &FakeService) -> AppState {
 fn rule_calls(fake: &FakeService) -> Vec<IpcOperationName> {
     fake.operations()
         .into_iter()
-        .filter(|op| !matches!(op, IpcOperationName::ServiceStabilityConfigGet | IpcOperationName::ManagedPolicyStatusGet))
+        .filter(|op| {
+            !matches!(
+                op,
+                IpcOperationName::ServiceStabilityConfigGet
+                    | IpcOperationName::ManagedPolicyStatusGet
+            )
+        })
         .collect()
 }
 

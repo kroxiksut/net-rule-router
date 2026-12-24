@@ -4,6 +4,7 @@ use nrr_domain::user_principal::BASELINE_PRINCIPAL;
 use nrr_shared::ipc::IpcOperationName;
 use nrr_shared::ipc_payloads::MutationKind;
 use nrr_storage::managed_policy::ManagedPolicyRepository;
+use nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase;
 use rusqlite::Connection;
 
 use crate::ipc::{IpcError, IpcErrorCode, IpcRequestContext, IpcRequestEnvelope};
@@ -18,8 +19,8 @@ pub(crate) fn load(conn: &Connection) -> Result<ManagedPolicySnapshot, String> {
 }
 
 pub(crate) fn load_for_write(conn: &Connection) -> Result<ManagedPolicySnapshot, String> {
-    let (snapshot, recovery_required) = load_for_status(conn)?;
-    if recovery_required {
+    let (snapshot, phase) = load_for_status(conn)?;
+    if phase.is_some() {
         return Err(
             "the managed policy transition must be reconciled before another policy write".into(),
         );
@@ -29,7 +30,9 @@ pub(crate) fn load_for_write(conn: &Connection) -> Result<ManagedPolicySnapshot,
 
 /// Read the published configuration and its pending-recovery state in the
 /// same storage transaction. No persisted phase proves live protection.
-pub(crate) fn load_for_status(conn: &Connection) -> Result<(ManagedPolicySnapshot, bool), String> {
+pub(crate) fn load_for_status(
+    conn: &Connection,
+) -> Result<(ManagedPolicySnapshot, Option<ManagedPolicyTransitionPhase>), String> {
     use nrr_storage::managed_policy_transition::{
         ManagedPolicyRecoveryState, ManagedPolicyTransitionRepository,
     };
@@ -37,9 +40,13 @@ pub(crate) fn load_for_status(conn: &Connection) -> Result<(ManagedPolicySnapsho
         .recovery_state()
         .map_err(|error| error.to_string())?
     {
-        ManagedPolicyRecoveryState::Stable(snapshot) => Ok((snapshot, false)),
-        ManagedPolicyRecoveryState::RestorePrevious(record) => Ok((record.previous, true)),
-        ManagedPolicyRecoveryState::ReconcileCommitted(record) => Ok((record.proposed, true)),
+        ManagedPolicyRecoveryState::Stable(snapshot) => Ok((snapshot, None)),
+        ManagedPolicyRecoveryState::RestorePrevious(record) => {
+            Ok((record.previous, Some(record.phase)))
+        }
+        ManagedPolicyRecoveryState::ReconcileCommitted(record) => {
+            Ok((record.proposed, Some(record.phase)))
+        }
     }
 }
 

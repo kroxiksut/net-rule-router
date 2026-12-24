@@ -91,6 +91,12 @@ jobs:
           arch: linux_gcc_64
           cache: true
 
+      - name: Check shared contracts early
+        run: |
+          cargo test --locked -p nrr-shared --test localization_keys --test release_workflow
+          cargo test --locked -p nrr-platform-windows --test dll_search
+          cargo test --locked -p nrr-service-runtime --test acceptance_gui_service_integration --test background_tasks_in_health --test ipc_handlers_test --test rules_read_boundary --test stored_settings_have_readers
+
       - name: Run quality baseline
         # Same gates in the same order as the Windows job: qmllint, fmt, clippy
         # with warnings denied, the full test suite, then cargo-deny.

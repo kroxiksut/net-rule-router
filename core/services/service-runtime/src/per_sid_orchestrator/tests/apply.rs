@@ -22,7 +22,9 @@ fn unreadable_principal_cache_rejects_filter_computation() {
     let sid = "S-1-5-21-cache-failure";
     policies.set(sid, snap_full("Wi-Fi", "TAP"));
     rules.set(rules_with_n_primary_ips(2));
-    Arc::get_mut(&mut orch).expect("exclusive fixture").fqdn_cache = Arc::new(UnreadableCache);
+    Arc::get_mut(&mut orch)
+        .expect("exclusive fixture")
+        .fqdn_cache = Arc::new(UnreadableCache);
     assert!(matches!(
         orch.compute_filters_for_sid(sid, false, None, ComputeIntent::Preview),
         Err(OrchestratorError::CacheUnreadable(_))
@@ -46,7 +48,10 @@ fn filter_compute_requests_the_target_principals_cache() {
             &self,
             principal: &str,
         ) -> Result<Option<Arc<FqdnCacheSnapshot>>, String> {
-            self.0.lock().expect("observations").push(principal.to_owned());
+            self.0
+                .lock()
+                .expect("observations")
+                .push(principal.to_owned());
             Ok(None)
         }
     }
@@ -56,9 +61,10 @@ fn filter_compute_requests_the_target_principals_cache() {
     policies.set(sid, snap_full("Wi-Fi", "TAP"));
     rules.set(rules_with_n_primary_ips(2));
     let cache = Arc::new(ObservedCache(Mutex::new(Vec::new())));
-    Arc::get_mut(&mut orch).expect("exclusive fixture").fqdn_cache = cache.clone();
-    orch
-        .compute_filters_for_sid(sid, false, None, ComputeIntent::Preview)
+    Arc::get_mut(&mut orch)
+        .expect("exclusive fixture")
+        .fqdn_cache = cache.clone();
+    orch.compute_filters_for_sid(sid, false, None, ComputeIntent::Preview)
         .expect("compute");
     assert_eq!(*cache.0.lock().expect("observations"), [sid]);
 }

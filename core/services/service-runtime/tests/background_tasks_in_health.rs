@@ -307,6 +307,15 @@ const THREADS: &[(&str, &str, usize, Verdict)] = &[
     ),
     (
         "service-runtime/src/dns_compatibility.rs",
+        "nrr-dns-automatic-recheck",
+        1,
+        Verdict::Bounded(
+            "one coalesced scheduler sleeps at most the recheck cooldown, then requests \
+             bounded compatibility checks for the limited set of principals",
+        ),
+    ),
+    (
+        "service-runtime/src/dns_compatibility.rs",
         "nrr-dns-compatibility-check",
         1,
         Verdict::Bounded(

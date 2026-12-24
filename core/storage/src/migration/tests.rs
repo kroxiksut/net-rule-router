@@ -386,33 +386,48 @@ fn managed_policy_upgrade_preserves_independent_books_and_assigns_nobody() {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).expect("managed mode must have an explicit disabled state");
     assert_eq!(mode, (0, None, 0));
-    let books: Vec<(String, String)> = conn.prepare(
-        "SELECT principal, revision_id FROM revisions ORDER BY principal",
-    ).expect("books query").query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .expect("personal books").collect::<rusqlite::Result<_>>().expect("read books");
-    assert_eq!(books, vec![
-        ("S-1-5-21-11-22-33-1001".to_owned(), "book-a".to_owned()),
-        ("S-1-5-21-11-22-33-1002".to_owned(), "book-b".to_owned()),
-    ]);
+    let books: Vec<(String, String)> = conn
+        .prepare("SELECT principal, revision_id FROM revisions ORDER BY principal")
+        .expect("books query")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("personal books")
+        .collect::<rusqlite::Result<_>>()
+        .expect("read books");
+    assert_eq!(
+        books,
+        vec![
+            ("S-1-5-21-11-22-33-1001".to_owned(), "book-a".to_owned()),
+            ("S-1-5-21-11-22-33-1002".to_owned(), "book-b".to_owned()),
+        ]
+    );
 }
 
 #[test]
 fn managed_policy_schema_rejects_enabling_without_a_selected_owner() {
     let dir = tempfile::tempdir().expect("temp dir");
     let runner = state_runner(&dir);
-    runner.run_pending_migrations().expect("migrate fresh database");
+    runner
+        .run_pending_migrations()
+        .expect("migrate fresh database");
     let conn = runner.into_connection();
-    for (enabled, owner) in [(1, None), (1, Some("")), (1, Some("__baseline__")), (2, None)] {
+    for (enabled, owner) in [
+        (1, None),
+        (1, Some("")),
+        (1, Some("__baseline__")),
+        (2, None),
+    ] {
         assert!(conn.execute(
             "UPDATE managed_policy_configuration SET enabled = ?1, owner_principal = ?2 WHERE id = 1",
             rusqlite::params![enabled, owner],
         ).is_err());
     }
-    let mode: (i64, Option<String>) = conn.query_row(
-        "SELECT enabled, owner_principal FROM managed_policy_configuration WHERE id = 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).expect("invalid writes must preserve the initial state");
+    let mode: (i64, Option<String>) = conn
+        .query_row(
+            "SELECT enabled, owner_principal FROM managed_policy_configuration WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("invalid writes must preserve the initial state");
     assert_eq!(mode, (0, None));
 }
 
@@ -432,9 +447,11 @@ fn managed_request_upgrade_keeps_automatic_candidates_separate() {
     current.run_pending_migrations().expect("upgrade");
     assert!(current.verify_schema().expect("schema").is_ok());
     let conn = current.into_connection();
-    let request_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM managed_policy_requests", [], |r| r.get(0),
-    ).expect("new review-only queue");
+    let request_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM managed_policy_requests", [], |r| {
+            r.get(0)
+        })
+        .expect("new review-only queue");
     assert_eq!(request_count, 0);
     conn.execute(
         "INSERT INTO managed_policy_requests (requester_principal, owner_principal, owner_revision, address_kind,
@@ -443,10 +460,13 @@ fn managed_request_upgrade_keeps_automatic_candidates_separate() {
           'secondary', 'manual-access-needed', 'none', NULL, 101, 102, 'pending', 101)",
         [],
     ).expect("one review-only request");
-    let candidates: Vec<String> = conn.prepare(
-        "SELECT candidate_id FROM auto_rule_pending_candidates",
-    ).expect("automatic candidates").query_map([], |r| r.get(0))
-        .expect("query candidates").collect::<rusqlite::Result<_>>().expect("read candidates");
+    let candidates: Vec<String> = conn
+        .prepare("SELECT candidate_id FROM auto_rule_pending_candidates")
+        .expect("automatic candidates")
+        .query_map([], |r| r.get(0))
+        .expect("query candidates")
+        .collect::<rusqlite::Result<_>>()
+        .expect("read candidates");
     assert_eq!(candidates, vec!["automatic-1".to_owned()]);
 }
 
@@ -461,7 +481,10 @@ fn upgrade_from_v88_keeps_snapshot_and_refuses_v88_reader() {
     let upgraded = state_runner(&dir);
     let latest = STATE_MIGRATIONS.last().expect("catalog").version;
     assert_eq!(
-        upgraded.run_pending_migrations().expect("upgrade").to_version,
+        upgraded
+            .run_pending_migrations()
+            .expect("upgrade")
+            .to_version,
         latest
     );
     drop(upgraded);

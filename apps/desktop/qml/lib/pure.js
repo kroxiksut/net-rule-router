@@ -5020,23 +5020,27 @@ function fullResetNext(canElevate, done) {
 function managedPolicyView(status) {
     var unknown = {mode: "unknown", owner: null, canRequest: false,
         rulesLocked: false, configurationSupported: false, enforcementConfirmed: false,
-        recoveryRequired: false}
+        recoveryRequired: false, lastTransitionPhase: null}
     if (!status || typeof status.enabled !== "boolean"
             || typeof status.revision !== "string"
             || typeof status["caller-is-owner"] !== "boolean"
             || typeof status["configuration-supported"] !== "boolean"
             || typeof status["enforcement-confirmed"] !== "boolean"
             || (status["recovery-required"] !== undefined
-                && typeof status["recovery-required"] !== "boolean")) return unknown
+                && typeof status["recovery-required"] !== "boolean")
+            || (status["last-transition-phase"] != null
+                && typeof status["last-transition-phase"] !== "string")) return unknown
     var selected = status["selected-owner"]
     if (selected !== null && selected !== undefined && typeof selected !== "string") return unknown
     var owner = typeof selected === "string" && selected !== "" ? selected : null
     if ((status.enabled && owner === null) || (!status.enabled && status["caller-is-owner"])) return unknown
     var restricted = status.enabled && !status["caller-is-owner"]
     var recovery = status["recovery-required"] === true
+    var phase = status["last-transition-phase"]
+    var knownPhases = ["prepared", "guarded", "applying", "verified", "committed", "restored"]
     return {mode: status.enabled ? "managed" : "independent", owner: owner,
         canRequest: restricted && !recovery, rulesLocked: restricted || recovery,
         configurationSupported: status["configuration-supported"] && !recovery,
         enforcementConfirmed: status["enforcement-confirmed"] && !recovery,
-        recoveryRequired: recovery}
+        recoveryRequired: recovery, lastTransitionPhase: recovery && knownPhases.indexOf(phase) >= 0 ? phase : null}
 }

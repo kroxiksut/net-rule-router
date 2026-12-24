@@ -1704,6 +1704,10 @@ fn production_handlers_register_every_operation_in_catalog() {
                 serde_json::json!({"expected-revision":"0", "address":"site.example", "desired-route":"secondary", "reason":"manual-access-needed"}),
                 None,
             ),
+            IpcOperationName::ManagedPolicyRequestsReject => (
+                serde_json::json!({"request-id":"1", "expected-policy-revision":"0"}),
+                None,
+            ),
             // ExplainGet requires exactly one of
             // decision-id / input-sample. Synthetic with empty fields
             // is a valid request — the facade returns Unavailable.
@@ -1716,8 +1720,15 @@ fn production_handlers_register_every_operation_in_catalog() {
             env.confirmation_token = token.map(|t: &str| t.to_string());
         }
         let mut context = elevated_gui_ctx();
-        if matches!(op, IpcOperationName::ManagedPolicyStatusGet | IpcOperationName::ManagedPolicyRequestsList | IpcOperationName::ManagedPolicyRequestsSubmit) {
-            context.caller_principal = Some(nrr_service_runtime::UserPrincipal::from_linux_uid(1000));
+        if matches!(
+            op,
+            IpcOperationName::ManagedPolicyStatusGet
+                | IpcOperationName::ManagedPolicyRequestsList
+                | IpcOperationName::ManagedPolicyRequestsSubmit
+                | IpcOperationName::ManagedPolicyRequestsReject
+        ) {
+            context.caller_principal =
+                Some(nrr_service_runtime::UserPrincipal::from_linux_uid(1000));
         }
         let resp = router.dispatch(env, context);
 
@@ -1738,6 +1749,8 @@ fn production_handlers_register_every_operation_in_catalog() {
                 | IpcOperationName::CtlConnectionPreview
                 | IpcOperationName::CtlConnectionPropose
                 | IpcOperationName::CtlRulesPreview
+                | IpcOperationName::CtlSecuritySummary
+                | IpcOperationName::CtlSecurityAlertsList
         ) {
             let err = resp
                 .error

@@ -397,7 +397,8 @@ impl RulesState {
     }
 
     fn managed_locked(&self) -> bool {
-        nrr_client_logic::managed_policy::managed_policy_view(self.managed_policy_status.as_ref()).rules_locked
+        nrr_client_logic::managed_policy::managed_policy_view(self.managed_policy_status.as_ref())
+            .rules_locked
     }
 
     fn permission_locked(&self) -> bool {
@@ -855,7 +856,9 @@ fn load(app: &mut AppState) {
     // Read the lock before a pending form opens. The Linux service exposes
     // it even though the full stability settings page is unavailable there.
     app.outbox.push(apply::edit_permission_job());
-    app.outbox.push(crate::screens::managed_policy::status_job(app.dns_connection_generation));
+    app.outbox.push(crate::screens::managed_policy::status_job(
+        app.dns_connection_generation,
+    ));
     app.outbox.push(apply::load_job(app.rules.baseline));
 }
 

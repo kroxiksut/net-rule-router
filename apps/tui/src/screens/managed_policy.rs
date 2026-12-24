@@ -36,6 +36,40 @@ pub const VERIFICATION_UNCONFIRMED: Key = key(
     "managed-policy.verification-unconfirmed",
     "Enforcement of this configured mode has not been confirmed.",
 );
+pub const TRANSITION_NOTE: Key = key(
+    "managed-policy.transition.note",
+    "The journal does not confirm current network protection.",
+);
+
+pub fn transition_key(phase: &str) -> Option<Key> {
+    Some(match phase {
+        "prepared" => key(
+            "managed-policy.transition.prepared",
+            "Last recorded step: prepared",
+        ),
+        "guarded" => key(
+            "managed-policy.transition.guarded",
+            "Last recorded step: guard recorded",
+        ),
+        "applying" => key(
+            "managed-policy.transition.applying",
+            "Last recorded step: applying",
+        ),
+        "verified" => key(
+            "managed-policy.transition.verified",
+            "Last recorded step: verification recorded",
+        ),
+        "committed" => key(
+            "managed-policy.transition.committed",
+            "Last recorded step: committed",
+        ),
+        "restored" => key(
+            "managed-policy.transition.restored",
+            "Last recorded step: restored",
+        ),
+        _ => return None,
+    })
+}
 
 pub fn mode_key(mode: &str) -> Key {
     match mode {

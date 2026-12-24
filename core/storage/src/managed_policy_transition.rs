@@ -215,7 +215,10 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         let Some(record) = Self::read_for(&tx, id)? else {
             return Ok(false);
         };
-        if record.phase == ManagedPolicyTransitionPhase::Committed {
+        if matches!(
+            record.phase,
+            ManagedPolicyTransitionPhase::Committed | ManagedPolicyTransitionPhase::Restored
+        ) {
             return Ok(false);
         }
         Self::write_phase(&tx, &record, ManagedPolicyTransitionPhase::Restored, now_ms)?;
@@ -451,6 +454,23 @@ mod tests {
             panic!("a new attempt");
         };
         record
+    }
+
+    #[test]
+    fn repeated_restore_does_not_rewrite_the_recorded_completion_time() {
+        let (_dir, conn) = migrated();
+        let record = prepared(&conn, &enabled(1001));
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        assert!(journal.mark_restored(record.id, 20).expect("first restore"));
+        assert!(!journal
+            .mark_restored(record.id, 30)
+            .expect("replayed restore"));
+        let ManagedPolicyRecoveryState::RestorePrevious(restored) =
+            journal.recovery_state().expect("read restored attempt")
+        else {
+            panic!("restored attempt must remain pending retirement");
+        };
+        assert_eq!(restored.updated_at_ms, 20);
     }
 
     #[test]

@@ -13,6 +13,18 @@ GroupBox {
 
     Component.onCompleted: if (typeof root.refreshManagedPolicyStatus === "function") root.refreshManagedPolicyStatus()
 
+    function transitionLabel(phase) {
+        var labels = {
+            "prepared": root.tr("managed-policy.transition.prepared", "Last recorded step: prepared"),
+            "guarded": root.tr("managed-policy.transition.guarded", "Last recorded step: guard recorded"),
+            "applying": root.tr("managed-policy.transition.applying", "Last recorded step: applying"),
+            "verified": root.tr("managed-policy.transition.verified", "Last recorded step: verification recorded"),
+            "committed": root.tr("managed-policy.transition.committed", "Last recorded step: committed"),
+            "restored": root.tr("managed-policy.transition.restored", "Last recorded step: restored")
+        }
+        return labels[phase] || ""
+    }
+
     ColumnLayout {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -66,6 +78,22 @@ GroupBox {
             Layout.preferredWidth: 0
             visible: view.recoveryRequired
             text: root.tr("managed-policy.recovery-required", "Managed policy recovery is required. Rule changes, new requests and request decisions are paused until recovery completes.")
+            color: root.mutedTextColor
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            visible: view.recoveryRequired && !!view.lastTransitionPhase
+            text: panel.transitionLabel(view.lastTransitionPhase)
+            color: root.mutedTextColor
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            visible: view.recoveryRequired && !!view.lastTransitionPhase
+            text: root.tr("managed-policy.transition.note", "The journal does not confirm current network protection.")
             color: root.mutedTextColor
             wrapMode: Text.WordWrap
         }

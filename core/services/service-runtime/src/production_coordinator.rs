@@ -902,9 +902,13 @@ impl ProductionRulesApplyDispatcher {
         if let Some(conn) = self.settings_conn.as_ref() {
             let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
             let configuration = crate::managed_policy_authority::load(&guard).ok()?;
-            include_subdomains = crate::production_rules_provider::include_subdomains_for(&guard, sid);
-            if configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL {
-                snapshot.rule_book = crate::managed_policy_authority::without_temporary_overrides(snapshot.rule_book);
+            include_subdomains =
+                crate::production_rules_provider::include_subdomains_for(&guard, sid);
+            if configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL
+            {
+                snapshot.rule_book = crate::managed_policy_authority::without_temporary_overrides(
+                    snapshot.rule_book,
+                );
             }
         }
         snapshot.rule_book = dispatch_view(sid, snapshot.rule_book, include_subdomains);

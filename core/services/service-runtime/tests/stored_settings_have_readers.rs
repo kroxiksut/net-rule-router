@@ -842,14 +842,22 @@ fn settings() -> Vec<Setting> {
             windows: Read(vec![
                 (
                     "core/services/service-runtime/src/production_rules_provider.rs",
-                    "Self::reads_include_subdomains(&guard, principal)",
+                    ".load_for_sid(policy_principal)",
+                ),
+                (
+                    "core/services/service-runtime/src/production_rules_provider.rs",
+                    "Ok(record) => record.include_subdomains",
                 ),
                 WIN_RULES_PROVIDER,
             ]),
             linux: Read(vec![
                 (
                     "core/services/service-runtime/src/production_rules_provider.rs",
-                    "Self::reads_include_subdomains(&guard, principal)",
+                    ".load_for_sid(policy_principal)",
+                ),
+                (
+                    "core/services/service-runtime/src/production_rules_provider.rs",
+                    "Ok(record) => record.include_subdomains",
                 ),
                 LNX_RULES_PROVIDER,
             ]),

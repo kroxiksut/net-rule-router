@@ -563,13 +563,21 @@ pub(crate) fn effective_route_policy_record(
     sid: &str,
 ) -> Result<(RoutePolicyRecord, bool), String> {
     let configuration = crate::managed_policy_authority::load(conn)?;
-    let owner = crate::managed_policy_authority::effective_principal(configuration.configuration(), sid);
-    let managed = configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL;
+    let owner =
+        crate::managed_policy_authority::effective_principal(configuration.configuration(), sid);
+    let managed =
+        configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL;
     let repo = RouteBindingsRepository::new(conn);
-    if managed && !repo.has_policy_for_sid(owner).map_err(|error| error.to_string())? {
+    if managed
+        && !repo
+            .has_policy_for_sid(owner)
+            .map_err(|error| error.to_string())?
+    {
         return Err("the managed-policy owner has no stored protection policy".into());
     }
-    let mut record = repo.load_for_sid(owner).map_err(|error| error.to_string())?;
+    let mut record = repo
+        .load_for_sid(owner)
+        .map_err(|error| error.to_string())?;
     if owner != sid {
         let subject = repo.load_for_sid(sid).map_err(|error| error.to_string())?;
         record.primary = subject.primary;
@@ -628,7 +636,10 @@ impl RoutePolicySource for ProductionRoutePolicySource {
         // unbound. Records with at least one slot bound become a
         // populated snapshot.
         if record.primary.is_none() && record.secondary.is_none() {
-            self.note_read(sid, managed.then(|| "no connection bindings are confirmed for this subject".into()));
+            self.note_read(
+                sid,
+                managed.then(|| "no connection bindings are confirmed for this subject".into()),
+            );
             return None;
         }
         self.note_read(sid, None);
@@ -826,7 +837,10 @@ impl RoutePolicyProvider for ProductionRoutePolicyProvider {
     fn policy_absent_for_sid(&self, sid: &str) -> Option<bool> {
         let guard = self.conn.lock().ok()?;
         let configuration = crate::managed_policy_authority::load(&guard).ok()?;
-        let sid = crate::managed_policy_authority::effective_principal(configuration.configuration(), sid);
+        let sid = crate::managed_policy_authority::effective_principal(
+            configuration.configuration(),
+            sid,
+        );
         RouteBindingsRepository::new(&guard)
             .has_policy_for_sid(sid)
             .ok()
@@ -2880,26 +2894,52 @@ mod install_policy_tests {
             owner.primary = Some(binding("owner-main"));
             owner.secondary = Some(binding("owner-tunnel"));
             owner.allow_dns_over_primary = false;
-            bindings.update_for_sid(OWNER, &owner, 2).expect("store owner policy");
+            bindings
+                .update_for_sid(OWNER, &owner, 2)
+                .expect("store owner policy");
             let mut subject = bindings.load_for_sid(SUBJECT).expect("subject policy");
             subject.primary = Some(binding("subject-main"));
             subject.allow_dns_over_primary = true;
-            bindings.update_for_sid(SUBJECT, &subject, 2).expect("store subject policy");
+            bindings
+                .update_for_sid(SUBJECT, &subject, 2)
+                .expect("store subject policy");
             let repository = ManagedPolicyRepository::new(&guard);
             let initial = repository.get().expect("independent");
-            let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
-            assert!(repository.compare_and_set(&initial, &managed, 3).expect("enable"));
+            let managed = ManagedPolicyConfiguration::new(
+                true,
+                Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+            )
+            .expect("mode");
+            assert!(repository
+                .compare_and_set(&initial, &managed, 3)
+                .expect("enable"));
         }
         let source = ProductionRoutePolicySource::new(Arc::clone(&conn));
-        let policy = source.load_for_sid(SUBJECT).expect("effective managed policy");
-        assert_eq!(policy.leak_protection, nrr_domain::LeakProtection::Everything);
-        assert_eq!(policy.mode, PerSidBehaviorMode::PreferSecondaryWhenAvailable);
-        assert_eq!(policy.primary.expect("subject main").stable_id, "subject-main");
-        assert!(policy.secondary.is_none(), "the owner's tunnel cannot attest the subject's link");
+        let policy = source
+            .load_for_sid(SUBJECT)
+            .expect("effective managed policy");
+        assert_eq!(
+            policy.leak_protection,
+            nrr_domain::LeakProtection::Everything
+        );
+        assert_eq!(
+            policy.mode,
+            PerSidBehaviorMode::PreferSecondaryWhenAvailable
+        );
+        assert_eq!(
+            policy.primary.expect("subject main").stable_id,
+            "subject-main"
+        );
+        assert!(
+            policy.secondary.is_none(),
+            "the owner's tunnel cannot attest the subject's link"
+        );
         assert!(!policy.allow_dns_over_primary);
 
         let guard = conn.lock().expect("DB");
-        let personal = RouteBindingsRepository::new(&guard).load_for_sid(SUBJECT).expect("preserved policy");
+        let personal = RouteBindingsRepository::new(&guard)
+            .load_for_sid(SUBJECT)
+            .expect("preserved policy");
         assert_eq!(personal.leak_protection, nrr_domain::LeakProtection::Off);
         assert!(personal.allow_dns_over_primary);
     }

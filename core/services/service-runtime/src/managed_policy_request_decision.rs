@@ -25,6 +25,7 @@ use nrr_storage::managed_policy_request_decisions::{
     ManagedRequestActivationKind, ManagedRequestApproval, ManagedRequestApprovalDraft,
     ManagedRequestDecisionOutcome,
 };
+use nrr_storage::managed_policy_requests::ManagedPolicyRequestsRepository;
 use nrr_storage::revisions::RevisionsRepository;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -53,6 +54,13 @@ pub struct ManagedRequestDecisionService {
     approval_gate: Arc<dyn ManagedPolicyApprovalGate>,
 }
 
+/// Committed revision identity only; rule content must come from the provider.
+struct CommittedRevisionIdentity {
+    revision_id: String,
+    content_hash: String,
+    correlation_id: String,
+}
+
 impl ManagedRequestDecisionService {
     pub fn new(
         state: Arc<Mutex<Connection>>,
@@ -64,6 +72,57 @@ impl ManagedRequestDecisionService {
             executor,
             approval_gate,
         }
+    }
+
+    /// Approve the request as shown in the owner's review, deriving its
+    /// address and route from the stored request.
+    pub fn approve_reviewed(
+        &self,
+        owner: &UserPrincipal,
+        expected_policy: &ManagedPolicySnapshot,
+        request_id: i64,
+        reviewed_base: &str,
+        now_ms: i64,
+    ) -> Result<ManagedRequestDecisionOutcome, OperationError> {
+        let draft = {
+            let conn = crate::state_lock::lock_state(&self.state);
+            let Some(requests) = ManagedPolicyRequestsRepository::new(&conn)
+                .list_for_owner(owner, expected_policy, now_ms)
+                .map_err(storage_error)?
+            else {
+                return Ok(ManagedRequestDecisionOutcome::StalePolicy);
+            };
+            let Some(request) = requests
+                .into_iter()
+                .find(|request| request.id == request_id)
+            else {
+                return Ok(ManagedRequestDecisionOutcome::NotFound);
+            };
+            if request.status != ManagedRequestStatus::Pending {
+                return Ok(ManagedRequestDecisionOutcome::Decided(request));
+            }
+            let book = ManagedRequestReviewBook::load(&conn, owner)
+                .ok_or_else(|| conflict("the reviewed rule book is unavailable"))?;
+            let preview = book
+                .preview(&request)
+                .ok_or_else(|| conflict("the request cannot be reviewed"))?;
+            if preview.base_revision != reviewed_base {
+                return Ok(ManagedRequestDecisionOutcome::StaleBook);
+            }
+            if preview.action == ManagedRequestReviewActionDto::Conflict {
+                return Ok(ManagedRequestDecisionOutcome::Conflict);
+            }
+            ManagedRequestApprovalDraft {
+                request_id: request.id,
+                reviewed_base: preview.base_revision,
+                address: request.draft.address().clone(),
+                route: request.draft.desired_route(),
+            }
+        };
+        // The approval gate and repository recheck the policy and book
+        // revisions before any rule write. Do not hold the database lock
+        // while entering the gate or invoking the writer.
+        self.approve(owner, expected_policy, &draft, now_ms)
     }
 
     pub fn approve(
@@ -173,24 +232,10 @@ impl ManagedRequestDecisionService {
         let Some(revision_id) = stored.revision_id.as_deref() else {
             return Ok(None);
         };
-        let Some(book) = decode_rules_snapshot(&stored.rules_json, "managed-request-reconcile")
-        else {
-            return Ok(None);
-        };
-        if !is_fulfilled(&book.rule_book, claim)? {
+        if !provider_book_is_fulfilled(&stored, claim)? {
             return Ok(None);
         }
-        let revisions = RevisionsRepository::new(&guard);
-        let active = match revisions
-            .get_active_for(owner.as_stored())
-            .map_err(storage_error)?
-        {
-            Some(record) => Some(record),
-            None => revisions
-                .get_active_for(nrr_storage::BASELINE_PRINCIPAL)
-                .map_err(storage_error)?,
-        };
-        let Some(active) = active else {
+        let Some(active) = self.committed_revision_identity(&guard, owner)? else {
             return Ok(None);
         };
         if active.revision_id != revision_id {
@@ -215,6 +260,30 @@ impl ManagedRequestDecisionService {
         ))
     }
 
+    /// Correlation is a property of the committed row, not of an applying
+    /// overlay. Return only identity fields so callers cannot read its rules.
+    fn committed_revision_identity(
+        &self,
+        guard: &Connection,
+        owner: &UserPrincipal,
+    ) -> Result<Option<CommittedRevisionIdentity>, OperationError> {
+        let revisions = RevisionsRepository::new(guard);
+        let active = match revisions
+            .get_active_for(owner.as_stored())
+            .map_err(storage_error)?
+        {
+            Some(record) => Some(record),
+            None => revisions
+                .get_active_for(nrr_storage::BASELINE_PRINCIPAL)
+                .map_err(storage_error)?,
+        };
+        Ok(active.map(|row| CommittedRevisionIdentity {
+            revision_id: row.revision_id,
+            content_hash: row.content_hash,
+            correlation_id: row.correlation_id,
+        }))
+    }
+
     fn release_or_keep(
         &self,
         owner: &UserPrincipal,
@@ -232,6 +301,16 @@ impl ManagedRequestDecisionService {
             other => Ok(other),
         }
     }
+}
+
+fn provider_book_is_fulfilled(
+    stored: &crate::production_rules_provider::BookInForce,
+    claim: &ManagedRequestApproval,
+) -> Result<bool, OperationError> {
+    let Some(book) = decode_rules_snapshot(&stored.rules_json, "managed-request-reconcile") else {
+        return Ok(false);
+    };
+    is_fulfilled(&book.rule_book, claim)
 }
 
 fn approved_address(

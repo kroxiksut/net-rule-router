@@ -1317,12 +1317,24 @@ mod tests {
         let audit = Arc::new(CountingAudit::default());
         let mut reg = IpcHandlerRegistry::new();
         let operations = [
-            (IpcOperationName::RoutePolicyUpdate, serde_json::json!({"sid": owner.as_stored()})),
-            (IpcOperationName::MutationSubmit, serde_json::json!({"mutation-kind":"rules-update", "payload": {"sid": owner.as_stored()}})),
+            (
+                IpcOperationName::RoutePolicyUpdate,
+                serde_json::json!({"sid": owner.as_stored()}),
+            ),
+            (
+                IpcOperationName::MutationSubmit,
+                serde_json::json!({"mutation-kind":"rules-update", "payload": {"sid": owner.as_stored()}}),
+            ),
             (IpcOperationName::RollbackRequest, serde_json::json!({})),
-            (IpcOperationName::AutoRuleCandidatesAccept, serde_json::json!({})),
+            (
+                IpcOperationName::AutoRuleCandidatesAccept,
+                serde_json::json!({}),
+            ),
             (IpcOperationName::RoutingPauseToggle, serde_json::json!({})),
-            (IpcOperationName::PrincipalDataPurge, serde_json::json!({"include-rules-history":true})),
+            (
+                IpcOperationName::PrincipalDataPurge,
+                serde_json::json!({"include-rules-history":true}),
+            ),
         ];
         for (op, _) in &operations {
             reg.register_checked(*op, EchoHandler);
@@ -1344,39 +1356,88 @@ mod tests {
             };
             for elevated in [false, true] {
                 let denied = router.dispatch(request.clone(), context(other.clone(), elevated));
-                assert_eq!(denied.error.map(|err| err.code), Some(IpcErrorCode::RulesLocked), "{op:?}");
+                assert_eq!(
+                    denied.error.map(|err| err.code),
+                    Some(IpcErrorCode::RulesLocked),
+                    "{op:?}"
+                );
             }
         }
         assert_eq!(audit.records.load(Ordering::SeqCst), 0);
-        let read = req(IpcOperationName::RulesList, IpcOperationClass::ReadSnapshot, IPC_PROTOCOL_VERSION, None);
-        assert!(router.dispatch(read.clone(), context(other.clone(), false)).ok);
-        let edit = req(IpcOperationName::RoutePolicyUpdate, IpcOperationClass::UserScopedConfiguration, IPC_PROTOCOL_VERSION, None);
-        assert!(router.dispatch(edit.clone(), context(owner.clone(), false)).ok);
+        let read = req(
+            IpcOperationName::RulesList,
+            IpcOperationClass::ReadSnapshot,
+            IPC_PROTOCOL_VERSION,
+            None,
+        );
+        assert!(
+            router
+                .dispatch(read.clone(), context(other.clone(), false))
+                .ok
+        );
+        let edit = req(
+            IpcOperationName::RoutePolicyUpdate,
+            IpcOperationClass::UserScopedConfiguration,
+            IPC_PROTOCOL_VERSION,
+            None,
+        );
+        assert!(
+            router
+                .dispatch(edit.clone(), context(owner.clone(), false))
+                .ok
+        );
         assert_eq!(audit.records.load(Ordering::SeqCst), 1);
 
-        let pause = req(IpcOperationName::RoutingPauseToggle, IpcOperationClass::UserScopedConfiguration, IPC_PROTOCOL_VERSION, None);
+        let pause = req(
+            IpcOperationName::RoutingPauseToggle,
+            IpcOperationClass::UserScopedConfiguration,
+            IPC_PROTOCOL_VERSION,
+            None,
+        );
         let refused = router.dispatch(pause, context(owner.clone(), false));
-        assert_eq!(refused.error.map(|err| err.code), Some(IpcErrorCode::RulesLocked));
+        assert_eq!(
+            refused.error.map(|err| err.code),
+            Some(IpcErrorCode::RulesLocked)
+        );
 
         let reset = IpcRequestEnvelope {
             payload: serde_json::json!({"all-principals": true, "include-rules-history": true}),
-            ..req(IpcOperationName::PrincipalDataPurge, IpcOperationClass::UserScopedConfiguration, IPC_PROTOCOL_VERSION, None)
+            ..req(
+                IpcOperationName::PrincipalDataPurge,
+                IpcOperationClass::UserScopedConfiguration,
+                IPC_PROTOCOL_VERSION,
+                None,
+            )
         };
         let refused = router.dispatch(reset, context(owner.clone(), true));
-        assert_eq!(refused.error.map(|err| err.code), Some(IpcErrorCode::RulesLocked));
+        assert_eq!(
+            refused.error.map(|err| err.code),
+            Some(IpcErrorCode::RulesLocked)
+        );
         {
             let guard = conn.lock().expect("DB lock");
             let repository = ManagedPolicyRepository::new(&guard);
             let active = repository.get().expect("managed mode");
-            assert!(repository.compare_and_set(&active, &ManagedPolicyConfiguration::default(), 2).expect("disable"));
+            assert!(repository
+                .compare_and_set(&active, &ManagedPolicyConfiguration::default(), 2)
+                .expect("disable"));
         }
-        assert!(router.dispatch(edit.clone(), context(other.clone(), false)).ok);
+        assert!(
+            router
+                .dispatch(edit.clone(), context(other.clone(), false))
+                .ok
+        );
         {
             let guard = conn.lock().expect("DB lock");
-            guard.execute_batch("DROP TABLE managed_policy_configuration").expect("unreadable configuration");
+            guard
+                .execute_batch("DROP TABLE managed_policy_configuration")
+                .expect("unreadable configuration");
         }
         let refused = router.dispatch(edit, context(owner, false));
-        assert_eq!(refused.error.map(|err| err.code), Some(IpcErrorCode::RecoveryRequired));
+        assert_eq!(
+            refused.error.map(|err| err.code),
+            Some(IpcErrorCode::RecoveryRequired)
+        );
         assert!(router.dispatch(read, context(other, false)).ok);
         assert_eq!(audit.records.load(Ordering::SeqCst), 2);
     }
@@ -1385,38 +1446,61 @@ mod tests {
     fn pending_managed_transition_keeps_reads_and_refuses_a_policy_write() {
         use nrr_domain::managed_policy::ManagedPolicyConfiguration;
         use nrr_storage::managed_policy::ManagedPolicyRepository;
-        use nrr_storage::managed_policy_transition::{BeginManagedPolicyTransition, ManagedPolicyTransitionRepository};
+        use nrr_storage::managed_policy_transition::{
+            BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+        };
         use nrr_storage::migration::SqliteMigrationRunner;
         use nrr_storage::repository::MigrationRunner;
 
         let owner = UserPrincipal::from_linux_uid(1001);
-        let runner = SqliteMigrationRunner::for_state_db(rusqlite::Connection::open_in_memory().expect("DB"));
+        let runner = SqliteMigrationRunner::for_state_db(
+            rusqlite::Connection::open_in_memory().expect("DB"),
+        );
         runner.run_pending_migrations().expect("migration");
         let conn = Arc::new(Mutex::new(runner.into_connection()));
         {
             let guard = conn.lock().expect("DB lock");
-            let current = ManagedPolicyRepository::new(&guard).get().expect("independent");
+            let current = ManagedPolicyRepository::new(&guard)
+                .get()
+                .expect("independent");
             let next = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("mode");
-            assert!(matches!(ManagedPolicyTransitionRepository::new(&guard).prepare(
-                &UserPrincipal::from_linux_uid(0), &current, &next, 1,
-            ).expect("pending transition"), BeginManagedPolicyTransition::Prepared(_)));
+            assert!(matches!(
+                ManagedPolicyTransitionRepository::new(&guard)
+                    .prepare(&UserPrincipal::from_linux_uid(0), &current, &next, 1,)
+                    .expect("pending transition"),
+                BeginManagedPolicyTransition::Prepared(_)
+            ));
         }
         let audit = Arc::new(CountingAudit::default());
         let mut registry = IpcHandlerRegistry::new();
         registry.register_checked(IpcOperationName::RulesList, EchoHandler);
         registry.register_checked(IpcOperationName::RoutePolicyUpdate, EchoHandler);
-        let router = IpcRouter::new(registry, audit.clone(), 1).with_managed_policy_storage(Some(conn));
+        let router =
+            IpcRouter::new(registry, audit.clone(), 1).with_managed_policy_storage(Some(conn));
         let context = IpcRequestContext {
             client_profile: IpcClientProfile::GuiInteractive,
             caller_is_elevated: false,
             caller_principal: Some(owner),
             caller_pid: None,
         };
-        let read = req(IpcOperationName::RulesList, IpcOperationClass::ReadSnapshot, IPC_PROTOCOL_VERSION, None);
+        let read = req(
+            IpcOperationName::RulesList,
+            IpcOperationClass::ReadSnapshot,
+            IPC_PROTOCOL_VERSION,
+            None,
+        );
         assert!(router.dispatch(read, context.clone()).ok);
-        let edit = req(IpcOperationName::RoutePolicyUpdate, IpcOperationClass::UserScopedConfiguration, IPC_PROTOCOL_VERSION, None);
+        let edit = req(
+            IpcOperationName::RoutePolicyUpdate,
+            IpcOperationClass::UserScopedConfiguration,
+            IPC_PROTOCOL_VERSION,
+            None,
+        );
         let denied = router.dispatch(edit, context);
-        assert_eq!(denied.error.map(|error| error.code), Some(IpcErrorCode::RecoveryRequired));
+        assert_eq!(
+            denied.error.map(|error| error.code),
+            Some(IpcErrorCode::RecoveryRequired)
+        );
         assert_eq!(audit.records.load(Ordering::SeqCst), 0);
     }
 

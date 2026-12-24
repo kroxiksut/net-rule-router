@@ -227,17 +227,29 @@ impl PipeIo {
     fn wait_overlapped(&self, overlapped: &mut OVERLAPPED, bytes: &mut u32) -> io::Result<()> {
         let deadline = self.io_timeout.map(|t| Instant::now() + t);
         loop {
-            // SAFETY: `event` is this PipeIo's own auto-reset event, still open.
-            let wait = unsafe { WaitForSingleObject(self.event, WAIT_TICK_MS) };
-            if wait == WAIT_OBJECT_0 {
-                // SAFETY: the operation completed; `overlapped` is still alive.
-                unsafe {
-                    return GetOverlappedResult(self.handle, overlapped, bytes, false)
-                        .map_err(|e| io::Error::from_raw_os_error(e.code().0));
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let expired = remaining.is_some_and(|d| d.is_zero());
+            if !expired && !self.aborted() {
+                // Round up so a sub-millisecond remainder does not cause a busy loop.
+                let wait_ms = remaining.map_or(WAIT_TICK_MS, |d| {
+                    d.as_millis()
+                        .saturating_add(1)
+                        .min(u128::from(WAIT_TICK_MS)) as u32
+                });
+                // SAFETY: `event` is this PipeIo's own auto-reset event, still open.
+                let wait = unsafe { WaitForSingleObject(self.event, wait_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    // A completed wait can resume after the deadline under load.
+                    if !deadline.is_some_and(|d| Instant::now() >= d) && !self.aborted() {
+                        // SAFETY: the operation completed; `overlapped` is still alive.
+                        unsafe {
+                            return GetOverlappedResult(self.handle, overlapped, bytes, false)
+                                .map_err(|e| io::Error::from_raw_os_error(e.code().0));
+                        }
+                    }
+                } else if wait != WAIT_TIMEOUT {
+                    return Err(io::Error::last_os_error());
                 }
-            }
-            if wait != WAIT_TIMEOUT {
-                return Err(io::Error::last_os_error());
             }
             let expired = deadline.is_some_and(|d| Instant::now() >= d);
             if !expired && !self.aborted() {
@@ -403,3 +415,70 @@ pub struct SendableHandle(pub HANDLE);
 // SAFETY: HANDLE wraps *mut c_void. The client never shares a handle
 // concurrently between threads — ownership is moved, not aliased.
 unsafe impl Send for SendableHandle {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    #[test]
+    fn response_arriving_after_the_read_deadline_is_not_accepted() {
+        let name = format!(r"\\.\pipe\nrr-client-deadline-test-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: this test owns the uniquely named pipe and both handles.
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(!server.is_invalid());
+        let client = open_pipe(&wide).expect("connect test client");
+        // The client may have connected before ConnectNamedPipe was called.
+        unsafe {
+            let _ = ConnectNamedPipe(server, None);
+        }
+        let server = SendableHandle(server);
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        fn write_late(
+            server: SendableHandle,
+            start_rx: std::sync::mpsc::Receiver<()>,
+            done_rx: std::sync::mpsc::Receiver<()>,
+        ) {
+            let _ = start_rx.recv();
+            std::thread::sleep(Duration::from_millis(80));
+            let mut written = 0;
+            // SAFETY: the writer owns the synchronous server handle.
+            unsafe {
+                let _ = WriteFile(server.0, Some(b"x"), Some(&mut written), None);
+            }
+            let _ = done_rx.recv();
+            unsafe {
+                let _ = CloseHandle(server.0);
+            }
+        }
+        let writer = std::thread::spawn(move || write_late(server, start_rx, done_rx));
+        let mut io = PipeIo::new(client).expect("client adapter");
+        io.set_read_timeout(Some(Duration::from_millis(10)));
+        start_tx.send(()).expect("start writer");
+        let result = io.read(&mut [0_u8; 1]);
+        done_tx.send(()).expect("finish writer");
+        writer.join().expect("writer");
+        drop(io);
+        close_pipe(client);
+        assert_eq!(
+            result.expect_err("late response must time out").kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+}

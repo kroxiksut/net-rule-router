@@ -25,8 +25,20 @@ pub enum DnsObservationError {
 }
 
 #[cfg(windows)]
+static DLL_SEARCH_RESTRICTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn restrict_dll_search() {
+    DLL_SEARCH_RESTRICTED
+        .get_or_init(|| nrr_platform_windows::dll_search::restrict_dll_search().is_ok());
+}
+
+#[cfg(not(windows))]
+pub fn restrict_dll_search() {}
+
+#[cfg(windows)]
 pub fn initialize() -> bool {
-    nrr_platform_windows::dll_search::restrict_dll_search().is_ok()
+    DLL_SEARCH_RESTRICTED.get().copied().unwrap_or(false)
 }
 
 #[cfg(not(windows))]

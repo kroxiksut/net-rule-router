@@ -55,6 +55,13 @@ struct StoredRowReader {
 
 const STORED_ROW_READERS: &[StoredRowReader] = &[
     StoredRowReader {
+        file: "managed_policy_request_decision.rs",
+        function: "committed_revision_identity",
+        reason: "approval reconciliation verifies the committed revision's id, hash and \
+                 correlation against the provider's in-force book before completing a claim",
+        reads_rules: None,
+    },
+    StoredRowReader {
         file: "production_policy_manager.rs",
         function: "active_record_for",
         reason: "service health names the caller's committed revision (id, hash, \

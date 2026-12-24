@@ -355,8 +355,11 @@ fn a_user_who_diverges_between_phases_keeps_their_own_revision() {
 
     // Nobody has diverged yet.
     assert_eq!(
-        fx.coordinator
-            .still_inheriting(&ManagedPolicyConfiguration::default(), nrr_storage::BASELINE_PRINCIPAL, &both),
+        fx.coordinator.still_inheriting(
+            &ManagedPolicyConfiguration::default(),
+            nrr_storage::BASELINE_PRINCIPAL,
+            &both
+        ),
         both
     );
 
@@ -368,14 +371,21 @@ fn a_user_who_diverges_between_phases_keeps_their_own_revision() {
         .expect("activate");
 
     assert_eq!(
-        fx.coordinator
-            .still_inheriting(&ManagedPolicyConfiguration::default(), nrr_storage::BASELINE_PRINCIPAL, &both),
+        fx.coordinator.still_inheriting(
+            &ManagedPolicyConfiguration::default(),
+            nrr_storage::BASELINE_PRINCIPAL,
+            &both
+        ),
         vec!["S-1-5-21-A".to_string()],
         "the baseline is no longer B's to receive"
     );
     // A principal applying its OWN revision is unaffected by the check.
     assert_eq!(
-        fx.coordinator.still_inheriting(&ManagedPolicyConfiguration::default(), "S-1-5-21-B", &both),
+        fx.coordinator.still_inheriting(
+            &ManagedPolicyConfiguration::default(),
+            "S-1-5-21-B",
+            &both
+        ),
         both,
         "only the baseline defers to a user's own revision"
     );
@@ -942,30 +952,83 @@ fn managed_owner_activation_failure_restores_effective_book_for_every_subject() 
     const SECOND: &str = "S-1-5-21-99-98-97-1013";
     let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
     let baseline = submit(&fx, "baseline-old");
-    fx.coordinator.activate(&baseline, &issue_token(&fx, &baseline), "baseline").expect("baseline active");
-    let baseline_json = fx.coordinator.load_record(&baseline).expect("baseline record").rules_json;
+    fx.coordinator
+        .activate(&baseline, &issue_token(&fx, &baseline), "baseline")
+        .expect("baseline active");
+    let baseline_json = fx
+        .coordinator
+        .load_record(&baseline)
+        .expect("baseline record")
+        .rules_json;
     let personal = submit_for(&fx, FIRST, "personal-old");
-    fx.coordinator.activate(&personal, &issue_token(&fx, &personal), "personal").expect("personal active");
+    fx.coordinator
+        .activate(&personal, &issue_token(&fx, &personal), "personal")
+        .expect("personal active");
     for sid in [FIRST, SECOND] {
-        fx.registry.on_connect(sid, IpcClientProfile::TrayLightweight);
+        fx.registry
+            .on_connect(sid, IpcClientProfile::TrayLightweight);
     }
-    let initial = fx.coordinator.managed_policy_configuration().expect("independent");
-    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+    let initial = fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("independent");
+    let managed = ManagedPolicyConfiguration::new(
+        true,
+        Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+    )
+    .expect("mode");
     let pause = pause_coordinator_for(&fx);
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)).expect("enable"));
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause))
+        .expect("enable"));
 
     let candidate = submit_for(&fx, OWNER, "owner-candidate");
-    fx.dispatcher.queue_apply(SECOND, Err(DispatchFailure { sid: SECOND.into(), message: "second consumer failed".into() }));
-    let verdict = fx.coordinator.activate(&candidate, &issue_token(&fx, &candidate), "owner edit").expect("activation verdict");
-    assert!(matches!(verdict, ActivationOutcome::RolledBackOnFailure { .. }));
-    let mut applied: Vec<_> = fx.dispatcher.apply_log().into_iter().map(|(sid, _)| sid).collect();
+    fx.dispatcher.queue_apply(
+        SECOND,
+        Err(DispatchFailure {
+            sid: SECOND.into(),
+            message: "second consumer failed".into(),
+        }),
+    );
+    let verdict = fx
+        .coordinator
+        .activate(&candidate, &issue_token(&fx, &candidate), "owner edit")
+        .expect("activation verdict");
+    assert!(matches!(
+        verdict,
+        ActivationOutcome::RolledBackOnFailure { .. }
+    ));
+    let mut applied: Vec<_> = fx
+        .dispatcher
+        .apply_log()
+        .into_iter()
+        .map(|(sid, _)| sid)
+        .collect();
     applied.sort();
     assert_eq!(applied, [FIRST, SECOND]);
     let mut reverted = fx.dispatcher.revert_log();
     reverted.sort();
-    assert_eq!(reverted, [(FIRST.to_owned(), baseline_json.clone()), (SECOND.to_owned(), baseline_json)]);
-    assert!(fx.coordinator.current_active_for(OWNER).expect("owner own book").is_none());
-    assert_eq!(fx.coordinator.current_active_for(FIRST).expect("personal history").expect("personal book").revision_id, personal.as_str());
+    assert_eq!(
+        reverted,
+        [
+            (FIRST.to_owned(), baseline_json.clone()),
+            (SECOND.to_owned(), baseline_json)
+        ]
+    );
+    assert!(fx
+        .coordinator
+        .current_active_for(OWNER)
+        .expect("owner own book")
+        .is_none());
+    assert_eq!(
+        fx.coordinator
+            .current_active_for(FIRST)
+            .expect("personal history")
+            .expect("personal book")
+            .revision_id,
+        personal.as_str()
+    );
 }
 
 #[test]
@@ -975,17 +1038,46 @@ fn managed_owner_edit_cannot_commit_with_drift_even_under_machine_best_effort() 
     const OTHER: &str = "S-1-5-21-99-98-97-1012";
     let fx = build_fixture(ApplyFailurePolicy::BestEffort);
     let retained = submit_for(&fx, OWNER, "managed-retained");
-    fx.coordinator.activate(&retained, &issue_token(&fx, &retained), "retained").expect("previous book");
-    fx.registry.on_connect(OTHER, IpcClientProfile::TrayLightweight);
-    let initial = fx.coordinator.managed_policy_configuration().expect("independent");
-    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+    fx.coordinator
+        .activate(&retained, &issue_token(&fx, &retained), "retained")
+        .expect("previous book");
+    fx.registry
+        .on_connect(OTHER, IpcClientProfile::TrayLightweight);
+    let initial = fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("independent");
+    let managed = ManagedPolicyConfiguration::new(
+        true,
+        Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+    )
+    .expect("mode");
     let pause = pause_coordinator_for(&fx);
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)).expect("fixture enable"));
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause))
+        .expect("fixture enable"));
     let candidate = submit_for(&fx, OWNER, "managed-candidate");
-    fx.dispatcher.queue_apply(OTHER, Err(DispatchFailure { sid: OTHER.into(), message: "consumer failed".into() }));
-    let outcome = fx.coordinator.activate(&candidate, &issue_token(&fx, &candidate), "owner edit").expect("verdict");
-    assert!(matches!(outcome, ActivationOutcome::RolledBackOnFailure { .. }), "{outcome:?}");
-    let active = fx.coordinator.current_active_for(OWNER).expect("read").expect("kept book");
+    fx.dispatcher.queue_apply(
+        OTHER,
+        Err(DispatchFailure {
+            sid: OTHER.into(),
+            message: "consumer failed".into(),
+        }),
+    );
+    let outcome = fx
+        .coordinator
+        .activate(&candidate, &issue_token(&fx, &candidate), "owner edit")
+        .expect("verdict");
+    assert!(
+        matches!(outcome, ActivationOutcome::RolledBackOnFailure { .. }),
+        "{outcome:?}"
+    );
+    let active = fx
+        .coordinator
+        .current_active_for(OWNER)
+        .expect("read")
+        .expect("kept book");
     assert_eq!(active.revision_id, retained.as_str());
 }
 
@@ -995,13 +1087,35 @@ fn managed_owner_cannot_reset_away_the_only_effective_book() {
     const OWNER: &str = "S-1-5-21-99-98-97-1015";
     let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
     let only = submit_for(&fx, OWNER, "only-book");
-    fx.coordinator.activate(&only, &issue_token(&fx, &only), "owner").expect("owner active");
-    let initial = fx.coordinator.managed_policy_configuration().expect("independent");
-    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_windows_sid(OWNER).expect("owner"))).expect("mode");
+    fx.coordinator
+        .activate(&only, &issue_token(&fx, &only), "owner")
+        .expect("owner active");
+    let initial = fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("independent");
+    let managed = ManagedPolicyConfiguration::new(
+        true,
+        Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+    )
+    .expect("mode");
     let pause = pause_coordinator_for(&fx);
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)).expect("enable"));
-    assert!(fx.coordinator.reset_principal_to_baseline(OWNER, "no baseline").is_err());
-    assert_eq!(fx.coordinator.current_active_for(OWNER).expect("read").expect("kept owner book").revision_id, only.as_str());
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause))
+        .expect("enable"));
+    assert!(fx
+        .coordinator
+        .reset_principal_to_baseline(OWNER, "no baseline")
+        .is_err());
+    assert_eq!(
+        fx.coordinator
+            .current_active_for(OWNER)
+            .expect("read")
+            .expect("kept owner book")
+            .revision_id,
+        only.as_str()
+    );
 }
 
 #[test]
@@ -2121,24 +2235,45 @@ fn an_activation_waits_for_the_one_in_flight_and_is_refused_past_the_wait() {
 fn a_managed_mode_transition_waits_for_an_in_flight_policy_writer() {
     let mut fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
     fx.coordinator.activation_wait = std::time::Duration::from_millis(20);
-    let initial = fx.coordinator.managed_policy_configuration().expect("initial mode");
+    let initial = fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("initial mode");
     let managed = ManagedPolicyConfiguration::new(
         true,
-        Some(nrr_domain::user_principal::UserPrincipal::from_linux_uid(1001)),
+        Some(nrr_domain::user_principal::UserPrincipal::from_linux_uid(
+            1001,
+        )),
     )
     .expect("managed mode");
 
     let pause = pause_coordinator_for(&fx);
-    let writer = fx.coordinator.begin_managed_policy_write().expect("admitted writer");
+    let writer = fx
+        .coordinator
+        .begin_managed_policy_write()
+        .expect("admitted writer");
     assert_eq!(
-        fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)),
+        fx.coordinator
+            .compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)),
         Err(PolicyError::ActivationBusy)
     );
-    assert_eq!(fx.coordinator.managed_policy_configuration().expect("unchanged"), initial);
+    assert_eq!(
+        fx.coordinator
+            .managed_policy_configuration()
+            .expect("unchanged"),
+        initial
+    );
     drop(writer);
 
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause)).expect("transition"));
-    assert!(fx.coordinator.managed_policy_configuration().expect("updated").enabled());
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 1, Some(&pause))
+        .expect("transition"));
+    assert!(fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("updated")
+        .enabled());
 }
 
 #[test]
@@ -2148,32 +2283,64 @@ fn managed_mode_refuses_activation_while_a_persisted_pause_exists() {
     const SUBJECT: &str = "S-1-5-21-99-99-99-1015";
     let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
     let pause = pause_coordinator_for(&fx);
-    let initial = fx.coordinator.managed_policy_configuration().expect("independent");
-    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_linux_uid(1001))).expect("mode");
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 2, None).is_err());
+    let initial = fx
+        .coordinator
+        .managed_policy_configuration()
+        .expect("independent");
+    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_linux_uid(1001)))
+        .expect("mode");
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 2, None)
+        .is_err());
     {
         let guard = fx.conn.lock().expect("DB");
-        RoutingPauseStateRepository::new(&guard).set_paused(SUBJECT, true, Some("previous pause"), 1).expect("pause stored");
+        RoutingPauseStateRepository::new(&guard)
+            .set_paused(SUBJECT, true, Some("previous pause"), 1)
+            .expect("pause stored");
     }
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause)).is_err());
-    assert_eq!(fx.coordinator.managed_policy_configuration().expect("unchanged mode"), initial);
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause))
+        .is_err());
+    assert_eq!(
+        fx.coordinator
+            .managed_policy_configuration()
+            .expect("unchanged mode"),
+        initial
+    );
     {
         let guard = fx.conn.lock().expect("DB");
         let repo = RoutingPauseStateRepository::new(&guard);
         assert!(repo.is_paused(SUBJECT).expect("stored pause retained"));
-        repo.set_paused(SUBJECT, false, None, 2).expect("resume stored pause");
+        repo.set_paused(SUBJECT, false, None, 2)
+            .expect("resume stored pause");
     }
     let effective = pause.paused_view();
     effective.set_for_test(SUBJECT, true);
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause)).is_err());
-    assert_eq!(fx.coordinator.managed_policy_configuration().expect("unchanged mode"), initial);
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause))
+        .is_err());
+    assert_eq!(
+        fx.coordinator
+            .managed_policy_configuration()
+            .expect("unchanged mode"),
+        initial
+    );
     assert!(effective.contains(SUBJECT));
     effective.set_for_test(SUBJECT, false);
 
     let transition = pause.guard_managed_mode_readiness().expect("guard");
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause)).is_err());
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause))
+        .is_err());
     drop(transition);
-    assert!(fx.coordinator.compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause)).expect("enable once unpaused"));
+    assert!(fx
+        .coordinator
+        .compare_managed_policy_configuration(&initial, &managed, 2, Some(&pause))
+        .expect("enable once unpaused"));
     assert!(pause.pause(SUBJECT, None).is_err());
     assert!(!pause.is_paused(SUBJECT).expect("no new pause"));
 }

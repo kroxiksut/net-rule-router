@@ -30,10 +30,14 @@ impl<'c> ManagedPolicyRepository<'c> {
             1 => true,
             _ => return Err(StorageError::Internal("invalid managed policy mode".into())),
         };
-        let owner = owner.as_deref().map(UserPrincipal::from_stored).transpose()
+        let owner = owner
+            .as_deref()
+            .map(UserPrincipal::from_stored)
+            .transpose()
             .map_err(|_| StorageError::Internal("invalid managed policy owner".into()))?;
-        let configuration = ManagedPolicyConfiguration::new(enabled, owner)
-            .map_err(|_| StorageError::Internal("inconsistent managed policy configuration".into()))?;
+        let configuration = ManagedPolicyConfiguration::new(enabled, owner).map_err(|_| {
+            StorageError::Internal("inconsistent managed policy configuration".into())
+        })?;
         let revision = u64::try_from(revision)
             .map_err(|_| StorageError::Internal("invalid managed policy revision".into()))?;
         Ok(ManagedPolicySnapshot::new(configuration, revision))
@@ -49,16 +53,29 @@ impl<'c> ManagedPolicyRepository<'c> {
         next: &ManagedPolicyConfiguration,
         now_ms: i64,
     ) -> StorageResult<bool> {
-        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate)
-            .map_err(|error| StorageError::Internal(format!("managed policy transaction: {error}")))?;
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_policy_transition)", [], |row| row.get(0),
-        ).map_err(|error| StorageError::Internal(format!("managed policy transition: {error}")))?;
+        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate).map_err(
+            |error| StorageError::Internal(format!("managed policy transaction: {error}")),
+        )?;
+        let pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_policy_transition)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| {
+                StorageError::Internal(format!("managed policy transition: {error}"))
+            })?;
         if pending {
-            return Err(StorageError::Internal("a managed policy transition must be reconciled before another configuration write".into()));
+            return Err(StorageError::Internal(
+                "a managed policy transition must be reconciled before another configuration write"
+                    .into(),
+            ));
         }
-        let changed = ManagedPolicyRepository::new(&tx).compare_and_set_committed(expected, next, now_ms)?;
-        tx.commit().map_err(|error| StorageError::Internal(format!("managed policy transaction: {error}")))?;
+        let changed =
+            ManagedPolicyRepository::new(&tx).compare_and_set_committed(expected, next, now_ms)?;
+        tx.commit().map_err(|error| {
+            StorageError::Internal(format!("managed policy transaction: {error}"))
+        })?;
         Ok(changed)
     }
 
@@ -70,21 +87,25 @@ impl<'c> ManagedPolicyRepository<'c> {
         next: &ManagedPolicyConfiguration,
         now_ms: i64,
     ) -> StorageResult<bool> {
-        let expected_revision = i64::try_from(expected.revision())
-            .map_err(|_| StorageError::Internal("invalid expected managed policy revision".into()))?;
-        let changed = self.conn.execute(
-            "UPDATE managed_policy_configuration
+        let expected_revision = i64::try_from(expected.revision()).map_err(|_| {
+            StorageError::Internal("invalid expected managed policy revision".into())
+        })?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE managed_policy_configuration
              SET enabled = ?4, owner_principal = ?5, updated_at = ?6, revision = revision + 1
              WHERE id = 1 AND enabled = ?1 AND owner_principal IS ?2 AND revision = ?3",
-            params![
-                expected.enabled(),
-                expected.selected_owner().map(UserPrincipal::as_stored),
-                expected_revision,
-                next.enabled(),
-                next.selected_owner().map(UserPrincipal::as_stored),
-                now_ms,
-            ],
-        ).map_err(|e| StorageError::Internal(format!("managed policy update: {e}")))?;
+                params![
+                    expected.enabled(),
+                    expected.selected_owner().map(UserPrincipal::as_stored),
+                    expected_revision,
+                    next.enabled(),
+                    next.selected_owner().map(UserPrincipal::as_stored),
+                    now_ms,
+                ],
+            )
+            .map_err(|e| StorageError::Internal(format!("managed policy update: {e}")))?;
         if changed == 0 {
             self.get()?;
             return Ok(false);
@@ -124,18 +145,28 @@ mod tests {
         let initial = repo.get().expect("initial");
         assert_eq!(initial.configuration(), &initial_config);
         assert_eq!(initial.revision(), 0);
-        assert!(repo.compare_and_set(&initial, &selected_a, 1).expect("select"));
+        assert!(repo
+            .compare_and_set(&initial, &selected_a, 1)
+            .expect("select"));
         let selected = repo.get().expect("selected");
         assert_eq!(selected.configuration(), &selected_a);
-        assert!(repo.compare_and_set(&selected, &enabled_a, 2).expect("enable"));
+        assert!(repo
+            .compare_and_set(&selected, &enabled_a, 2)
+            .expect("enable"));
         let enabled = repo.get().expect("enabled");
         let other_conn = open_connection(&dir.path().join("state.db")).expect("second connection");
         let other = ManagedPolicyRepository::new(&other_conn);
-        assert!(other.compare_and_set(&enabled, &enabled_b, 3).expect("transfer"));
-        assert!(!repo.compare_and_set(&enabled, &initial_config, 4).expect("stale disable"));
+        assert!(other
+            .compare_and_set(&enabled, &enabled_b, 3)
+            .expect("transfer"));
+        assert!(!repo
+            .compare_and_set(&enabled, &initial_config, 4)
+            .expect("stale disable"));
         let transferred = repo.get().expect("owner survives");
         assert_eq!(transferred.configuration(), &enabled_b);
-        assert!(repo.compare_and_set(&transferred, &disabled_b, 5).expect("disable"));
+        assert!(repo
+            .compare_and_set(&transferred, &disabled_b, 5)
+            .expect("disable"));
         drop(other_conn);
         drop(conn);
         let conn = open_connection(&dir.path().join("state.db")).expect("reopen");
@@ -154,12 +185,18 @@ mod tests {
         let enabled_b = configuration(true, "S-1-5-21-11-22-33-1002");
         assert!(repo.compare_and_set(&stale, &enabled_a, 1).expect("enable"));
         let observed = repo.get().expect("observe change");
-        assert!(repo.compare_and_set(&observed, &ManagedPolicyConfiguration::default(), 2).expect("disable"));
-        assert!(!repo.compare_and_set(&stale, &enabled_b, 3).expect("old confirmation"));
+        assert!(repo
+            .compare_and_set(&observed, &ManagedPolicyConfiguration::default(), 2)
+            .expect("disable"));
+        assert!(!repo
+            .compare_and_set(&stale, &enabled_b, 3)
+            .expect("old confirmation"));
         let current = repo.get().expect("current confirmation");
         assert_eq!(current.configuration(), stale.configuration());
         assert_eq!(current.revision(), 2);
-        assert!(repo.compare_and_set(&current, &enabled_b, 4).expect("fresh confirmation"));
+        assert!(repo
+            .compare_and_set(&current, &enabled_b, 4)
+            .expect("fresh confirmation"));
     }
 
     #[test]
@@ -167,7 +204,8 @@ mod tests {
         let (_dir, conn) = migrated();
         let repo = ManagedPolicyRepository::new(&conn);
         let initial = repo.get().expect("initial");
-        conn.execute("PRAGMA ignore_check_constraints = ON", []).expect("simulate damaged data");
+        conn.execute("PRAGMA ignore_check_constraints = ON", [])
+            .expect("simulate damaged data");
         for update in [
             "UPDATE managed_policy_configuration SET enabled = 1, owner_principal = NULL",
             "UPDATE managed_policy_configuration SET enabled = 2, owner_principal = NULL",
@@ -185,7 +223,11 @@ mod tests {
     #[test]
     fn managed_policy_revision_overflow_cannot_discard_the_old_configuration() {
         let (_dir, conn) = migrated();
-        conn.execute("UPDATE managed_policy_configuration SET revision = 9223372036854775807", []).expect("maximum stored revision");
+        conn.execute(
+            "UPDATE managed_policy_configuration SET revision = 9223372036854775807",
+            [],
+        )
+        .expect("maximum stored revision");
         let repo = ManagedPolicyRepository::new(&conn);
         let maximum = repo.get().expect("read maximum");
         let next = configuration(true, "S-1-5-21-11-22-33-1001");

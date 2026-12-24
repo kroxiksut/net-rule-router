@@ -2,7 +2,7 @@
 //! the service, and an unavailable or inconsistent status never implies that
 //! management is disabled or enforcement is verified.
 
-use nrr_shared::ipc_payloads::ManagedPolicyStatusResponse;
+use nrr_shared::ipc_payloads::{ManagedPolicyStatusResponse, ManagedPolicyTransitionPhaseDto};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedPolicyView {
@@ -13,6 +13,8 @@ pub struct ManagedPolicyView {
     pub configuration_supported: bool,
     pub enforcement_confirmed: bool,
     pub recovery_required: bool,
+    /// A journal entry describes the last recorded step, not live enforcement.
+    pub last_transition_phase: Option<&'static str>,
 }
 
 pub fn managed_policy_view(status: Option<&ManagedPolicyStatusResponse>) -> ManagedPolicyView {
@@ -24,6 +26,7 @@ pub fn managed_policy_view(status: Option<&ManagedPolicyStatusResponse>) -> Mana
         configuration_supported: false,
         enforcement_confirmed: false,
         recovery_required: false,
+        last_transition_phase: None,
     };
     let Some(status) = status else {
         return unknown;
@@ -49,5 +52,21 @@ pub fn managed_policy_view(status: Option<&ManagedPolicyStatusResponse>) -> Mana
         configuration_supported: status.configuration_supported && !status.recovery_required,
         enforcement_confirmed: status.enforcement_confirmed && !status.recovery_required,
         recovery_required: status.recovery_required,
+        last_transition_phase: status
+            .recovery_required
+            .then_some(status.last_transition_phase)
+            .flatten()
+            .and_then(|phase| {
+                use ManagedPolicyTransitionPhaseDto::*;
+                match phase {
+                    Prepared => Some("prepared"),
+                    Guarded => Some("guarded"),
+                    Applying => Some("applying"),
+                    Verified => Some("verified"),
+                    Committed => Some("committed"),
+                    Restored => Some("restored"),
+                    Unknown => None,
+                }
+            }),
     }
 }

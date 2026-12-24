@@ -108,9 +108,12 @@ fn state_lines(app: &AppState, texts: &Texts) -> Vec<ViewLine> {
         )]));
     } else if rules.managed_locked() {
         lines.push(ViewLine::new(vec![Segment::state(
-            texts.get(text::LOCKED_TITLE), StateTone::Caution,
+            texts.get(text::LOCKED_TITLE),
+            StateTone::Caution,
         )]));
-        lines.push(ViewLine::text(texts.get(crate::screens::managed_policy::MEMBER_HELP)));
+        lines.push(ViewLine::text(
+            texts.get(crate::screens::managed_policy::MEMBER_HELP),
+        ));
     } else if rules.admin_locked {
         lines.push(ViewLine::new(vec![Segment::state(
             texts.get(text::LOCKED_TITLE),

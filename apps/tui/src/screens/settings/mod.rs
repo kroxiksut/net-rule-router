@@ -1603,7 +1603,9 @@ fn load(app: &mut AppState) {
         }
         Category::Routing => {
             s.data.policy.start();
-            queue.push(crate::screens::managed_policy::status_job(connection_generation));
+            queue.push(crate::screens::managed_policy::status_job(
+                connection_generation,
+            ));
             queue.push(jobs::load_policy());
             s.data.local_suffixes.start();
             queue.push(jobs::load_local_suffixes());

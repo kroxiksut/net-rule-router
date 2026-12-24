@@ -638,14 +638,15 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
         // so a routing-active user's `route.policy.update` recompiles their
         // WFP filters mid-session. Only when the orchestrator exists (WFP available); otherwise the
         // update stays persist-only and applies on the next tray connect.
-        let policy_trigger = per_sid_orchestrator.as_ref().map(|orch| {
-            let trigger = build_apply_trigger(
-                orch,
-                &sid_registry,
-                route_coordinator.as_ref(),
-                pause_coordinator.as_ref(),
-            );
-            match activation_coordinator.as_ref() {
+        let policy_trigger =
+            per_sid_orchestrator.as_ref().map(|orch| {
+                let trigger = build_apply_trigger(
+                    orch,
+                    &sid_registry,
+                    route_coordinator.as_ref(),
+                    pause_coordinator.as_ref(),
+                );
+                match activation_coordinator.as_ref() {
                 Some(coordinator) => Arc::new(
                     nrr_service_runtime::activation_coordinator::ManagedPolicyApplyTrigger::new(
                         Arc::clone(coordinator),
@@ -654,7 +655,7 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
                 ) as Arc<dyn nrr_service_runtime::ipc_handlers::providers::RoutePolicyApplyTrigger>,
                 None => trigger,
             }
-        });
+            });
         if let Some(trigger) = policy_trigger.clone() {
             deps = deps.with_route_policy_apply_trigger(trigger);
         }

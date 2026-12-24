@@ -130,7 +130,7 @@ use std::collections::HashSet;
 // ── Gate 1: catalog consistency ──────────────────────────────────────────────
 
 /// Pin the full privileged surface so every new operation needs explicit review.
-const PINNED_OPERATION_SLUGS: [&str; 96] = [
+const PINNED_OPERATION_SLUGS: [&str; 108] = [
     "audit.list",
     "autorules.candidates.accept",
     "autorules.candidates.dismiss",
@@ -159,6 +159,14 @@ const PINNED_OPERATION_SLUGS: [&str; 96] = [
     "conn-trace.entries.list",
     "conn-trace.outage-blocks.list",
     "contract.negotiate",
+    "ctl.connection.confirm",
+    "ctl.connection.preview",
+    "ctl.connection.propose",
+    "ctl.diagnostic-events.list",
+    "ctl.rules.confirm",
+    "ctl.rules.preview",
+    "ctl.security.alerts.list",
+    "ctl.security.summary",
     "diagnostics.explain.get",
     "diagnostics.export-archive",
     "diagnostics.seed-from-browser-history",
@@ -178,6 +186,10 @@ const PINNED_OPERATION_SLUGS: [&str; 96] = [
     "ip-insight.consent.set",
     "logs.clear",
     "logs.list",
+    "managed-policy.requests.list",
+    "managed-policy.requests.reject",
+    "managed-policy.requests.submit",
+    "managed-policy.status.get",
     "migration.mark.complete",
     "migration.status.get",
     "mutation.submit",

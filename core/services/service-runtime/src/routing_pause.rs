@@ -303,7 +303,9 @@ impl RoutingPauseCoordinator {
     /// Keep a pause or resume from entering while managed mode checks both
     /// the durable flags and the view used by the traffic path.
     #[cfg(test)]
-    pub(crate) fn guard_managed_mode_readiness(&self) -> Result<std::sync::MutexGuard<'_, ()>, PauseError> {
+    pub(crate) fn guard_managed_mode_readiness(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, PauseError> {
         let guard = self.transition.try_lock().map_err(|error| PauseError::Storage {
             operation: "managed_mode_readiness",
             message: match error {
@@ -503,21 +505,29 @@ impl RoutingPauseCoordinator {
         if sid.is_empty() {
             return Err(PauseError::EmptySid);
         }
-        let _transition = self.transition.lock().unwrap_or_else(|error| error.into_inner());
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let now = self.clock.now_secs();
         let previous = self.record(sid);
         // Storage write first: a platform whose pass reads the flag learns the
         // pause from here, and the write is undone below if it refuses.
         {
             let conn = lock_state(&self.conn);
-            let configuration = crate::managed_policy_authority::load_for_write(&conn).map_err(|message| PauseError::Storage {
-                operation: "managed_policy.get",
-                message,
-            })?;
+            let configuration =
+                crate::managed_policy_authority::load_for_write(&conn).map_err(|message| {
+                    PauseError::Storage {
+                        operation: "managed_policy.get",
+                        message,
+                    }
+                })?;
             if configuration.enabled() {
                 return Err(PauseError::Storage {
                     operation: "pause_managed_policy",
-                    message: "an administrator must disable managed policy before routing may be paused".into(),
+                    message:
+                        "an administrator must disable managed policy before routing may be paused"
+                            .into(),
                 });
             }
             RoutingPauseStateRepository::new(&conn)
@@ -566,7 +576,10 @@ impl RoutingPauseCoordinator {
         if sid.is_empty() {
             return Err(PauseError::EmptySid);
         }
-        let _transition = self.transition.lock().unwrap_or_else(|error| error.into_inner());
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let now = self.clock.now_secs();
         let previous = self.record(sid);
         {

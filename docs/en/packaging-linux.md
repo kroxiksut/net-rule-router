@@ -73,6 +73,8 @@ The package records the commit, dirty state and source branch reported by its `n
 
 ### Which machine to build on
 
+The official headless release artifacts are built on a glibc 2.28 baseline and checked against that ABI ceiling. This does not imply support for every system with that glibc version.
+
 A binary's glibc requirement is one constraint on deployment, not a complete compatibility guarantee. Build with an appropriate baseline and verify the actual target systems:
 
 - a build against glibc 2.28 can provide a low glibc ABI floor, but does not establish that its dependencies or service work on any particular distribution;

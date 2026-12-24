@@ -41,9 +41,21 @@ fn managed_policy_review_queue_operations_do_not_grant_rule_mutation_authority()
     use crate::ipc_transport::{canonical_operation_class, IpcOperationClass};
 
     for (slug, class, wire_class) in [
-        ("managed-policy.status.get", IpcInteractionClass::Query, IpcOperationClass::ReadSnapshot),
-        ("managed-policy.requests.list", IpcInteractionClass::Query, IpcOperationClass::ReadSnapshot),
-        ("managed-policy.requests.submit", IpcInteractionClass::Command, IpcOperationClass::UserScopedConfiguration),
+        (
+            "managed-policy.status.get",
+            IpcInteractionClass::Query,
+            IpcOperationClass::ReadSnapshot,
+        ),
+        (
+            "managed-policy.requests.list",
+            IpcInteractionClass::Query,
+            IpcOperationClass::ReadSnapshot,
+        ),
+        (
+            "managed-policy.requests.submit",
+            IpcInteractionClass::Command,
+            IpcOperationClass::UserScopedConfiguration,
+        ),
     ] {
         let op = IpcOperationName::from_slug(slug).expect("managed policy operation");
         let spec = ipc_operation_spec(op).expect("catalogued operation");
@@ -53,7 +65,10 @@ fn managed_policy_review_queue_operations_do_not_grant_rule_mutation_authority()
         assert!(open_to(spec, IpcClientProfile::Tui));
         assert!(!open_to(spec, IpcClientProfile::CtlAutomation));
         assert!(!spec.requires_service_mutation_privilege);
-        assert_eq!(canonical_operation_class(op, &serde_json::json!({"admin-baseline": true})), wire_class);
+        assert_eq!(
+            canonical_operation_class(op, &serde_json::json!({"admin-baseline": true})),
+            wire_class
+        );
     }
 }
 

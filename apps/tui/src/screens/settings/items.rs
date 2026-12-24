@@ -1457,14 +1457,25 @@ fn routing(app: &AppState) -> Vec<Item> {
     v.push(heading(mp::TITLE));
     v.push(info(Words::Key(mp::mode_key(managed.mode))));
     if let Some(owner) = managed.owner.as_deref() {
-        v.push(info(Words::Fill(mp::OWNER, vec![("owner", display_text(owner).into_owned())])));
+        v.push(info(Words::Fill(
+            mp::OWNER,
+            vec![("owner", display_text(owner).into_owned())],
+        )));
     }
     if managed.recovery_required {
         v.push(info(Words::Key(mp::RECOVERY_REQUIRED)));
+        if let Some(phase) = managed.last_transition_phase.and_then(mp::transition_key) {
+            v.push(info(Words::Key(phase)));
+            v.push(info(Words::Key(mp::TRANSITION_NOTE)));
+        }
     } else if managed.mode == "independent" {
         v.push(info(Words::Key(mp::INDEPENDENT_HELP)));
     } else if managed.mode == "managed" {
-        v.push(info(Words::Key(if managed.rules_locked { mp::MEMBER_HELP } else { mp::OWNER_HELP })));
+        v.push(info(Words::Key(if managed.rules_locked {
+            mp::MEMBER_HELP
+        } else {
+            mp::OWNER_HELP
+        })));
         if !managed.enforcement_confirmed {
             v.push(info(Words::Key(mp::VERIFICATION_UNCONFIRMED)));
         }

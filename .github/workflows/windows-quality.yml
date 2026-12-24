@@ -76,6 +76,16 @@ jobs:
           arch: win64_msvc2022_64
           cache: true
 
+      - name: Check shared contracts early
+        shell: pwsh
+        run: |
+          cargo test --locked -p nrr-shared --test localization_keys --test release_workflow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nrr-platform-windows --test dll_search
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nrr-service-runtime --test acceptance_gui_service_integration --test background_tasks_in_health --test ipc_handlers_test --test rules_read_boundary --test stored_settings_have_readers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run quality baseline
         shell: pwsh
         # The Rust gate (fmt, clippy, tests, cargo-deny) and qmllint run; the
@@ -130,6 +140,7 @@ jobs:
       # replacement test needs a dedicated external listener and capture on the
       # Windows test laptop.
       # The unbound-route comparison also requires dedicated lab listeners.
+      # The transition-guard experiments require a dedicated isolated VM and SID.
       - name: Run privileged tests
         shell: bash
         run: >-
@@ -139,6 +150,7 @@ jobs:
           --skip the_pump_cost_at_scale
           --skip a_failed_replacement_keeps_the_previous_block_on_real_wfp
           --skip the_live_unbound_route_matches_lab_tcp_connections
+          --skip transition_guard_experiment_live_
 
   # The C++ Qt host and the whole Windows package, installers included, exactly
   # as release.yml builds them: a script or C++ break otherwise shows only on

@@ -61,8 +61,8 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-use nrr_domain::revision::{RevisionId, RiskLevel};
 use nrr_domain::managed_policy::{ManagedPolicyConfiguration, ManagedPolicySnapshot};
+use nrr_domain::revision::{RevisionId, RiskLevel};
 use nrr_domain::rules_revision::{RevisionStatus, RulesRevisionSource};
 use nrr_storage::revision_hmac::HmacVerification;
 use nrr_storage::{
@@ -201,23 +201,35 @@ impl ActivationCoordinator {
         }
     }
 
-    pub(crate) fn begin_managed_policy_write(&self) -> Result<gate::ActivationPass<'_>, PolicyError> {
-        self.managed_policy_gate.enter(self.activation_wait).ok_or(PolicyError::ActivationBusy)
+    pub(crate) fn begin_managed_policy_write(
+        &self,
+    ) -> Result<gate::ActivationPass<'_>, PolicyError> {
+        self.managed_policy_gate
+            .enter(self.activation_wait)
+            .ok_or(PolicyError::ActivationBusy)
     }
 
-    pub(crate) fn managed_policy_configuration(&self) -> Result<ManagedPolicySnapshot, PolicyError> {
+    pub(crate) fn managed_policy_configuration(
+        &self,
+    ) -> Result<ManagedPolicySnapshot, PolicyError> {
         let conn = lock_state(&self.conn);
-        crate::managed_policy_authority::load(&conn).map_err(|message| PolicyError::StorageFailure {
-            operation: "managed_policy.get",
-            message,
+        crate::managed_policy_authority::load(&conn).map_err(|message| {
+            PolicyError::StorageFailure {
+                operation: "managed_policy.get",
+                message,
+            }
         })
     }
 
-    pub(crate) fn managed_policy_mutation_configuration(&self) -> Result<ManagedPolicySnapshot, PolicyError> {
+    pub(crate) fn managed_policy_mutation_configuration(
+        &self,
+    ) -> Result<ManagedPolicySnapshot, PolicyError> {
         let conn = lock_state(&self.conn);
-        crate::managed_policy_authority::load_for_write(&conn).map_err(|message| PolicyError::StorageFailure {
-            operation: "managed_policy.get_for_write",
-            message,
+        crate::managed_policy_authority::load_for_write(&conn).map_err(|message| {
+            PolicyError::StorageFailure {
+                operation: "managed_policy.get_for_write",
+                message,
+            }
         })
     }
 
@@ -232,25 +244,36 @@ impl ActivationCoordinator {
         pause_coordinator: Option<&crate::routing_pause::RoutingPauseCoordinator>,
     ) -> Result<bool, PolicyError> {
         let _policy_write = self.begin_managed_policy_write()?;
-        let _activation = self.activation_gate.enter(self.activation_wait).ok_or(PolicyError::ActivationBusy)?;
+        let _activation = self
+            .activation_gate
+            .enter(self.activation_wait)
+            .ok_or(PolicyError::ActivationBusy)?;
         let _pause_readiness = if next.enabled() {
             let pause_coordinator = pause_coordinator.ok_or_else(|| PolicyError::StorageFailure {
                 operation: "managed_policy.pause_readiness",
                 message: "the effective routing pause state must be verified before enabling managed policy".into(),
             })?;
-            Some(pause_coordinator.guard_managed_mode_readiness().map_err(|error| PolicyError::StorageFailure {
-                operation: "managed_policy.pause_readiness",
-                message: error.to_string(),
-            })?)
+            Some(
+                pause_coordinator
+                    .guard_managed_mode_readiness()
+                    .map_err(|error| PolicyError::StorageFailure {
+                        operation: "managed_policy.pause_readiness",
+                        message: error.to_string(),
+                    })?,
+            )
         } else {
             None
         };
         let conn = lock_state(&self.conn);
-        if next.enabled() && !nrr_storage::pause_state::RoutingPauseStateRepository::new(&conn).list_paused()
-            .map_err(|error| PolicyError::StorageFailure {
-                operation: "managed_policy.pause_readiness",
-                message: error.to_string(),
-            })?.is_empty() {
+        if next.enabled()
+            && !nrr_storage::pause_state::RoutingPauseStateRepository::new(&conn)
+                .list_paused()
+                .map_err(|error| PolicyError::StorageFailure {
+                    operation: "managed_policy.pause_readiness",
+                    message: error.to_string(),
+                })?
+                .is_empty()
+        {
             return Err(PolicyError::StorageFailure {
                 operation: "managed_policy.pause_readiness",
                 message: "resume every paused user's routing before enabling managed policy".into(),
@@ -301,7 +324,11 @@ impl ActivationCoordinator {
     ///
     /// Shared by dry-run, Phase 1 and the pre-flight re-check so all three see
     /// the SAME set.
-    fn apply_target_sids(&self, configuration: &ManagedPolicyConfiguration, principal: &str) -> Vec<String> {
+    fn apply_target_sids(
+        &self,
+        configuration: &ManagedPolicyConfiguration,
+        principal: &str,
+    ) -> Vec<String> {
         let mut active = self.sid_registry.active_sids();
         if let Some(served) = self.served_sids.as_ref() {
             for sid in served() {
@@ -625,17 +652,19 @@ impl ActivationCoordinator {
     fn plan_rules(&self, principal: &str, rules_json: &str) -> DryRunSummary {
         let configuration = match self.managed_policy_configuration() {
             Ok(configuration) => configuration,
-            Err(error) => return DryRunSummary {
-                revision_id: None,
-                action_plans: Vec::new(),
-                pre_flight_warnings: vec![PreFlightWarning {
-                    sid: principal.to_string(),
-                    category: PreFlightCategory::InvalidRulesContent,
-                    subjects: Vec::new(),
-                    message: error.to_string(),
-                }],
-                estimated_duration_ms: 0,
-            },
+            Err(error) => {
+                return DryRunSummary {
+                    revision_id: None,
+                    action_plans: Vec::new(),
+                    pre_flight_warnings: vec![PreFlightWarning {
+                        sid: principal.to_string(),
+                        category: PreFlightCategory::InvalidRulesContent,
+                        subjects: Vec::new(),
+                        message: error.to_string(),
+                    }],
+                    estimated_duration_ms: 0,
+                }
+            }
         };
         let sids = self.apply_target_sids(configuration.configuration(), principal);
         let mut action_plans: Vec<SidActionPlanSummary> = Vec::with_capacity(sids.len());
@@ -796,7 +825,12 @@ impl ActivationCoordinator {
                     &record.rules_json,
                 )
             };
-            let pre = self.run_pre_flight(&phase1.configuration, &principal, &phase1.sids, &record.rules_json);
+            let pre = self.run_pre_flight(
+                &phase1.configuration,
+                &principal,
+                &phase1.sids,
+                &record.rules_json,
+            );
             drop(preview);
             if !pre.failures.is_empty() {
                 self.audit.emit(ActivationAuditEvent::PreFlightFailed {
@@ -1040,8 +1074,12 @@ impl ActivationCoordinator {
             .enter(self.activation_wait)
             .ok_or(PolicyError::ActivationBusy)?;
         let configuration = self.managed_policy_mutation_configuration()?;
-        if configuration.effective_owner().is_some_and(|owner| owner.as_stored() == principal)
-            && self.current_active_for(nrr_storage::BASELINE_PRINCIPAL)?.is_none()
+        if configuration
+            .effective_owner()
+            .is_some_and(|owner| owner.as_stored() == principal)
+            && self
+                .current_active_for(nrr_storage::BASELINE_PRINCIPAL)?
+                .is_none()
         {
             return Err(PolicyError::StorageFailure {
                 operation: "managed_policy.reset_to_baseline",

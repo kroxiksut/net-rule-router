@@ -15,7 +15,8 @@ use nrr_shared::ipc_payloads::{
     ManagedPolicyRequestsListResponse, ManagedPolicyRequestsRejectOutcomeDto,
     ManagedPolicyRequestsRejectRequest, ManagedPolicyRequestsRejectResponse,
     ManagedPolicyRequestsSubmitRequest, ManagedPolicyRequestsSubmitResponse,
-    ManagedPolicyStatusGetRequest, ManagedPolicyStatusResponse, ManagedRequestManualReasonDto,
+    ManagedPolicyStatusGetRequest, ManagedPolicyStatusResponse, ManagedPolicyTransitionPhaseDto,
+    ManagedRequestManualReasonDto,
 };
 use nrr_storage::managed_policy_request_decisions::{
     ManagedPolicyRequestDecisionsRepository, ManagedRequestDecisionOutcome,
@@ -69,7 +70,15 @@ fn principal(ctx: &IpcRequestContext) -> Result<&UserPrincipal, IpcError> {
         .ok_or_else(|| error(IpcErrorCode::Unauthorized, "authenticated user required"))
 }
 
-fn snapshot(conn: &Connection) -> Result<(ManagedPolicySnapshot, bool), IpcError> {
+fn snapshot(
+    conn: &Connection,
+) -> Result<
+    (
+        ManagedPolicySnapshot,
+        Option<nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase>,
+    ),
+    IpcError,
+> {
     crate::managed_policy_authority::load_for_status(conn).map_err(|_| unavailable())
 }
 
@@ -83,7 +92,7 @@ fn snapshot_for_mutation(conn: &Connection) -> Result<ManagedPolicySnapshot, Ipc
 
 fn response(
     snapshot: &ManagedPolicySnapshot,
-    recovery_required: bool,
+    phase: Option<nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase>,
     ctx: &IpcRequestContext,
     caller: &UserPrincipal,
 ) -> ManagedPolicyStatusResponse {
@@ -100,7 +109,18 @@ fn response(
         // writes cannot be offered until transition/recovery is available.
         configuration_supported: false,
         enforcement_confirmed: false,
-        recovery_required,
+        recovery_required: phase.is_some(),
+        last_transition_phase: phase.map(|phase| {
+            use nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase as Stored;
+            match phase {
+                Stored::Prepared => ManagedPolicyTransitionPhaseDto::Prepared,
+                Stored::Guarded => ManagedPolicyTransitionPhaseDto::Guarded,
+                Stored::Applying => ManagedPolicyTransitionPhaseDto::Applying,
+                Stored::Verified => ManagedPolicyTransitionPhaseDto::Verified,
+                Stored::Committed => ManagedPolicyTransitionPhaseDto::Committed,
+                Stored::Restored => ManagedPolicyTransitionPhaseDto::Restored,
+            }
+        }),
     }
 }
 
@@ -158,9 +178,8 @@ impl IpcHandler for Status {
                 )
             })?;
         let conn = crate::state_lock::lock_state(self.0.as_ref().ok_or_else(unavailable)?);
-        let (active, recovery_required) = snapshot(&conn)?;
-        serde_json::to_value(response(&active, recovery_required, ctx, caller))
-            .map_err(|_| unavailable())
+        let (active, phase) = snapshot(&conn)?;
+        serde_json::to_value(response(&active, phase, ctx, caller)).map_err(|_| unavailable())
     }
 }
 
@@ -175,7 +194,8 @@ impl IpcHandler for List {
             )
         })?;
         let conn = crate::state_lock::lock_state(self.0.as_ref().ok_or_else(unavailable)?);
-        let (active, recovery_required) = snapshot(&conn)?;
+        let (active, phase) = snapshot(&conn)?;
+        let recovery_required = phase.is_some();
         let repo = ManagedPolicyRequestsRepository::new(&conn);
         let now = crate::timed_window::now_ms();
         let own_requests = repo
@@ -209,7 +229,7 @@ impl IpcHandler for List {
                 .collect()
         });
         serde_json::to_value(ManagedPolicyRequestsListResponse {
-            policy: response(&active, recovery_required, ctx, caller),
+            policy: response(&active, phase, ctx, caller),
             own_requests,
             owner_inbox,
         })
@@ -674,6 +694,7 @@ mod tests {
         );
         let initial = status.handle(&status_query, &owner).expect("stable status");
         assert_eq!(initial["recovery-required"], json!(false));
+        assert!(initial.get("last-transition-phase").is_none());
 
         let id = {
             let conn = crate::state_lock::lock_state(&state);
@@ -692,6 +713,7 @@ mod tests {
             .handle(&status_query, &owner)
             .expect("pending status");
         assert_eq!(pending["recovery-required"], json!(true));
+        assert_eq!(pending["last-transition-phase"], json!("prepared"));
         assert_eq!(pending["revision"], json!(revision));
         assert_eq!(pending["selected-owner"], json!("unix:uid:1000"));
         assert_eq!(pending["enforcement-confirmed"], json!(false));
@@ -728,6 +750,7 @@ mod tests {
             .handle(&status_query, &owner)
             .expect("unretired commit");
         assert_eq!(committed["recovery-required"], json!(true));
+        assert_eq!(committed["last-transition-phase"], json!("committed"));
         assert_eq!(committed["selected-owner"], json!("unix:uid:1002"));
         assert_eq!(committed["enforcement-confirmed"], json!(false));
         {
@@ -737,6 +760,7 @@ mod tests {
         }
         let final_status = status.handle(&status_query, &owner).expect("stable status");
         assert_eq!(final_status["recovery-required"], json!(false));
+        assert!(final_status.get("last-transition-phase").is_none());
         assert_eq!(final_status["selected-owner"], json!("unix:uid:1002"));
         assert_eq!(final_status["enforcement-confirmed"], json!(false));
 
@@ -766,6 +790,7 @@ mod tests {
             .handle(&status_query, &owner)
             .expect("unretired restore");
         assert_eq!(restored["recovery-required"], json!(true));
+        assert_eq!(restored["last-transition-phase"], json!("restored"));
         assert_eq!(restored["selected-owner"], json!("unix:uid:1002"));
         {
             let conn = crate::state_lock::lock_state(&state);

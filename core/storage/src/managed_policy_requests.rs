@@ -378,15 +378,23 @@ mod tests {
         let requester = principal(1001);
         let active = policy(&conn, Some(owner), 1);
         let repo = ManagedPolicyRequestsRepository::new(&conn);
-        let request = queued(repo.submit(&requester, &active, &draft("site.example"), 2).expect("queue"));
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS managed_policy_request_decisions (
+        let request = queued(
+            repo.submit(&requester, &active, &draft("site.example"), 2)
+                .expect("queue"),
+        );
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS managed_policy_request_decisions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, request_id INTEGER NOT NULL UNIQUE,
             reviewed_base TEXT NOT NULL, address_kind TEXT NOT NULL, address TEXT NOT NULL,
             desired_route TEXT NOT NULL, claimed_at INTEGER NOT NULL, activated_revision TEXT,
-            activated_hash TEXT, decision_kind TEXT)").expect("simulate durable claim table");
+            activated_hash TEXT, decision_kind TEXT)",
+        )
+        .expect("simulate durable claim table");
         conn.execute("INSERT INTO managed_policy_request_decisions (request_id, reviewed_base, address_kind, address, desired_route, claimed_at)
             VALUES (?1, '', 'host', 'site.example', 'secondary', ?2)", params![request.id, request.expires_at_ms - 1]).expect("owner began approval");
-        let after = repo.list_for_requester(&requester, request.expires_at_ms + 1).expect("poll while approval is in flight");
+        let after = repo
+            .list_for_requester(&requester, request.expires_at_ms + 1)
+            .expect("poll while approval is in flight");
         assert_eq!(after[0].status, ManagedRequestStatus::Pending);
     }
 

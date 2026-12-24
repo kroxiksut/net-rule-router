@@ -20,7 +20,8 @@ fn managed_policy_view_matches_js() {
             let view = managed_policy_view(status.as_ref());
             json!({"mode": view.mode, "owner": view.owner, "canRequest": view.can_request,
                 "rulesLocked": view.rules_locked, "configurationSupported": view.configuration_supported,
-                "enforcementConfirmed": view.enforcement_confirmed, "recoveryRequired": view.recovery_required})
+                "enforcementConfirmed": view.enforcement_confirmed, "recoveryRequired": view.recovery_required,
+                "lastTransitionPhase": view.last_transition_phase})
         },
     );
 }

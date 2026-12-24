@@ -57,6 +57,8 @@ const ALLOWED_TOP_LEVEL_DOMAINS: &[&str] = &[
     "platform",
     // Per-user consent and availability of IP information sources.
     "ip-insight",
+    // Managed policy requests are shared by the GUI and terminal interface.
+    "managed-policy",
     // Texts only the terminal interface (`nrr-tui`) shows; shared concepts
     // reuse the families above.
     "tui",

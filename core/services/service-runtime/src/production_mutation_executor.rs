@@ -660,7 +660,10 @@ impl ProductionMutationExecutor {
         principal: &str,
         expected: Option<&nrr_domain::managed_policy::ManagedPolicySnapshot>,
     ) -> MutationOutcome {
-        let recovery = matches!(stored.kind, MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve);
+        let recovery = matches!(
+            stored.kind,
+            MutationKind::SecurityAlertAck | MutationKind::SecurityAlertResolve
+        );
         let _policy_write = if stored.kind.changes_rules() || recovery {
             let pass = match self.coordinator.begin_managed_policy_write() {
                 Ok(pass) => pass,
@@ -668,17 +671,28 @@ impl ProductionMutationExecutor {
             };
             let configuration = match self.coordinator.managed_policy_mutation_configuration() {
                 Ok(configuration) => configuration,
-                Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+                Err(_) => {
+                    return MutationOutcome::Failed(
+                        crate::managed_policy_authority::configuration_unavailable(),
+                    )
+                }
             };
             if expected.is_some_and(|expected| expected != &configuration) {
                 return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
             }
             let allowed = if recovery {
-                stored.caller_is_elevated || crate::managed_policy_authority::permits_write(
-                    configuration.configuration(), &stored.issuer_sid, &stored.issuer_sid,
-                )
+                stored.caller_is_elevated
+                    || crate::managed_policy_authority::permits_write(
+                        configuration.configuration(),
+                        &stored.issuer_sid,
+                        &stored.issuer_sid,
+                    )
             } else {
-                crate::managed_policy_authority::permits_write(configuration.configuration(), &stored.issuer_sid, principal)
+                crate::managed_policy_authority::permits_write(
+                    configuration.configuration(),
+                    &stored.issuer_sid,
+                    principal,
+                )
             };
             if !allowed {
                 return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
@@ -857,8 +871,13 @@ impl MutationExecutor for ProductionMutationExecutor {
     }
 
     fn erase_every_users_rules(&self, erase: &mut dyn FnMut()) -> Result<(), OperationError> {
-        let _policy_write = self.coordinator.begin_managed_policy_write().map_err(|error| policy_error(&error))?;
-        let configuration = self.coordinator.managed_policy_mutation_configuration()
+        let _policy_write = self
+            .coordinator
+            .begin_managed_policy_write()
+            .map_err(|error| policy_error(&error))?;
+        let configuration = self
+            .coordinator
+            .managed_policy_mutation_configuration()
             .map_err(|_| crate::managed_policy_authority::configuration_unavailable())?;
         if configuration.enabled() {
             return Err(crate::managed_policy_authority::rules_locked());
@@ -886,8 +905,13 @@ impl MutationExecutor for ProductionMutationExecutor {
         principal: &str,
         expected: &nrr_domain::managed_policy::ManagedPolicySnapshot,
     ) -> MutationOutcome {
-        if stored.kind != MutationKind::RulesUpdate || !expected.enabled()
-            || !crate::managed_policy_authority::permits_write(expected.configuration(), &stored.issuer_sid, principal)
+        if stored.kind != MutationKind::RulesUpdate
+            || !expected.enabled()
+            || !crate::managed_policy_authority::permits_write(
+                expected.configuration(),
+                &stored.issuer_sid,
+                principal,
+            )
         {
             return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
         }
@@ -901,9 +925,17 @@ impl MutationExecutor for ProductionMutationExecutor {
         };
         let configuration = match self.coordinator.managed_policy_mutation_configuration() {
             Ok(configuration) => configuration,
-            Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+            Err(_) => {
+                return MutationOutcome::Failed(
+                    crate::managed_policy_authority::configuration_unavailable(),
+                )
+            }
         };
-        if !crate::managed_policy_authority::permits_write(configuration.configuration(), principal, principal) {
+        if !crate::managed_policy_authority::permits_write(
+            configuration.configuration(),
+            principal,
+            principal,
+        ) {
             return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());
         }
         // A rules write like any other: an unacknowledged tamper alert holds it
@@ -970,7 +1002,11 @@ impl MutationExecutor for ProductionMutationExecutor {
         };
         let configuration = match self.coordinator.managed_policy_mutation_configuration() {
             Ok(configuration) => configuration,
-            Err(_) => return MutationOutcome::Failed(crate::managed_policy_authority::configuration_unavailable()),
+            Err(_) => {
+                return MutationOutcome::Failed(
+                    crate::managed_policy_authority::configuration_unavailable(),
+                )
+            }
         };
         if configuration.enabled() {
             return MutationOutcome::Failed(crate::managed_policy_authority::rules_locked());

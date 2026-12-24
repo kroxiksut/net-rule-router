@@ -135,6 +135,18 @@ Item {
             verify(panel.recoveryRequired)
             verify(!panel.view.canRequest)
         }
+        function test_failed_list_is_visible_until_retry() {
+            var panel = fresh(true)
+            panel.refresh()
+            mockRpc.callbacks[mockRpc.lastList](false, null, "unavailable", "")
+            verify(panel.loadFailed)
+            compare(panel.answer, null)
+            panel.refresh()
+            verify(!panel.loadFailed)
+            mockRpc.callbacks[mockRpc.lastList](true, {"policy": policy(true),
+                "own-requests": [], "owner-inbox": []})
+            verify(!panel.loadFailed)
+        }
         function test_older_list_reply_cannot_override_newer_status_read() {
             var panel = fresh(false)
             panel.refresh()

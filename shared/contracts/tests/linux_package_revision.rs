@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![allow(clippy::expect_used)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

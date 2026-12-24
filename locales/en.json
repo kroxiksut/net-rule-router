@@ -1,5 +1,14 @@
 {
   "managed-policy": {
+    "transition": {
+      "prepared": "Last recorded step: prepared",
+      "guarded": "Last recorded step: guard recorded",
+      "applying": "Last recorded step: applying",
+      "verified": "Last recorded step: verification recorded",
+      "committed": "Last recorded step: committed",
+      "restored": "Last recorded step: restored",
+      "note": "The journal does not confirm current network protection."
+    },
     "title": "Managed routing policy",
     "mode": {
       "unknown": "Policy status unavailable",
@@ -15,6 +24,7 @@
     "verification-unconfirmed": "Enforcement of this configured mode has not been confirmed.",
     "requests": {
       "title": "Managed policy requests",
+      "load-failed": "Could not read managed policy requests. Try Refresh.",
       "help": "Requests are sent to the policy owner for review. Sending a request does not change any routing rules.",
       "disabled": "Managed mode must be active to submit a request.",
       "own": "Your requests",
@@ -3715,6 +3725,7 @@
         "ipc": "Service link",
         "ipc-dispatch": "Service link",
         "ipc-push": "Status updates",
+        "network-change": "Network changes",
         "keystore": "Key store",
         "killswitch": "Leak protection",
         "lifecycle": "Service lifecycle",
@@ -4421,6 +4432,9 @@
       "svc-ipc-browser-history-autoseed-run": "Automatic browser-history seeding is enabled — running the startup seed pass.",
       "svc-ipc-browser-history-autoseed-spawn-failed": "Could not start the startup browser-history auto-seed worker: {error}.",
       "svc-ipc-client-rejected": "Rejected an IPC client connection: {reason}.",
+      "svc-ipc-global-connection-cap": "The service has reached its connection limit; a new connection was refused.",
+      "svc-ipc-first-frame-closed": "A client connection closed before its first message.",
+      "svc-ipc-first-frame-invalid": "A client sent an invalid first message; the connection was closed.",
       "svc-ipc-pipe-name-taken": "The service connection point is held by another program — the app and tray may be talking to it instead of the service. Restart the computer; if this repeats, the other program is the cause.",
       "svc-ipc-principal-connection-cap": "Refused a connection: this account already holds {cap} connections to the service, its share of the slots. Close extra app windows or restart the app.",
       "svc-ipc-writer-setup-failed": "Failed to set up the connection writer — dropping the connection: {error}.",

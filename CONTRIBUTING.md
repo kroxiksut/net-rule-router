@@ -96,6 +96,16 @@ It also runs `qmllint` over every QML file and fails on a syntax error, since a
 file with one does not load; without Qt installed that step is skipped with a
 warning, and CI requires it.
 
+CI first runs the shared localization, release, DLL initialization, IPC, thread health and rule-reader checks on both operating systems. Run the same focused checks when changing those contracts:
+
+```text
+cargo test --locked -p nrr-shared --test localization_keys --test release_workflow
+cargo test --locked -p nrr-platform-windows --test dll_search
+cargo test --locked -p nrr-service-runtime --test acceptance_gui_service_integration --test background_tasks_in_health --test ipc_handlers_test --test rules_read_boundary --test stored_settings_have_readers
+```
+
+Then run the full quality gate on Windows and Linux. For a disk-limited test machine, run disjoint package groups with debug information and incremental compilation disabled, and record the packages covered by each group. Keep privileged network tests on the designated isolated CI runners. Check the source hashes against the working tree before interpreting results from a copied checkout. A partial run does not replace the full CI gate.
+
 Two practical notes. Run the crate's tests in full — `cargo test -p <crate>`,
 not `--lib`: integration tests live in `tests/` and have caught regressions the
 unit tests could not see. And stop the background service before a full build or

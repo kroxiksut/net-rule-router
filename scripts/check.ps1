@@ -602,7 +602,8 @@ try {
             throw '-IncludePrivileged needs an elevated shell: the ignored tests open the WFP engine and edit routes.'
         }
         # One thread: these tests share the machine-wide filter engine and route table.
-        Invoke-CargoStep 'privileged tests' @('test', '-p', 'nrr-platform-windows', '-p', 'nrr-service-runtime', '--', '--ignored', '--test-threads=1')
+        # These experiments require their dedicated isolated VM and test SID; run them explicitly there.
+        Invoke-CargoStep 'privileged tests' @('test', '-p', 'nrr-platform-windows', '-p', 'nrr-service-runtime', '--', '--ignored', '--test-threads=1', '--skip', 'transition_guard_experiment_live_')
     }
 } finally {
     $env:TMP, $env:TEMP = $previousTmp, $previousTemp
