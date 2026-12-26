@@ -18,6 +18,33 @@ use super::http_answer::{parse_head, HeadError, MAX_HEAD_BYTES};
 use super::{HeadFailure, HttpsHead};
 use crate::path_probe::PathProbe;
 
+/// Reject providers that cannot support the default TLS versions.
+fn config_with_provider(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Option<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    Some(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+fn site_tls_config() -> Option<rustls::ClientConfig> {
+    // Honor an explicitly installed provider without changing process-wide
+    // state. Otherwise select AWS-LC for this client, even if other crates
+    // enable a different provider through Cargo feature unification.
+    let provider = match rustls::crypto::CryptoProvider::get_default() {
+        Some(provider) => Arc::clone(provider),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    };
+    config_with_provider(provider)
+}
+
 /// [`HttpsHead`] over rustls, connecting through the path probe's mechanism.
 pub struct RustlsHttpsHead {
     probe: Arc<dyn PathProbe>,
@@ -28,15 +55,7 @@ impl RustlsHttpsHead {
     /// `None` when no TLS configuration can be built; the check then reports
     /// that it did not read the answer.
     pub fn new(probe: Arc<dyn PathProbe>) -> Option<Self> {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = site_tls_config()?;
         Some(Self {
             probe,
             config: Arc::new(config),
@@ -198,6 +217,39 @@ mod tests {
     #[test]
     fn a_configuration_is_built_from_the_bundled_roots() {
         assert!(RustlsHttpsHead::new(Arc::new(SystemPathProbe)).is_some());
+    }
+
+    #[test]
+    fn an_incompatible_provider_does_not_panic_or_build_a_config() {
+        #[derive(Debug)]
+        struct UnusableProvider;
+
+        impl rustls::crypto::SecureRandom for UnusableProvider {
+            fn fill(&self, _: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+                Err(rustls::crypto::GetRandomFailed)
+            }
+        }
+
+        impl rustls::crypto::KeyProvider for UnusableProvider {
+            fn load_private_key(
+                &self,
+                _: rustls::pki_types::PrivateKeyDer<'static>,
+            ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+                Err(rustls::Error::General("no test key".into()))
+            }
+        }
+
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: Vec::new(),
+            kx_groups: Vec::new(),
+            signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms {
+                all: &[],
+                mapping: &[],
+            },
+            secure_random: &UnusableProvider,
+            key_provider: &UnusableProvider,
+        };
+        assert!(config_with_provider(Arc::new(provider)).is_none());
     }
 
     #[test]

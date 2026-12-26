@@ -1,8 +1,11 @@
 //! A bounded nftables hold description. It has no installation or release
 //! authority and does not establish that the kernel enforces the description.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(target_os = "linux", feature = "fuzzing"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
+#[cfg(any(target_os = "linux", feature = "fuzzing"))]
 use std::num::NonZeroU64;
 
 use nrr_platform_api::enforcement::UserPrincipal;
@@ -14,6 +17,7 @@ const CHAIN: &str = "hold";
 const COMMENT: &str = "nrr managed hold v1";
 
 /// Parse the bounded output of `nft -j -n -a list tables inet`.
+#[cfg(any(target_os = "linux", feature = "fuzzing"))]
 pub(crate) fn table_index(bytes: &[u8]) -> Option<BTreeMap<String, NonZeroU64>> {
     if bytes.len() > MAX_LISTING_BYTES {
         return None;

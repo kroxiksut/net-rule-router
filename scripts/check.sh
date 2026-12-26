@@ -465,12 +465,16 @@ if [ "$include_privileged" -eq 1 ]; then
   cyan "[check] privileged tests: cargo test -p nrr-platform-linux -p nrr-service-runtime -- --ignored"
   # One thread: these tests share the machine-wide route table and nftables.
   # Already built above, so root only runs them; PATH is passed on because sudo resets it.
-  privileged=(cargo test -p nrr-platform-linux -p nrr-service-runtime -- --ignored --test-threads=1)
+  # The route lookup tests need the isolated fixture, not the host route table.
+  privileged=(cargo test -p nrr-platform-linux -p nrr-service-runtime -- --ignored --test-threads=1
+    --skip live_destination_lookup_matches_kernel_route
+    --skip live_principal_lookup_matches_kernel_route_for_requested_uid)
   if [ "$(id -u)" -eq 0 ]; then
     TMPDIR="$test_tmp" "${privileged[@]}"
   else
     sudo -E env "PATH=$PATH" "TMPDIR=$test_tmp" "${privileged[@]}"
   fi
+  bash "$script_dir/test-linux-route-lookup.sh"
 fi
 
 if ! command -v cargo-deny >/dev/null 2>&1; then

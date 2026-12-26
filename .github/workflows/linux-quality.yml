@@ -183,10 +183,14 @@ jobs:
       # one thread, because the tests share the route table and nftables.
       # `--tests` keeps rustdoc out: under `--ignored` it would compile
       # `ignore` doc examples. The pump cost is a measurement, not a check.
-      # The destination lookup test requires a separately configured lab route.
+      # Route lookup tests run separately in a disposable network namespace.
       - name: Run privileged tests
         run: >-
           cargo test --locked -p nrr-platform-linux -p nrr-service-runtime --tests --
           --ignored --test-threads=1
           --skip the_pump_cost_at_scale
           --skip live_destination_lookup_matches_kernel_route
+          --skip live_principal_lookup_matches_kernel_route_for_requested_uid
+
+      - name: Run isolated kernel route lookup tests
+        run: bash scripts/test-linux-route-lookup.sh

@@ -81,10 +81,10 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-udp",
 ] }
 # The site check reads a site's HTTPS status and `Location` over the route's
-# own socket. The versions and features the launcher's `ureq` already locks:
-# no new crate enters the build, and `ring` keeps `aws-lc-rs` out. The
-# Mozilla roots verify the certificate; an untrusted one is itself a finding.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# own socket. AWS-LC provides a post-quantum-capable TLS provider and adds a
+# native C/C++ build dependency. The Mozilla roots verify the certificate;
+# an untrusted one is itself a finding.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 # Fake-IP relay dialer: `std` cannot bind a TCP socket's source address before
 # connecting; `socket2` can, and that bind is how a relayed flow is steered
