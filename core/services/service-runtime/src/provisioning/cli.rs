@@ -22,6 +22,8 @@ pub struct ProvisionArgs {
     pub secondary: Option<PathBuf>,
     pub settings: Option<PathBuf>,
     pub secondary_unset: Option<String>,
+    /// An explicit request to enable managed policy for this account.
+    pub managed_owner: Option<String>,
 }
 
 impl ProvisionArgs {
@@ -30,12 +32,13 @@ impl ProvisionArgs {
             && self.secondary.is_none()
             && self.settings.is_none()
             && self.secondary_unset.is_none()
+            && self.managed_owner.is_none()
     }
 }
 
 /// Usage text, shared by both binaries.
 pub const USAGE: &str = "provision-check | provision-stage \
-[--primary <file>] [--secondary <file>] [--settings <file>] [--secondary-unset direct|block]";
+[--primary <file>] [--secondary <file>] [--settings <file>] [--secondary-unset direct|block] [--managed-owner <account>]";
 
 /// `--name value` and `--name=value`, any number of leading dashes.
 pub fn parse_args(args: &[String]) -> Result<ProvisionArgs, String> {
@@ -63,6 +66,20 @@ pub fn parse_args(args: &[String]) -> Result<ProvisionArgs, String> {
             "secondary-unset" | "secondary_unset" => {
                 parsed.secondary_unset = (!value.is_empty()).then(|| value.clone());
             }
+            "managed-owner" => {
+                if parsed.managed_owner.is_some() {
+                    return Err("managed owner was specified more than once".into());
+                }
+                if value.is_empty()
+                    || value.len() > 256
+                    || value
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '"' | '|'))
+                {
+                    return Err("managed owner must be a valid account name".into());
+                }
+                parsed.managed_owner = Some(value);
+            }
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -75,6 +92,15 @@ fn load(args: &[String]) -> Result<BundleBytes, (u8, String)> {
     let parsed = parse_args(args).map_err(|e| (exit::USAGE, format!("{e}\nusage: {USAGE}")))?;
     if parsed.is_empty() {
         return Err((exit::USAGE, format!("nothing to check\nusage: {USAGE}")));
+    }
+    // Installation cannot authorize a policy transition by writing its
+    // configuration directly. Reject before reading or staging any files
+    // until the service has a verified platform transition implementation.
+    if parsed.managed_owner.is_some() {
+        return Err((
+            exit::OPTION_REFUSED,
+            "managed policy cannot be enabled during installation: safe enforcement and recovery are not available".into(),
+        ));
     }
     let read = |path: &Option<PathBuf>, part| {
         path.as_deref()

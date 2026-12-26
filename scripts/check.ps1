@@ -535,6 +535,19 @@ if ($CommentHygieneOnly) {
     exit 0
 }
 
+$acceptanceTest = Join-Path $PSScriptRoot 'tests/test_nrr_ctl_acceptance.py'
+if (-not (Test-Path -LiteralPath $acceptanceTest -PathType Leaf)) {
+    throw 'The nrr-ctl acceptance guard tests are missing.'
+}
+$python = Get-Command 'py' -CommandType Application -ErrorAction SilentlyContinue
+if ($null -ne $python) {
+    Invoke-ToolStep 'nrr-ctl acceptance guards' $python.Source @('-3', '-B', '-m', 'unittest', 'discover', '-s', (Join-Path $PSScriptRoot 'tests'), '-p', 'test_nrr_ctl_acceptance.py')
+} else {
+    $python = Get-Command 'python' -CommandType Application -ErrorAction SilentlyContinue
+    if ($null -eq $python) { throw 'Python 3 is required for the nrr-ctl acceptance guard tests.' }
+    Invoke-ToolStep 'nrr-ctl acceptance guards' $python.Source @('-B', '-m', 'unittest', 'discover', '-s', (Join-Path $PSScriptRoot 'tests'), '-p', 'test_nrr_ctl_acceptance.py')
+}
+
 Write-Host '[check] qmllint: no QML syntax errors' -ForegroundColor Cyan
 Test-QmlLint
 

@@ -145,7 +145,33 @@ impl ProductionMutationExecutor {
         // Accepting rules that went back means recording them as they are now;
         // left unrecorded, the next start would raise the same alert again.
         if rules_store {
-            if let Err(e) = self.coordinator.re_record_rules_anchor() {
+            // The administrative path must have an audit destination before
+            // changing the protected anchor.
+            if payload.get("ctl-reviewed-active").is_some() && self.audit_writer.is_none() {
+                return MutationOutcome::Failed(OperationError {
+                    args: Default::default(),
+                    code: "audit-write-failed".into(),
+                    message: "Audit writer unavailable for administrative acknowledgement".into(),
+                });
+            }
+            let recorded = match payload.get("ctl-reviewed-active") {
+                Some(value) => {
+                    match serde_json::from_value::<nrr_shared::ipc_payloads::CtlActiveRules>(
+                        value.clone(),
+                    ) {
+                        Ok(expected) => self.coordinator.re_record_reviewed_rules_anchor(&expected),
+                        Err(_) => {
+                            return MutationOutcome::Failed(OperationError {
+                                args: Default::default(),
+                                code: "invalid-reviewed-rules".into(),
+                                message: "Reviewed rule identities are invalid".into(),
+                            })
+                        }
+                    }
+                }
+                None => self.coordinator.re_record_rules_anchor(),
+            };
+            if let Err(e) = recorded {
                 return MutationOutcome::Failed(OperationError {
                     args: Default::default(),
                     code: RULES_RECORD_NOT_SAVED.into(),

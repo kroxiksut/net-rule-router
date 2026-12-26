@@ -62,7 +62,7 @@ describe what you are trying to do — that can raise its priority.
 | What | What it gives you | Priority |
 |---|---|---|
 | Settings and action search | Search by name, technical term or problem description leads to the relevant setting, check or help page, accounting for interface languages and synonyms | high |
-| Optional browser extension | Supported WebRTC settings and address diagnostics work independently or alongside NRR. Browser limitations and effects on video calls are explicit; absolute protection against address disclosure is not promised | high |
+| Optional browser extension | Supported WebRTC settings and address diagnostics work independently or alongside NRR. NRR should show what it can verify for each browser profile and offer installation guidance when appropriate. Browser limitations and effects on video calls are explicit; absolute protection against address disclosure is not promised | high |
 
 Simple use and detailed configuration remain one app: expanding advanced
 controls neither hides capabilities nor creates a second settings system.

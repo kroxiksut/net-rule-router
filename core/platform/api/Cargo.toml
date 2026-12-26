@@ -25,6 +25,7 @@ getrandom = "0.3"
 # The neutral platform value-types (`types::*`: RouteEntry, WfpFilterSpec,
 # …) are (de)serialised across the IPC/persistence boundary; serde is OS-neutral.
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # The neutral WFP session apply logic (`wfp`) emits skip/abort
 # diagnostics via structured tracing spans. `tracing` is pure-Rust and OS-neutral.
 tracing = "0.1"

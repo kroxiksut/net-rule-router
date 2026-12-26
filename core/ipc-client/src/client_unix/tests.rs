@@ -359,13 +359,16 @@ fn an_oversized_request_is_refused_without_killing_the_connection() {
 
     let stop = Arc::clone(&inner.shutdown);
     let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
+        // A slow debug build can take longer to serialize the large frame.
+        // Stop after the next request completes, or when the wait expires.
+        let result = small_rx.recv_timeout(Duration::from_secs(30));
         stop.store(true, Ordering::SeqCst);
+        result
     });
 
     let mut stream = client_side;
     serve_requests(&inner, &request_rx, &mut stream);
-    stopper.join().expect("stopper thread");
+    let small_result = stopper.join().expect("stopper thread");
     drop(stream);
     server.join().expect("server thread");
 
@@ -377,10 +380,7 @@ fn an_oversized_request_is_refused_without_killing_the_connection() {
         "the caller must learn the request was rejected, not that the link died"
     );
     assert!(
-        matches!(
-            small_rx.recv_timeout(Duration::from_millis(100)),
-            Ok(RequestResponse::Ok(_))
-        ),
+        matches!(small_result, Ok(RequestResponse::Ok(_))),
         "the connection must survive and serve the next request"
     );
     assert_eq!(

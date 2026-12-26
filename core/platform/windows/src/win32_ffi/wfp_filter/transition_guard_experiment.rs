@@ -3,17 +3,31 @@
 //! The ignored live tests are for a designated isolated VM with a dedicated
 //! ordinary test user and configurable lab peer using the documentation IPs.
 //! Confirm VM rollback and an independent management path before running them.
+//! Set NRR_ISOLATED_WFP_TEST_ATTEMPT to a positive decimal ID. Keep the same
+//! ID and fixture SID throughout recovery. Allocate a fresh ID for each new
+//! experiment in this guest, even after the preceding experiment is released.
+//! To check persistence across a process exit, run `live_hold`, then
+//! `live_verify_held` in a fresh process. To check restart persistence, run the
+//! same verification after restarting the guest. Always finish with
+//! `live_recover` using the original attempt ID and fixture SID. Filter
+//! readback alone does not show when the guard became active or how WFP
+//! classified any packet.
 
 use super::*;
 use crate::win32_ffi::{wfp_engine, wfp_transaction};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_FILTER0_0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SUBLAYER_UNIVERSAL,
 };
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{LookupAccountSidW, SidTypeUser, PSID, SID_NAME_USE};
 
 const COUNT: usize = 6;
+const ATTEMPT_NAMESPACE: u128 = 0x781b_b4a9_8d72_43bc << 64;
+const LEGACY_KEYS_BASE: u128 = 0x781b_b4a9_8d72_43bb_a211_9e26_be1d_1000;
+const ROW_BITS: u32 = 3;
+const MAX_ATTEMPT_ID: u64 = u64::MAX >> ROW_BITS;
+const _: () = assert!(COUNT <= 1 << ROW_BITS);
 const FIXTURE_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 55);
 const FIXTURE_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x55);
 const WEIGHT: u64 = u64::MAX - 4096;
@@ -25,9 +39,7 @@ struct GuardSpec {
     address: IpAddr,
 }
 
-fn specs() -> [GuardSpec; COUNT] {
-    // These are reserved experiment keys, outside the ordinary NRR namespace.
-    // Keep them stable so recovery can find them after the test process exits.
+fn specs_with_keys(base: u128) -> [GuardSpec; COUNT] {
     let rows = [
         (FWPM_LAYER_ALE_AUTH_CONNECT_V4, IpAddr::V4(FIXTURE_V4)),
         (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, IpAddr::V4(FIXTURE_V4)),
@@ -43,10 +55,23 @@ fn specs() -> [GuardSpec; COUNT] {
         (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, IpAddr::V6(FIXTURE_V6)),
     ];
     std::array::from_fn(|i| GuardSpec {
-        key: GUID::from_u128(0x781b_b4a9_8d72_43bb_a211_9e26_be1d_1000 + i as u128),
+        key: GUID::from_u128(base + i as u128),
         layer: rows[i].0,
         address: rows[i].1,
     })
+}
+
+fn specs_for_attempt(attempt: u64) -> Result<[GuardSpec; COUNT], PlatformError> {
+    if !(1..=MAX_ATTEMPT_ID).contains(&attempt) {
+        return Err(unconfirmed(
+            "attempt ID must be positive and fit the guard namespace",
+        ));
+    }
+    // Keep attempt and row bits disjoint so keys are reproducible without a
+    // process-local ID map or collisions between two supported attempt IDs.
+    Ok(specs_with_keys(
+        ATTEMPT_NAMESPACE | (u128::from(attempt) << ROW_BITS),
+    ))
 }
 
 fn guard_flags() -> FWPM_FILTER_FLAGS {
@@ -102,22 +127,26 @@ impl GuardSpec {
     }
 
     fn matches(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> bool {
+        matches_weight(&row.effectiveWeight) && self.matches_configuration(row, descriptor)
+    }
+
+    fn matches_configuration(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> bool {
         if row.filterKey != self.key
             || row.layerKey != self.layer
             || row.subLayerKey != FWPM_SUBLAYER_UNIVERSAL
             || !row.providerKey.is_null()
+            || row.providerData.size != 0
             || row.flags != guard_flags()
             || row.action.r#type != FWP_ACTION_BLOCK
-            || row.weight.r#type != FWP_UINT64
+            || !matches_weight(&row.weight)
             || row.numFilterConditions != 2
             || row.filterCondition.is_null()
         {
             return false;
         }
-        // SAFETY: the type selects the pointer to the weight owned by WFP or
-        // by the live synthetic row fixture.
-        let weight = unsafe { row.weight.Anonymous.uint64 };
-        if weight.is_null() || unsafe { *weight } != WEIGHT {
+        // SAFETY: the exact flags above exclude HAS_PROVIDER_CONTEXT, so
+        // Windows defines rawContext as the active value of the union.
+        if unsafe { row.Anonymous.rawContext } != 0 {
             return false;
         }
         // SAFETY: the caller keeps the row and its two condition buffers live.
@@ -153,10 +182,22 @@ impl GuardSpec {
     }
 }
 
+fn matches_weight(value: &FWP_VALUE0) -> bool {
+    if value.r#type != FWP_UINT64 {
+        return false;
+    }
+    // SAFETY: FWP_UINT64 selects the pointer owned by the live WFP row or
+    // synthetic fixture.
+    let weight = unsafe { value.Anonymous.uint64 };
+    // SAFETY: the live owner retains the pointed-to value for this check.
+    !weight.is_null() && unsafe { *weight == WEIGHT }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Readback {
     Absent,
     Exact,
+    OwnedWrongEffectiveWeight,
     Mismatched,
 }
 
@@ -185,12 +226,13 @@ fn unconfirmed(detail: &str) -> PlatformError {
 
 fn read_one(
     token: &WfpEngineToken,
-    spec: &GuardSpec,
+    key: GUID,
+    expected: Option<&GuardSpec>,
     descriptor: &[u8],
 ) -> Result<Readback, PlatformError> {
     let mut row: *mut FWPM_FILTER0 = std::ptr::null_mut();
     // SAFETY: the engine and key are live and row is an output pointer.
-    let code = unsafe { FwpmFilterGetByKey0(token_to_handle(token), &spec.key, &mut row) };
+    let code = unsafe { FwpmFilterGetByKey0(token_to_handle(token), &key, &mut row) };
     if code == FWP_E_FILTER_NOT_FOUND {
         return Ok(Readback::Absent);
     }
@@ -201,21 +243,48 @@ fn read_one(
         return Err(unconfirmed("readback returned no row"));
     }
     // SAFETY: the successful call owns a filter row until the matching free.
-    let matches = spec.matches(unsafe { &*row }, descriptor);
+    let row_ref = unsafe { &*row };
+    let state = match expected {
+        Some(spec) if spec.matches(row_ref, descriptor) => Readback::Exact,
+        Some(spec) if spec.matches_configuration(row_ref, descriptor) => {
+            Readback::OwnedWrongEffectiveWeight
+        }
+        _ => Readback::Mismatched,
+    };
     let mut allocation: *mut c_void = row.cast();
     // SAFETY: this pointer came from FwpmFilterGetByKey0.
     unsafe { FwpmFreeMemory0(&mut allocation) };
-    Ok(if matches {
-        Readback::Exact
-    } else {
-        Readback::Mismatched
+    Ok(state)
+}
+
+fn read_all(
+    token: &WfpEngineToken,
+    specs: &[GuardSpec; COUNT],
+    descriptor: &[u8],
+) -> Result<[Readback; COUNT], PlatformError> {
+    read_guard_set(specs, |key, expected| {
+        read_one(token, key, expected, descriptor)
     })
 }
 
-fn read_all(token: &WfpEngineToken, descriptor: &[u8]) -> Result<[Readback; COUNT], PlatformError> {
+fn read_guard_set(
+    specs: &[GuardSpec; COUNT],
+    mut query: impl FnMut(GUID, Option<&GuardSpec>) -> Result<Readback, PlatformError>,
+) -> Result<[Readback; COUNT], PlatformError> {
     let mut states = [Readback::Absent; COUNT];
-    for (state, spec) in states.iter_mut().zip(specs().iter()) {
-        *state = read_one(token, spec, descriptor)?;
+    for (state, spec) in states.iter_mut().zip(specs) {
+        *state = query(spec.key, Some(spec))?;
+    }
+    // The full attempt key space has eight slots. Slots six and seven carry
+    // no guard rule in this format and must remain empty before any action.
+    // Legacy fixed keys never reserved slots beyond their six known keys.
+    let base = specs[0].key.to_u128();
+    if base >> 64 == ATTEMPT_NAMESPACE >> 64 {
+        for slot in COUNT..(1 << ROW_BITS) {
+            if query(GUID::from_u128(base + slot as u128), None)? != Readback::Absent {
+                return Err(unconfirmed("unexpected filter in a reserved attempt slot"));
+            }
+        }
     }
     Ok(states)
 }
@@ -243,15 +312,23 @@ fn in_transaction(
     wfp_transaction::transaction_commit(token)
 }
 
-fn install(descriptor: &[u8], owns_attempt: &mut bool) -> Result<(), PlatformError> {
+fn install(
+    specs: &[GuardSpec; COUNT],
+    descriptor: &[u8],
+    resume: bool,
+) -> Result<(), PlatformError> {
     with_engine(|token| {
         in_transaction(token, || {
-            if !complete_readback(&read_all(token, descriptor)?, Readback::Absent) {
-                return Err(unconfirmed("reserved experiment keys already present"));
+            let states = read_all(token, specs, descriptor)?;
+            if resume && complete_readback(&states, Readback::Exact) {
+                return Ok(());
             }
-            // From here, a failed/uncertain commit still needs checked recovery.
-            *owns_attempt = true;
-            for spec in specs() {
+            if !complete_readback(&states, Readback::Absent) {
+                return Err(unconfirmed(
+                    "attempt keys are already present but cannot be resumed",
+                ));
+            }
+            for spec in specs {
                 let code = spec.with_row(descriptor, |row| {
                     // SAFETY: the engine and all row buffers are live throughout.
                     unsafe {
@@ -271,29 +348,36 @@ fn install(descriptor: &[u8], owns_attempt: &mut bool) -> Result<(), PlatformErr
         })
     })?;
     // Reopen the engine; an acknowledgement from the installer is insufficient.
-    verify(descriptor, Readback::Exact)
+    verify(specs, descriptor, Readback::Exact)
 }
 
-fn verify(descriptor: &[u8], expected: Readback) -> Result<(), PlatformError> {
+fn verify(
+    specs: &[GuardSpec; COUNT],
+    descriptor: &[u8],
+    expected: Readback,
+) -> Result<(), PlatformError> {
     with_engine(|token| {
-        if !complete_readback(&read_all(token, descriptor)?, expected) {
+        wfp_transaction::transaction_begin_read_only(token)?;
+        let rows = read_all(token, specs, descriptor)?;
+        wfp_transaction::transaction_commit(token)?;
+        if !complete_readback(&rows, expected) {
             return Err(unconfirmed("guard readback was incomplete or different"));
         }
         Ok(())
     })
 }
 
-fn rollback(descriptor: &[u8]) -> Result<(), PlatformError> {
+fn rollback(specs: &[GuardSpec; COUNT], descriptor: &[u8]) -> Result<(), PlatformError> {
     with_engine(|token| {
         in_transaction(token, || {
-            let states = read_all(token, descriptor)?;
+            let states = read_all(token, specs, descriptor)?;
             // Check every key before deleting any. A mismatched row is not ours
             // to remove; absence is acceptable for an interrupted rollback.
             if !rollback_allowed(&states) {
                 return Err(unconfirmed("refusing to delete mismatched experiment keys"));
             }
-            for (state, spec) in states.iter().zip(specs().iter()) {
-                if *state == Readback::Exact {
+            for (state, spec) in states.iter().zip(specs) {
+                if matches!(state, Readback::Exact | Readback::OwnedWrongEffectiveWeight) {
                     // SAFETY: this exact key matched the test descriptor and the
                     // verification and deletion share a WFP transaction.
                     let code = unsafe { FwpmFilterDeleteByKey0(token_to_handle(token), &spec.key) };
@@ -305,7 +389,7 @@ fn rollback(descriptor: &[u8]) -> Result<(), PlatformError> {
             Ok(())
         })
     })?;
-    verify(descriptor, Readback::Absent)
+    verify(specs, descriptor, Readback::Absent)
 }
 
 // Only ordinary account-shaped SID values are accepted as fixture inputs.
@@ -411,31 +495,129 @@ fn transition_guard_experiment_rejects_missing_or_mismatched_readback() {
     states[0] = Readback::Absent;
     assert!(!complete_readback(&states, Readback::Exact));
     assert!(rollback_allowed(&states));
+    states[0] = Readback::OwnedWrongEffectiveWeight;
+    assert!(!complete_readback(&states, Readback::Exact));
+    assert!(rollback_allowed(&states));
     states[1] = Readback::Mismatched;
     assert!(!rollback_allowed(&states));
     assert!(!rollback_allowed(&states[..COUNT - 1]));
 }
 
 #[test]
+fn transition_guard_experiment_attempt_keys_cannot_alias() {
+    let first = specs_for_attempt(1).expect("first attempt");
+    let second = specs_for_attempt(2).expect("second attempt");
+    assert!(first
+        .iter()
+        .all(|before| second.iter().all(|after| before.key != after.key)));
+    let reopened = specs_for_attempt(1).expect("reopen first attempt");
+    assert_eq!(first.map(|row| row.key), reopened.map(|row| row.key));
+    let legacy = specs_with_keys(LEGACY_KEYS_BASE);
+    let last = specs_for_attempt(MAX_ATTEMPT_ID).expect("largest supported attempt");
+    let descriptor = test_descriptor("S-1-5-21-1-2-3-1001").expect("synthetic SID");
+    for (index, row) in first.iter().enumerate() {
+        assert!(filter_id_from_guid(&row.key).is_none());
+        assert!(legacy.iter().all(|other| other.key != row.key));
+        assert!(last.iter().all(|other| other.key != row.key));
+        assert!(first[..index].iter().all(|other| other.key != row.key));
+        row.with_row(&descriptor, |native| {
+            assert!(reopened[index].matches_configuration(native, &descriptor));
+            assert!(!second[index].matches_configuration(native, &descriptor));
+        });
+    }
+    assert!(specs_for_attempt(0).is_err());
+    assert!(specs_for_attempt(MAX_ATTEMPT_ID + 1).is_err());
+    assert!(specs_for_attempt(u64::MAX).is_err());
+}
+
+#[test]
+fn transition_guard_experiment_rejects_foreign_context_on_an_attempt_key() {
+    let descriptor = test_descriptor("S-1-5-21-1-2-3-1001").expect("synthetic SID");
+    let spec = specs_for_attempt(1).expect("fixture attempt")[0];
+    spec.with_row(&descriptor, |row| {
+        assert!(spec.matches_configuration(row, &descriptor));
+        row.Anonymous = FWPM_FILTER0_0 { rawContext: 1 };
+        assert!(!spec.matches_configuration(row, &descriptor));
+        row.Anonymous = FWPM_FILTER0_0 { rawContext: 0 };
+        let mut provider_data = [1u8];
+        row.providerData = FWP_BYTE_BLOB {
+            size: 1,
+            data: provider_data.as_mut_ptr(),
+        };
+        assert!(!spec.matches_configuration(row, &descriptor));
+    });
+}
+
+#[test]
+fn transition_guard_experiment_rejects_an_extra_attempt_slot() {
+    let specs = specs_for_attempt(17).expect("fixture attempt");
+    let rows = read_guard_set(&specs, |_, expected| {
+        Ok(if expected.is_some() {
+            Readback::Exact
+        } else {
+            Readback::Absent
+        })
+    })
+    .expect("exact set with vacant reserved slots");
+    assert!(complete_readback(&rows, Readback::Exact));
+    for slot in COUNT..(1 << ROW_BITS) {
+        let extra = GUID::from_u128(specs[0].key.to_u128() + slot as u128);
+        assert!(read_guard_set(&specs, |key, expected| {
+            Ok(if key == extra {
+                Readback::Mismatched
+            } else if expected.is_some() {
+                Readback::Exact
+            } else {
+                Readback::Absent
+            })
+        })
+        .is_err());
+    }
+}
+
+#[test]
+fn transition_guard_experiment_requires_effective_weight() {
+    let descriptor = test_descriptor("S-1-5-21-1-2-3-1001").expect("synthetic SID");
+    let spec = specs_for_attempt(1).expect("fixture attempt")[0];
+    spec.with_row(&descriptor, |row| {
+        let mut effective_weight = WEIGHT;
+        row.effectiveWeight = FWP_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_VALUE0_0 {
+                uint64: &mut effective_weight,
+            },
+        };
+        assert!(spec.matches(row, &descriptor));
+
+        let mut other_effective_weight = WEIGHT - 1;
+        row.effectiveWeight.Anonymous.uint64 = &mut other_effective_weight;
+        assert!(!spec.matches(row, &descriptor));
+
+        row.effectiveWeight = FWP_VALUE0::default();
+        assert!(!spec.matches(row, &descriptor));
+    });
+}
+
+#[test]
 fn transition_guard_experiment_requires_exact_persistent_scoping() {
     let descriptor = test_descriptor("S-1-5-21-1-2-3-1001").expect("synthetic SID");
     let other = test_descriptor("S-1-5-21-1-2-3-1002").expect("another synthetic SID");
-    for spec in specs() {
+    for spec in specs_for_attempt(1).expect("fixture attempt") {
         assert!(filter_id_from_guid(&spec.key).is_none());
         spec.with_row(&descriptor, |row| {
-            assert!(spec.matches(row, &descriptor));
-            assert!(!spec.matches(row, &other));
+            assert!(spec.matches_configuration(row, &descriptor));
+            assert!(!spec.matches_configuration(row, &other));
             row.flags = FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
-            assert!(!spec.matches(row, &descriptor));
+            assert!(!spec.matches_configuration(row, &descriptor));
             row.flags = guard_flags();
             row.numFilterConditions = 1;
-            assert!(!spec.matches(row, &descriptor));
+            assert!(!spec.matches_configuration(row, &descriptor));
             row.numFilterConditions = 2;
             // SAFETY: the synthetic row's condition buffers are live.
             let address = unsafe { &mut *row.filterCondition };
             address.matchType =
                 windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
-            assert!(!spec.matches(row, &descriptor));
+            assert!(!spec.matches_configuration(row, &descriptor));
         });
     }
     assert!(ordinary_test_sid("S-1-5-21-1-2-3-1001"));
@@ -443,29 +625,63 @@ fn transition_guard_experiment_requires_exact_persistent_scoping() {
     assert!(!ordinary_test_sid("S-1-5-32-544"));
 }
 
+fn live_attempt_specs() -> [GuardSpec; COUNT] {
+    let attempt = std::env::var("NRR_ISOLATED_WFP_TEST_ATTEMPT").expect("original attempt ID");
+    let attempt = attempt.parse::<u64>().expect("positive decimal attempt ID");
+    specs_for_attempt(attempt).expect("supported attempt ID")
+}
+
 #[test]
 #[ignore = "isolated Windows VM only: needs elevated WFP access, dedicated ordinary test user SID, lab documentation-IP peer, independent rollback access; never on the test-device host"]
 fn transition_guard_experiment_live_roundtrip() {
+    let specs = live_attempt_specs();
     let sid = std::env::var("NRR_ISOLATED_WFP_TEST_SID").expect("dedicated test VM user SID");
     resolve_ordinary_test_user(&sid).expect("existing ordinary test account");
     let descriptor = test_descriptor(&sid).expect("test user descriptor");
-    let mut owns_attempt = false;
-    let installed = install(&descriptor, &mut owns_attempt);
-    // Perform checked rollback even when installation or readback failed.
-    let restored = if owns_attempt {
-        rollback(&descriptor)
-    } else {
-        Ok(())
-    };
-    restored.expect("rollback must confirm every reserved test key absent; if it fails, recover the isolated VM");
-    installed.expect("persistent exact-address guard readback");
+    install(&specs, &descriptor, false).expect(
+        "install fresh attempt; if the outcome is uncertain run live_recover for this attempt",
+    );
+    rollback(&specs, &descriptor).expect("every owned test key must be absent");
+}
+
+#[test]
+#[ignore = "isolated Windows VM only: intentionally leaves documentation-IP filters installed for fresh-process verification; requires independent rollback access"]
+fn transition_guard_experiment_live_hold() {
+    let specs = live_attempt_specs();
+    let sid = std::env::var("NRR_ISOLATED_WFP_TEST_SID").expect("dedicated test VM user SID");
+    resolve_ordinary_test_user(&sid).expect("existing ordinary test account");
+    let descriptor = test_descriptor(&sid).expect("test user descriptor");
+    install(&specs, &descriptor, true)
+        .expect("hold attempt; an uncertain result needs explicit readback or recovery");
+}
+
+#[test]
+#[ignore = "isolated Windows VM only: read-only verification after live_hold, using the original dedicated user SID"]
+fn transition_guard_experiment_live_verify_held() {
+    let specs = live_attempt_specs();
+    let sid =
+        std::env::var("NRR_ISOLATED_WFP_TEST_SID").expect("original dedicated test VM user SID");
+    let descriptor = test_descriptor(&sid).expect("test user descriptor");
+    verify(&specs, &descriptor, Readback::Exact)
+        .expect("all persistent experiment filters still match");
 }
 
 #[test]
 #[ignore = "recovery of this experiment only in its designated isolated VM, with the original dedicated user SID and separate rollback access"]
 fn transition_guard_experiment_live_recover() {
+    let specs = live_attempt_specs();
     let sid =
         std::env::var("NRR_ISOLATED_WFP_TEST_SID").expect("original dedicated test VM user SID");
     let descriptor = test_descriptor(&sid).expect("test user descriptor");
-    rollback(&descriptor).expect("exact test-key rollback must be confirmed");
+    rollback(&specs, &descriptor).expect("exact test-key rollback must be confirmed");
+}
+
+#[test]
+#[ignore = "isolated Windows VM only: explicit cleanup of the original fixed-key experiment using its original fixture SID"]
+fn transition_guard_experiment_live_recover_legacy() {
+    let sid =
+        std::env::var("NRR_ISOLATED_WFP_TEST_SID").expect("original dedicated test VM user SID");
+    let descriptor = test_descriptor(&sid).expect("test user descriptor");
+    rollback(&specs_with_keys(LEGACY_KEYS_BASE), &descriptor)
+        .expect("exact legacy test-key rollback must be confirmed");
 }

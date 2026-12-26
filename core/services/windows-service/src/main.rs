@@ -656,7 +656,13 @@ fn run_console() -> std::process::ExitCode {
     // stop token.
     #[cfg(windows)]
     {
-        let deps = runtime_deps::build_supervised_runtime_deps(&artifacts, verbosity_handle);
+        let deps = match runtime_deps::build_supervised_runtime_deps(&artifacts, verbosity_handle) {
+            Ok(deps) => deps,
+            Err(reason) => {
+                eprintln!("[nrr] startup refused: {reason}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
         run_supervised_runtime(&ConsoleController, &stop, artifacts, deps);
         std::process::ExitCode::SUCCESS
     }

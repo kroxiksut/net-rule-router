@@ -126,6 +126,17 @@ impl SqliteCacheStore {
         let source_str = entry.source.as_str();
         let rev_id = entry.active_revision_id.as_deref();
 
+        // A nonempty answer for a new hostname always contributes a new
+        // address pair. Check membership separately only for empty answers.
+        let hostname_added_without_addresses = entry.resolved_ips.is_empty()
+            && !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hostnames WHERE canonical_host = ?1)",
+                    params![entry.canonical_hostname],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_err)?;
+
         // 1. Upsert hostname row.
         tx.execute(
             "INSERT INTO hostnames (canonical_host, raw_sample, first_seen_at, last_seen_at)
@@ -152,7 +163,7 @@ impl SqliteCacheStore {
 
         // 2. Upsert each resolved address. The family comes from the address,
         // never from the call site: one address must not be filed twice.
-        let mut news = false;
+        let mut news = hostname_added_without_addresses;
         for ip in entry.resolved_ips.iter().map(IpAddr::to_canonical) {
             // `to_canonical` files `::ffff:a.b.c.d` as IPv4: as v6 it would be
             // a second row for one address no IPv4 reader ever sees.
@@ -704,6 +715,17 @@ impl CacheRepository for SqliteCacheStore {
             out.push(row.map_err(db_err)?);
         }
         Ok(out)
+    }
+
+    fn shared_ip_census_has_entries(&self) -> StorageResult<bool> {
+        self.conn
+            .borrow()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM shared_ip_direct_hosts)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
     }
 
     fn shared_ip_direct_host_counts(&self) -> StorageResult<Vec<(Ipv4Addr, u32)>> {
@@ -1288,6 +1310,7 @@ impl CacheRepository for SqliteCacheStore {
             negative_cache_entries_removed,
             lookup_events_removed,
             shared_ip_direct_hosts_removed,
+            orphan_hostnames_removed,
         ) = {
             let mut conn = self.conn.borrow_mut();
             let tx = conn.transaction().map_err(db_err)?;
@@ -1332,12 +1355,13 @@ impl CacheRepository for SqliteCacheStore {
                 .map_err(db_err)? as u64;
 
             // Orphaned parent rows (left after resolution deletion).
-            tx.execute(
-                "DELETE FROM hostnames
+            let orphan_hostnames_removed = tx
+                .execute(
+                    "DELETE FROM hostnames
                  WHERE id NOT IN (SELECT DISTINCT hostname_id FROM hostname_ip_resolutions)",
-                [],
-            )
-            .map_err(db_err)?;
+                    [],
+                )
+                .map_err(db_err)?;
             tx.execute(
                 "DELETE FROM ip_addresses
                  WHERE id NOT IN (SELECT DISTINCT ip_id FROM hostname_ip_resolutions)",
@@ -1395,6 +1419,7 @@ impl CacheRepository for SqliteCacheStore {
                 negative_cache_entries_removed,
                 lookup_events_removed,
                 shared_ip_direct_hosts_removed,
+                orphan_hostnames_removed,
             )
             // `conn` (borrow_mut) is dropped here, before periodic_vacuum borrows immutably.
         };
@@ -1402,6 +1427,7 @@ impl CacheRepository for SqliteCacheStore {
         if expired_resolutions_removed
             + negative_cache_entries_removed
             + shared_ip_direct_hosts_removed
+            + orphan_hostnames_removed as u64
             > 0
         {
             self.note_news();
@@ -1578,16 +1604,17 @@ impl CacheRepository for SqliteCacheStore {
         .map_err(db_err)?;
         // A hostname whose only mappings were purged carries no information —
         // drop it so lookups see a clean miss instead of an empty entry.
-        tx.execute(
-            "DELETE FROM hostnames
+        let orphan_hostnames_removed = tx
+            .execute(
+                "DELETE FROM hostnames
              WHERE id NOT IN (SELECT DISTINCT hostname_id FROM hostname_ip_resolutions)",
-            [],
-        )
-        .map_err(db_err)?;
+                [],
+            )
+            .map_err(db_err)?;
 
         tx.commit().map_err(db_err)?;
         drop(conn);
-        if resolutions_removed > 0 {
+        if resolutions_removed > 0 || orphan_hostnames_removed > 0 {
             self.note_news();
         }
         Ok(resolutions_removed)

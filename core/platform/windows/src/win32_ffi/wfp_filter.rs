@@ -117,6 +117,7 @@ use crate::error::PlatformError;
 mod readback_coverage;
 #[cfg(test)]
 mod transition_guard_experiment;
+pub mod transition_guard_v1;
 use crate::types::{
     WfpAction, WfpEngineToken, WfpFilterId, WfpFilterRecord, WfpFilterSpec, WfpLayerKey,
     WfpPrincipal, SERVICE_ACCOUNTS_PRINCIPAL, SERVICE_ACCOUNT_SIDS,
@@ -124,6 +125,7 @@ use crate::types::{
 
 use super::wfp_engine::token_to_handle;
 use super::wfp_sublayer::{ensure_sublayer_once, NRR_SUBLAYER_GUID};
+use super::{wfp_engine, wfp_transaction};
 
 // Shared with the classifiers in `nrr-platform-api`: they key on the NAME, so
 // a rename here has to be a compile error there rather than a policy that
@@ -611,12 +613,29 @@ pub fn enumerate_our_filters(
     enumerate_our_filters_with_coverage(token, false)
 }
 
-/// Enumerate every layer or return an error. This confirms enumeration
-/// completeness only, not the effective policy for a connection.
-pub fn enumerate_our_filters_complete(
-    token: &WfpEngineToken,
-) -> Result<Vec<WfpFilterRecord>, PlatformError> {
-    enumerate_our_filters_with_coverage(token, true)
+/// Enumerate each configured layer in one read-only transaction or return an
+/// error. This confirms enumeration completeness, not packet classification.
+pub fn enumerate_our_filters_complete() -> Result<Vec<WfpFilterRecord>, PlatformError> {
+    // Keep this snapshot separate from the shared enforcement session, which
+    // may concurrently be replacing filters.
+    let token = wfp_engine::engine_open()?;
+    let result = (|| {
+        wfp_transaction::transaction_begin_read_only(&token)?;
+        match enumerate_our_filters_with_coverage(&token, true) {
+            Ok(rows) => {
+                wfp_transaction::transaction_commit(&token)?;
+                Ok(rows)
+            }
+            Err(error) => {
+                wfp_transaction::transaction_abort(&token);
+                Err(error)
+            }
+        }
+    })();
+    let close = wfp_engine::engine_close(token);
+    let rows = result?;
+    close?;
+    Ok(rows)
 }
 
 fn enumerate_our_filters_with_coverage(
@@ -655,12 +674,15 @@ fn enumerate_our_filters_with_coverage(
     ];
     let total = layers.len();
     for layer in layers {
-        match enumerate_layer(handle, layer) {
+        match enumerate_layer(handle, layer, require_complete) {
             Ok(records) => {
                 answered += 1;
                 out.extend(records);
             }
             Err(e) => {
+                if require_complete {
+                    return Err(e);
+                }
                 tracing::warn!(
                     target: "nrr::wfp",
                     msg_key = "win-ffi-layer-enumerate-failed",
@@ -698,6 +720,7 @@ fn enumerate_our_filters_with_coverage(
 fn enumerate_layer(
     handle: HANDLE,
     layer_key: windows::core::GUID,
+    require_complete: bool,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     // Build the enum template: scope to one layer, every action mask,
     // every weight.
@@ -723,7 +746,7 @@ fn enumerate_layer(
         });
     }
 
-    let result = collect_enum_pages(handle, enum_handle);
+    let result = collect_enum_pages(handle, enum_handle, require_complete);
 
     // SAFETY: `enum_handle` was returned by
     // `FwpmFilterCreateEnumHandle0`; destroy is the matching teardown.
@@ -739,6 +762,7 @@ fn enumerate_layer(
 fn collect_enum_pages(
     engine: HANDLE,
     enum_handle: HANDLE,
+    require_complete: bool,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     let mut out: Vec<WfpFilterRecord> = Vec::new();
 
@@ -765,12 +789,15 @@ fn collect_enum_pages(
                 message: format!("Win32 error 0x{code:08X}"),
             });
         }
-        if returned == 0 || entries_ptr.is_null() {
+        if returned == 0 || entries_ptr.is_null() || returned > ENUM_PAGE_SIZE {
             // Even an empty page must be freed if non-null.
             if !entries_ptr.is_null() {
                 let mut as_void: *mut c_void = entries_ptr.cast();
                 // SAFETY: page buffer was Win32-allocated.
                 unsafe { FwpmFreeMemory0(&mut as_void) };
+            }
+            if returned > ENUM_PAGE_SIZE || (require_complete && returned != 0) {
+                return Err(incomplete_filter_snapshot("invalid WFP filter page"));
             }
             break;
         }
@@ -779,22 +806,20 @@ fn collect_enum_pages(
         // `returned` pointers; each pointer references a valid
         // `FWPM_FILTER0` owned by Win32 until `FwpmFreeMemory0`.
         let entries_slice = unsafe { std::slice::from_raw_parts(entries_ptr, returned as usize) };
-        for &row_ptr in entries_slice {
-            if row_ptr.is_null() {
-                continue;
-            }
-            // SAFETY: row pointer is valid for at least the lifetime
-            // of `entries_ptr`'s allocation.
-            let row = unsafe { &*row_ptr };
-            if let Some(record) = decode_filter_row(row) {
+        let projected = entries_slice.iter().try_for_each(|&row_ptr| {
+            // SAFETY: a non-null row belongs to this live WFP page.
+            let row = unsafe { row_ptr.as_ref() };
+            if let Some(record) = decode_enumerated_filter(row, require_complete)? {
                 out.push(record);
             }
-        }
+            Ok::<(), PlatformError>(())
+        });
 
         // SAFETY: `entries_ptr` is the Win32 page allocation; free
         // before requesting the next page (or before exiting the loop).
         let mut as_void: *mut c_void = entries_ptr.cast();
         unsafe { FwpmFreeMemory0(&mut as_void) };
+        projected?;
 
         if returned < ENUM_PAGE_SIZE {
             // Partial page → end of enumeration.
@@ -856,21 +881,7 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
         return None;
     };
 
-    // Weight: only decode `FWP_UINT64`; another type or a missing value
-    // leaves this row usable for cleanup but disqualifies address evidence.
-    let weight = if row.weight.r#type == FWP_UINT64 {
-        // SAFETY: `r#type == FWP_UINT64` selects the `uint64: *mut u64`
-        // arm; the pointer is Win32-owned and valid while `row` is.
-        let p = unsafe { row.weight.Anonymous.uint64 };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: pointer valid per above.
-            Some(unsafe { *p })
-        }
-    } else {
-        None
-    };
+    let weight = read_weight(&row.weight);
 
     // No app_pattern: the NT-path blob does not reverse to the user's path.
     let decoded = decode_conditions(row);
@@ -911,11 +922,15 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
         WfpAction::Block => FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
         WfpAction::Permit => FWPM_FILTER_FLAGS(0),
     };
+    // The requested weight can match the spec while the runtime weight does
+    // not. In this case retain the row for cleanup without publishing it as
+    // evidence of the expected arbitration order.
     let address_projection_complete = represented == row.numFilterConditions as usize
         && row.subLayerKey == NRR_SUBLAYER_GUID
         && row.flags == expected_flags
         && row.providerKey.is_null()
-        && weight.is_some();
+        && weight.is_some()
+        && read_weight(&row.effectiveWeight) == weight;
     Some(WfpFilterRecord {
         id,
         layer,
@@ -934,6 +949,41 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
         ip_protocol: decoded.ip_protocol,
         remote_subnet_set,
     })
+}
+
+/// The weight in an owned WFP row is a pointer-backed UINT64.
+fn read_weight(value: &FWP_VALUE0) -> Option<u64> {
+    if value.r#type != FWP_UINT64 {
+        return None;
+    }
+    // SAFETY: the checked tag selects the pointer. WFP owns a non-null
+    // weight for the lifetime of the enclosing row.
+    unsafe { value.Anonymous.uint64.as_ref().copied() }
+}
+
+fn decode_enumerated_filter(
+    row: Option<&FWPM_FILTER0>,
+    require_complete: bool,
+) -> Result<Option<WfpFilterRecord>, PlatformError> {
+    let Some(row) = row else {
+        return if require_complete {
+            Err(incomplete_filter_snapshot("missing WFP filter row"))
+        } else {
+            Ok(None)
+        };
+    };
+    let projected = decode_filter_row(row);
+    if require_complete && projected.is_none() && filter_id_from_guid(&row.filterKey).is_some() {
+        return Err(incomplete_filter_snapshot("unprojectable owned WFP filter"));
+    }
+    Ok(projected)
+}
+
+fn incomplete_filter_snapshot(detail: &str) -> PlatformError {
+    PlatformError::Transient {
+        operation: "enumerate WFP filters",
+        detail: detail.into(),
+    }
 }
 
 /// Conditions recovered from a live `FWPM_FILTER0` during enumeration.
@@ -1609,6 +1659,12 @@ mod tests {
                     uint64: &mut weight,
                 },
             },
+            effectiveWeight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut weight,
+                },
+            },
             numFilterConditions: 1,
             filterCondition: &mut condition,
             ..FWPM_FILTER0::default()
@@ -1616,6 +1672,16 @@ mod tests {
         let complete = decode_filter_row(&row).expect("owned filter");
         assert!(complete.address_projection_complete);
         assert!(complete.covers_v4(host));
+
+        let effective = row.effectiveWeight;
+        let mut wrong_weight = weight + 1;
+        row.effectiveWeight.Anonymous.uint64 = &mut wrong_weight;
+        let unverified = decode_filter_row(&row).expect("row remains visible for cleanup");
+        assert!(!unverified.address_projection_complete);
+        row.effectiveWeight = FWP_VALUE0::default();
+        let missing = decode_filter_row(&row).expect("missing weight still permits cleanup");
+        assert!(!missing.address_projection_complete);
+        row.effectiveWeight = effective;
 
         condition.matchType = FWP_MATCH_NOT_EQUAL;
         row.filterCondition = &mut condition;
@@ -1722,11 +1788,7 @@ mod tests {
     #[test]
     #[ignore = "requires WFP engine read access on Windows"]
     fn complete_enumeration_reads_all_live_layers_without_changes() {
-        let token = engine_open().expect("open WFP engine");
-        let result = enumerate_our_filters_complete(&token);
-        let closed = engine_close(token);
-        closed.expect("close WFP engine");
-        result.expect("read every configured WFP layer");
+        enumerate_our_filters_complete().expect("read every configured WFP layer");
     }
     /// The emergency reset deletes filters by this prefix and sub-layer with no
     /// binary to ask; a drift would leave every filter of ours in place.
@@ -2218,5 +2280,23 @@ mod tests {
             other => panic!("unexpected variant: {other:?}"),
         }
         engine_close(token).expect("FwpmEngineClose0");
+    }
+
+    #[test]
+    fn complete_enumeration_cannot_hide_an_unprojectable_owned_filter() {
+        let mut row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(WfpFilterId { raw: 177 }),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            ..FWPM_FILTER0::default()
+        };
+        assert!(decode_enumerated_filter(Some(&row), false)
+            .expect("best effort")
+            .is_none());
+        assert!(decode_enumerated_filter(Some(&row), true).is_err());
+        assert!(decode_enumerated_filter(None, true).is_err());
+        row.filterKey = GUID::from_u128(0);
+        assert!(decode_enumerated_filter(Some(&row), true)
+            .expect("foreign row")
+            .is_none());
     }
 }

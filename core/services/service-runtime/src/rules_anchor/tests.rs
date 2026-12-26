@@ -238,6 +238,68 @@ fn rerecord_must_not_accept_rules_while_all_principals_are_in_flight() {
 }
 struct ConcurrentAnchorStore(std::sync::Mutex<Vec<Vec<u8>>>);
 
+#[test]
+fn ctl_review_refuses_changed_or_unreadable_books_before_writing_anchor() {
+    use sha2::{Digest, Sha256};
+    let db = Connection::open_in_memory().expect("sqlite");
+    db.execute_batch("CREATE TABLE revisions (principal TEXT, revision_id TEXT, content_hash TEXT, rules_json TEXT, status TEXT)")
+        .expect("fixture");
+    let book = r#"{"schema-version":1,"primary":[],"secondary":[]}"#;
+    let hash = format!("{:x}", Sha256::digest(book.as_bytes()));
+    db.execute(
+        "INSERT INTO revisions VALUES ('S-1','r1',?1,?2,'active')",
+        rusqlite::params![hash, book],
+    )
+    .expect("insert");
+    let conn = Mutex::new(db);
+    let reviewed = read_ctl_active_rules(&conn.lock().expect("database")).expect("review");
+    let store = Arc::new(ConcurrentAnchorStore(Mutex::new(Vec::new())));
+    let anchor = RulesAnchor::new(
+        store.clone(),
+        KEY.to_vec(),
+        Some(AnchorRecord::of(set(&[("S-1", "r1")]))),
+    );
+    conn.lock()
+        .expect("database")
+        .execute("UPDATE revisions SET rules_json = '{broken'", [])
+        .expect("corrupt");
+    assert!(read_ctl_active_rules(&conn.lock().expect("database")).is_none());
+    assert!(anchor.re_record_ctl_checked(&conn, &reviewed).is_err());
+    assert!(store.0.lock().expect("store").is_empty());
+    conn.lock()
+        .expect("database")
+        .execute("UPDATE revisions SET rules_json = ?1", [book])
+        .expect("restore");
+    anchor
+        .re_record_ctl_checked(&conn, &reviewed)
+        .expect("unchanged review");
+    assert_eq!(store.0.lock().expect("store").len(), 1);
+}
+
+#[test]
+fn reviewed_rules_must_still_match_before_acknowledgement_writes_anchor() {
+    let db = Connection::open_in_memory().expect("sqlite");
+    db.execute_batch("CREATE TABLE revisions (principal TEXT, revision_id TEXT, content_hash TEXT, status TEXT); INSERT INTO revisions VALUES ('S-1','r2','h-r2','active');").expect("fixture");
+    let conn = Mutex::new(db);
+    let store = Arc::new(ConcurrentAnchorStore(Mutex::new(Vec::new())));
+    let anchor = RulesAnchor::new(
+        store.clone(),
+        KEY.to_vec(),
+        Some(AnchorRecord::of(set(&[("S-1", "r1")]))),
+    );
+    assert!(anchor
+        .re_record_checked(&conn, &set(&[("S-1", "r1")]))
+        .is_err());
+    assert!(
+        store.0.lock().expect("store lock").is_empty(),
+        "stale review must not write an anchor"
+    );
+    anchor
+        .re_record_checked(&conn, &set(&[("S-1", "r2")]))
+        .expect("current review");
+    assert_eq!(store.0.lock().expect("store lock").len(), 1);
+}
+
 impl KeyStore for ConcurrentAnchorStore {
     fn load(&self) -> Result<Option<Vec<u8>>, nrr_platform_api::PlatformError> {
         Ok(None)

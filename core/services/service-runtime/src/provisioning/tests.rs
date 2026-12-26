@@ -18,6 +18,20 @@ use super::*;
 use crate::activation_coordinator::{ActivationCoordinator, ApplyFailurePolicy, IdGenerator};
 use crate::per_sid_orchestrator::RulesProvider;
 
+#[test]
+fn managed_owner_install_request_is_refused_before_any_staging_when_enforcement_is_unavailable() {
+    let temp = tempfile::tempdir().expect("temp");
+    let dir = temp.path().join("provision");
+    let args = vec!["--managed-owner".to_owned(), "HOST\\owner".to_owned()];
+    let (check_code, check_message) = cli::run_check(&args);
+    let (stage_code, stage_message) = cli::run_stage(&args, &dir);
+    assert_eq!(check_code, exit::OPTION_REFUSED);
+    assert_eq!(stage_code, exit::OPTION_REFUSED);
+    assert!(check_message.contains("managed policy"));
+    assert_eq!(check_message, stage_message);
+    assert!(!dir.exists());
+}
+
 const GOOD_PRIMARY: &[u8] = b"# NetRuleRouter rules\n--- Domains\nprimary.example\n";
 const GOOD_SECONDARY: &[u8] = b"--- Domains\nsecondary.example\n";
 /// Not UTF-8: the import parser refuses it before reading a line.

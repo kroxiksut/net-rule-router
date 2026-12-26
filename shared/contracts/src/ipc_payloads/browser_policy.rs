@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 
 pub const BROWSER_POLICY_GET_VERSION: u32 = 1;
+pub const BROWSER_SITE_RULE_LIMIT: usize = 512;
+
+/// Wire spelling used by URL.hostname after removing a trailing dot. No
+/// paths, query strings, ports, credentials, or raw Unicode cross IPC.
+pub fn valid_browser_hostname(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'_')
+                })
+        })
+}
 
 /// A query for the authenticated caller's own browser preferences.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -8,6 +27,8 @@ pub const BROWSER_POLICY_GET_VERSION: u32 = 1;
 pub struct BrowserPolicyGetRequest {
     #[serde(default)]
     pub scope: BrowserPolicyQueryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -31,6 +52,39 @@ pub struct BrowserPolicyGetResponse {
     /// attest to every request taking that route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regional_snapshot: Option<BrowserRegionalSnapshotDto>,
+    /// An informational domain-rule list, separate from the regional profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_rules: Option<BrowserSiteRulesDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_decision: Option<BrowserSiteDecision>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserSiteDecision {
+    Primary,
+    Secondary,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrowserSiteRulesDto {
+    pub revision: Option<String>,
+    /// Present only when the domain list completely models the configured
+    /// role selection and the additional connection is bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route: Option<crate::RouteRole>,
+    pub primary: Vec<BrowserSiteRuleDto>,
+    pub secondary: Vec<BrowserSiteRuleDto>,
+    /// Enabled rules outside this projection's scope or size limit.
+    pub omitted: u32,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum BrowserSiteRuleDto {
+    Exact { host: String },
+    Suffix { host: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -34,6 +34,7 @@ pub mod autostart;
 // into the FQDN cache, closing the pre-service-start blind spot). Neutral
 // port; per-OS mechanism in the platform crates.
 pub mod browser_dns_settings;
+pub mod browser_extension_inventory;
 pub mod browser_history;
 pub mod browser_service;
 pub mod browser_settings_launcher;
@@ -102,6 +103,7 @@ pub mod installer_agreement;
 // user's behalf waits for one — event-driven, because the sign-in happens
 // inside the logon phase where an early arm costs the user a frozen screen.
 pub mod logon_session;
+pub mod managed_owner;
 pub mod net_change;
 pub mod network_change;
 pub mod service_set_change;

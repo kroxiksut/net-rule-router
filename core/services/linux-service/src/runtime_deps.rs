@@ -730,12 +730,14 @@ pub(crate) fn build_ipc_server(
             )
         }
         None => {
-            tracing::error!(
-                target: "nrr::ipc",
-                msg_key = "linux-svc-no-state-database",
-                "no state database: only the handshake, subscription and health operations \
-                 are served — the GUI will show the service as needing recovery",
-            );
+            if artifacts.usable_state_db().is_none() {
+                tracing::error!(
+                    target: "nrr::ipc",
+                    msg_key = "linux-svc-no-state-database",
+                    "no state database: only the handshake, subscription and health operations \
+                     are served — the GUI will show the service as needing recovery",
+                );
+            }
             // Handshake trio only: nothing here mints a dry-run token, and the
             // privileged mutations whose refusal the audit safeguard protects are
             // not served at all.
@@ -1220,6 +1222,89 @@ fn keep_rule_routes_on_stop(state_db_path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+fn require_supported_managed_policy(conn: &rusqlite::Connection) -> Result<(), String> {
+    use nrr_storage::managed_policy_transition::{
+        ManagedPolicyRecoveryState, ManagedPolicyTransitionRepository,
+    };
+
+    match ManagedPolicyTransitionRepository::new(conn).recovery_state() {
+        Ok(ManagedPolicyRecoveryState::Stable(snapshot)) if !snapshot.enabled() => Ok(()),
+        Ok(ManagedPolicyRecoveryState::Stable(_)) => {
+            Err("enabled managed policy requires verified Linux startup recovery".into())
+        }
+        Ok(_) => Err("pending managed policy transition requires verified Linux recovery".into()),
+        Err(error) => Err(format!(
+            "cannot verify managed policy startup state: {error}"
+        )),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn linux_refuses_unreconciled_or_enabled_managed_policy_at_startup() {
+    use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+    use nrr_domain::user_principal::UserPrincipal;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+    use nrr_storage::managed_policy_transition::{
+        BeginManagedPolicyTransition, ManagedPolicyTransitionRepository, ManagedTransitionManifest,
+        ManagedTransitionSubject,
+    };
+    use nrr_storage::migration::SqliteMigrationRunner;
+    use nrr_storage::repository::MigrationRunner;
+
+    let runner = SqliteMigrationRunner::for_state_db(
+        rusqlite::Connection::open_in_memory().expect("open database"),
+    );
+    runner.run_pending_migrations().expect("migrate");
+    let conn = runner.into_connection();
+    assert!(require_supported_managed_policy(&conn).is_ok());
+
+    let journal = ManagedPolicyTransitionRepository::new(&conn);
+    let current = ManagedPolicyRepository::new(&conn).get().expect("current");
+    let managed = ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_linux_uid(1001)))
+        .expect("managed policy");
+    let manifest = ManagedTransitionManifest::new(
+        "test-v1".into(),
+        vec![ManagedTransitionSubject {
+            principal: UserPrincipal::from_linux_uid(1001),
+            previous_plan: vec![1],
+            proposed_plan: vec![2],
+        }],
+    )
+    .expect("manifest");
+    let BeginManagedPolicyTransition::Prepared(attempt) = journal
+        .prepare(
+            &UserPrincipal::from_linux_uid(0),
+            &current,
+            &managed,
+            &manifest,
+            1,
+        )
+        .expect("prepare")
+    else {
+        panic!("expected a prepared transition");
+    };
+    let denied_while_previous_configuration_is_independent =
+        require_supported_managed_policy(&conn).is_err();
+
+    assert!(journal.mark_guarded(attempt.id, 2).expect("guard"));
+    assert!(journal.begin_apply(attempt.id, 3).expect("apply"));
+    assert!(journal.mark_verified(attempt.id, 4).expect("verify"));
+    assert!(journal.commit(attempt.id, 5).expect("commit"));
+    let denied_while_committed_transition_is_pending =
+        require_supported_managed_policy(&conn).is_err();
+    assert!(journal.finish(attempt.id).expect("finish"));
+    let denied_after_enabled_configuration_is_stable =
+        require_supported_managed_policy(&conn).is_err();
+
+    assert!(
+        denied_while_previous_configuration_is_independent
+            && denied_while_committed_transition_is_pending
+            && denied_after_enabled_configuration_is_stable,
+        "Linux must refuse a restoring or committed transition, and a stable enabled configuration"
+    );
+}
+
 pub(crate) fn build_policy_stack(
     artifacts: &BootstrapArtifacts,
     adapters: Arc<nrr_platform_linux::adapters::LinuxAdapterSource>,
@@ -1231,6 +1316,20 @@ pub(crate) fn build_policy_stack(
 ) -> Option<PolicyStack> {
     // Never behind bootstrap's back: a blocked boot leaves the store alone.
     let conn = open_state_connection(artifacts.usable_state_db()?)?;
+    // An ordinary enforcement pass can replace the kernel policy before a
+    // pending transition has reconciled.
+    let admission = {
+        let state = conn.lock().ok()?;
+        require_supported_managed_policy(&state)
+    };
+    if let Err(reason) = admission {
+        tracing::error!(
+            target: "nrr::enforcement",
+            %reason,
+            "Linux policy runtime is unavailable; recovery is required",
+        );
+        return None;
+    }
     let state_conn = Arc::clone(&conn);
     let conn_for_stability = Arc::clone(&conn);
 

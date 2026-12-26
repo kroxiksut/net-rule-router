@@ -114,6 +114,7 @@ fn automation_profile_is_read_only_and_cannot_widen_at_negotiation() {
                     | IpcOperationName::CtlDiagnosticEventsList
                     | IpcOperationName::CtlSecuritySummary
                     | IpcOperationName::CtlSecurityAlertsList
+                    | IpcOperationName::CtlSecurityAckPreview
                     | IpcOperationName::CtlConnectionPreview
                     | IpcOperationName::CtlConnectionPropose
                     | IpcOperationName::CtlRulesPreview

@@ -16,10 +16,11 @@
 
 ```text
 node apps/browser-native-host/scripts/manifest.mjs firefox <absolute-host-path>
-node apps/browser-native-host/scripts/manifest.mjs chromium <absolute-host-path> <chromium-extension-id>
+node apps/browser-native-host/scripts/manifest.mjs chrome <absolute-host-path>
+node apps/browser-native-host/scripts/manifest.mjs edge <absolute-host-path>
 ```
 
-Для Firefox используется идентификатор дополнения из исходного манифеста. Для Chromium укажите точный идентификатор нужного расширения, установленного в тестовом профиле. Команды выводят JSON для проверки. Установка и удаление регистрации браузера выполняются отдельно.
+Firefox использует идентификатор из исходного манифеста. Chrome, Edge и команда `chromium` используют закреплённый ID распакованной сборки. Для другой сборки, например из магазина, передайте её ID последним аргументом. Каждый дескриптор разрешает подключение одному расширению. Команды выводят JSON для проверки. Регистрация выполняется отдельно для каждого браузера.
 
 ## Проверка возможностей
 

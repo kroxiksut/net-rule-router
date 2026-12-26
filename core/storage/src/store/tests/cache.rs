@@ -633,6 +633,67 @@ fn only_news_moves_the_change_generation() {
     assert_eq!(store.change_generation(), Some(after_census));
 }
 
+#[test]
+fn hostname_membership_generation_changes_on_empty_write_but_not_restamp() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = migrated_cache_store(&dir);
+    let mut entry = sample_resolution("site.example", Ipv4Addr::LOCALHOST);
+    entry.resolved_ips.clear();
+    let before = store.change_generation().expect("generation");
+    store
+        .upsert_resolution(entry.clone())
+        .expect("add hostname");
+    assert_eq!(
+        store.list_hostnames_with_site("site", 2).expect("hosts"),
+        ["site.example"]
+    );
+    let after = store.change_generation().expect("generation");
+    assert_ne!(before, after);
+    store.upsert_resolution(entry).expect("restamp hostname");
+    assert_eq!(store.change_generation(), Some(after));
+}
+
+#[test]
+fn hostname_membership_generation_changes_when_purge_removes_only_an_orphan() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = migrated_cache_store(&dir);
+    let ip = Ipv4Addr::LOCALHOST;
+    let mut entry = sample_resolution("site.example", ip);
+    entry.resolved_ips.clear();
+    store.upsert_resolution(entry).expect("orphan hostname");
+    let before = store.change_generation().expect("generation");
+    assert_eq!(store.purge_ip_range_v4(ip, ip).expect("purge orphan"), 0);
+    assert!(store
+        .list_hostnames_with_site("site", 2)
+        .expect("hosts")
+        .is_empty());
+    let after = store.change_generation().expect("generation");
+    assert_ne!(before, after);
+    assert_eq!(store.purge_ip_range_v4(ip, ip).expect("empty purge"), 0);
+    assert_eq!(store.change_generation(), Some(after));
+}
+
+#[test]
+fn hostname_membership_generation_changes_when_cleanup_removes_only_an_orphan() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = migrated_cache_store(&dir);
+    let mut entry = sample_resolution("site.example", Ipv4Addr::LOCALHOST);
+    entry.resolved_ips.clear();
+    store.upsert_resolution(entry).expect("orphan hostname");
+    let before = store.change_generation().expect("generation");
+    let now = SystemTime::now();
+    let policy = crate::dto::CleanupPolicy::default();
+    store.cleanup_expired(now, &policy).expect("clean orphan");
+    assert!(store
+        .list_hostnames_with_site("site", 2)
+        .expect("hosts")
+        .is_empty());
+    let after = store.change_generation().expect("generation");
+    assert_ne!(before, after);
+    store.cleanup_expired(now, &policy).expect("empty cleanup");
+    assert_eq!(store.change_generation(), Some(after));
+}
+
 // ── clock steps ───────────────────────────────────────────────────────────
 
 fn hours(n: u64) -> std::time::Duration {

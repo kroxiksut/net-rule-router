@@ -293,6 +293,8 @@ pub enum ItemId {
     ImportOnlyActive,
     GuiAutoload,
     RoutePrimaryLabel,
+    ManagedPolicyOwner,
+    ManagedPolicyDisable,
     RouteSecondaryLabel,
     SafeDisableReason,
     SafeDisableTerm,
@@ -378,6 +380,8 @@ impl ItemId {
             Self::ImportOnlyActive => "import-only-active",
             Self::GuiAutoload => "gui-autoload",
             Self::RoutePrimaryLabel => "route-primary-label",
+            Self::ManagedPolicyOwner => "managed-policy-owner",
+            Self::ManagedPolicyDisable => "managed-policy-disable",
             Self::RouteSecondaryLabel => "route-secondary-label",
             Self::PinLkg => "pin-lkg",
             Self::TrafficExportPath => "traffic-export-path",
@@ -628,16 +632,41 @@ fn browser_extension(app: &AppState) -> Vec<Item> {
             ));
         }
         rows.push(action(ItemId::BrowserSave, t::BROWSER_SAVE, false));
-        rows.push(action(
-            ItemId::BrowserReload,
-            t::BROWSER_RELOAD,
-            app.settings.browser_policy_dirty,
-        ));
     } else {
         rows.push(pending(app, &app.settings.data.browser_policy));
     }
     rows.push(heading(t::BROWSER_LIST));
-    rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));
+    rows.push(info(Words::Key(t::BROWSER_INVENTORY_NOTE)));
+    rows.push(info(Words::Key(t::BROWSER_CONNECTION_UNVERIFIED)));
+    rows.push(info(Words::Key(t::BROWSER_APPLICATION_UNVERIFIED)));
+    use nrr_platform_api::browser_extension_inventory::ExtensionEntry;
+    if let Some(inventory) = &app.settings.browser_inventory {
+        for profile in &inventory.profiles {
+            let status = match profile.extension {
+                ExtensionEntry::Enabled => t::BROWSER_ENTRY_ENABLED,
+                ExtensionEntry::Disabled => t::BROWSER_ENTRY_DISABLED,
+                ExtensionEntry::NotListed => t::BROWSER_ENTRY_NOT_LISTED,
+                ExtensionEntry::Unknown => t::BROWSER_ENTRY_UNKNOWN,
+            };
+            rows.push(info(Words::Join(vec![
+                Words::Raw(format!("{:?} · {} — ", profile.browser, profile.profile)),
+                Words::Key(status),
+            ])));
+            if profile.extension == ExtensionEntry::NotListed {
+                rows.push(info(Words::Key(t::BROWSER_INSTALL_GUIDANCE)));
+            }
+        }
+        if inventory.incomplete || inventory.profiles.is_empty() {
+            rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));
+        }
+    } else {
+        rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));
+    }
+    rows.push(action(
+        ItemId::BrowserReload,
+        t::BROWSER_RELOAD,
+        app.settings.browser_policy_dirty,
+    ));
     rows.push(heading(t::IP_INSIGHT_TITLE));
     rows.push(info(Words::Key(t::IP_INSIGHT_DISCLOSURE)));
     rows.push(info(Words::Key(t::IP_INSIGHT_UNAVAILABLE)));
@@ -1482,6 +1511,21 @@ fn routing(app: &AppState) -> Vec<Item> {
     }
     if managed.mode != "unknown" && !managed.configuration_supported {
         v.push(info(Words::Key(mp::CONFIGURATION_UNAVAILABLE)));
+    }
+    if managed.configuration_supported && !app.settings.managed_policy_change_pending {
+        v.push(info(Words::Key(t::MANAGED_CHANGE_OWNER_HELP)));
+        v.push(Item::new(
+            ItemId::ManagedPolicyOwner,
+            Words::Key(t::MANAGED_CHANGE_APPLY),
+            Kind::Text(String::new()),
+        ));
+        if managed.mode == "managed" {
+            v.push(action(
+                ItemId::ManagedPolicyDisable,
+                t::MANAGED_CHANGE_DISABLE,
+                true,
+            ));
+        }
     }
     if let Some(file) = app.rules.settings_file.as_deref() {
         match super::super::rules::own_settings::read(file) {

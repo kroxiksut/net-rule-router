@@ -865,7 +865,20 @@ fn harvest_keys(path: &Path, content: &str, keys: &mut BTreeSet<String>) {
             "search synonym must stay in the search catalog: '{}'",
             path.display()
         );
-        if looks_like_locale_key(&literal) && !is_search_reference(path, before, &literal, after) {
+        // QML compares IPC operation slugs when handling replies. Those values
+        // identify wire operations and are not translation keys.
+        let ipc_comparison = path.extension().and_then(|ext| ext.to_str()) == Some("qml")
+            && before
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .ends_with("operation ===")
+            && nrr_shared::IpcOperationName::from_slug(&literal).is_some();
+        if looks_like_locale_key(&literal)
+            && !ipc_comparison
+            && !is_search_reference(path, before, &literal, after)
+        {
             keys.insert(literal);
         }
     }
@@ -1012,6 +1025,18 @@ fn a_file_name_is_not_taken_for_a_key() {
     assert!(!looks_like_locale_key("tui.json"));
     assert!(!looks_like_locale_key("rules.txt"));
     assert!(looks_like_locale_key("tui.settings.title"));
+}
+
+#[test]
+fn an_ipc_operation_comparison_is_not_a_translation_key() {
+    let mut keys = BTreeSet::new();
+    harvest_keys(
+        Path::new("apps/desktop/qml/Main.qml"),
+        r#"if (operation === "managed-policy.change") { root.tr("managed-policy.change.checked", "Checked") }"#,
+        &mut keys,
+    );
+    assert!(!keys.contains("managed-policy.change"));
+    assert!(keys.contains("managed-policy.change.checked"));
 }
 
 #[test]

@@ -326,6 +326,8 @@ fn run_state_migrations_empty_db() {
             "add_managed_policy_requests",
             "add_managed_policy_transition",
             "add_managed_policy_request_decisions",
+            "pin_managed_transition_manifest",
+            "pin_managed_transition_guard_binding",
         ]
     );
 }
@@ -902,6 +904,8 @@ fn shipped_state_checksums_are_unchanged() {
             (91, "998e8a67aa716dda"),
             (92, "a6cd2855fb833dad"),
             (93, "d679ab42ddfb319c"),
+            (94, "a798fb422aecf47e"),
+            (95, "e2485a7dbf9b610c"),
         ],
     );
 }
@@ -1452,6 +1456,8 @@ fn upgrade_state_db_from_v1_to_v2() {
             "add_managed_policy_requests",
             "add_managed_policy_transition",
             "add_managed_policy_request_decisions",
+            "pin_managed_transition_manifest",
+            "pin_managed_transition_guard_binding",
         ]
     );
 
@@ -1587,6 +1593,8 @@ fn upgrade_state_db_from_v2_to_v3() {
             "add_managed_policy_requests",
             "add_managed_policy_transition",
             "add_managed_policy_request_decisions",
+            "pin_managed_transition_manifest",
+            "pin_managed_transition_guard_binding",
         ]
     );
 

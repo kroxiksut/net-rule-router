@@ -87,18 +87,25 @@ impl IpcHandler for SnapshotInterfacesHandler {
                 | nrr_shared::ipc::IpcClientProfile::CtlConnectionWriter
                 | nrr_shared::ipc::IpcClientProfile::CtlAutomation
         );
+        let mut saved_policy_fingerprint = None;
         let saved_bindings = if is_ctl {
             use nrr_shared::ipc_payloads::{CtlSavedBinding, CtlSavedBindings};
             let binding = |value: nrr_shared::ipc_payloads::RouteBindingDto| CtlSavedBinding {
                 stable_id: value.stable_id,
                 known_stable_ids: value.known_stable_ids,
+                display_name: Some(value.display_name),
+                user_confirmed: Some(value.user_confirmed),
             };
             Some(match self.route_policy.as_ref() {
                 Some(policy) => match policy.get_for_sid(ctx.caller_stored()) {
-                    Some(value) => CtlSavedBindings::Present {
-                        primary: value.primary.map(binding),
-                        secondary: value.secondary.map(binding),
-                    },
+                    Some(value) => {
+                        saved_policy_fingerprint =
+                            crate::ipc_handlers::route_policy_update::policy_fingerprint(&value);
+                        CtlSavedBindings::Present {
+                            primary: value.primary.map(binding),
+                            secondary: value.secondary.map(binding),
+                        }
+                    }
                     None if policy.policy_absent_for_sid(ctx.caller_stored()) == Some(true) => {
                         CtlSavedBindings::Absent
                     }
@@ -112,6 +119,7 @@ impl IpcHandler for SnapshotInterfacesHandler {
         serde_json::to_value(nrr_shared::ipc_payloads::CtlSnapshotInterfacesResponse {
             snapshot: resp,
             saved_bindings,
+            saved_policy_fingerprint,
         })
         .map_err(|e| IpcError {
             code: IpcErrorCode::Internal,
@@ -180,6 +188,44 @@ mod tests {
             .handle(&req(serde_json::json!({})), &caller)
             .expect("ctl snapshot");
         assert_eq!(ctl["saved-bindings"]["status"], "absent");
+    }
+    #[test]
+    fn automation_binding_projection_identifies_exactly_reconstructible_policy() {
+        use nrr_shared::ipc_payloads::{
+            BehaviorModeDto, BindingSourceDto, LeakProtectionDto, RoutePolicyDto,
+        };
+        struct SavedPolicy;
+        impl RoutePolicyProvider for SavedPolicy {
+            fn get_for_sid(&self, _: &str) -> Option<RoutePolicyDto> {
+                serde_json::from_value(serde_json::json!({
+                    "primary": {"stable-id":"adapter", "display-name":"Ethernet",
+                        "user-confirmed":true, "known-stable-ids":[]},
+                    "mode": BehaviorModeDto::PreferPrimary,
+                    "leak-protection": LeakProtectionDto::Off,
+                    "binding-source": BindingSourceDto::UserAssigned
+                }))
+                .ok()
+            }
+        }
+        let handler = SnapshotInterfacesHandler::new(Arc::new(FakeAdapters::empty()))
+            .with_route_policy(Arc::new(SavedPolicy));
+        let mut caller = ctx();
+        caller.client_profile = IpcClientProfile::CtlReadOnly;
+        caller.caller_principal = Some(crate::UserPrincipal::from_linux_uid(1000));
+        let result = handler
+            .handle(&req(serde_json::json!({})), &caller)
+            .expect("snapshot");
+        assert_eq!(result["saved-bindings"]["primary"]["user-confirmed"], true);
+        assert_eq!(
+            result["saved-bindings"]["primary"]["display-name"],
+            "Ethernet"
+        );
+        let policy = SavedPolicy.get_for_sid("").expect("policy fixture");
+        assert_eq!(
+            result["saved-policy-fingerprint"],
+            crate::ipc_handlers::route_policy_update::policy_fingerprint(&policy)
+                .expect("fingerprint")
+        );
     }
     #[test]
     fn returns_adapters_from_provider() {

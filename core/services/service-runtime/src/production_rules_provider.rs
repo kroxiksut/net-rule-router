@@ -205,7 +205,6 @@ struct DecodedRead {
 static NEXT_DECODE_GENERATION: AtomicU64 = AtomicU64::new(1);
 static MANAGED_POLICY_CHANGES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
 pub(crate) fn note_managed_policy_changed() {
     MANAGED_POLICY_CHANGES.fetch_add(1, Ordering::AcqRel);
 }
@@ -248,6 +247,23 @@ fn sourced_snapshot(
 }
 
 impl ProductionRulesProvider {
+    /// Read a signed book for plan capture without changing configuration,
+    /// publishing health or populating the enforcement cache.
+    pub fn read_signed_book_for_capture(
+        &self,
+        principal: &str,
+        configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+    ) -> Result<SignedBookForCapture, String> {
+        let check = SIGNATURE_CHECK
+            .get()
+            .ok_or("managed policy capture requires a revision signing key")?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "the state database is unavailable")?;
+        signed_book_for_configuration(&guard, principal, configuration, &check.key)
+    }
+
     /// `for_enforcement` widens the book (subdomain coverage) and uses the
     /// decode cache; a writer gets the book exactly as stored.
     fn read_rules(&self, principal: &str, for_enforcement: bool) -> Option<ActiveRulesSnapshot> {
@@ -257,18 +273,24 @@ impl ProductionRulesProvider {
             // A reader that only looks (seeding, observation) keeps working on
             // the last decoded book; a writer gets nothing, since writing a
             // widened book back would store rules the user never wrote.
-            RulesRead::Unreadable(_) if for_enforcement => self
-                .decoded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(principal)
-                .and_then(|d| d.snapshot.clone()),
+            RulesRead::Unreadable(_)
+                if for_enforcement && !applying_revision_overlay::previewing() =>
+            {
+                self.decoded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(principal)
+                    .and_then(|d| d.snapshot.clone())
+            }
             RulesRead::Unreadable(_) => None,
         }
     }
 
     /// Record that `principal`'s book could not be read, and say so once.
     fn unreadable<T>(&self, principal: &str, reason: String) -> RulesRead<T> {
+        if applying_revision_overlay::previewing() {
+            return RulesRead::Unreadable(reason);
+        }
         let (first, accounts) = {
             let mut map = self
                 .unreadable
@@ -300,6 +322,9 @@ impl ProductionRulesProvider {
     /// The stored book itself does not decode (damaged row, newer format):
     /// unlike a database error, that is the user's news, not only health's.
     fn undecodable<T>(&self, principal: &str, reason: String) -> RulesRead<T> {
+        if applying_revision_overlay::previewing() {
+            return RulesRead::Unreadable(reason);
+        }
         // Every time, not on this provider's first: another one may have seen
         // the book read in between.
         self.notices.raise(principal);
@@ -308,6 +333,9 @@ impl ProductionRulesProvider {
 
     /// A read that reached a verdict clears the record a failed one left.
     fn readable(&self, principal: &str) {
+        if applying_revision_overlay::previewing() {
+            return;
+        }
         // Before the early return: the failure may have been another
         // provider's.
         self.notices.clear(principal);
@@ -371,6 +399,7 @@ impl ProductionRulesProvider {
         for_enforcement: bool,
         wrap: impl FnOnce(ActiveRulesSnapshot, &ReadKey, u64) -> T,
     ) -> RulesRead<T> {
+        let preview = applying_revision_overlay::previewing();
         let guard = match self.conn.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -461,10 +490,9 @@ impl ProductionRulesProvider {
         };
         let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
         let now = crate::timed_window::now_ms();
-        if let Some(hit) = decoded
-            .get(principal)
-            .filter(|d| for_enforcement && d.key == key && d.stale_at_ms.is_none_or(|at| now < at))
-        {
+        if let Some(hit) = decoded.get(principal).filter(|d| {
+            !preview && for_enforcement && d.key == key && d.stale_at_ms.is_none_or(|at| now < at)
+        }) {
             // A kept decode of the source in place is a good read too; asked
             // only while someone's book is listed, so a hit stays lock-free.
             if self.notices.any() {
@@ -475,8 +503,12 @@ impl ProductionRulesProvider {
                 None => RulesRead::NoPolicy,
             };
         }
-        self.decodes.fetch_add(1, Ordering::Relaxed);
-        let generation = NEXT_DECODE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = if preview {
+            0
+        } else {
+            self.decodes.fetch_add(1, Ordering::Relaxed);
+            NEXT_DECODE_GENERATION.fetch_add(1, Ordering::Relaxed)
+        };
         let (key, bare) = match key.source {
             Source::Applying {
                 input: applying_revision_overlay::ApplyingInput { ref rules_json, .. },
@@ -568,6 +600,9 @@ impl ProductionRulesProvider {
         // additional route, stays in the book and out of enforcement.
         let (book, withheld) = crate::protected_rules::withhold_for(principal, snapshot.rule_book);
         snapshot.rule_book = book;
+        if preview {
+            return RulesRead::Rules(wrap(snapshot, &key, generation));
+        }
         let changed = decoded
             .get(principal)
             .is_none_or(|previous| previous.withheld != withheld);
@@ -722,10 +757,18 @@ pub(crate) fn book_in_force_for(
     principal: &str,
 ) -> Result<Option<BookInForce>, String> {
     let configuration = crate::managed_policy_authority::load(guard)?;
-    let policy_principal = crate::managed_policy_authority::effective_principal(
-        configuration.configuration(),
-        principal,
-    );
+    book_for_configuration(guard, principal, configuration.configuration())
+}
+
+/// Read the effective book selected by an explicit configuration, without
+/// publishing that configuration or touching the enforcement cache.
+pub(crate) fn book_for_configuration(
+    guard: &Connection,
+    principal: &str,
+    configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+) -> Result<Option<BookInForce>, String> {
+    let policy_principal =
+        crate::managed_policy_authority::effective_principal(configuration, principal);
     let managed_consumer = policy_principal != principal;
     let principal = policy_principal;
     let repo = RevisionsRepository::new(guard);
@@ -754,6 +797,125 @@ pub(crate) fn book_in_force_for(
         return Err("the managed policy has no readable book".into());
     }
     Ok(book)
+}
+
+/// Committed rule bytes and the verified revision that supplied them.
+pub struct SignedBookForCapture {
+    pub revision_id: String,
+    pub rules_json: String,
+}
+
+/// Effective enforcement inputs derived from a signed committed book in the
+/// caller's SQLite snapshot. No enforcement cache or notices are updated.
+pub(crate) struct CapturedRules {
+    pub effective_principal: String,
+    pub book_owner: String,
+    pub revision_id: String,
+    pub rules: ActiveRulesSnapshot,
+    pub baseline: bool,
+}
+
+pub(crate) fn capture_signing_key() -> Result<&'static [u8], String> {
+    SIGNATURE_CHECK
+        .get()
+        .map(|check| check.key.as_slice())
+        .ok_or_else(|| "managed policy capture requires a revision signing key".into())
+}
+
+pub(crate) fn rules_in_snapshot(
+    conn: &Connection,
+    subject: &str,
+    configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+    key: &[u8],
+) -> Result<CapturedRules, String> {
+    use nrr_storage::revision_hmac::HmacVerification;
+    use nrr_storage::route_bindings::RouteBindingsRepository;
+
+    let owner = crate::managed_policy_authority::effective_principal(configuration, subject);
+    let repo = RevisionsRepository::new(conn);
+    let baseline = owner == BASELINE_PRINCIPAL
+        || repo
+            .active_identity_for(owner)
+            .map_err(|e| e.to_string())?
+            .is_none();
+    let book_owner = if baseline { BASELINE_PRINCIPAL } else { owner };
+    if applying_revision_overlay::previewing()
+        || applying_revision_overlay::applying_for(conn, owner).is_some()
+        || applying_revision_overlay::applying_for(conn, book_owner).is_some()
+    {
+        return Err("a book is being activated".into());
+    }
+    let book = book_for_configuration(conn, subject, configuration)?
+        .ok_or("the selected policy has no readable book")?;
+    let revision_id = book
+        .revision_id
+        .ok_or("a book mid-activation cannot be captured")?;
+    let verification = RevisionsRepository::with_signing_key(conn, key.to_vec())
+        .verify_row_hmac(&revision_id)
+        .map_err(|e| e.to_string())?;
+    if verification != Some(HmacVerification::Verified) {
+        return Err("the selected policy book signature is not verified".into());
+    }
+    let dto = read_stored_rules(&book.rules_json, &revision_id).map_err(|e| e.to_string())?;
+    let content = rules_json_codec::decode(dto, nrr_domain::rules_file::HostPlatform::compiled())
+        .map_err(|e| e.to_string())?;
+    let mut rule_book = content.rule_book;
+    // Any-zone expansion uses a global live DNS source. Refuse until it can
+    // be supplied as an immutable, independently revalidated input.
+    if rule_book.has_any_zone_rules() {
+        return Err("any-zone rules cannot be captured without a frozen DNS source".into());
+    }
+    let (_, moved) = crate::verify_overlay::moved_for(subject);
+    rule_book = rule_book.with_verify_effective(&moved);
+    if configuration.enabled() && !subject.is_empty() && subject != BASELINE_PRINCIPAL {
+        rule_book = crate::managed_policy_authority::without_temporary_overrides(rule_book);
+    }
+    let include_subdomains = RouteBindingsRepository::new(conn)
+        .load_for_sid(owner)
+        .map_err(|e| e.to_string())?
+        .include_subdomains;
+    if include_subdomains {
+        rule_book = rule_book.with_subdomain_coverage();
+    }
+    let (rule_book, _) = crate::protected_rules::withhold_for(subject, rule_book);
+    Ok(CapturedRules {
+        effective_principal: owner.to_owned(),
+        book_owner: book_owner.to_owned(),
+        revision_id,
+        rules: ActiveRulesSnapshot { rule_book },
+        baseline,
+    })
+}
+
+fn signed_book_for_configuration(
+    conn: &Connection,
+    principal: &str,
+    configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+    key: &[u8],
+) -> Result<SignedBookForCapture, String> {
+    use nrr_storage::revision_hmac::HmacVerification;
+    use rusqlite::{Transaction, TransactionBehavior};
+
+    // Both storage reads must share one SQLite snapshot. A process could
+    // otherwise verify a different row from the one whose bytes it captured.
+    let read = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(|error| error.to_string())?;
+    let book = book_for_configuration(&read, principal, configuration)?
+        .ok_or("the selected policy has no readable book")?;
+    let revision_id = book
+        .revision_id
+        .ok_or("a book mid-activation cannot be captured")?;
+    let verification = RevisionsRepository::with_signing_key(&read, key.to_vec())
+        .verify_row_hmac(&revision_id)
+        .map_err(|error| error.to_string())?;
+    if verification != Some(HmacVerification::Verified) {
+        return Err("the selected policy book signature is not verified".into());
+    }
+    read.commit().map_err(|error| error.to_string())?;
+    Ok(SignedBookForCapture {
+        revision_id,
+        rules_json: book.rules_json,
+    })
 }
 
 /// Moves whenever an input the enforcement books are read with moves, from
@@ -1929,6 +2091,34 @@ mod tests {
     }
 
     #[test]
+    fn managed_capture_refuses_an_unsigned_or_changed_book() {
+        const SUBJECT: &str = "S-1-5-21-76-77-78-1002";
+        let conn = make_state_conn();
+        let rules = single_rule_json("192.0.2.3");
+        insert_active_revision_for(&conn, SUBJECT, &rules);
+        let guard = conn.lock().expect("state DB");
+        let key = [65; 32];
+        let config = nrr_domain::managed_policy::ManagedPolicyConfiguration::default();
+        assert!(signed_book_for_configuration(&guard, SUBJECT, &config, &key).is_err());
+        let id = format!("rev-{SUBJECT}");
+        RevisionsRepository::with_signing_key(&guard, key.to_vec())
+            .re_sign_row(&id)
+            .expect("sign fixture")
+            .expect("fixture exists");
+        let signed =
+            signed_book_for_configuration(&guard, SUBJECT, &config, &key).expect("signed book");
+        assert_eq!(signed.rules_json, rules);
+        assert_eq!(signed.revision_id, id);
+        guard
+            .execute(
+                "UPDATE revisions SET rules_json = ?1 WHERE revision_id = ?2",
+                rusqlite::params![single_rule_json("192.0.2.4"), id],
+            )
+            .expect("modify fixture");
+        assert!(signed_book_for_configuration(&guard, SUBJECT, &config, &key).is_err());
+    }
+
+    #[test]
     fn managed_book_is_read_through_to_owner_without_overwriting_personal_books() {
         use nrr_domain::managed_policy::ManagedPolicyConfiguration;
         use nrr_domain::user_principal::UserPrincipal;
@@ -1968,6 +2158,11 @@ mod tests {
                 Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
             )
             .expect("mode");
+            let proposed = book_for_configuration(&guard, SUBJECT, &managed)
+                .expect("read proposed configuration")
+                .expect("owner book in proposed configuration");
+            assert_eq!(proposed.rules_json, owner_book);
+            assert_eq!(repository.get().expect("unmodified configuration"), initial);
             assert!(repository
                 .compare_and_set(&initial, &managed, 1)
                 .expect("enable"));
@@ -2296,6 +2491,56 @@ mod tests {
         drop(guard);
         let after = provider.active_rules_for(user).expect("rules");
         assert!(names(&after, "203.0.113.5"), "the stored revision is back");
+    }
+
+    #[test]
+    fn preview_does_not_replace_the_live_decoded_book() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = make_file_state_conn(&dir);
+        let user = "S-1-5-21-PREVIEW-CACHE";
+        insert_active_revision_for(&conn, user, &single_rule_json("203.0.113.5"));
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        let live = provider.active_rules_for(user).expect("live rules");
+        assert!(names(&live, "203.0.113.5"));
+        {
+            let guard = conn.lock().expect("state DB");
+            let preview = applying_revision_overlay::preview_on_this_thread(
+                &guard,
+                user,
+                &single_rule_json("198.51.100.9"),
+            );
+            drop(guard);
+            let candidate = provider.active_rules_for(user).expect("preview rules");
+            assert!(names(&candidate, "198.51.100.9"));
+            drop(preview);
+        }
+        let after = provider.active_rules_for(user).expect("live rules again");
+        assert!(names(&after, "203.0.113.5"));
+        assert_eq!(
+            provider.decode_count(),
+            1,
+            "preview displaced the live decode"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_preview_does_not_report_or_fall_back_to_the_live_book() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = make_file_state_conn(&dir);
+        let user = "S-1-5-21-PREVIEW-ERROR";
+        insert_active_revision_for(&conn, user, &single_rule_json("203.0.113.5"));
+        let provider = ProductionRulesProvider::new(Arc::clone(&conn));
+        assert!(provider.active_rules_for(user).is_some());
+        {
+            let guard = conn.lock().expect("state DB");
+            let preview = applying_revision_overlay::preview_on_this_thread(&guard, user, "{");
+            drop(guard);
+            assert!(provider.active_rules_for(user).is_none());
+            drop(preview);
+        }
+        assert!(provider.unreadable.lock().expect("unreadable").is_empty());
+        assert!(provider.active_rules_for(user).is_some());
+        assert_eq!(provider.decode_count(), 1);
     }
 
     #[test]

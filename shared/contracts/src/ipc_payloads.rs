@@ -88,6 +88,8 @@ pub enum ContractNegotiateClientKind {
     CtlRulesWriter,
     /// Automation caller confirming its own reviewed connection assignment.
     CtlConnectionWriter,
+    /// Automation caller confirming a reviewed rules-store rollback alert.
+    CtlSecurityWriter,
 }
 
 impl ContractNegotiateClientKind {
@@ -108,6 +110,7 @@ impl ContractNegotiateClientKind {
             Self::Ctl => crate::ipc::IpcClientProfile::CtlReadOnly,
             Self::CtlRulesWriter => crate::ipc::IpcClientProfile::CtlRulesWriter,
             Self::CtlConnectionWriter => crate::ipc::IpcClientProfile::CtlConnectionWriter,
+            Self::CtlSecurityWriter => crate::ipc::IpcClientProfile::CtlSecurityWriter,
         }
     }
 }
@@ -298,6 +301,11 @@ pub enum CtlSavedBindings {
 pub struct CtlSavedBinding {
     pub stable_id: String,
     pub known_stable_ids: Vec<String>,
+    /// Missing on older services; callers must not assume a reconstructible binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_confirmed: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +315,9 @@ pub struct CtlSnapshotInterfacesResponse {
     pub snapshot: SnapshotInterfacesResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_bindings: Option<CtlSavedBindings>,
+    /// Fingerprint of the same stored policy snapshot as saved_bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_policy_fingerprint: Option<String>,
 }
 
 /// Wire mirror of the enriched adapter row the GUI list
@@ -500,6 +511,33 @@ pub struct CtlSecurityAlertsResponse {
     pub audit_chain_ok: Option<bool>,
 }
 
+/// Acknowledgement is limited to the exact alert reviewed by an administrator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlSecurityAckRequest {
+    pub alert_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CtlSecurityAckPreview {
+    pub alert: CtlSecurityAlert,
+    pub active_rules: std::collections::BTreeMap<String, CtlActiveRulesIdentity>,
+    pub confirmation_token: String,
+}
+
+pub type CtlActiveRules = std::collections::BTreeMap<String, CtlActiveRulesIdentity>;
+
+/// Identity of one active rule book included in an administrative review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtlActiveRulesIdentity {
+    pub revision: String,
+    pub hash: String,
+    /// Complete stored rule book reviewed by the administrator.
+    pub rules: crate::rules_json::CanonicalRulesJsonV1,
+}
+
 /// A bounded page of fixed diagnostic summaries for the automation client.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -579,13 +617,84 @@ pub struct CtlRulesPreviewRequest {
     pub rule_type: CtlRuleType,
     pub value: String,
     pub base_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_type: Option<CtlRuleMatchType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CtlRuleAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CtlRuleType {
+    /// Backward-compatible shorthand for adding a domain.
     Domain,
+    Add,
+    Edit,
     Delete,
+    Enable,
+    Disable,
+    SetAction,
+    SetComment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CtlRuleAction {
+    Route,
+    Block,
+    VerifyPrimary,
+}
+
+impl CtlRuleAction {
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value {
+            "route" => Some(Self::Route),
+            "block" => Some(Self::Block),
+            "verify-primary" => Some(Self::VerifyPrimary),
+            _ => None,
+        }
+    }
+}
+
+/// Match kinds accepted by the automation client. Overrides are never implicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CtlRuleMatchType {
+    Domain,
+    Zone,
+    ExactIp,
+    Subnet,
+    IpRange,
+    Application,
+}
+
+impl CtlRuleMatchType {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::Zone => "zone",
+            Self::ExactIp => "exact-ip",
+            Self::Subnet => "subnet",
+            Self::IpRange => "ip-range",
+            Self::Application => "application",
+        }
+    }
+
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value {
+            "domain" => Some(Self::Domain),
+            "zone" => Some(Self::Zone),
+            "exact-ip" => Some(Self::ExactIp),
+            "subnet" => Some(Self::Subnet),
+            "ip-range" => Some(Self::IpRange),
+            "application" => Some(Self::Application),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -594,6 +703,14 @@ pub struct CtlRulesPreviewResponse {
     pub route: crate::RouteRole,
     pub rule_type: CtlRuleType,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_type: Option<CtlRuleMatchType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CtlRuleAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub base_revision: String,
     pub confirmation_token: String,
     pub review_risk_level: ReviewRiskLevel,

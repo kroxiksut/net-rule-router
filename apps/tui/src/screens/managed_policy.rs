@@ -80,11 +80,15 @@ pub fn mode_key(mode: &str) -> Key {
 }
 
 pub fn view(app: &AppState) -> ManagedPolicyView {
-    managed_policy_view(app.rules.managed_policy_status.as_ref().filter(|_| {
+    managed_policy_view(current_status(app))
+}
+
+pub fn current_status(app: &AppState) -> Option<&ManagedPolicyStatusResponse> {
+    app.rules.managed_policy_status.as_ref().filter(|_| {
         app.rules.managed_policy_status_available
             && app.rules.managed_policy_status_generation == app.dns_connection_generation
             && app.link.is_connected()
-    }))
+    })
 }
 
 pub fn adopt(app: &mut AppState, status: Option<ManagedPolicyStatusResponse>) {

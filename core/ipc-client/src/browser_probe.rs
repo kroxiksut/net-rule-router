@@ -1,7 +1,7 @@
 //! Narrow browser-host probe for the Windows service.
 //!
 //! This verifies the server, not the browser or extension. No caller-supplied
-//! operation, principal or URL crosses this boundary.
+//! operation, principal or full URL crosses this boundary.
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -37,11 +37,17 @@ pub fn read_secondary_policy() -> Option<BrowserPolicyGetResponse> {
 /// Keep negotiation and the policy read on the same verified connection.
 pub fn negotiate_and_read_secondary_policy() -> io::Result<(bool, Option<BrowserPolicyGetResponse>)>
 {
+    negotiate_and_read_browser_policy(None)
+}
+
+pub fn negotiate_and_read_browser_policy(
+    hostname: Option<&str>,
+) -> io::Result<(bool, Option<BrowserPolicyGetResponse>)> {
     let handle = transport::connect().map_err(|code| io::Error::from_raw_os_error(code as i32))?;
     let result = if transport::browser_impostor_reason(handle).is_none() {
         deadline_pipe(handle).map_or((false, None), |mut io| {
             if negotiate(&mut io) {
-                (true, read_policy(&mut io))
+                (true, read_policy(&mut io, hostname))
             } else {
                 (false, None)
             }
@@ -95,10 +101,14 @@ fn negotiate(io: &mut (impl Read + Write)) -> bool {
     browser_response_ok(&response)
 }
 
-fn read_policy(io: &mut (impl Read + Write)) -> Option<BrowserPolicyGetResponse> {
+fn read_policy(
+    io: &mut (impl Read + Write),
+    hostname: Option<&str>,
+) -> Option<BrowserPolicyGetResponse> {
     let request_id = "browser-policy-1";
     let payload = serde_json::to_value(BrowserPolicyGetRequest {
         scope: BrowserPolicyQueryScope::Secondary,
+        hostname: hostname.map(str::to_owned),
     })
     .ok()?;
     let request = build_request_envelope(IpcOperationName::BrowserPolicyGet, request_id, payload);
@@ -236,7 +246,7 @@ mod tests {
             requests: Vec::new(),
         };
         assert!(negotiate(&mut io));
-        let policy = read_policy(&mut io).expect("correlated policy");
+        let policy = read_policy(&mut io, None).expect("correlated policy");
         let value = serde_json::to_value(policy).expect("serialized policy");
         assert_eq!(value["language"]["value"], "fr-CA");
         assert_eq!(value["timezone"]["value"], "America/Toronto");

@@ -41,6 +41,30 @@ pub enum ManagedPolicyTransitionPhaseDto {
 #[serde(deny_unknown_fields)]
 pub struct ManagedPolicyStatusGetRequest {}
 
+/// Complete desired configuration, conditional on the revision read in status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ManagedPolicyChangeRequest {
+    pub expected_revision: String,
+    pub enabled: bool,
+    /// Canonical OS principal, or explicit null to clear the selection.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub selected_owner: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedPolicyChangeOutcomeDto {
+    Applied,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ManagedPolicyChangeResponse {
+    pub outcome: ManagedPolicyChangeOutcomeDto,
+}
+
 /// The service obtains both participants from authenticated identity and the
 /// stored policy; a client cannot name either of them in its submission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,5 +178,35 @@ pub enum ManagedPolicyRequestsRejectOutcomeDto {
 #[serde(rename_all = "kebab-case")]
 pub struct ManagedPolicyRequestsRejectResponse {
     pub outcome: ManagedPolicyRequestsRejectOutcomeDto,
+    pub request: Option<ManagedPolicyRequestDto>,
+}
+
+/// The owner confirms the preview returned by the service. Address and route
+/// are deliberately absent and are read from the stored request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ManagedPolicyRequestsApproveRequest {
+    pub request_id: String,
+    pub expected_policy_revision: String,
+    pub reviewed_base: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedPolicyRequestsApproveOutcomeDto {
+    Decided,
+    InFlight,
+    Released,
+    StalePolicy,
+    StaleBook,
+    Busy,
+    Conflict,
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ManagedPolicyRequestsApproveResponse {
+    pub outcome: ManagedPolicyRequestsApproveOutcomeDto,
     pub request: Option<ManagedPolicyRequestDto>,
 }

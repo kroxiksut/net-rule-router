@@ -799,6 +799,7 @@ mod tests {
                         | IpcClientProfile::CtlRulesWriter
                         | IpcClientProfile::CtlConnectionWriter
                         | IpcClientProfile::CtlAutomation
+                        | IpcClientProfile::CtlSecurityWriter
                 ) {
                     IpcClientProfile::Denied
                 } else {

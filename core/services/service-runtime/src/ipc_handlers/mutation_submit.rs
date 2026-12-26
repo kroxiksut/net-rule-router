@@ -96,6 +96,175 @@ pub struct CtlRulesConfirmHandler {
     pub diagnostics: Arc<dyn nrr_diagnostics::facade::service::DiagnosticsFacade>,
 }
 
+/// Acknowledging a rollback accepts the current rules for every user. Only an
+/// elevated caller may review and confirm that exact active alert.
+pub struct CtlSecurityAckHandler {
+    pub submit: MutationSubmitHandler,
+    pub diagnostics: Arc<dyn nrr_diagnostics::facade::service::DiagnosticsFacade>,
+}
+
+pub struct CtlSecurityAckPreviewHandler(pub CtlSecurityAckHandler);
+
+impl CtlSecurityAckHandler {
+    fn reviewed_alert(
+        &self,
+        id: &str,
+        ctx: &IpcRequestContext,
+    ) -> Result<nrr_shared::ipc_payloads::CtlSecurityAlert, IpcError> {
+        let refuse = |code, message: &str| IpcError {
+            code,
+            message: message.into(),
+            diagnostics_id: None,
+        };
+        if !ctx.caller_is_elevated || ctx.caller_stored().is_empty() {
+            return Err(refuse(
+                IpcErrorCode::Forbidden,
+                "elevated identified caller required",
+            ));
+        }
+        if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+            return Err(refuse(IpcErrorCode::MalformedRequest, "invalid alert id"));
+        }
+        let alerts = self
+            .diagnostics
+            .ctl_active_alerts_bounded()
+            .map_err(|_| refuse(IpcErrorCode::Internal, "security alerts unavailable"))?;
+        let alert = alerts
+            .into_iter()
+            .find(|alert| alert.alert_id == id)
+            .ok_or_else(|| {
+                refuse(
+                    IpcErrorCode::PreconditionFailed,
+                    "alert is no longer active",
+                )
+            })?;
+        // Other alert kinds can require adopting signed rows. They need the
+        // interactive row review until the client can present those rows.
+        if alert.kind != AuditEventKind::RulesStoreRolledBack.as_str()
+            || alert.kind.len() > 256
+            || alert.reason_code.len() > 256
+        {
+            return Err(refuse(
+                IpcErrorCode::PreconditionFailed,
+                "interactive review required",
+            ));
+        }
+        Ok(nrr_shared::ipc_payloads::CtlSecurityAlert {
+            id: alert.alert_id,
+            kind: alert.kind,
+            reason: alert.reason_code,
+        })
+    }
+}
+
+impl crate::ipc::IpcHandler for CtlSecurityAckPreviewHandler {
+    fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
+        if ctx.client_profile != nrr_shared::ipc::IpcClientProfile::CtlReadOnly {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "automation reader required".into(),
+                diagnostics_id: None,
+            });
+        }
+        let input: nrr_shared::ipc_payloads::CtlSecurityAckRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| IpcError {
+                code: IpcErrorCode::MalformedRequest,
+                message: "invalid alert request".into(),
+                diagnostics_id: None,
+            })?;
+        let alert = self.0.reviewed_alert(&input.alert_id, ctx)?;
+        let active_rules = self
+            .0
+            .submit
+            .executor
+            .ctl_security_rules_review()
+            .ok_or_else(|| IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "active rules review unavailable".into(),
+                diagnostics_id: None,
+            })?;
+        let body = MutationSubmitRequest {
+            mutation_kind: MutationKind::SecurityAlertAck,
+            payload: serde_json::json!({"alert-id": input.alert_id, "ctl-reviewed-active": active_rules}),
+            dry_run: true,
+        };
+        self.0.submit.gates(&body, ctx)?;
+        let value = self.0.submit.handle_dry_run(body, ctx)?;
+        let preview: MutationDryRunResponse =
+            serde_json::from_value(value).map_err(|_| IpcError {
+                code: IpcErrorCode::Internal,
+                message: "alert preview unavailable".into(),
+                diagnostics_id: None,
+            })?;
+        if !preview.unverified_rows.is_empty() {
+            return Err(IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "interactive review required".into(),
+                diagnostics_id: None,
+            });
+        }
+        serde_json::to_value(nrr_shared::ipc_payloads::CtlSecurityAckPreview {
+            alert,
+            active_rules,
+            confirmation_token: preview.confirmation_token,
+        })
+        .map_err(|_| IpcError {
+            code: IpcErrorCode::Internal,
+            message: "alert preview unavailable".into(),
+            diagnostics_id: None,
+        })
+    }
+}
+
+impl CheckedIpcHandler for CtlSecurityAckHandler {
+    type Checked = CheckedSubmit;
+
+    fn precheck(
+        &self,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<Self::Checked, IpcError> {
+        if ctx.client_profile != nrr_shared::ipc::IpcClientProfile::CtlSecurityWriter
+            || !ctx.caller_is_elevated
+            || ctx.caller_stored().is_empty()
+            || request.payload != serde_json::json!({})
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "elevated identified caller required".into(),
+                diagnostics_id: None,
+            });
+        }
+        let mut inner = request.clone();
+        inner.payload = serde_json::json!({"mutation-kind":"security-alert-ack", "payload":{}, "dry-run":false});
+        let mut checked = self.submit.precheck(&inner, ctx)?;
+        let Some((_, stored)) = &checked.confirm else {
+            return Err(IpcError {
+                code: IpcErrorCode::PreconditionFailed,
+                message: "alert confirmation unavailable".into(),
+                diagnostics_id: None,
+            });
+        };
+        let id = stored
+            .payload
+            .get("alert-id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        self.reviewed_alert(id, ctx)?;
+        checked.body.payload = stored.payload.clone();
+        Ok(checked)
+    }
+
+    fn execute(
+        &self,
+        checked: Prechecked<Self::Checked>,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> HandlerOutcome {
+        self.submit.execute(checked, request, ctx)
+    }
+}
+
 impl CheckedIpcHandler for CtlRulesConfirmHandler {
     type Checked = CheckedSubmit;
 
@@ -157,10 +326,8 @@ impl CheckedIpcHandler for CtlRulesConfirmHandler {
 impl crate::ipc::IpcHandler for CtlRulesPreviewHandler {
     fn handle(&self, request: &IpcRequestEnvelope, ctx: &IpcRequestContext) -> HandlerOutcome {
         use nrr_shared::ipc::IpcClientProfile;
-        use nrr_shared::ipc_payloads::{
-            CtlRuleType, CtlRulesPreviewRequest, CtlRulesPreviewResponse,
-        };
-        use nrr_shared::rules_json::{AddressMatchDto, CanonicalRulesJsonV1, RuleAction, RuleDto};
+        use nrr_shared::ipc_payloads::{CtlRulesPreviewRequest, CtlRulesPreviewResponse};
+        use nrr_shared::rules_json::{CanonicalRulesJsonV1, RuleDto};
         use sha2::{Digest, Sha256};
 
         let refuse = |code, message: &'static str| IpcError {
@@ -198,23 +365,6 @@ impl crate::ipc::IpcHandler for CtlRulesPreviewHandler {
                 "invalid rules preview request",
             ));
         }
-        let value = match input.rule_type {
-            CtlRuleType::Domain => {
-                nrr_domain::rule_value_validation::normalize_network_domain(&input.value)
-                    .ok_or_else(|| refuse(IpcErrorCode::MalformedRequest, "invalid domain"))?
-            }
-            CtlRuleType::Delete
-                if !input.base_revision.is_empty()
-                    && !input.value.is_empty()
-                    && input.value.len() <= 253
-                    && !input.value.chars().any(char::is_control) =>
-            {
-                input.value.clone()
-            }
-            CtlRuleType::Delete => {
-                return Err(refuse(IpcErrorCode::MalformedRequest, "invalid rule id"))
-            }
-        };
         let (stored, base) = self
             .source
             .stored_book_for_review(ctx.caller_stored())
@@ -255,51 +405,19 @@ impl crate::ipc::IpcHandler for CtlRulesPreviewHandler {
                 secondary: Vec::new(),
             },
         };
-        if input.rule_type == CtlRuleType::Delete {
-            let rules = match input.route {
-                nrr_shared::RouteRole::Primary => &mut book.primary,
-                nrr_shared::RouteRole::Secondary => &mut book.secondary,
-            };
-            if rules.iter().filter(|rule| rule.id == value).count() != 1 {
-                return Err(refuse(
-                    IpcErrorCode::PreconditionFailed,
-                    "rule not uniquely found",
-                ));
-            }
-            rules.retain(|rule| rule.id != value);
-        } else {
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(format!("{:?}:{value}", input.route).as_bytes())
-            );
-            let id = format!("ctl-{}", &digest[..24]);
-            if book
-                .primary
-                .iter()
-                .chain(&book.secondary)
-                .any(|rule| rule.id == id)
-            {
-                return Err(refuse(
-                    IpcErrorCode::PreconditionFailed,
-                    "rule already exists",
-                ));
-            }
-            let rule = RuleDto {
-                id,
-                enabled: true,
-                address_match: Some(AddressMatchDto::ExactFqdn {
-                    value: value.clone(),
-                }),
-                app_match: None,
-                comment: String::new(),
-                action: RuleAction::Route,
-                origin: None,
-            };
-            match input.route {
-                nrr_shared::RouteRole::Primary => book.primary.push(rule),
-                nrr_shared::RouteRole::Secondary => book.secondary.push(rule),
-            }
-        }
+        let (value, match_value) =
+            ctl_rule_edit::apply(&mut book, &input).map_err(|error| match error {
+                ctl_rule_edit::EditError::Invalid => {
+                    refuse(IpcErrorCode::MalformedRequest, "invalid rule change")
+                }
+                ctl_rule_edit::EditError::Conflict => {
+                    refuse(IpcErrorCode::PreconditionFailed, "rule change conflicts")
+                }
+                ctl_rule_edit::EditError::Protected => {
+                    refuse(IpcErrorCode::Forbidden, "protected rule cannot be changed")
+                }
+            })?;
+        book.schema_version = nrr_shared::rules_json::required_schema_version(&book);
         let rules_json = nrr_shared::rules_json::to_canonical_string(&book)
             .map_err(|_| refuse(IpcErrorCode::Internal, "rules candidate unavailable"))?;
         let content_hash = format!("{:x}", Sha256::digest(rules_json.as_bytes()));
@@ -316,6 +434,10 @@ impl crate::ipc::IpcHandler for CtlRulesPreviewHandler {
             route: input.route,
             rule_type: input.rule_type,
             value,
+            match_type: input.match_type,
+            match_value,
+            action: input.action,
+            comment: input.comment,
             base_revision: base,
             confirmation_token: reviewed.confirmation_token,
             review_risk_level: reviewed.review_risk_level,
@@ -2130,3 +2252,5 @@ mod tests {
         );
     }
 }
+#[path = "mutation_submit/ctl_rule_edit.rs"]
+mod ctl_rule_edit;

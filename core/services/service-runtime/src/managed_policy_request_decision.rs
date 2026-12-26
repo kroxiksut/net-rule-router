@@ -510,6 +510,9 @@ fn storage_error(error: nrr_storage::error::StorageError) -> OperationError {
 }
 
 #[cfg(test)]
+mod edit_book_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

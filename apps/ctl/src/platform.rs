@@ -9,6 +9,7 @@ use nrr_shared::ipc_payloads::{
     CtlRulesPreviewRequest, CtlRulesPreviewResponse, CtlSnapshotInterfacesResponse,
     DnsObservationGetResponse, RulesListResponse,
 };
+use nrr_shared::ipc_payloads::{CtlSecurityAckPreview, CtlSecurityAckRequest};
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum InterfacesError {
@@ -22,6 +23,60 @@ pub enum DnsObservationError {
     Denied,
     Timeout,
     Invalidated,
+}
+
+#[cfg(windows)]
+pub fn preview_security_ack(
+    request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    nrr_ipc_client::ctl_probe::preview_security_ack(request)
+}
+
+#[cfg(windows)]
+pub fn confirm_security_ack(token: &str) -> Result<(), &'static str> {
+    nrr_ipc_client::ctl_probe::confirm_security_ack(token)
+}
+
+#[cfg(target_os = "linux")]
+pub fn preview_security_ack(
+    request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "preview-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::preview_security_ack_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        request,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn confirm_security_ack(token: &str) -> Result<(), &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
+        .map_err(|_| "confirmation-unavailable")?
+        .into_parts();
+    nrr_ipc_client::ctl_probe::confirm_security_ack_verified(
+        stream,
+        deadline,
+        || lease.is_alive(),
+        token,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn preview_security_ack(
+    _request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    Err("preview-unavailable")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn confirm_security_ack(_token: &str) -> Result<(), &'static str> {
+    Err("confirmation-unavailable")
 }
 
 #[cfg(windows)]

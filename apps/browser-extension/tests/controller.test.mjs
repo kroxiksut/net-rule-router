@@ -39,6 +39,87 @@ function harness(stored = undefined, overrides = {}, connection = null) {
 
 const getState = { type: 'getState' };
 
+test('one opt-in applies the additional default and respects more specific and local rules', async () => {
+  const updates = [];
+  let session = [];
+  let local = [];
+  let policy = {
+    language: { state: 'configured', value: 'fr-CA' },
+    siteRules: { revision: 'rules-1', defaultRoute: 'secondary', omitted: 0,
+      primary: [{ kind: 'suffix', host: 'example.com' }, { kind: 'exact', host: 'equal.example.net' }],
+      secondary: [{ kind: 'exact', host: 'orders.example.com' }, { kind: 'exact', host: 'equal.example.net' }] },
+  };
+  const h = harness(undefined, {
+    declarativeNetRequest: {
+      getDynamicRules: async () => local,
+      updateDynamicRules: async ({ addRules }) => { local = addRules; },
+      getSessionRules: async () => session,
+      updateSessionRules: async ({ addRules }) => { session = addRules; updates.push(addRules); },
+    },
+  }, { status: () => 'host-responded-unverified', secondaryPolicy: () => policy });
+  const apply = { type: 'setRegionalProfile', enabled: true, baseRevision: 0 };
+  const languageAt = host => [...session, ...local]
+    .filter(rule => new RegExp(rule.condition.regexFilter).test(`https://${host}/`))
+    .sort((a, b) => b.priority - a.priority)[0]?.action.requestHeaders?.[0]?.value;
+  await assert.rejects(h.controller.handle(apply, h.sender), /consent_required/);
+  assert.equal(updates.length, 0);
+  await h.controller.handle({ ...apply, confirmed: true }, h.sender);
+  assert.equal(languageAt('unmatched.example.net'), 'fr-CA');
+  assert.equal(languageAt('orders.example.com'), 'fr-CA');
+  assert.equal(languageAt('forum.example.com'), undefined);
+  assert.equal(languageAt('equal.example.net'), undefined);
+  await h.controller.handle({ ...saveProfile(1), profile: {
+    host: 'orders.example.com', includeSubdomains: false, languageMode: 'manual', language: 'ja',
+  } }, h.sender);
+  assert.equal(languageAt('orders.example.com'), 'ja');
+  await h.controller.handle({ type: 'deleteProfile', host: 'orders.example.com', confirmed: true, baseRevision: 2 }, h.sender);
+  assert.equal(languageAt('orders.example.com'), 'fr-CA');
+  policy = { ...policy, siteRules: { ...policy.siteRules, defaultRoute: 'primary' } };
+  await h.controller.syncRegionalProfile();
+  assert.equal(languageAt('unmatched.example.net'), undefined);
+  assert.equal(languageAt('orders.example.com'), 'fr-CA');
+  policy = null;
+  await h.controller.syncRegionalProfile();
+  assert.deepEqual(session, []);
+});
+
+test('mixed rules use only service-confirmed hosts after explicit consent', async () => {
+  let session = [];
+  let decisions = [];
+  let mixedPolicy = {
+    language: { state: 'configured', value: 'fr-CA' },
+    siteRules: { revision: 'rules-mixed', primary: [], secondary: [], omitted: 1 },
+  };
+  const h = harness({ ...emptyState(), regionalEnabled: true }, {
+    declarativeNetRequest: {
+      getDynamicRules: async () => [],
+      updateDynamicRules: async () => {},
+      getSessionRules: async () => session,
+      updateSessionRules: async ({ addRules }) => { session = addRules; },
+    },
+  }, {
+    status: () => 'host-responded-unverified',
+    secondaryPolicy: () => mixedPolicy,
+    sitePolicy: async host => {
+      decisions.push(host);
+      return { ...mixedPolicy, siteDecision: host === 'order.example' ? 'secondary' : 'unknown' };
+    },
+  });
+  await h.controller.trackSite(1, 'https://order.example/private?q=secret');
+  await h.controller.trackSite(2, 'https://other.example/');
+  assert.deepEqual(decisions, []);
+  await h.controller.handle({ type: 'setRegionalProfile', enabled: true, baseRevision: 0, confirmed: true }, h.sender);
+  await h.controller.refreshSites();
+  assert.deepEqual(decisions, ['order.example', 'other.example']);
+  assert.equal(session.length, 1);
+  const expression = new RegExp(session[0].condition.regexFilter);
+  assert.ok(expression.test('https://order.example/'));
+  assert.ok(!expression.test('https://other.example/'));
+  mixedPolicy = null;
+  await h.controller.resetSiteDecisions();
+  assert.deepEqual(session, []);
+});
+
 test('native reports are shown as assertions and never modify local browser settings', async () => {
   const states = { language: 'supported', timezone: 'unknown', webrtc: 'applied' };
   const unknown = { state: 'unknown', source: 'unknown', inheritance: 'unknown' };
@@ -64,7 +145,7 @@ test('native reports are shown as assertions and never modify local browser sett
   }
   assert.deepEqual(state.capabilities, { language: true, timezone: false, route: false, webRtc: true });
   assert.deepEqual(state.state, emptyState());
-  assert.deepEqual(h.calls, [['storage.get', 'profilesV1']]);
+  assert.deepEqual(h.calls, [['storage.get', 'profilesV1'], ['storage.get', 'profilesV1']]);
 });
 
 test('a denied native permission cannot start the local application', async () => {

@@ -24,11 +24,21 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
         match op {
             IpcOperationName::ManagedPolicyStatusGet => registry.register(
                 op,
-                managed_policy_requests::Status(deps.managed_policy_requests.clone()),
+                managed_policy_requests::Status(
+                    deps.managed_policy_requests.clone(),
+                    deps.managed_policy_change.is_some(),
+                ),
+            ),
+            IpcOperationName::ManagedPolicyChange => registry.register_checked(
+                op,
+                managed_policy_change::Change(deps.managed_policy_change.clone()),
             ),
             IpcOperationName::ManagedPolicyRequestsList => registry.register(
                 op,
-                managed_policy_requests::List(deps.managed_policy_requests.clone()),
+                managed_policy_requests::List(
+                    deps.managed_policy_requests.clone(),
+                    deps.managed_policy_change.is_some(),
+                ),
             ),
             IpcOperationName::ManagedPolicyRequestsSubmit => registry.register_checked(
                 op,
@@ -37,6 +47,13 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             IpcOperationName::ManagedPolicyRequestsReject => registry.register_checked(
                 op,
                 managed_policy_requests::Reject(deps.managed_policy_requests.clone()),
+            ),
+            IpcOperationName::ManagedPolicyRequestsApprove => registry.register_checked(
+                op,
+                managed_policy_requests::Approve(
+                    deps.managed_policy_requests.clone(),
+                    deps.managed_request_decisions.clone(),
+                ),
             ),
             IpcOperationName::IpInsightConsentGet => {
                 registry.register(op, ip_insight_consent::Get(consent.clone()));
@@ -75,7 +92,12 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             IpcOperationName::BrowserPolicyGet => {
                 registry.register(
                     op,
-                    browser_policy::BrowserPolicyGet(deps.browser_policy.clone()),
+                    browser_policy::BrowserPolicyGet::new(
+                        deps.browser_policy.clone(),
+                        deps.conn_trace_expectation
+                            .as_ref()
+                            .map(|(_, fqdn, _)| Arc::clone(fqdn)),
+                    ),
                 );
             }
             IpcOperationName::BrowserPolicySecondarySet => {
@@ -213,6 +235,26 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                         diagnostics: deps.diagnostics.clone(),
                     },
                 );
+            }
+            IpcOperationName::CtlSecurityAckPreview | IpcOperationName::CtlSecurityAckConfirm => {
+                let mut submit = MutationSubmitHandler::new(
+                    deps.mutation_executor.clone(),
+                    deps.mutation_tokens.clone(),
+                    deps.operations.clone(),
+                )
+                .with_token_operation(IpcOperationName::CtlSecurityAckPreview);
+                if let Some(repo) = deps.alerts_repo.clone() {
+                    submit = submit.with_alerts_repo(repo);
+                }
+                let handler = mutation_submit::CtlSecurityAckHandler {
+                    submit,
+                    diagnostics: deps.diagnostics.clone(),
+                };
+                if op == IpcOperationName::CtlSecurityAckPreview {
+                    registry.register(op, mutation_submit::CtlSecurityAckPreviewHandler(handler));
+                } else {
+                    registry.register_checked(op, handler);
+                }
             }
             IpcOperationName::CtlDiagnosticEventsList => {
                 registry.register(

@@ -43,6 +43,7 @@
   <String Id="NrrProgressCloseApps" Value="Закрываем окно и значок NetRuleRouter в трее" />
   <String Id="NrrProgressMarkStop" Value="Готовим фоновую службу к остановке" />
   <String Id="NrrProgressProvision" Value="Передаём фоновой службе указанные файлы правил" />
+  <String Id="NrrManagedPolicyRefused" Value="Этот пакет не может безопасно включить управляемую политику. Установка остановлена до внесения изменений. Уберите MANAGED_OWNER, чтобы продолжить. При обновлении действующая политика сохраняется." />
   <String Id="NrrProgressRegister" Value="Регистрируем и запускаем фоновую службу" />
   <String Id="NrrProgressRollback" Value="Отменяем изменения фоновой службы" />
   <String Id="NrrProgressConsoleLinks" Value="Добавляем консольные инструменты" />

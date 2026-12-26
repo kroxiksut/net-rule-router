@@ -270,15 +270,16 @@ fn lookup_interface(datagram: &[u8], sequence: u32, family: AddressFamily) -> Op
         return None;
     }
     let body = &datagram[NLMSG_HEADER_LEN..length];
-    let expected = match family {
-        AddressFamily::Ipv4 => AF_INET_U8,
-        AddressFamily::Ipv6 => AF_INET6_U8,
+    let (expected, max_prefix, address_len) = match family {
+        AddressFamily::Ipv4 => (AF_INET_U8, 32, 4),
+        AddressFamily::Ipv6 => (AF_INET6_U8, 128, 16),
     };
-    if body[0] != expected {
+    if body[0] != expected || body[1] > max_prefix {
         return None;
     }
     let mut offset = RTMSG_LEN;
     let mut saw_oif = false;
+    let mut saw_destination = false;
     while offset < body.len() {
         if body.len() - offset < RTATTR_HEADER_LEN {
             return None;
@@ -292,6 +293,12 @@ fn lookup_interface(datagram: &[u8], sequence: u32, family: AddressFamily) -> Op
         // A multipath or nexthop-object route is not a single observed OIF.
         if kind == 9 || kind == 30 {
             return None;
+        }
+        if kind == RTA_DST {
+            if saw_destination || len != RTATTR_HEADER_LEN + address_len {
+                return None;
+            }
+            saw_destination = true;
         }
         if kind == RTA_OIF {
             if saw_oif || len != RTATTR_HEADER_LEN + 4 {
@@ -1176,6 +1183,26 @@ mod tests {
         assert_eq!(observed.get(), expected);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a destination, UID and expected interface index from ip route get uid"]
+    fn live_principal_lookup_matches_kernel_route_for_requested_uid() {
+        let destination = std::env::var("NRR_LOOKUP_DESTINATION")
+            .expect("destination")
+            .parse::<IpAddr>()
+            .expect("IP address");
+        let uid = std::env::var("NRR_LOOKUP_UID")
+            .expect("UID")
+            .parse::<u32>()
+            .expect("numeric UID");
+        let expected = std::env::var("NRR_LOOKUP_EXPECTED_INDEX")
+            .expect("expected interface")
+            .parse::<u64>()
+            .expect("interface index");
+        let observed = observe_principal_egress(destination, uid).expect("kernel route for UID");
+        assert_eq!(observed.get(), expected);
+    }
+
     #[test]
     fn destination_lookup_encodes_both_families_without_a_dump() {
         for destination in ["192.0.2.1", "2001:db8::1"] {
@@ -1199,6 +1226,58 @@ mod tests {
         assert_eq!(lookup_interface(&body, 9, AddressFamily::Ipv6), None);
         assert_eq!(
             lookup_interface(&body[..body.len() - 3], 9, AddressFamily::Ipv4),
+            None
+        );
+    }
+
+    #[test]
+    fn destination_lookup_rejects_impossible_prefix_and_ambiguous_destination() {
+        let encoded = encode_route_mutation(RTM_NEWROUTE, &entry(), 9).expect("route fixture");
+        let mut body = encoded[NLMSG_HEADER_LEN..].to_vec();
+        body[1] = 33;
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv4),
+            None
+        );
+
+        body[1] = 24;
+        push_attr(&mut body, RTA_DST, &[10, 20, 30, 0]);
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv4),
+            None
+        );
+
+        let mut body = encoded[NLMSG_HEADER_LEN..NLMSG_HEADER_LEN + RTMSG_LEN].to_vec();
+        push_attr(&mut body, RTA_DST, &[1, 2, 3]);
+        body.extend_from_slice(&encoded[NLMSG_HEADER_LEN + RTMSG_LEN + 8..]);
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv4),
+            None
+        );
+    }
+
+    #[test]
+    fn ipv6_destination_lookup_rejects_invalid_prefix_and_address_width() {
+        let mut route = entry();
+        route.destination = IpAddr::V6("2001:db8::1".parse().expect("IPv6 fixture"));
+        route.next_hop = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        route.prefix_length = 128;
+        let encoded = encode_route_mutation(RTM_NEWROUTE, &route, 9).expect("route fixture");
+        let mut body = encoded[NLMSG_HEADER_LEN..].to_vec();
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv6),
+            Some(7)
+        );
+        body[1] = 129;
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv6),
+            None
+        );
+        let mut body = encoded[NLMSG_HEADER_LEN..NLMSG_HEADER_LEN + RTMSG_LEN].to_vec();
+        push_attr(&mut body, RTA_DST, &[1, 2, 3, 4]);
+        body.extend_from_slice(&encoded[NLMSG_HEADER_LEN + RTMSG_LEN + 20..]);
+        assert_eq!(
+            lookup_interface(&frame(RTM_NEWROUTE, 0, 9, &body), 9, AddressFamily::Ipv6),
             None
         );
     }

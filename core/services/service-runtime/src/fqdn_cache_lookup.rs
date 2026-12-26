@@ -237,6 +237,15 @@ pub trait FqdnCacheLookup: Send + Sync {
         Ok(self.snapshot_for_compute())
     }
 
+    /// Strict per-principal input for a managed transition. Implementations
+    /// must explicitly establish isolation and completeness of the read.
+    fn snapshot_for_managed_capture(
+        &self,
+        _principal: &str,
+    ) -> Result<Arc<FqdnCacheSnapshot>, String> {
+        Err("scoped DNS capture is unavailable".into())
+    }
+
     /// A first-contact snapshot restricted to the requested addresses.
     fn snapshot_for_principal_addresses(
         &self,
@@ -516,6 +525,29 @@ pub(crate) fn confirmed_since(resolved_at: Option<SystemTime>, cutoff: Option<Sy
 }
 
 impl FqdnCacheLookup for SqliteFqdnCacheLookup {
+    fn snapshot_for_managed_capture(
+        &self,
+        principal: &str,
+    ) -> Result<Arc<FqdnCacheSnapshot>, String> {
+        if !self.scoped_principal_cache || principal.is_empty() {
+            return Err("scoped DNS capture is unavailable".into());
+        }
+        // The live scoped view does not carry the machine-wide shared-IP
+        // census. It affects both routing and guard exemptions. An empty
+        // census must be established explicitly before using that view.
+        if self
+            .cache
+            .lock()
+            .map_err(|_| "DNS cache lock poisoned".to_owned())?
+            .shared_ip_census_has_entries()
+            .map_err(|error| error.to_string())?
+        {
+            return Err("scoped DNS capture cannot represent the shared-IP census".into());
+        }
+        self.snapshot_for_principal(principal)?
+            .ok_or_else(|| "scoped DNS capture is unavailable".into())
+    }
+
     fn snapshot_for_principal_addresses(
         &self,
         principal: &str,
@@ -773,6 +805,21 @@ fn reversed_labels(host: &str) -> String {
 }
 
 impl FqdnCacheSnapshot {
+    pub(crate) fn capture_address_count(&self) -> usize {
+        self.by_hostname
+            .values()
+            .fold(0usize, |n, addresses| n.saturating_add(addresses.len()))
+    }
+
+    /// Compare the answers used by a planner, excluding the lazily built index.
+    pub(crate) fn same_capture_inputs(&self, other: &Self) -> bool {
+        self.by_hostname == other.by_hostname
+            && self.hostnames_by_recency == other.hostnames_by_recency
+            && self.direct_host_counts == other.direct_host_counts
+            && self.shared_direct == other.shared_direct
+            && self.shared_direct_primary_ruled == other.shared_direct_primary_ruled
+    }
+
     /// Takes the snapshot. A failed read yields an EMPTY snapshot for that
     /// part, which is the same degradation the per-call adapter applies: a cold
     /// cache, never a wrong one.
@@ -877,7 +924,7 @@ impl FqdnCacheSnapshot {
         }
     }
 
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             by_hostname: HashMap::new(),
             hostnames_by_recency: Vec::new(),
@@ -1140,6 +1187,50 @@ mod tests {
             .ips_for_hostname("same.example")
             .is_empty());
         assert!(lookup.snapshot_for_principal("").is_err());
+    }
+
+    #[test]
+    fn managed_snapshot_refuses_a_shared_census_the_scoped_view_cannot_represent() {
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::store::SqliteCacheStore;
+
+        let runner = SqliteMigrationRunner::for_cache_db(
+            rusqlite::Connection::open_in_memory().expect("open"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let thresholds = FreshnessThresholds::default_production();
+        let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
+        store
+            .record_shared_ip_direct_host(Ipv4Addr::new(192, 0, 2, 1), "direct.example", 1, true)
+            .expect("census");
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let lookup = SqliteFqdnCacheLookup::new(cache, thresholds).with_principal_cache();
+        assert!(lookup
+            .snapshot_for_managed_capture("unix:uid:1001")
+            .is_err());
+    }
+
+    #[test]
+    fn managed_snapshot_rejects_an_unreadable_shared_census() {
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::store::SqliteCacheStore;
+
+        let runner = SqliteMigrationRunner::for_cache_db(
+            rusqlite::Connection::open_in_memory().expect("open"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = runner.into_connection();
+        conn.execute_batch("DROP TABLE shared_ip_direct_hosts")
+            .expect("remove census");
+        let thresholds = FreshnessThresholds::default_production();
+        let store = SqliteCacheStore::new(conn, thresholds.clone());
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let lookup = SqliteFqdnCacheLookup::new(cache, thresholds).with_principal_cache();
+        assert!(lookup
+            .snapshot_for_managed_capture("unix:uid:1001")
+            .is_err());
     }
 
     #[test]

@@ -302,7 +302,6 @@ impl RoutingPauseCoordinator {
 
     /// Keep a pause or resume from entering while managed mode checks both
     /// the durable flags and the view used by the traffic path.
-    #[cfg(test)]
     pub(crate) fn guard_managed_mode_readiness(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, ()>, PauseError> {

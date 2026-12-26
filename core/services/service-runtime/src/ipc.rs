@@ -1448,6 +1448,7 @@ mod tests {
         use nrr_storage::managed_policy::ManagedPolicyRepository;
         use nrr_storage::managed_policy_transition::{
             BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+            ManagedTransitionManifest, ManagedTransitionSubject,
         };
         use nrr_storage::migration::SqliteMigrationRunner;
         use nrr_storage::repository::MigrationRunner;
@@ -1464,9 +1465,24 @@ mod tests {
                 .get()
                 .expect("independent");
             let next = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("mode");
+            let manifest = ManagedTransitionManifest::new(
+                "test-v1".into(),
+                vec![ManagedTransitionSubject {
+                    principal: owner.clone(),
+                    previous_plan: vec![1],
+                    proposed_plan: vec![2],
+                }],
+            )
+            .expect("manifest");
             assert!(matches!(
                 ManagedPolicyTransitionRepository::new(&guard)
-                    .prepare(&UserPrincipal::from_linux_uid(0), &current, &next, 1,)
+                    .prepare(
+                        &UserPrincipal::from_linux_uid(0),
+                        &current,
+                        &next,
+                        &manifest,
+                        1
+                    )
                     .expect("pending transition"),
                 BeginManagedPolicyTransition::Prepared(_)
             ));

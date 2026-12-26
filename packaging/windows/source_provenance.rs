@@ -3,36 +3,38 @@ use std::{env, fs, path::Path, process::Command};
 const SOURCE_ENV: [&str; 3] = ["NRR_BUILD_COMMIT", "NRR_BUILD_REF", "NRR_BUILD_DIRTY"];
 
 pub fn product_version(root: &Path, version: &str) -> String {
+    let (commit, reference, dirty) = source_revision(root);
+    let reference = encode_ref(&reference);
+    let dirty = dirty.map_or("unknown", |value| if value { "true" } else { "false" });
+    format!("{version} | ref={reference} | sha={commit} | dirty={dirty}")
+}
+
+pub fn source_revision(root: &Path) -> (String, String, Option<bool>) {
     let archive_path = root.join("packaging/source-revision.txt");
     println!("cargo:rerun-if-changed={}", archive_path.display());
     for key in SOURCE_ENV.into_iter().chain(["GITHUB_REF", "GITHUB_SHA"]) {
         println!("cargo:rerun-if-env-changed={key}");
     }
 
-    let (commit, reference, dirty) =
-        if let Some(commit) = env::var(SOURCE_ENV[0]).ok().filter(|value| is_sha(value)) {
-            (
-                commit,
-                env::var(SOURCE_ENV[1]).unwrap_or_else(|_| "unknown".into()),
-                env::var(SOURCE_ENV[2])
-                    .ok()
-                    .and_then(|value| value.parse::<bool>().ok()),
-            )
-        } else if root.join(".git").exists() {
-            checkout_revision(root)
-        } else if let Some(commit) = fs::read_to_string(archive_path)
-            .ok()
-            .and_then(|record| record.lines().next().map(str::to_owned))
-            .filter(|value| is_sha(value))
-        {
-            (commit, "unknown".into(), Some(false))
-        } else {
-            ("unknown".into(), "unknown".into(), None)
-        };
-
-    let reference = encode_ref(&reference);
-    let dirty = dirty.map_or("unknown", |value| if value { "true" } else { "false" });
-    format!("{version} | ref={reference} | sha={commit} | dirty={dirty}")
+    if let Some(commit) = env::var(SOURCE_ENV[0]).ok().filter(|value| is_sha(value)) {
+        (
+            commit,
+            env::var(SOURCE_ENV[1]).unwrap_or_else(|_| "unknown".into()),
+            env::var(SOURCE_ENV[2])
+                .ok()
+                .and_then(|value| value.parse::<bool>().ok()),
+        )
+    } else if root.join(".git").exists() {
+        checkout_revision(root)
+    } else if let Some(commit) = fs::read_to_string(archive_path)
+        .ok()
+        .and_then(|record| record.lines().next().map(str::to_owned))
+        .filter(|value| is_sha(value))
+    {
+        (commit, "unknown".into(), Some(false))
+    } else {
+        ("unknown".into(), "unknown".into(), None)
+    }
 }
 
 fn checkout_revision(root: &Path) -> (String, String, Option<bool>) {

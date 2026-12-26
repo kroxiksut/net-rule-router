@@ -38,6 +38,9 @@ use std::path::PathBuf;
 pub use nrr_domain::user_principal::UserPrincipal;
 use nrr_shared::RouteRole;
 
+/// Versioned persistence codec for managed-transition plans.
+pub mod managed_plan;
+
 // ── Shared CONCRETE core ─────────────────────────────────────────────────────
 // These genuinely map 1:1 onto WFP conditions and nftables expressions, so they
 // are modelled concretely rather than behind a policy abstraction.
@@ -45,7 +48,7 @@ use nrr_shared::RouteRole;
 /// A destination address match. Family-specific catch-alls are expressed as a
 /// `/0` subnet (`SubnetV4 { 0.0.0.0, 0 }` = all IPv4; `SubnetV6 { ::, 0 }` = all
 /// IPv6), distinct from the family-agnostic [`DstMatch::Any`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DstMatch {
     /// Any destination, any address family.
     Any,
@@ -61,7 +64,7 @@ pub enum DstMatch {
 
 /// An IP-layer transport protocol. `Other(n)` carries an IANA protocol number
 /// for anything not individually named (e.g. IPv6 ICMP variants, SCTP).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum L4Proto {
     Tcp,
     Udp,
@@ -76,7 +79,7 @@ pub enum L4Proto {
 
 /// A 5-tuple-style flow match. `dst_port` / `protocol` of `None` mean
 /// "unconstrained on that field".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FlowMatch {
     pub dst: DstMatch,
     pub dst_port: Option<u16>,
@@ -84,7 +87,7 @@ pub struct FlowMatch {
 }
 
 /// The action a [`FlowRule`] takes on a matching flow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Verdict {
     Permit,
     Block,
@@ -106,7 +109,7 @@ pub enum Verdict {
 /// (`0x0018_0000`). Unmatched traffic follows the default route. A
 /// [`PrecedenceClass::HardBlock`] is the terminal veto (the
 /// `CLEAR_ACTION_RIGHT` analog).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PrecedenceClass {
     /// A per-rule route pin for the given role (primary/secondary).
     RouteRule(RouteRole),
@@ -222,7 +225,7 @@ pub const VPN_HANDSHAKE_ORDINAL_BASE: u32 = 0x0018_0000;
 /// First ordinal of the OS IKE service's share of the handshake permits.
 pub const VPN_HANDSHAKE_IKE_ORDINAL_BASE: u32 = VPN_HANDSHAKE_ORDINAL_BASE + 0x100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Precedence {
     pub class: PrecedenceClass,
     pub ordinal: u32,
@@ -243,12 +246,12 @@ impl Precedence {
 }
 
 /// Which principal a rule applies to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PrincipalScope {
     /// Every account on the machine.
     Machine,
     /// One user's processes.
-    User(UserPrincipal),
+    User(#[serde(with = "managed_plan::principal_wire")] UserPrincipal),
     /// The machine's service accounts, never a signed-in user: on Windows
     /// LocalSystem, LocalService, NetworkService and every service SID; on
     /// Linux the system uid range and `nobody`, minus the uids of present
@@ -279,13 +282,13 @@ impl PrincipalScope {
 /// A neutral stable adapter identity. On Windows this resolves to a LUID, on
 /// Linux to an interface name — at lowering time, never in the plan. It is the
 /// persistent adapter identity (not an ephemeral ifindex).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AdapterId(pub String);
 
 /// Which application(s) a rule applies to. `exe_paths` is a Windows-only
 /// consumer (`ALE_APP_ID`); Linux ignores it (no per-exe nft match) and enforces
 /// app rules via observed destinations until the eBPF fwmark port ships.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AppScope {
     /// Any application.
     Any,
@@ -306,7 +309,7 @@ pub enum AppScope {
 
 /// A reference to an egress interface, resolved to a LUID (Windows) or ifname
 /// (Linux) at lowering time.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EgressRef {
     Primary,
     Secondary,
@@ -316,7 +319,7 @@ pub enum EgressRef {
 /// The egress pin, carried AS AN ATTRIBUTE of a rule (not a separate mechanism).
 /// `OnlyVia` is the leak-proof pin: on Windows it lowers to the permit(luid) +
 /// block pair; on Linux to `oifname <dev> accept` followed by a scoped drop.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EgressConstraint {
     Any,
     OnlyVia(EgressRef),
@@ -330,7 +333,7 @@ pub enum EgressConstraint {
 /// hold at the packet layer (Windows adds an ALE + packet-layer mirror so
 /// ICMP/IGMP/GRE/ESP are covered); Linux collapses this — its single output
 /// hook already sees every protocol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Coverage {
     ConnectOnly,
     AllPackets,
@@ -338,7 +341,7 @@ pub enum Coverage {
 
 /// One neutral enforcement rule. The ordered list of these (by [`Precedence`])
 /// is the arbitration surface both lowerings realise.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FlowRule {
     pub verdict: Verdict,
     pub precedence: Precedence,
@@ -363,19 +366,19 @@ pub struct FlowRule {
 /// system's single main table — what Windows uses today, and the only value the
 /// Windows lowering acts on; `Principal` / `Tagged` are per-principal / marked
 /// tables the Linux lowering populates.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RouteTableRef {
     /// The system main routing table (the only one Windows uses).
     #[default]
     Main,
     /// A per-principal table (Linux per-user routing).
-    Principal(UserPrincipal),
+    Principal(#[serde(with = "managed_plan::principal_wire")] UserPrincipal),
     /// A table selected by a numeric tag / firewall mark.
     Tagged(u32),
 }
 
 /// A single route intent: destination → egress, in a table, at a metric.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RouteIntent {
     pub dst: DstMatch,
     pub egress: EgressRef,
@@ -384,17 +387,17 @@ pub struct RouteIntent {
 }
 
 /// How a policy-routing rule selects traffic into a table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteSelector {
     /// By owning user — real per-user routing on Linux (`ip rule uidrange`);
     /// Windows has no driver for this (a declared capability inversion).
-    Uid(UserPrincipal),
+    Uid(#[serde(with = "managed_plan::principal_wire")] UserPrincipal),
     /// By firewall mark — per-app routing once the eBPF fwmark port ships.
     Mark(u32),
 }
 
 /// A policy-routing rule: "traffic matching `selector` looks up `table`".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PolicyRoutingRule {
     pub selector: RouteSelector,
     pub table: RouteTableRef,
@@ -408,8 +411,9 @@ pub struct PolicyRoutingRule {
 /// OS's [`EnforcementBackend::reconcile`]. Because [`UserPrincipal`] stores an
 /// OS-shaped string, a plan is instantiated per-principal per-OS; nothing ever
 /// compares plans (or hashes of them) across OSes — there is no cross-OS oracle.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EnforcementPlan {
+    #[serde(with = "managed_plan::principal_wire")]
     pub principal: UserPrincipal,
     pub flows: Vec<FlowRule>,
     pub routes: Vec<RouteIntent>,

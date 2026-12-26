@@ -599,8 +599,11 @@ mod tests {
 
     /// The kernel's answer for our chain holding `rules` rules.
     fn put_listing(listing: &std::path::Path, rules: usize) {
-        let mut objects = vec![r#"{"chain":{}}"#];
-        objects.extend(std::iter::repeat_n(r#"{"rule":{}}"#, rules));
+        let mut objects = vec![r#"{"chain":{"family":"inet","table":"nrr","name":"output"}}"#];
+        objects.extend(std::iter::repeat_n(
+            r#"{"rule":{"family":"inet","table":"nrr","chain":"output"}}"#,
+            rules,
+        ));
         let body = format!(r#"{{"nftables":[{}]}}"#, objects.join(","));
         std::fs::write(listing, body).expect("write listing");
     }

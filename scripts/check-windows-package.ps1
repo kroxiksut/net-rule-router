@@ -95,6 +95,12 @@ function Test-MsiLanguages {
         $template = "$(Invoke-MsiMember $summary 'Property' 'GetProperty' @(7))"
         [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary)
         $before = $failures.Count
+        # Refuse packages that could start installation with a managed owner
+        # before the service supports safe activation and recovery.
+        $managedLaunch = Get-MsiValues $installer $database "SELECT ``Condition`` FROM ``LaunchCondition``"
+        if ($managedLaunch -notcontains 'NOT MANAGED_OWNER') {
+            $failures.Add("$($Msi.Name): the MSI does not refuse a managed owner before installation.")
+        }
         if ($licence -notmatch 'NetRuleRouter End-User License Agreement') {
             $failures.Add("$($Msi.Name): the licence page does not show the end-user agreement.")
         }

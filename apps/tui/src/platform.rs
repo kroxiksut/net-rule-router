@@ -247,6 +247,27 @@ pub fn vpn_discovery() -> Box<dyn nrr_platform_api::VpnDiscoveryPort> {
     Box::new(nrr_platform_api::NoopVpnDiscovery)
 }
 
+/// Read the current user's browser profile metadata without contacting the service.
+pub fn browser_inventory() -> nrr_platform_api::browser_extension_inventory::BrowserInventory {
+    use nrr_platform_api::browser_extension_inventory::BrowserExtensionInventory;
+    #[cfg(windows)]
+    {
+        nrr_platform_windows::browser_extension_inventory::WindowsBrowserExtensionInventory
+            .inspect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nrr_platform_linux::browser_extension_inventory::LinuxBrowserExtensionInventory.inspect()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        nrr_platform_api::browser_extension_inventory::BrowserInventory {
+            incomplete: true,
+            ..Default::default()
+        }
+    }
+}
+
 /// The hypervisors and their machines, read from the user's own files.
 #[cfg(windows)]
 pub fn vm_inventory() -> Box<dyn nrr_platform_api::VmInventoryPort> {

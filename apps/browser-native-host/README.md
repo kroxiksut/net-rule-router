@@ -18,10 +18,11 @@ Build the host with `cargo build -p nrr-browser-native-host` on a designated tes
 
 ```text
 node apps/browser-native-host/scripts/manifest.mjs firefox <absolute-host-path>
-node apps/browser-native-host/scripts/manifest.mjs chromium <absolute-host-path> <chromium-extension-id>
+node apps/browser-native-host/scripts/manifest.mjs chrome <absolute-host-path>
+node apps/browser-native-host/scripts/manifest.mjs edge <absolute-host-path>
 ```
 
-Firefox uses the add-on ID declared in the extension source. For Chromium, use the exact ID of the intended installed extension in the test profile. The commands print JSON for inspection. Installation and removal of browser registrations are separate from this development step.
+Firefox uses the add-on ID declared in the extension source. Chrome, Edge and the `chromium` alias use the pinned unpacked ID. Pass a known extension ID as the final argument when generating a descriptor for another build, for example a store release. Each descriptor allows exactly one extension origin. The commands print JSON for inspection. Register the descriptor separately for each browser.
 
 ## Capability check
 

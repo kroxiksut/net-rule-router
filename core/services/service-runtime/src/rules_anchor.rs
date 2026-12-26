@@ -24,6 +24,9 @@ use nrr_storage::revision_hmac::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+mod ctl_review;
+pub(crate) use ctl_review::read_ctl_active_rules;
+
 /// A record larger than this is not one the service wrote.
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
@@ -345,16 +348,69 @@ impl RulesAnchor {
     /// Records the database as it is now, for every principal: what an
     /// administrator's acknowledgement accepts.
     pub fn re_record(&self, conn: &Mutex<Connection>) -> Result<(), String> {
+        self.re_record_inner(conn, None, None)
+    }
+
+    pub fn re_record_checked(
+        &self,
+        conn: &Mutex<Connection>,
+        expected: &ActiveSet,
+    ) -> Result<(), String> {
+        self.re_record_inner(conn, Some(expected), None)
+    }
+
+    pub(crate) fn re_record_ctl_checked(
+        &self,
+        conn: &Mutex<Connection>,
+        expected: &nrr_shared::ipc_payloads::CtlActiveRules,
+    ) -> Result<(), String> {
+        self.re_record_inner(conn, None, Some(expected))
+    }
+
+    fn re_record_inner(
+        &self,
+        conn: &Mutex<Connection>,
+        expected: Option<&ActiveSet>,
+        ctl_expected: Option<&nrr_shared::ipc_payloads::CtlActiveRules>,
+    ) -> Result<(), String> {
         let mut state = self.lock();
         if state.every_in_flight > 0 || !state.in_flight.is_empty() {
             return Err("rules changes are in flight".into());
         }
-        let found = read_active(conn).map_err(|e| e.to_string())?;
+        let found = if let Some(expected) = ctl_expected {
+            let guard = conn.lock().map_err(|_| "rules database unavailable")?;
+            let current =
+                read_ctl_active_rules(&guard).ok_or("complete active rules unavailable")?;
+            if &current != expected {
+                return Err("active rules changed since review".into());
+            }
+            current
+                .into_iter()
+                .map(|(principal, rules)| {
+                    (
+                        principal,
+                        ActiveRules {
+                            revision: rules.revision,
+                            hash: rules.hash,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            read_active(conn).map_err(|e| e.to_string())?
+        };
+        if expected.is_some_and(|expected| expected != &found) {
+            return Err("active rules changed since review".into());
+        }
         let generation = state.record.as_ref().map_or(0, |r| r.generation);
         let mut record = AnchorRecord::of(found);
         record.generation = generation;
-        state.record = Some(record);
-        self.try_write(&mut state)
+        let previous = state.record.replace(record);
+        let result = self.try_write(&mut state);
+        if result.is_err() {
+            state.record = previous;
+        }
+        result
     }
 
     /// Principals whose active rules moved since the service last recorded

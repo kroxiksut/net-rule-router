@@ -62,14 +62,6 @@ const CLIENTS_POLICY_SURFACES: [IpcClientProfile; 3] = [
     IpcClientProfile::TrayLightweight,
     IpcClientProfile::Tui,
 ];
-const CLIENTS_POLICY_AND_CTL_WRITER: [IpcClientProfile; 6] = [
-    IpcClientProfile::GuiInteractive,
-    IpcClientProfile::TrayLightweight,
-    IpcClientProfile::Tui,
-    IpcClientProfile::CtlRulesWriter,
-    IpcClientProfile::CtlConnectionWriter,
-    IpcClientProfile::CtlAutomation,
-];
 const CLIENTS_POLICY_OBSERVATION: [IpcClientProfile; 7] = [
     IpcClientProfile::GuiInteractive,
     IpcClientProfile::TrayLightweight,
@@ -80,13 +72,20 @@ const CLIENTS_POLICY_OBSERVATION: [IpcClientProfile; 7] = [
     IpcClientProfile::CtlAutomation,
 ];
 
-const IPC_OPERATION_CATALOG: [IpcOperationSpec; 108] = [
+const IPC_OPERATION_CATALOG: [IpcOperationSpec; 112] = [
     IpcOperationSpec {
         name: IpcOperationName::ManagedPolicyStatusGet,
         class: IpcInteractionClass::Query,
         execution: IpcExecutionModel::SyncReply,
         allowed_clients: &CLIENTS_POLICY_SURFACES,
         requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyChange,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: true,
     },
     IpcOperationSpec {
         name: IpcOperationName::ManagedPolicyRequestsList,
@@ -104,6 +103,13 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 108] = [
     },
     IpcOperationSpec {
         name: IpcOperationName::ManagedPolicyRequestsReject,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &CLIENTS_GUI_AND_TUI,
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::ManagedPolicyRequestsApprove,
         class: IpcInteractionClass::Command,
         execution: IpcExecutionModel::SyncReply,
         allowed_clients: &CLIENTS_GUI_AND_TUI,
@@ -178,6 +184,28 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 108] = [
             IpcClientProfile::CtlReadOnly,
             IpcClientProfile::CtlRulesWriter,
             IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlSecurityAckPreview,
+        class: IpcInteractionClass::Query,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlReadOnly,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
+        requires_service_mutation_privilege: false,
+    },
+    IpcOperationSpec {
+        name: IpcOperationName::CtlSecurityAckConfirm,
+        class: IpcInteractionClass::Command,
+        execution: IpcExecutionModel::SyncReply,
+        allowed_clients: &[
+            IpcClientProfile::CtlSecurityWriter,
             IpcClientProfile::CtlAutomation,
         ],
         requires_service_mutation_privilege: false,
@@ -339,7 +367,15 @@ const IPC_OPERATION_CATALOG: [IpcOperationSpec; 108] = [
         name: IpcOperationName::OperationStatusGet,
         class: IpcInteractionClass::LongRunningOperation,
         execution: IpcExecutionModel::SyncReply,
-        allowed_clients: &CLIENTS_POLICY_AND_CTL_WRITER,
+        allowed_clients: &[
+            IpcClientProfile::GuiInteractive,
+            IpcClientProfile::TrayLightweight,
+            IpcClientProfile::Tui,
+            IpcClientProfile::CtlRulesWriter,
+            IpcClientProfile::CtlConnectionWriter,
+            IpcClientProfile::CtlSecurityWriter,
+            IpcClientProfile::CtlAutomation,
+        ],
         requires_service_mutation_privilege: false,
     },
     IpcOperationSpec {

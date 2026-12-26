@@ -107,6 +107,34 @@ pub fn load_policy() -> Job {
     })
 }
 
+pub(super) fn change_managed_policy(
+    request: nrr_shared::ipc_payloads::ManagedPolicyChangeRequest,
+    generation: u64,
+) -> Job {
+    use nrr_shared::ipc_payloads::{ManagedPolicyChangeResponse, ManagedPolicyStatusResponse};
+    job(move |client| {
+        let changed =
+            read::<ManagedPolicyChangeResponse>(client, Op::ManagedPolicyChange, json!(request));
+        let status =
+            read::<ManagedPolicyStatusResponse>(client, Op::ManagedPolicyStatusGet, json!({})).ok();
+        Reply::new(move |app| {
+            app.settings.managed_policy_change_pending = false;
+            if app.dns_connection_generation != generation {
+                app.settings
+                    .refuse(Words::Key(text::MANAGED_CHANGE_UNCONFIRMED));
+                return;
+            }
+            crate::screens::managed_policy::adopt(app, status);
+            match changed {
+                Ok(_) => app.settings.done(Words::Key(text::MANAGED_CHANGE_CHECKED)),
+                Err(failure) => app
+                    .settings
+                    .failed(text::MANAGED_CHANGE_UNCONFIRMED, failure),
+            }
+        })
+    })
+}
+
 pub fn load_browser_policy(serial: u64, connection_generation: u64) -> Job {
     job(move |client| {
         fn secondary<T>(field: &nrr_shared::ipc_payloads::BrowserPolicyField<T>) -> bool {

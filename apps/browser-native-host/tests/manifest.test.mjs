@@ -9,6 +9,9 @@ const geckoId = JSON.parse(readFileSync(new URL(
   '../../browser-extension/manifests/firefox.json', import.meta.url,
 ))).browser_specific_settings.gecko.id;
 const chromiumId = 'abcdefghijklmnopabcdefghijklmnop';
+const pinnedId = readFileSync(new URL(
+  '../../browser-extension/manifests/chromium-id.txt', import.meta.url,
+), 'utf8').trim();
 const executable = process.platform === 'win32'
   ? 'C:\\Program Files\\NetRuleRouter\\nrr-browser-native-host.exe'
   : '/opt/NetRuleRouter/nrr-browser-native-host';
@@ -18,6 +21,9 @@ const run = (...args) => spawnSync(process.execPath, [script, ...args], { encodi
 test('the browser manifest scopes the native host to exactly one extension', () => {
   for (const [family, id, allowed] of [
     ['firefox', [], { allowed_extensions: [geckoId] }],
+    ['chrome', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
+    ['edge', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
+    ['chromium', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
     ['chromium', [chromiumId], { allowed_origins: [`chrome-extension://${chromiumId}/`] }],
   ]) {
     const result = run(family, executable, ...id);
@@ -32,9 +38,9 @@ test('the browser manifest scopes the native host to exactly one extension', () 
   }
 });
 
-test('missing or malformed identity and non-absolute executable paths produce no manifest', () => {
+test('malformed identity and non-absolute executable paths produce no manifest', () => {
   for (const args of [
-    ['chromium', executable],
+    ['chrome', executable, chromiumId, pinnedId],
     ['chromium', executable, '*'],
     ['chromium', executable, `chrome-extension://${chromiumId}/`],
     ['firefox', executable, 'another@example.com'],

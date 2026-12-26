@@ -1,4 +1,5 @@
-import { siteTimezone } from './site-timezone.js';
+import { regionalTimezone, siteTimezone } from './site-timezone.js';
+import { regionalPlan, regionalLanguageRules, REGIONAL_RULE_ID } from './regional-profile.js';
 
 const STATE_KEY = 'profilesV1';
 const MAX_PROFILES = 100;
@@ -64,6 +65,8 @@ export function validateState(value) {
       || !Array.isArray(value.profiles) || value.profiles.length > MAX_PROFILES
       || typeof value.pending !== 'boolean' || typeof value.webRtc?.owned !== 'boolean'
       || typeof value.webRtc?.enabled !== 'boolean'
+      || (value.regionalEnabled !== undefined && typeof value.regionalEnabled !== 'boolean')
+      || (value.regionalHostConsent !== undefined && typeof value.regionalHostConsent !== 'boolean')
       || (value.pendingLanguage !== undefined && typeof value.pendingLanguage !== 'boolean')
       || (value.pendingWebRtc !== undefined && typeof value.pendingWebRtc !== 'boolean')) fail('storage_corrupt');
   const profiles = value.profiles.map(profile => settings(profile, true));
@@ -73,6 +76,8 @@ export function validateState(value) {
     webRtc: { owned: value.webRtc.owned, enabled: value.webRtc.enabled }, pending: value.pending,
     pendingLanguage: value.pendingLanguage ?? value.pending,
     pendingWebRtc: value.pendingWebRtc ?? false,
+    ...(value.regionalEnabled === undefined ? {} : { regionalEnabled: value.regionalEnabled }),
+    ...(value.regionalHostConsent === undefined ? {} : { regionalHostConsent: value.regionalHostConsent }),
   };
 }
 
@@ -107,7 +112,7 @@ export function buildLanguageRules(state, resolveMode, routeLanguage = null) {
   for (const profile of state.profiles) {
     if (profile.languageMode === 'inherit') continue;
     const depth = profile.host.split('.').length;
-    add(profile, depth * 2 + (profile.includeSubdomains ? 0 : 1), {
+    add(profile, 2000 + depth * 2 + (profile.includeSubdomains ? 0 : 1), {
       regexFilter: hostRegex(profile.host, profile.includeSubdomains),
       isUrlFilterCaseSensitive: false,
     }, true);
@@ -118,6 +123,14 @@ export function buildLanguageRules(state, resolveMode, routeLanguage = null) {
 export function createController(api, resolveMode, capabilities = { webRtc: true }, connection = null) {
   let queue = Promise.resolve();
   let connectionIntent = null;
+  let regionalStatus = 'off';
+  const activeSites = new Map();
+  const decidedSites = new Map();
+  let decisionGeneration = 0;
+  const clearDecisions = () => {
+    decisionGeneration += 1;
+    decidedSites.clear();
+  };
   function integrationStatus() {
     const service = connection?.serviceCheck?.();
     return {
@@ -128,6 +141,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       nrrSecondaryPolicy: connection?.secondaryPolicy?.() ?? null,
       nrrServiceStatus: service?.status ?? 'unknown',
       nrrServiceCheckedAt: service?.checkedAt ?? null,
+      regionalStatus,
     };
   }
   function routeLanguage() {
@@ -163,6 +177,58 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     }
     if (origins.length && !await api.permissions.contains({ origins })) fail('permission_required');
     if (state.pendingWebRtc && state.webRtc.enabled && !await api.permissions.contains({ permissions: ['privacy'] })) fail('permission_required');
+  }
+  async function applyRegional(state) {
+    const dnr = api.declarativeNetRequest;
+    if (!state.regionalEnabled && regionalStatus === 'off') return;
+    const policy = connection?.secondaryPolicy?.();
+    let plan = state.regionalEnabled && !state.pendingLanguage ? regionalPlan(policy) : null;
+    const hostPolicy = state.regionalEnabled && state.regionalHostConsent && !state.pendingLanguage && !plan
+      && policy?.siteRules && typeof connection.sitePolicy === 'function';
+    const mixed = hostPolicy && await api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] });
+    if (mixed && decidedSites.size) {
+      const recent = [...decidedSites.values()].filter(item => item.validUntil > Date.now());
+      const current = recent.at(-1)?.policy;
+      if (current) {
+        const sameProfile = value => ['language', 'timezone'].every(key =>
+          value[key]?.state === current[key]?.state && value[key]?.value === current[key]?.value)
+          && value.regionalSnapshot?.timezone === current.regionalSnapshot?.timezone
+          && value.regionalSnapshot?.state === current.regionalSnapshot?.state
+          && value.regionalSnapshot?.generation === current.regionalSnapshot?.generation;
+        plan = regionalPlan({ ...current, siteRules: {
+          defaultRoute: 'primary', exactOnly: true, primary: [],
+          secondary: recent.filter(item => sameProfile(item.policy))
+            .map(item => ({ kind: 'exact', host: item.host })),
+        } });
+      }
+    }
+    if (plan && !await api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] })) plan = null;
+    if (plan?.language) {
+      try { plan.language = language(plan.language); }
+      catch { plan.language = null; }
+    }
+    try {
+      let languageApplied = false;
+      if (dnr.getSessionRules && dnr.updateSessionRules) {
+        const rules = await dnr.getSessionRules();
+        const addRules = regionalLanguageRules(plan,
+          state.global.languageMode === 'manual' ? state.global.language : null, hostRegex, RESOURCE_TYPES);
+        const current = rules.filter(rule => rule.id >= REGIONAL_RULE_ID && rule.id <= REGIONAL_RULE_ID + 512);
+        if (current.length || addRules.length) {
+          await dnr.updateSessionRules({ removeRuleIds: current.map(rule => rule.id), addRules });
+        }
+        languageApplied = addRules.some(rule => rule.action.requestHeaders?.[0]?.value === plan?.language);
+      }
+      let zoneApplied = false;
+      try { zoneApplied = await regionalTimezone(api, plan); } catch { /* The browser may reject a script pattern. */ }
+      regionalStatus = !state.regionalEnabled ? 'off' : !plan ? 'waiting'
+        : languageApplied && zoneApplied ? 'language_timezone'
+          : languageApplied ? 'language_only' : zoneApplied ? 'timezone_only' : mixed ? 'site_decisions' : 'waiting';
+      if (mixed && !plan) regionalStatus = 'site_decisions';
+    } catch (error) {
+      regionalStatus = 'waiting';
+      throw error;
+    }
   }
   async function apply(state, scopes = { language: state.pendingLanguage, webRtc: state.pendingWebRtc }) {
     await ensurePermissions({ ...state, pendingLanguage: scopes.language, pendingWebRtc: scopes.webRtc });
@@ -217,7 +283,20 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       } else {
         connectionIntent = null;
         connection.disconnect();
+        clearDecisions();
+        const regionalState = await serialize(async () => {
+          const current = await read();
+          if (!current.regionalEnabled) return null;
+          current.regionalEnabled = false;
+          current.regionalHostConsent = false;
+          if (current.revision < Number.MAX_SAFE_INTEGER) current.revision += 1;
+          await write(current);
+          await applyRegional(current);
+          return { revision: current.revision, regionalEnabled: false, regionalHostConsent: false };
+        });
+        return { ok: true, ...integrationStatus(), regionalState };
       }
+      await syncRegionalProfile();
       return { ok: true, ...integrationStatus() };
     }
     const state = await read();
@@ -228,6 +307,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       if (message.mode === 'inherit') await siteTimezone(api, host, null);
       else if (message.mode === 'manual') await siteTimezone(api, host, message.timezone);
       else fail('invalid_request');
+      await applyRegional(state);
       return { ok: true };
     }
     if (message.type === 'getState') {
@@ -247,6 +327,26 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     }
     if (message.confirmed !== true) fail('consent_required');
     if (message.baseRevision !== state.revision) fail('conflict');
+    if (message.type === 'setRegionalProfile') {
+      if (typeof message.enabled !== 'boolean') fail('invalid_request');
+      if (message.enabled && !await api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] })) {
+        fail('permission_required');
+      }
+      if (state.revision === Number.MAX_SAFE_INTEGER) fail('invalid_state');
+      state.regionalEnabled = message.enabled;
+      state.regionalHostConsent = message.enabled;
+      if (!message.enabled) clearDecisions();
+      state.revision += 1;
+      // Recompile existing dynamic rules above the regional priorities before
+      // installing session rules, including profiles saved by older builds.
+      if (message.enabled) state.pendingLanguage = state.pending = true;
+      await write(state);
+      if (message.enabled && state.pendingLanguage) await apply(state, { language: true, webRtc: false });
+      if (!message.enabled) regionalStatus = 'waiting';
+      await applyRegional(state);
+      if (message.enabled) void refreshSites().catch(() => {});
+      return { ok: true, ...integrationStatus() };
+    }
     switch (message.type) {
       case 'saveProfile': {
         const profile = settings(message.profile, true);
@@ -287,6 +387,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     await write(state);
     try {
       await apply(state, scopes);
+      if (scopes.language) await applyRegional(state);
     } catch {
       fail('apply_failed');
     }
@@ -297,12 +398,83 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     queue = result.catch(() => {});
     return result;
   }
+  const syncRegionalProfile = () => serialize(async () => applyRegional(await read()));
+  const decideSites = async () => {
+    const state = await read();
+    const policy = connection?.secondaryPolicy?.();
+    if (!state.regionalEnabled || !state.regionalHostConsent || !policy?.siteRules || regionalPlan(policy)
+        || !connection.sitePolicy
+        || !await api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] })) return;
+    const generation = decisionGeneration;
+    const now = Date.now();
+    const hosts = [...new Set(activeSites.values())].slice(-16);
+    const selected = new Set(hosts);
+    for (const host of decidedSites.keys()) if (!selected.has(host)) decidedSites.delete(host);
+    for (let index = 0; index < hosts.length; index += 4) {
+      const batch = hosts.slice(index, index + 4);
+      await Promise.all(batch.map(async host => {
+        if (decidedSites.get(host)?.checkedAt > now - 10000) return;
+        const answer = await connection.sitePolicy(host);
+        if (generation !== decisionGeneration) return;
+        if (answer?.siteDecision === 'secondary') {
+          decidedSites.delete(host);
+          decidedSites.set(host, { host, policy: answer, checkedAt: Date.now(), validUntil: Date.now() + 45000 });
+        } else {
+          decidedSites.set(host, { host, checkedAt: Date.now(), validUntil: 0 });
+        }
+      }));
+      if (!(await read()).regionalEnabled) break;
+    }
+    await syncRegionalProfile();
+  };
+  let readingSites = null;
+  let sitesChanged = false;
+  const refreshSites = () => {
+    sitesChanged = true;
+    if (!readingSites) {
+      readingSites = (async () => {
+        while (sitesChanged) {
+          sitesChanged = false;
+          await decideSites();
+        }
+      })().finally(() => { readingSites = null; });
+    }
+    return readingSites;
+  };
+  const trackSite = (tabId, url, refresh = true) => {
+    activeSites.delete(tabId);
+    try {
+      const parsed = new URL(url);
+      if (['http:', 'https:'].includes(parsed.protocol)) activeSites.set(tabId, normalizeHost(parsed.hostname));
+    } catch { /* Unsupported URL schemes and literals remain unchanged. */ }
+    if (refresh) return refreshSites();
+  };
+  const refreshRegionalConnection = async () => {
+    const state = await read();
+    if (!connection || !state.regionalEnabled) return;
+    if (await api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] })) {
+      await connection.connect();
+    } else {
+      connection.disconnect();
+      clearDecisions();
+    }
+    // A user disconnect during negotiation invalidates the consent in storage.
+    await syncRegionalProfile();
+    await refreshSites();
+  };
   return {
     handle: (message, sender) => ['getIntegration', 'beginConnectNrr', 'connectNrr', 'disconnectNrr'].includes(message?.type)
       ? execute(message, sender) : serialize(() => execute(message, sender)),
     recover: () => serialize(async () => {
       const state = await read();
       if (state.pending) await apply(state);
+      if (state.regionalEnabled === false) regionalStatus = 'waiting';
+      await applyRegional(state);
     }),
+    syncRegionalProfile,
+    refreshRegionalConnection,
+    trackSite,
+    refreshSites,
+    resetSiteDecisions: () => { clearDecisions(); return syncRegionalProfile(); },
   };
 }

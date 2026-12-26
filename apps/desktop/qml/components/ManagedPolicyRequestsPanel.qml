@@ -181,6 +181,39 @@ GroupBox {
         })
     }
 
+    function canApprove(record) {
+        var preview = record ? record["review-preview"] : null
+        return canReject(record) && view.configurationSupported && view.enforcementConfirmed
+            && !!preview
+            && typeof preview["base-revision"] === "string"
+            && ["add", "move", "already-matches"].indexOf(preview.action) >= 0
+    }
+
+    function approveRequest(record) {
+        if (!canApprove(record) || typeof root.rpc.rpcManagedPolicyRequestsApprove !== "function") return
+        var id = String(record.id)
+        var currentRecord = ownerInbox.find(function(item) { return String(item.id) === id })
+        if (!currentRecord || !canApprove(currentRecord)
+                || currentRecord["review-preview"]["base-revision"] !== record["review-preview"]["base-revision"]) return
+        var corr = root.rpc.rpcManagedPolicyRequestsApprove({
+            "request-id": id,
+            "expected-policy-revision": String(answer.policy.revision),
+            "reviewed-base": record["review-preview"]["base-revision"]
+        })
+        if (!corr) return
+        submitting = true
+        var current = serial
+        root.rpc.registerRpcCallback(corr, function(ok, payload, code, msg) {
+            if (current !== panel.serial) return
+            panel.submitting = false
+            root.statusLine = ok
+                ? root.tr("managed-policy.requests.approve-result." + String((payload || {}).outcome || "unknown"),
+                    "The service could not confirm approval.")
+                : root.ipcErrorLabel(code)
+            panel.refresh()
+        })
+    }
+
     function previewText(preview) {
         var action = preview ? preview.action : "unavailable"
         var labels = {
@@ -233,6 +266,14 @@ GroupBox {
                 color: root.mutedTextColor
                 wrapMode: Text.WordWrap
                 text: panel.previewText(modelData["review-preview"])
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                visible: row.ListView.view && row.ListView.view.showRequester && modelData.status === "pending"
+                    && view.configurationSupported && view.enforcementConfirmed
+                enabled: panel.canApprove(modelData)
+                text: root.tr("managed-policy.requests.approve", "Approve reviewed request")
+                onClicked: panel.approveRequest(modelData)
             }
             ThemedButton {
                 theme: root.uiTheme
@@ -361,7 +402,7 @@ GroupBox {
             Label {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
-                visible: ownerInbox !== null
+                visible: ownerInbox !== null && (!view.configurationSupported || !view.enforcementConfirmed)
                 wrapMode: Text.WordWrap
                 text: root.tr("managed-policy.requests.owner-acceptance-unavailable", "Approving requests is unavailable until applying the owner's routing rule can be confirmed.")
                 color: root.mutedTextColor

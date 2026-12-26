@@ -1139,6 +1139,181 @@ fn an_alert_state_change_is_audited_and_the_alert_points_at_the_line() {
     assert_eq!(alert.resolved_file.as_deref(), Some(file_name.as_str()));
 }
 
+/// An administrative acknowledgement without an audit writer must leave both
+/// the alert and the protected rules record untouched.
+#[test]
+fn ctl_ack_without_audit_writer_cannot_accept_rules() {
+    use nrr_diagnostics::audit::alert::{InMemorySecurityAlertsRepository, SecurityAlert};
+    use nrr_platform_api::key_store::{InMemKeyStore, KeyStore};
+
+    let (_, conn) = build_test_executor();
+    let store = Arc::new(InMemKeyStore::new());
+    let anchor = Arc::new(crate::rules_anchor::RulesAnchor::new(
+        store.clone(),
+        vec![0x42; 32],
+        None,
+    ));
+    let coordinator = Arc::try_unwrap(build_test_coordinator(Arc::clone(&conn)))
+        .ok()
+        .expect("sole coordinator")
+        .with_rules_anchor(anchor);
+    let review = coordinator.ctl_active_rules().expect("complete review");
+    let alerts = Arc::new(InMemorySecurityAlertsRepository::new());
+    alerts
+        .insert(&SecurityAlert {
+            alert_id: "alt-rollback".into(),
+            kind: "rules_store_rolled_back".into(),
+            state: SecurityAlertState::Active,
+            raised_event_seq: 0,
+            raised_file: "scan".into(),
+            ack_event_seq: None,
+            ack_file: None,
+            resolved_event_seq: None,
+            resolved_file: None,
+            created_at: 1,
+            updated_at: 1,
+            reason_code: "rollback".into(),
+        })
+        .expect("alert");
+    let exec =
+        ProductionMutationExecutor::new(Arc::new(coordinator)).with_alerts_repo(alerts.clone());
+    let outcome = exec.execute(
+        StoredMutation {
+            kind: MutationKind::SecurityAlertAck,
+            payload: serde_json::json!({"alert-id": "alt-rollback", "ctl-reviewed-active": review}),
+            correlation_id: None,
+            issuer_sid: "S-1".into(),
+            caller_is_elevated: true,
+        },
+        "S-1",
+    );
+    assert!(matches!(outcome, MutationOutcome::Failed(ref e) if e.code == "audit-write-failed"));
+    assert!(store.load_rules_anchor().expect("read anchor").is_none());
+    assert_eq!(
+        alerts
+            .find_by_id("alt-rollback")
+            .expect("read alert")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Active
+    );
+}
+
+/// A failed audit after the anchor was saved must leave the alert open. A
+/// subsequent confirmation of the same, still-current review can complete.
+#[test]
+fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
+    use nrr_diagnostics::audit::alert::{InMemorySecurityAlertsRepository, SecurityAlert};
+    use nrr_diagnostics::{AuditWriter, AuditWriterConfig};
+    use nrr_platform_api::key_store::{InMemKeyStore, KeyStore};
+    use sha2::{Digest, Sha256};
+
+    let (unused_executor, conn) = build_test_executor();
+    drop(unused_executor);
+    let book = minimal_rules_json();
+    let hash = format!("{:x}", Sha256::digest(book.as_bytes()));
+    conn.lock()
+        .expect("database")
+        .execute(
+            "INSERT INTO revisions (principal, revision_id, content_hash, rules_json, status, source, correlation_id, created_at, activated_at)
+             VALUES ('S-1', 'rev-1', ?1, ?2, 'active', 'gui-rules-edit', 'corr-1', 1, 1)",
+            rusqlite::params![hash, book],
+        )
+        .expect("active rules");
+    let store = Arc::new(InMemKeyStore::new());
+    let anchor = Arc::new(crate::rules_anchor::RulesAnchor::new(
+        store.clone(),
+        vec![0x42; 32],
+        None,
+    ));
+    let coordinator = Arc::try_unwrap(build_test_coordinator(Arc::clone(&conn)))
+        .ok()
+        .expect("sole coordinator")
+        .with_rules_anchor(anchor);
+    let coordinator = Arc::new(coordinator);
+    let review = coordinator.ctl_active_rules().expect("complete review");
+    let alerts = Arc::new(InMemorySecurityAlertsRepository::new());
+    alerts
+        .insert(&SecurityAlert {
+            alert_id: "alt-rollback".into(),
+            kind: "rules_store_rolled_back".into(),
+            state: SecurityAlertState::Active,
+            raised_event_seq: 0,
+            raised_file: "scan".into(),
+            ack_event_seq: None,
+            ack_file: None,
+            resolved_event_seq: None,
+            resolved_file: None,
+            created_at: 1,
+            updated_at: 1,
+            reason_code: "rollback".into(),
+        })
+        .expect("alert");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blocked = dir.path().join("not-a-directory");
+    std::fs::write(&blocked, b"blocked").expect("fixture file");
+    let executor = |path: std::path::PathBuf| {
+        ProductionMutationExecutor::new(Arc::clone(&coordinator))
+            .with_alerts_repo(alerts.clone())
+            .with_audit_writer(Arc::new(AuditWriter::open(AuditWriterConfig::new(path))))
+    };
+    let ack = || StoredMutation {
+        kind: MutationKind::SecurityAlertAck,
+        payload: serde_json::json!({"alert-id": "alt-rollback", "ctl-reviewed-active": review}),
+        correlation_id: None,
+        issuer_sid: "S-1".into(),
+        caller_is_elevated: true,
+    };
+    let outcome = executor(blocked.join("audit")).execute(ack(), "S-1");
+    assert!(matches!(outcome, MutationOutcome::Failed(ref e) if e.code == "audit-write-failed"));
+    assert!(store.load_rules_anchor().expect("read anchor").is_some());
+    assert_eq!(
+        alerts
+            .find_by_id("alt-rollback")
+            .expect("read alert")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Active,
+    );
+    // A changed book must not be accepted by retrying the old review.
+    conn.lock()
+        .expect("database")
+        .execute(
+            "UPDATE revisions SET revision_id = 'rev-2' WHERE revision_id = 'rev-1'",
+            [],
+        )
+        .expect("change revision");
+    let stale = executor(dir.path().join("audit")).execute(ack(), "S-1");
+    assert!(matches!(stale, MutationOutcome::Failed(ref e) if e.code == "rules-record-not-saved"));
+    assert_eq!(
+        alerts
+            .find_by_id("alt-rollback")
+            .expect("read alert")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Active,
+    );
+    conn.lock()
+        .expect("database")
+        .execute(
+            "UPDATE revisions SET revision_id = 'rev-1' WHERE revision_id = 'rev-2'",
+            [],
+        )
+        .expect("restore reviewed revision");
+    assert!(matches!(
+        executor(dir.path().join("audit")).execute(ack(), "S-1"),
+        MutationOutcome::Completed(_)
+    ));
+    assert_eq!(
+        alerts
+            .find_by_id("alt-rollback")
+            .expect("read alert")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Acknowledged,
+    );
+}
+
 struct TestActivationAuditEmitter;
 impl crate::activation_coordinator::ActivationAuditEmitter for TestActivationAuditEmitter {
     fn emit(&self, _event: crate::activation_coordinator::ActivationAuditEvent) {}
@@ -1865,7 +2040,8 @@ fn pending_managed_transition_stops_background_author_before_any_revision_write(
     use nrr_domain::user_principal::UserPrincipal;
     use nrr_storage::managed_policy::ManagedPolicyRepository;
     use nrr_storage::managed_policy_transition::{
-        BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+        BeginManagedPolicyTransition, ManagedPolicyTransitionRepository, ManagedTransitionManifest,
+        ManagedTransitionSubject,
     };
     let subject = UserPrincipal::from_linux_uid(1001);
     let (exec, conn) = build_test_executor();
@@ -1875,9 +2051,24 @@ fn pending_managed_transition_stops_background_author_before_any_revision_write(
             .get()
             .expect("independent");
         let next = ManagedPolicyConfiguration::new(true, Some(subject.clone())).expect("mode");
+        let manifest = ManagedTransitionManifest::new(
+            "test-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: subject.clone(),
+                previous_plan: vec![1],
+                proposed_plan: vec![2],
+            }],
+        )
+        .expect("manifest");
         assert!(matches!(
             ManagedPolicyTransitionRepository::new(&guard)
-                .prepare(&UserPrincipal::from_linux_uid(0), &current, &next, 1,)
+                .prepare(
+                    &UserPrincipal::from_linux_uid(0),
+                    &current,
+                    &next,
+                    &manifest,
+                    1
+                )
                 .expect("pending transition"),
             BeginManagedPolicyTransition::Prepared(_)
         ));

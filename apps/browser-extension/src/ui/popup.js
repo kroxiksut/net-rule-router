@@ -7,7 +7,7 @@ setInterval(() => {
   if (!document.hidden) {
     const sequence = ++connectionRequest;
     request({ type: 'getIntegration' }).then(reply => {
-      if (sequence === connectionRequest) renderIntegration(reply.integration);
+      if (sequence === connectionRequest) renderIntegration(reply.integration, reply.nrrConnectionFailure);
     }).catch(() => {});
   }
 }, 3000);

@@ -674,7 +674,10 @@ mod tests {
         let mut command = Command::new("sh");
         command
             .args(["-c", "sleep 1 & printf 'verified\\n'"])
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            // The orphan retains stdout for this test. Do not let it retain
+            // the test runner's stderr pipe as well.
+            .stderr(Stdio::null());
         let deadline = Instant::now() + Duration::from_millis(100);
         let _ = bounded_worker(command, deadline);
         let until = Instant::now() + Duration::from_millis(300);

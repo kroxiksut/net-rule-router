@@ -4,9 +4,23 @@
 use nrr_domain::managed_policy::{ManagedPolicyConfiguration, ManagedPolicySnapshot};
 use nrr_domain::user_principal::UserPrincipal;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 
 use crate::error::{StorageError, StorageResult};
 use crate::managed_policy::ManagedPolicyRepository;
+
+mod manifest;
+pub use manifest::{
+    ManagedTransitionManifest, ManagedTransitionSubject, MAX_MANIFEST_BYTES, MAX_SUBJECTS,
+};
+
+/// Exercise the production decoder from the separate fuzz workspace.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_managed_transition_manifest(bytes: &[u8]) {
+    let _ = ManagedTransitionManifest::decode(bytes);
+    let _ = ManagedGuardBinding::decode(bytes);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagedPolicyTransitionPhase {
@@ -49,14 +63,75 @@ pub struct ManagedPolicyTransition {
     pub administrator: UserPrincipal,
     pub previous: ManagedPolicySnapshot,
     pub proposed: ManagedPolicySnapshot,
+    /// Absent only for a transition written before manifest support. Such an
+    /// attempt cannot be replayed automatically.
+    pub manifest: Option<ManagedTransitionManifest>,
+    guard_binding: Option<ManagedGuardBinding>,
     pub phase: ManagedPolicyTransitionPhase,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
+impl ManagedPolicyTransition {
+    /// Obtain the durable identity before any platform operation. Legacy
+    /// pending attempts have no such identity and require manual recovery.
+    pub fn require_guard_binding(&self) -> StorageResult<&ManagedGuardBinding> {
+        self.guard_binding
+            .as_ref()
+            .ok_or_else(|| invalid("transition has no durable guard binding"))
+    }
+}
+
+/// Persisted identity for correlating a guard to its attempt. This value is
+/// neither secret nor evidence of platform ownership or permission to release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedGuardBinding {
+    nonce: [u8; 32],
+}
+
+impl ManagedGuardBinding {
+    pub const VERSION: u8 = 1;
+
+    pub fn nonce(&self) -> &[u8; 32] {
+        &self.nonce
+    }
+
+    fn generate() -> StorageResult<Self> {
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| invalid(&format!("OS guard identity generation failed: {error}")))?;
+        Self::from_nonce(nonce)
+    }
+
+    fn from_nonce(nonce: [u8; 32]) -> StorageResult<Self> {
+        if nonce == [0; 32] {
+            return Err(invalid("invalid zero guard identity"));
+        }
+        Ok(Self { nonce })
+    }
+
+    fn encode(&self) -> [u8; 33] {
+        let mut bytes = [Self::VERSION; 33];
+        bytes[1..].copy_from_slice(self.nonce());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> StorageResult<Self> {
+        match bytes.split_first() {
+            Some((&Self::VERSION, payload)) => {
+                let nonce = payload
+                    .try_into()
+                    .map_err(|_| invalid("invalid guard identity length"))?;
+                Self::from_nonce(nonce)
+            }
+            _ => Err(invalid("unknown guard binding version")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BeginManagedPolicyTransition {
-    Prepared(ManagedPolicyTransition),
+    Prepared(Box<ManagedPolicyTransition>),
     Busy,
     StalePolicy,
     Unchanged,
@@ -85,6 +160,7 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         administrator: &UserPrincipal,
         expected: &ManagedPolicySnapshot,
         next: &ManagedPolicyConfiguration,
+        manifest: &ManagedTransitionManifest,
         now_ms: i64,
     ) -> StorageResult<BeginManagedPolicyTransition> {
         validate_time(now_ms)?;
@@ -108,11 +184,15 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         if previous_revision == i64::MAX {
             return Err(invalid("managed policy revision exhausted"));
         }
+        let proposed = ManagedPolicySnapshot::new(next.clone(), current.revision() + 1);
+        let manifest_bytes = manifest.encode();
+        let guard_binding = ManagedGuardBinding::generate()?;
         tx.execute(
             "INSERT INTO managed_policy_transition (
                 singleton, administrator_principal, previous_enabled, previous_owner,
-                previous_revision, next_enabled, next_owner, phase, created_at, updated_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7, ?7)",
+                previous_revision, next_enabled, next_owner, phase, created_at, updated_at,
+                manifest, guard_binding
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7, ?7, ?8, ?9)",
             params![
                 administrator.as_stored(),
                 current.enabled(),
@@ -120,13 +200,33 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
                 previous_revision,
                 next.enabled(),
                 next.selected_owner().map(UserPrincipal::as_stored),
-                now_ms
+                now_ms,
+                manifest_bytes,
+                guard_binding.encode().as_slice(),
             ],
         )
         .map_err(sql_error)?;
+        // Bind the checksum to the allocated attempt ID in the same transaction.
+        // A payload from an earlier attempt must never validate for this one.
+        let id = tx.last_insert_rowid();
+        let manifest_hash = bind_digest(
+            manifest_digest(id, &manifest_bytes, administrator, &current, &proposed),
+            Some(&guard_binding),
+        );
+        let changed = tx
+            .execute(
+                "UPDATE managed_policy_transition SET manifest_hash = ?2 WHERE id = ?1",
+                params![id, manifest_hash.as_slice()],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(invalid(
+                "prepared manifest could not be bound to the attempt",
+            ));
+        }
         let record = Self::read(&tx)?.ok_or_else(|| invalid("prepared transition missing"))?;
         tx.commit().map_err(sql_error)?;
-        Ok(BeginManagedPolicyTransition::Prepared(record))
+        Ok(BeginManagedPolicyTransition::Prepared(Box::new(record)))
     }
 
     /// The caller attests that the transition's protection guard is in force.
@@ -239,6 +339,7 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         ) {
             return Ok(false);
         }
+        record.require_guard_binding()?;
         let changed = tx
             .execute("DELETE FROM managed_policy_transition WHERE id = ?1", [id])
             .map_err(sql_error)?;
@@ -313,6 +414,9 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         let record = Self::read(conn)?;
         if let Some(record) = record.as_ref() {
             Self::verify_pointer(conn, record)?;
+            if record.manifest.is_none() {
+                return Err(invalid("transition has no pinned manifest"));
+            }
         }
         Ok(record.filter(|record| record.id == id))
     }
@@ -334,7 +438,8 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, singleton, administrator_principal, previous_enabled, previous_owner,
-                previous_revision, next_enabled, next_owner, phase, created_at, updated_at
+                previous_revision, next_enabled, next_owner, phase, created_at, updated_at,
+                manifest, manifest_hash, guard_binding
              FROM managed_policy_transition LIMIT 2",
             )
             .map_err(sql_error)?;
@@ -370,6 +475,36 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
             ManagedPolicyTransitionPhase::parse(&row.get::<_, String>(8).map_err(sql_error)?)?;
         let created_at_ms: i64 = row.get(9).map_err(sql_error)?;
         let updated_at_ms: i64 = row.get(10).map_err(sql_error)?;
+        let previous = ManagedPolicySnapshot::new(previous, previous_revision as u64);
+        let proposed = ManagedPolicySnapshot::new(proposed, next_revision as u64);
+        let guard_binding = match row.get_ref(13).map_err(sql_error)? {
+            rusqlite::types::ValueRef::Null => None,
+            rusqlite::types::ValueRef::Blob(bytes) => Some(ManagedGuardBinding::decode(bytes)?),
+            _ => return Err(invalid("invalid guard binding storage")),
+        };
+        let manifest = match (
+            row.get_ref(11).map_err(sql_error)?,
+            row.get_ref(12).map_err(sql_error)?,
+        ) {
+            (rusqlite::types::ValueRef::Null, rusqlite::types::ValueRef::Null)
+                if guard_binding.is_none() =>
+            {
+                None
+            }
+            (rusqlite::types::ValueRef::Blob(bytes), rusqlite::types::ValueRef::Blob(hash))
+                if bytes.len() <= MAX_MANIFEST_BYTES && hash.len() == 32 =>
+            {
+                let digest = bind_digest(
+                    manifest_digest(id, bytes, &administrator, &previous, &proposed),
+                    guard_binding.as_ref(),
+                );
+                if digest.as_slice() != hash {
+                    return Err(invalid("transition manifest does not match its journal"));
+                }
+                Some(ManagedTransitionManifest::decode(bytes)?)
+            }
+            _ => return Err(invalid("invalid transition manifest storage")),
+        };
         if created_at_ms < 0
             || updated_at_ms < created_at_ms
             || rows.next().map_err(sql_error)?.is_some()
@@ -379,13 +514,58 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         Ok(Some(ManagedPolicyTransition {
             id,
             administrator,
-            previous: ManagedPolicySnapshot::new(previous, previous_revision as u64),
-            proposed: ManagedPolicySnapshot::new(proposed, next_revision as u64),
+            previous,
+            proposed,
+            manifest,
+            guard_binding,
             phase,
             created_at_ms,
             updated_at_ms,
         }))
     }
+}
+
+fn bind_digest(legacy: [u8; 32], binding: Option<&ManagedGuardBinding>) -> [u8; 32] {
+    let Some(binding) = binding else {
+        return legacy;
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"NRR-managed-transition-manifest-v2");
+    hash.update(legacy);
+    hash.update(binding.encode());
+    hash.finalize().into()
+}
+
+/// Detect a damaged or mismatched journal payload. This checksum is bound to
+/// the journal identities and revisions; it is not an authentication key.
+fn manifest_digest(
+    id: i64,
+    bytes: &[u8],
+    administrator: &UserPrincipal,
+    previous: &ManagedPolicySnapshot,
+    proposed: &ManagedPolicySnapshot,
+) -> [u8; 32] {
+    fn field(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"NRR-managed-transition-manifest-v1");
+    hash.update(id.to_be_bytes());
+    field(&mut hash, administrator.as_stored().as_bytes());
+    for snapshot in [previous, proposed] {
+        hash.update(snapshot.revision().to_be_bytes());
+        hash.update([u8::from(snapshot.enabled())]);
+        field(
+            &mut hash,
+            snapshot
+                .selected_owner()
+                .map_or("", UserPrincipal::as_stored)
+                .as_bytes(),
+        );
+    }
+    field(&mut hash, bytes);
+    hash.finalize().into()
 }
 
 fn validate_time(now_ms: i64) -> StorageResult<()> {
@@ -442,18 +622,207 @@ mod tests {
             .expect("owner")
     }
 
+    fn manifest() -> ManagedTransitionManifest {
+        ManagedTransitionManifest::new(
+            "test-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: UserPrincipal::from_linux_uid(1001),
+                previous_plan: vec![1],
+                proposed_plan: vec![2],
+            }],
+        )
+        .expect("manifest")
+    }
+
+    #[test]
+    fn corrupted_manifest_cannot_be_replayed_or_advanced() {
+        let (_dir, conn) = migrated();
+        let record = prepared(&conn, &enabled(1001));
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let mut bytes = manifest().encode();
+        let last = bytes.last_mut().expect("nonempty manifest");
+        *last ^= 1;
+        conn.execute(
+            "UPDATE managed_policy_transition SET manifest = ?1",
+            [bytes],
+        )
+        .expect("simulate damaged payload");
+        assert!(journal.recovery_state().is_err());
+        assert!(journal.mark_guarded(record.id, 11).is_err());
+    }
+
+    #[test]
+    fn manifest_from_an_earlier_attempt_cannot_be_reused() {
+        let (_dir, conn) = migrated();
+        let first = prepared(&conn, &enabled(1001));
+        let (bytes, hash): (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT manifest, manifest_hash FROM managed_policy_transition WHERE id = ?1",
+                [first.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("first manifest");
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        assert!(journal.mark_restored(first.id, 11).expect("restore"));
+        assert!(journal.finish(first.id).expect("retire"));
+        let second = prepared(&conn, &enabled(1001));
+        assert!(second.id > first.id);
+        conn.execute(
+            "UPDATE managed_policy_transition SET manifest = ?1, manifest_hash = ?2 WHERE id = ?3",
+            params![bytes, hash, second.id],
+        )
+        .expect("simulate stale manifest");
+        assert!(journal.recovery_state().is_err());
+    }
+
+    #[test]
+    fn prepared_binding_is_fresh_and_cannot_be_swapped_between_attempts() {
+        let (_dir, conn) = migrated();
+        let binding = |id| {
+            conn.query_row(
+                "SELECT guard_binding FROM managed_policy_transition WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .expect("durable binding")
+        };
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let first = prepared(&conn, &enabled(1001));
+        let first_binding = binding(first.id);
+        assert_eq!(first_binding.len(), 33);
+        assert_eq!(first_binding[0], 1);
+        assert_eq!(
+            first
+                .require_guard_binding()
+                .expect("prepared identity")
+                .nonce(),
+            &first_binding[1..],
+        );
+        assert!(journal.mark_restored(first.id, 11).expect("restore"));
+        assert!(journal.finish(first.id).expect("retire"));
+
+        let second = prepared(&conn, &enabled(1001));
+        assert_ne!(binding(second.id), first_binding);
+        conn.execute(
+            "UPDATE managed_policy_transition SET guard_binding = ?1 WHERE id = ?2",
+            params![first_binding, second.id],
+        )
+        .expect("simulate stale binding");
+        assert!(journal.recovery_state().is_err());
+    }
+
+    #[test]
+    fn migrating_v94_keeps_a_pending_manifest_without_a_release_binding() {
+        use crate::migration::STATE_MIGRATIONS;
+
+        let mut conn = Connection::open_in_memory().expect("legacy state DB");
+        let before_binding = STATE_MIGRATIONS.partition_point(|migration| migration.version < 95);
+        nrr_sqlite_support::migrate(&mut conn, &STATE_MIGRATIONS[..before_binding])
+            .expect("install v94");
+        let previous = ManagedPolicyRepository::new(&conn)
+            .get()
+            .expect("commit pointer");
+        let proposed = ManagedPolicySnapshot::new(enabled(1001), previous.revision() + 1);
+        let administrator = UserPrincipal::from_linux_uid(0);
+        let bytes = manifest().encode();
+        let hash = manifest_digest(1, &bytes, &administrator, &previous, &proposed);
+        conn.execute(
+            "INSERT INTO managed_policy_transition (
+                id, singleton, administrator_principal, previous_enabled, previous_owner,
+                previous_revision, next_enabled, next_owner, phase, created_at, updated_at,
+                manifest, manifest_hash
+             ) VALUES (1, 1, ?1, 0, NULL, 0, 1, ?2, 'restored', 10, 11, ?3, ?4)",
+            params![
+                administrator.as_stored(),
+                UserPrincipal::from_linux_uid(1001).as_stored(),
+                bytes,
+                hash.as_slice(),
+            ],
+        )
+        .expect("persist previously restored v94 attempt");
+
+        let migrated =
+            nrr_sqlite_support::migrate(&mut conn, STATE_MIGRATIONS).expect("upgrade state schema");
+        assert_eq!(migrated.from_version, 94);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let ManagedPolicyRecoveryState::RestorePrevious(record) =
+            journal.recovery_state().expect("legacy pending record")
+        else {
+            panic!("legacy attempt disappeared");
+        };
+        assert_eq!(record.manifest, Some(manifest()));
+        assert!(record.require_guard_binding().is_err());
+        assert!(journal.finish(record.id).is_err());
+    }
+
+    #[test]
+    fn a_binding_removed_or_with_an_unknown_version_is_a_recovery_error() {
+        for invalid_binding in [None, Some(vec![2u8; 33])] {
+            let (_dir, conn) = migrated();
+            let record = prepared(&conn, &enabled(1001));
+            conn.execute(
+                "UPDATE managed_policy_transition SET guard_binding = ?1 WHERE id = ?2",
+                params![invalid_binding, record.id],
+            )
+            .expect("simulate damaged binding");
+            let journal = ManagedPolicyTransitionRepository::new(&conn);
+            assert!(journal.recovery_state().is_err());
+            assert!(journal.mark_guarded(record.id, 11).is_err());
+        }
+    }
+
+    #[test]
+    fn a_legacy_manifest_can_be_read_but_must_not_retire_the_attempt() {
+        let (_dir, conn) = migrated();
+        let record = prepared(&conn, &enabled(1001));
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        assert!(journal.mark_restored(record.id, 11).expect("restore"));
+        let bytes = record.manifest.as_ref().expect("manifest").encode();
+        let old_hash = manifest_digest(
+            record.id,
+            &bytes,
+            &record.administrator,
+            &record.previous,
+            &record.proposed,
+        );
+        conn.execute(
+            "UPDATE managed_policy_transition SET guard_binding = NULL, manifest_hash = ?1 WHERE id = ?2",
+            params![old_hash.as_slice(), record.id],
+        )
+        .expect("restore legacy row shape");
+        assert!(matches!(
+            journal
+                .recovery_state()
+                .expect("legacy record remains readable"),
+            ManagedPolicyRecoveryState::RestorePrevious(_)
+        ));
+        assert!(journal.finish(record.id).is_err());
+        assert!(matches!(
+            journal
+                .recovery_state()
+                .expect("legacy record was retained"),
+            ManagedPolicyRecoveryState::RestorePrevious(_)
+        ));
+    }
+
     fn prepared(conn: &Connection, next: &ManagedPolicyConfiguration) -> ManagedPolicyTransition {
         let current = ManagedPolicyRepository::new(conn)
             .get()
             .expect("committed config");
         let BeginManagedPolicyTransition::Prepared(record) =
             ManagedPolicyTransitionRepository::new(conn)
-                .prepare(&UserPrincipal::from_linux_uid(0), &current, next, 10)
+                .prepare(
+                    &UserPrincipal::from_linux_uid(0),
+                    &current,
+                    next,
+                    &manifest(),
+                    10,
+                )
                 .expect("stage")
         else {
             panic!("a new attempt");
         };
-        record
+        *record
     }
 
     #[test]
@@ -492,6 +861,7 @@ mod tests {
                     &UserPrincipal::from_linux_uid(0),
                     &record.previous,
                     &enabled(1002),
+                    &manifest(),
                     11,
                 )
                 .expect("concurrent attempt"),

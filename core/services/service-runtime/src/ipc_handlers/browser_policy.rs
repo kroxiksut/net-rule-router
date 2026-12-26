@@ -3,13 +3,19 @@ use std::sync::{Arc, Mutex};
 use nrr_domain::browser_policy::{
     BrowserChoice, BrowserPolicyScope, BrowserProfile, BrowserWebRtcPreference,
 };
+use nrr_domain::canonical::{
+    CanonicalAddressMatch, CanonicalRuleBook, CanonicalRuleSet, RuleAction,
+};
+use nrr_domain::decision_engine_input::match_sample;
+use nrr_domain::decision_matching::{RequestedRouteDecision, ZonePriorityPolicy};
 use nrr_domain::user_principal::UserPrincipal;
 use nrr_shared::ipc::IpcClientProfile;
 use nrr_shared::ipc_payloads::{
-    BrowserPolicyField, BrowserPolicyGetRequest, BrowserPolicyGetResponse, BrowserPolicyQueryScope,
-    BrowserPolicySecondarySetRequest, BrowserPolicySourceDto, BrowserRegionalChoiceDto,
-    BrowserRegionalProfileDto, BrowserRegionalSnapshotDto, BrowserRegionalSnapshotState,
-    BrowserWebRtcPreferenceDto, BROWSER_POLICY_GET_VERSION,
+    valid_browser_hostname, BrowserPolicyField, BrowserPolicyGetRequest, BrowserPolicyGetResponse,
+    BrowserPolicyQueryScope, BrowserPolicySecondarySetRequest, BrowserPolicySourceDto,
+    BrowserRegionalChoiceDto, BrowserRegionalProfileDto, BrowserRegionalSnapshotDto,
+    BrowserRegionalSnapshotState, BrowserSiteDecision, BrowserSiteRuleDto, BrowserSiteRulesDto,
+    BrowserWebRtcPreferenceDto, BROWSER_POLICY_GET_VERSION, BROWSER_SITE_RULE_LIMIT,
 };
 use nrr_storage::{
     browser_policy::BrowserPolicyRepository,
@@ -22,7 +28,75 @@ use crate::ipc::{
     IpcRequestEnvelope, Prechecked,
 };
 
-pub(super) struct BrowserPolicyGet(pub Option<Arc<Mutex<Connection>>>);
+use crate::per_sid_orchestrator::{BookSource, RulesProvider, RulesRead};
+
+pub(super) struct BrowserPolicyGet {
+    state: Option<Arc<Mutex<Connection>>>,
+    rules: Option<Arc<dyn RulesProvider>>,
+    fqdn: Option<Arc<dyn crate::fqdn_cache_lookup::FqdnCacheLookup>>,
+}
+
+impl BrowserPolicyGet {
+    pub(super) fn new(
+        state: Option<Arc<Mutex<Connection>>>,
+        fqdn: Option<Arc<dyn crate::fqdn_cache_lookup::FqdnCacheLookup>>,
+    ) -> Self {
+        let rules = state.as_ref().map(|conn| {
+            Arc::new(
+                crate::production_rules_provider::ProductionRulesProvider::new(Arc::clone(conn)),
+            ) as Arc<dyn RulesProvider>
+        });
+        Self { state, rules, fqdn }
+    }
+
+    fn site_rules(&self, principal: &UserPrincipal) -> Option<BrowserSiteRulesDto> {
+        match self
+            .rules
+            .as_ref()?
+            .rules_read_with_source_for(principal.as_stored())
+        {
+            RulesRead::Rules(rules) => {
+                let BookSource::Stored { revision_id, .. } = rules.source else {
+                    return None;
+                };
+                Some(project_site_rules(&rules.snapshot.rule_book, revision_id))
+            }
+            RulesRead::NoPolicy => Some(BrowserSiteRulesDto::default()),
+            RulesRead::Unreadable(_) => None,
+        }
+    }
+
+    fn site_decision(
+        &self,
+        sid: &str,
+        hostname: &str,
+        route: Option<(nrr_domain::RouteBehaviorMode, ZonePriorityPolicy)>,
+    ) -> BrowserSiteDecision {
+        let Some((mode, zones)) = route else {
+            return BrowserSiteDecision::Unknown;
+        };
+        let Some(rules) = &self.rules else {
+            return BrowserSiteDecision::Unknown;
+        };
+        let book = match rules.rules_read_with_source_for(sid) {
+            RulesRead::Rules(rules) if matches!(rules.source, BookSource::Stored { .. }) => {
+                rules.snapshot.rule_book
+            }
+            RulesRead::NoPolicy => CanonicalRuleBook::default(),
+            _ => return BrowserSiteDecision::Unknown,
+        };
+        let literal = hostname.parse().ok();
+        let addresses = literal.map_or_else(
+            || {
+                self.fqdn
+                    .as_ref()
+                    .map_or_else(Vec::new, |cache| cache.ips_for_hostname(hostname))
+            },
+            |address| vec![address],
+        );
+        decide_browser_site(&book, hostname, &addresses, mode, zones)
+    }
+}
 pub(super) struct BrowserPolicySecondarySet(pub Option<Arc<Mutex<Connection>>>);
 
 pub(super) struct CheckedSecondarySet {
@@ -236,6 +310,22 @@ impl IpcHandler for BrowserPolicyGet {
                     "invalid browser policy query",
                 )
             })?;
+        if let Some(hostname) = &query.hostname {
+            if ctx.client_profile != IpcClientProfile::BrowserNative
+                || query.scope != BrowserPolicyQueryScope::Secondary
+            {
+                return Err(error(
+                    IpcErrorCode::Forbidden,
+                    "browser site decision refused",
+                ));
+            }
+            if !valid_browser_hostname(hostname) {
+                return Err(error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid browser hostname",
+                ));
+            }
+        }
         let (scope, source) = match query.scope {
             BrowserPolicyQueryScope::Global => {
                 (BrowserPolicyScope::Global, BrowserPolicySourceDto::Global)
@@ -254,8 +344,8 @@ impl IpcHandler for BrowserPolicyGet {
             ));
         }
         let unavailable = || error(IpcErrorCode::RecoveryRequired, "browser policy unavailable");
-        let state = self.0.as_ref().ok_or_else(unavailable)?;
-        let (profile, regional_snapshot) = {
+        let state = self.state.as_ref().ok_or_else(unavailable)?;
+        let (profile, regional_snapshot, routes) = {
             let conn = state.lock().map_err(|_| unavailable())?;
             let profile = BrowserPolicyRepository::new(&conn)
                 .load(principal, &scope)
@@ -269,8 +359,26 @@ impl IpcHandler for BrowserPolicyGet {
             } else {
                 None
             };
-            (profile, snapshot)
+            let routes = (ctx.client_profile == IpcClientProfile::BrowserNative)
+                .then(|| browser_route_settings(&conn, principal.as_stored()))
+                .flatten();
+            (profile, snapshot, routes)
         };
+        let site_rules =
+            if ctx.client_profile == IpcClientProfile::BrowserNative && query.hostname.is_none() {
+                self.site_rules(principal).map(|mut list| {
+                    if list.omitted == 0 {
+                        list.default_route = routes.map(|(mode, _)| mode.default_route_role());
+                    }
+                    list
+                })
+            } else {
+                None
+            };
+        let site_decision = query
+            .hostname
+            .as_deref()
+            .map(|host| self.site_decision(principal.as_stored(), host, routes));
         serde_json::to_value(BrowserPolicyGetResponse {
             version: BROWSER_POLICY_GET_VERSION,
             country: field(profile.country, source, |value| value),
@@ -286,9 +394,175 @@ impl IpcHandler for BrowserPolicyGet {
                 })
             },
             regional_snapshot,
+            site_rules,
+            site_decision,
         })
         .map_err(|_| error(IpcErrorCode::Internal, "encode browser policy"))
     }
+}
+
+fn browser_route_settings(
+    conn: &Connection,
+    sid: &str,
+) -> Option<(nrr_domain::RouteBehaviorMode, ZonePriorityPolicy)> {
+    use nrr_storage::route_bindings::BehaviorMode;
+
+    let (policy, _) =
+        crate::production_handlers_misc::effective_route_policy_record(conn, sid).ok()?;
+    if !policy.secondary.as_ref()?.user_confirmed
+        || nrr_storage::pause_state::RoutingPauseStateRepository::new(conn)
+            .is_paused(sid)
+            .ok()?
+    {
+        return None;
+    }
+    let mode = match policy.mode {
+        BehaviorMode::PreferPrimary => nrr_domain::RouteBehaviorMode::PreferPrimary,
+        BehaviorMode::PreferSecondaryWhenAvailable => {
+            nrr_domain::RouteBehaviorMode::PreferSecondaryWhenAvailable
+        }
+    };
+    Some((
+        mode,
+        ZonePriorityPolicy {
+            prefer_ip: !policy.zone_priority_over_ip,
+        },
+    ))
+}
+
+fn decide_browser_site(
+    book: &CanonicalRuleBook,
+    host: &str,
+    addresses: &[std::net::IpAddr],
+    mode: nrr_domain::RouteBehaviorMode,
+    zones: ZonePriorityPolicy,
+) -> BrowserSiteDecision {
+    use nrr_domain::decision_matching::MatchClass;
+    use nrr_shared::RouteRole;
+
+    if addresses.len() > 32 {
+        return BrowserSiteDecision::Unknown;
+    }
+    if book.total_enabled_count() > 4096 {
+        return BrowserSiteDecision::Unknown;
+    }
+    let verdict = |decision| match decision {
+        RequestedRouteDecision::MatchedRoute { candidate }
+            if candidate.action == RuleAction::Route =>
+        {
+            Some(candidate.route_role)
+        }
+        RequestedRouteDecision::DefaultRoute { .. } => Some(mode.default_route_role()),
+        _ => None,
+    };
+    let hostname = host.parse::<std::net::IpAddr>().is_err().then_some(host);
+    let base = match_sample(book, hostname, None, None, zones, mode);
+    let samples = if addresses.is_empty() {
+        vec![None]
+    } else {
+        addresses.iter().copied().map(Some).collect()
+    };
+    let Some(role) = verdict(match_sample(book, hostname, samples[0], None, zones, mode)) else {
+        return BrowserSiteDecision::Unknown;
+    };
+    // Test unseen addresses and unavailable app identity conservatively. A
+    // relevant rule that could change the winner makes this sample unknown.
+    let effects = |rule: &nrr_domain::canonical::CanonicalRule, owner| {
+        rule.enabled && (rule.action != RuleAction::Route || owner != role)
+    };
+    let mut possible = book.clone();
+    for (set, output, owner) in [
+        (&book.primary, &mut possible.primary, RouteRole::Primary),
+        (
+            &book.secondary,
+            &mut possible.secondary,
+            RouteRole::Secondary,
+        ),
+    ] {
+        let mut rules = set.rules().to_vec();
+        for rule in set.rules().iter().filter(|rule| effects(rule, owner)) {
+            let address_dependent = matches!(
+                rule.address_match,
+                Some(
+                    CanonicalAddressMatch::ExactIp(_)
+                        | CanonicalAddressMatch::Subnet(_)
+                        | CanonicalAddressMatch::IpRange(_)
+                )
+            );
+            if addresses.is_empty() && address_dependent {
+                let higher_name = matches!(&base, RequestedRouteDecision::MatchedRoute { candidate }
+                    if matches!(candidate.match_class, MatchClass::ExactFqdn | MatchClass::SuffixDomain)
+                        || (!zones.prefer_ip && candidate.match_class == MatchClass::Zone));
+                if !higher_name
+                    || matches!(rule.address_match, Some(CanonicalAddressMatch::ExactIp(_)))
+                        && rule.action == RuleAction::Block
+                {
+                    return BrowserSiteDecision::Unknown;
+                }
+            }
+            if rule.app_match.is_some() {
+                if rule.address_match.is_none() && rule.action != RuleAction::Route {
+                    return BrowserSiteDecision::Unknown;
+                }
+                if rule.address_match.is_none() {
+                    if samples.iter().any(|ip| {
+                        !match_sample(book, hostname, *ip, None, zones, mode).is_rule_matched()
+                    }) {
+                        return BrowserSiteDecision::Unknown;
+                    }
+                } else {
+                    let mut alternative = rule.clone();
+                    alternative.app_match = None;
+                    rules.push(alternative);
+                }
+            }
+        }
+        *output = CanonicalRuleSet::from_rules(rules);
+    }
+    if samples.iter().any(|ip| {
+        verdict(match_sample(book, hostname, *ip, None, zones, mode)) != Some(role)
+            || verdict(match_sample(&possible, hostname, *ip, None, zones, mode)) != Some(role)
+    }) {
+        return BrowserSiteDecision::Unknown;
+    }
+    match role {
+        RouteRole::Primary => BrowserSiteDecision::Primary,
+        RouteRole::Secondary => BrowserSiteDecision::Secondary,
+    }
+}
+
+fn project_site_rules(book: &CanonicalRuleBook, revision: String) -> BrowserSiteRulesDto {
+    let mut list = BrowserSiteRulesDto {
+        revision: Some(revision),
+        ..Default::default()
+    };
+    let mut remaining = BROWSER_SITE_RULE_LIMIT;
+    for (set, output) in [
+        (&book.primary, &mut list.primary),
+        (&book.secondary, &mut list.secondary),
+    ] {
+        let mut seen = std::collections::BTreeSet::new();
+        for rule in set.rules().iter().filter(|rule| rule.enabled) {
+            let selector = match (&rule.address_match, &rule.app_match, rule.action) {
+                (Some(CanonicalAddressMatch::ExactFqdn(host)), None, RuleAction::Route) => {
+                    Some(BrowserSiteRuleDto::Exact { host: host.clone() })
+                }
+                (Some(CanonicalAddressMatch::SuffixDomain(host)), None, RuleAction::Route) => {
+                    Some(BrowserSiteRuleDto::Suffix { host: host.clone() })
+                }
+                _ => None,
+            };
+            if let Some(selector) = selector.filter(|_| remaining > 0) {
+                if seen.insert(selector.clone()) {
+                    output.push(selector);
+                    remaining -= 1;
+                }
+                continue;
+            }
+            list.omitted = list.omitted.saturating_add(1);
+        }
+    }
+    list
 }
 
 fn snapshot_dto(snapshot: ObservationSnapshot) -> BrowserRegionalSnapshotDto {
@@ -357,6 +631,113 @@ mod tests {
     };
     use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn mixed_browser_policy_uses_known_ip_and_withholds_conflicting_answers() {
+        use nrr_domain::canonical::CanonicalRule;
+        use nrr_domain::RouteBehaviorMode::{PreferPrimary, PreferSecondaryWhenAvailable};
+
+        let address: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+        let rule = |name: &str, address_match, action| CanonicalRule {
+            id: nrr_domain::RuleId(name.into()),
+            enabled: true,
+            address_match: Some(address_match),
+            app_match: None,
+            comment: String::new(),
+            action,
+            origin: None,
+        };
+        let policy = CanonicalRuleBook {
+            primary: CanonicalRuleSet::from_rules(vec![rule(
+                "ip-block",
+                CanonicalAddressMatch::ExactIp(address),
+                RuleAction::Block,
+            )]),
+            secondary: CanonicalRuleSet::from_rules(vec![rule(
+                "shop-route",
+                CanonicalAddressMatch::ExactFqdn("shop.example".into()),
+                RuleAction::Route,
+            )]),
+        };
+        let decide = |book: &CanonicalRuleBook, ips: &[IpAddr], mode| {
+            decide_browser_site(
+                book,
+                "shop.example",
+                ips,
+                mode,
+                ZonePriorityPolicy::default(),
+            )
+        };
+        let other: IpAddr = Ipv4Addr::new(192, 0, 2, 2).into();
+        assert_eq!(
+            decide(&policy, &[other], PreferPrimary),
+            BrowserSiteDecision::Secondary
+        );
+        assert_eq!(
+            decide(&policy, &[other, address], PreferPrimary),
+            BrowserSiteDecision::Unknown
+        );
+        assert_eq!(
+            decide(&policy, &[], PreferPrimary),
+            BrowserSiteDecision::Unknown
+        );
+        assert_eq!(
+            decide(
+                &CanonicalRuleBook::default(),
+                &[],
+                PreferSecondaryWhenAvailable
+            ),
+            BrowserSiteDecision::Secondary
+        );
+    }
+
+    #[test]
+    fn browser_rule_projection_keeps_both_roles_and_omits_non_site_rules() {
+        use nrr_domain::canonical::{CanonicalRule, CanonicalRuleSet};
+
+        let rule = |id: &str, address_match, action, enabled| CanonicalRule {
+            id: nrr_domain::RuleId(id.into()),
+            enabled,
+            address_match: Some(address_match),
+            app_match: None,
+            comment: "private comment".into(),
+            action,
+            origin: None,
+        };
+        let exact = || CanonicalAddressMatch::ExactFqdn("docs.example".into());
+        let book = CanonicalRuleBook {
+            primary: CanonicalRuleSet::from_rules(vec![
+                rule("p", exact(), RuleAction::Route, true),
+                rule("duplicate", exact(), RuleAction::Route, true),
+                rule("disabled", exact(), RuleAction::Route, false),
+            ]),
+            secondary: CanonicalRuleSet::from_rules(vec![
+                rule(
+                    "s",
+                    CanonicalAddressMatch::SuffixDomain("media.example".into()),
+                    RuleAction::Route,
+                    true,
+                ),
+                rule("blocked", exact(), RuleAction::Block, true),
+                rule(
+                    "ip",
+                    CanonicalAddressMatch::ExactIp(Ipv4Addr::LOCALHOST.into()),
+                    RuleAction::Route,
+                    true,
+                ),
+            ]),
+        };
+        assert_eq!(
+            serde_json::to_value(project_site_rules(&book, "revision-7".into()))
+                .expect("encode rule summary"),
+            json!({
+                "revision":"revision-7",
+                "primary":[{"kind":"exact","host":"docs.example"}],
+                "secondary":[{"kind":"suffix","host":"media.example"}],
+                "omitted":2,
+            })
+        );
+    }
 
     #[test]
     fn simultaneous_secondary_writes_from_two_editors_do_not_lose_an_update() {
@@ -535,7 +916,11 @@ mod tests {
             )
             .expect("commit observation"));
 
-        let handler = BrowserPolicyGet(Some(Arc::new(Mutex::new(conn))));
+        let handler = BrowserPolicyGet {
+            state: Some(Arc::new(Mutex::new(conn))),
+            rules: None,
+            fqdn: None,
+        };
         let request = |payload| IpcRequestEnvelope {
             protocol_version: IPC_PROTOCOL_VERSION,
             request_id: "browser-policy-test".into(),

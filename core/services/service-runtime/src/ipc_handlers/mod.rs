@@ -56,6 +56,7 @@ pub mod interfaces_refresh;
 mod ip_insight_consent;
 pub mod local_dns_suffixes;
 pub mod logs_list;
+mod managed_policy_change;
 mod managed_policy_requests;
 pub mod merge_preview;
 pub mod migration_mark_complete;

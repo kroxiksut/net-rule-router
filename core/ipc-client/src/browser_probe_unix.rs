@@ -97,6 +97,15 @@ pub fn read_secondary_policy_verified(
     deadline: Instant,
     peer_alive: impl FnMut() -> bool,
 ) -> Option<BrowserPolicyGetResponse> {
+    read_browser_policy_verified(stream, deadline, peer_alive, None)
+}
+
+pub fn read_browser_policy_verified(
+    stream: UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+    hostname: Option<&str>,
+) -> Option<BrowserPolicyGetResponse> {
     let mut io = DeadlineStream {
         stream,
         deadline,
@@ -106,11 +115,12 @@ pub fn read_secondary_policy_verified(
         return None;
     }
     let request_id = "browser-policy-1";
-    let request = build_request_envelope(
-        IpcOperationName::BrowserPolicyGet,
-        request_id,
-        serde_json::json!({"scope":"secondary"}),
-    );
+    let payload = serde_json::to_value(nrr_shared::ipc_payloads::BrowserPolicyGetRequest {
+        scope: nrr_shared::ipc_payloads::BrowserPolicyQueryScope::Secondary,
+        hostname: hostname.map(str::to_owned),
+    })
+    .ok()?;
+    let request = build_request_envelope(IpcOperationName::BrowserPolicyGet, request_id, payload);
     write_frame(&mut io, &request).ok()?;
     let response: Value = read_frame(&mut io).ok()?;
     if !(io.peer_alive)() || response["request-id"] != request_id || response["ok"] != true {

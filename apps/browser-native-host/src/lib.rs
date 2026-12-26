@@ -10,9 +10,17 @@ const MAX_FRAME: usize = 16 * 1024;
 const MAX_MESSAGES: usize = 64;
 
 pub fn read_secondary_policy() -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse> {
+    read_browser_policy(None)
+}
+
+fn read_browser_policy(
+    hostname: Option<&str>,
+) -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse> {
     #[cfg(windows)]
     {
-        nrr_ipc_client::browser_probe::read_secondary_policy()
+        nrr_ipc_client::browser_probe::negotiate_and_read_browser_policy(hostname)
+            .ok()?
+            .1
     }
     #[cfg(target_os = "linux")]
     {
@@ -20,9 +28,12 @@ pub fn read_secondary_policy() -> Option<nrr_shared::ipc_payloads::BrowserPolicy
         let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
             .ok()?
             .into_parts();
-        nrr_ipc_client::browser_probe_unix::read_secondary_policy_verified(stream, deadline, || {
-            lease.is_alive()
-        })
+        nrr_ipc_client::browser_probe_unix::read_browser_policy_verified(
+            stream,
+            deadline,
+            || lease.is_alive(),
+            hostname,
+        )
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     None
@@ -77,6 +88,8 @@ struct Request {
     protocol: u32,
     #[serde(rename = "requestId")]
     request_id: String,
+    #[serde(default)]
+    hostname: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -191,14 +204,14 @@ fn serve_with_probe(
     output: &mut impl Write,
     mut probe: impl FnMut() -> BrowserServiceStatus,
 ) -> io::Result<()> {
-    serve_with_policy(input, output, &mut probe, || None)
+    serve_with_policy(input, output, &mut probe, |_| None)
 }
 
 fn serve_with_policy(
     input: &mut impl Read,
     output: &mut impl Write,
     mut probe: impl FnMut() -> BrowserServiceStatus,
-    mut policy: impl FnMut() -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse>,
+    mut policy: impl FnMut(Option<&str>) -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse>,
 ) -> io::Result<()> {
     // Request IDs identify one response within this connection only. They are
     // untrusted correlation tokens, not proof of the caller's identity.
@@ -231,6 +244,12 @@ fn serve_with_policy(
         {
             return Err(invalid());
         }
+        if request.hostname.as_deref().is_some_and(|host| {
+            request.kind != "secondary-policy-get"
+                || !nrr_shared::ipc_payloads::valid_browser_hostname(host)
+        }) {
+            return Err(invalid());
+        }
         if !seen_request_ids.insert(request.request_id.clone()) {
             return Err(invalid());
         }
@@ -249,14 +268,23 @@ fn serve_with_policy(
                 browser_settings: BrowserSettingsReport::unavailable(),
             })
         } else if request.kind == "secondary-policy-get" {
-            let report = policy();
+            let report = policy(request.hostname.as_deref());
             serde_json::to_vec(&serde_json::json!({
                 "type": "secondary-policy-get", "protocol": 1, "requestId": request.request_id,
-                "policy": report.map(|value| serde_json::json!({
-                    "version": value.version, "language": value.language, "timezone": value.timezone,
-                    "channel": "secondary", "regionalSnapshot": value.regional_snapshot,
-                    "country": value.country
-                }))
+                "policy": report.map(|value| {
+                    let mut data = serde_json::json!({
+                        "version": value.version, "language": value.language, "timezone": value.timezone,
+                        "channel": "secondary", "regionalSnapshot": value.regional_snapshot,
+                        "country": value.country
+                    });
+                    if let Some(site_rules) = value.site_rules {
+                        data["site_rules"] = serde_json::json!(site_rules);
+                    }
+                    if let Some(decision) = value.site_decision {
+                        data["site_decision"] = serde_json::json!(decision);
+                    }
+                    data
+                })
             }))
         } else {
             let is_probe = request.kind == "service-negotiate";
@@ -331,7 +359,10 @@ pub fn run_stdio() -> io::Result<()> {
             #[cfg(not(windows))]
             let probe = || PlatformBrowserProbe.negotiate();
             #[cfg(windows)]
-            let read_policy = || {
+            let read_policy = |hostname: Option<&str>| {
+                if hostname.is_some() {
+                    return read_browser_policy(hostname);
+                }
                 policy
                     .borrow_mut()
                     .take()
@@ -339,7 +370,7 @@ pub fn run_stdio() -> io::Result<()> {
                     .map(|(_, value)| value)
             };
             #[cfg(not(windows))]
-            let read_policy = read_secondary_policy;
+            let read_policy = read_browser_policy;
             serve_with_policy(
                 &mut io::stdin().lock(),
                 &mut io::stdout().lock(),

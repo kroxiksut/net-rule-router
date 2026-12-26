@@ -35,8 +35,10 @@ impl MachineScopedSetting {
             Op::TrafficStatsSet => Some(Self::TrafficStats),
             Op::ContractNegotiate
             | Op::ManagedPolicyStatusGet
+            | Op::ManagedPolicyChange
             | Op::ManagedPolicyRequestsList
             | Op::ManagedPolicyRequestsSubmit
+            | Op::ManagedPolicyRequestsApprove
             | Op::ManagedPolicyRequestsReject
             | Op::BrowserPolicyGet
             | Op::BrowserPolicySecondarySet
@@ -54,6 +56,8 @@ impl MachineScopedSetting {
             | Op::CtlConnectionConfirm
             | Op::CtlRulesPreview
             | Op::CtlRulesConfirm
+            | Op::CtlSecurityAckPreview
+            | Op::CtlSecurityAckConfirm
             | Op::ServiceHealthGet
             | Op::SnapshotInitialGet
             | Op::SnapshotInterfacesGet

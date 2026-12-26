@@ -111,6 +111,10 @@ QString NrrNativeBridge::rpcVpnDiscover() {
                           QJsonObject());
 }
 
+QString NrrNativeBridge::rpcBrowserInventory() {
+    return emitRpcRequest(QStringLiteral("local.browser.inventory"), QJsonObject());
+}
+
 QString NrrNativeBridge::rpcAppGroupsDiscover() {
     return emitRpcRequest(QStringLiteral("local.app-groups.discover"),
                           QJsonObject());

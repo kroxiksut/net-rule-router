@@ -5,16 +5,41 @@ const api = globalThis.browser || globalThis.chrome;
 const controller = (async () => {
   const response = await fetch(api.runtime.getURL('policy.wasm'));
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+  const connection = createNativeConnection(api);
   const result = createController(api, instance.exports.resolve_mode, {
     webRtc: !api.runtime.getURL('').startsWith('moz-extension:'),
-  }, createNativeConnection(api));
+  }, connection);
+  connection.onUnavailable(() => result.resetSiteDecisions().catch(() => {}));
   if (api.storage.local.setAccessLevel) {
     await api.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
   }
   // A failed recovery must leave settings accessible for an explicit repair.
   await result.recover().catch(() => {});
+  const tabs = await api.tabs.query({});
+  for (const tab of tabs) if (!tab.incognito) result.trackSite(tab.id, tab.url, false);
+  if (!await api.alarms.get('regional-profile')) {
+    await api.alarms.create('regional-profile', { periodInMinutes: 0.5 });
+  }
+  void result.refreshRegionalConnection().catch(() => {});
   return result;
 })();
+
+api.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === 'regional-profile') {
+    void controller.then(value => value.refreshRegionalConnection()).catch(() => {});
+  }
+});
+api.permissions.onRemoved.addListener(() => {
+  void controller.then(value => value.resetSiteDecisions()).catch(() => {});
+});
+api.webNavigation.onBeforeNavigate.addListener(details => {
+  if (details.frameId === 0 && details.tabId >= 0) {
+    void controller.then(value => value.trackSite(details.tabId, details.url)).catch(() => {});
+  }
+});
+api.tabs.onRemoved.addListener(tabId => {
+  void controller.then(value => value.trackSite(tabId, '')).catch(() => {});
+});
 
 api.runtime.onMessage.addListener((message, sender, reply) => {
   controller.then(value => value.handle(message, sender))

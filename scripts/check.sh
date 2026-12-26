@@ -388,6 +388,17 @@ if [ "$comment_hygiene_only" -eq 1 ]; then
   exit 0
 fi
 
+if [ ! -f "$script_dir/tests/test_nrr_ctl_acceptance.py" ]; then
+  echo "The nrr-ctl acceptance guard tests are missing." >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required for the nrr-ctl acceptance guard tests." >&2
+  exit 1
+fi
+cyan "[check] nrr-ctl acceptance guards"
+python3 -B -m unittest discover -s "$script_dir/tests" -p test_nrr_ctl_acceptance.py
+
 cyan "[check] qmllint: no QML syntax errors"
 check_qmllint
 

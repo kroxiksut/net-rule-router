@@ -40,9 +40,7 @@ pub fn render(ruleset: &NftRuleset) -> Result<String, serde_json::Error> {
     crate::nft_apply::batch_json(&render_batch_with(ruleset, DropReporting::Silent))
 }
 
-/// Save `ruleset` for the next boot, or drop the saved copy when it blocks
-/// nothing. Not synced: a copy lost to a power cut costs one boot window, and
-/// a write per pass must stay cheap.
+/// Durably replace or remove the boot copy after a policy submission.
 pub fn keep(ruleset: &NftRuleset) -> std::io::Result<()> {
     keep_at(&path(), ruleset)
 }
@@ -55,22 +53,23 @@ fn keep_at(path: &std::path::Path, ruleset: &NftRuleset) -> std::io::Result<()> 
         return remove(path);
     }
     let text = render(ruleset).map_err(std::io::Error::other)?;
-    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
-        return Ok(());
-    }
     let temp = path.with_extension("json.new");
-    let _ = std::fs::remove_file(&temp);
-    {
+    unlink(&temp)?;
+    let written = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
         file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = written {
+        let _ = unlink(&temp);
+        return Err(error);
     }
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+    sync_parent(path)
 }
 
 /// Drop the saved copy. A failure is logged, not returned: the table itself is
@@ -87,31 +86,32 @@ pub fn forget() {
 }
 
 fn remove(path: &std::path::Path) -> std::io::Result<()> {
+    unlink(path)?;
+    sync_parent(path)
+}
+
+fn unlink(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
+fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("boot copy has no parent directory"))?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
 /// Run by the early unit: apply the saved table. `Ok(false)` when nothing was
 /// saved. The file sits in a root-only directory; it is still bounded and must
 /// parse as an `nft` batch before `nft` sees it.
 pub fn apply_saved(cli: &crate::nft_apply::NftCliEnforcement) -> Result<bool, String> {
-    use std::io::Read;
-
     let path = path();
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+    let Some(text) = read_saved(&path).map_err(|e| format!("{}: {e}", path.display()))? else {
+        return Ok(false);
     };
-    let mut text = String::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if text.len() as u64 > MAX_BYTES {
-        return Err(format!("{}: larger than {MAX_BYTES} bytes", path.display()));
-    }
     serde_json::from_str::<nftables::schema::Nftables<'_>>(&text)
         .map_err(|e| format!("{}: not an nft batch: {e}", path.display()))?;
     cli.apply_json(&text)
@@ -119,11 +119,58 @@ pub fn apply_saved(cli: &crate::nft_apply::NftCliEnforcement) -> Result<bool, St
         .map_err(|e| e.to_string())
 }
 
+fn read_saved(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than {MAX_BYTES} bytes"),
+        ));
+    }
+    Ok(Some(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::drop_tag::DropTag;
     use crate::nft_ir::{NftFamily, NftMatch, NftRule};
+
+    #[test]
+    fn early_boot_batch_refuses_a_symbolic_link() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let boot = dir.path().join(FILE_NAME);
+        let elsewhere = dir.path().join("elsewhere.json");
+        let batch = render(&set(vec![rule(
+            NftVerdict::DropReported(DropTag::user(DropKind::BlockAll)),
+            "boot guard",
+        )]))
+        .expect("render");
+        std::fs::write(&elsewhere, &batch).expect("write fixture");
+        std::os::unix::fs::symlink(&elsewhere, &boot).expect("place link");
+
+        assert!(
+            read_saved(&boot).is_err(),
+            "the boot reader followed a link"
+        );
+        assert_eq!(read_saved(&elsewhere).expect("regular file"), Some(batch));
+    }
 
     fn set(rules: Vec<NftRule>) -> NftRuleset {
         NftRuleset {

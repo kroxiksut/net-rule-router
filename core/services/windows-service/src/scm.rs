@@ -655,7 +655,18 @@ fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmE
     }
 
     tracing::info!(target: "nrr::boot", msg_key = "svc-boot-stage-entered", stage = "build-deps", "boot stage entered");
-    let deps = crate::runtime_deps::build_supervised_runtime_deps(&artifacts, verbosity_handle);
+    let deps = match crate::runtime_deps::build_supervised_runtime_deps(
+        &artifacts,
+        verbosity_handle,
+    ) {
+        Ok(deps) => deps,
+        Err(reason) => {
+            tracing::error!(target: "nrr::boot", reason = %reason, "startup refused before enforcement setup");
+            eprintln!("[nrr] startup refused: {reason}");
+            controller.report(ServiceRuntimeState::Stopped);
+            return Err(ScmError::Handler(reason));
+        }
+    };
     tracing::info!(target: "nrr::boot", msg_key = "svc-boot-stage-entered", stage = "run-runtime", "boot stage entered");
     run_supervised_runtime(&controller, &stop, artifacts, deps);
 

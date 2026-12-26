@@ -1,0 +1,20 @@
+[
+  {
+    "owner": "managed-policy",
+    "id": "setting.managed-policy.owner-id",
+    "kind": "setting",
+    "requires": [],
+    "title_key": "managed-policy.change.owner-id",
+    "title_fallback": "Owner’s OS identifier",
+    "path_key": "managed-policy.title",
+    "path_fallback": "Managed routing policy",
+    "description_key": "managed-policy.change.owner-help",
+    "description_fallback": "Enter the owner’s OS identifier (a Windows SID or a Unix UID in the form unix:uid:1000). Administrative authority is required.",
+    "aliases_key": "",
+    "aliases_fallback": "",
+    "gui_category": "routing",
+    "tui_category": "routing",
+    "tui_item": "managed-policy-owner",
+    "surfaces": ["gui", "tui"]
+  }
+]

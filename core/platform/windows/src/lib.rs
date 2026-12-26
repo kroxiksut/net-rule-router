@@ -50,6 +50,7 @@ mod alloc_count;
 pub mod app_path_resolver;
 pub mod autostart;
 pub mod browser_dns_settings;
+pub mod browser_extension_inventory;
 #[cfg(windows)]
 pub mod browser_settings_launcher;
 // Runs a system tool under a budget, draining its pipes while it runs.
@@ -114,6 +115,8 @@ pub mod lower_windows;
 // The machine-scope environment for a process elevated on a user's behalf.
 #[cfg(windows)]
 pub mod machine_environment;
+#[cfg(windows)]
+pub mod managed_owner;
 pub mod network_change;
 pub mod service_set_change;
 /// The Windows `EnforcementBackend` — the neutral plan reconciled onto WFP.

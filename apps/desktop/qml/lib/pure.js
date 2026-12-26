@@ -5040,7 +5040,29 @@ function managedPolicyView(status) {
     var knownPhases = ["prepared", "guarded", "applying", "verified", "committed", "restored"]
     return {mode: status.enabled ? "managed" : "independent", owner: owner,
         canRequest: restricted && !recovery, rulesLocked: restricted || recovery,
-        configurationSupported: status["configuration-supported"] && !recovery,
+        configurationSupported: status["configuration-supported"] && !recovery
+            && /^(0|[1-9][0-9]{0,18})$/.test(status.revision)
+            && !/[^0-9]/.test(status.revision)
+            && (status.revision.length < 19 || status.revision <= "9223372036854775807"),
         enforcementConfirmed: status["enforcement-confirmed"] && !recovery,
         recoveryRequired: recovery, lastTransitionPhase: recovery && knownPhases.indexOf(phase) >= 0 ? phase : null}
+}
+
+function managedPolicyChange(status, reviewedRevision, enabled, ownerInput) {
+    var view = managedPolicyView(status)
+    if (!view.configurationSupported || status.revision !== reviewedRevision) return null
+    if (!enabled && !status.enabled) return null
+    var owner = enabled ? ownerInput : view.owner
+    if (typeof owner !== "string" || owner.length > 184) return null
+    var decimal = function(part) {
+        return /^(0|[1-9][0-9]*)$/.test(part) && !/[^0-9]/.test(part)
+    }
+    if (owner.indexOf("S-1-") === 0) {
+        var parts = owner.slice(4).split("-")
+        if (parts.length < 2 || !parts.every(decimal)) return null
+    } else {
+        var prefix = /^(unix:uid:|mac:uid:)/.exec(owner)
+        if (!prefix || !decimal(owner.slice(prefix[0].length))) return null
+    }
+    return {"expected-revision": status.revision, enabled: enabled, "selected-owner": owner}
 }

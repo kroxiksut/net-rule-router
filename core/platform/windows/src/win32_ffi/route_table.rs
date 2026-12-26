@@ -3,7 +3,7 @@
 //!
 //! Backs the route-table operations on `WindowsApiPort`:
 //! - `get_ip_forward_table` — enumerate all routes, IPv4 and IPv6
-//! - `observe_unbound_egress` — observe the current unconstrained egress interface
+//! - `observe_unbound_route` — observe the current unconstrained egress interface
 //! - `create_ip_forward_entry` — add one route
 //! - `delete_ip_forward_entry` — remove one route
 //!
@@ -36,7 +36,7 @@
 
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -54,6 +54,7 @@ use nrr_platform_api::own_route_writes::{process_route_writes, OwnRouteWrites, R
 
 use crate::error::PlatformError;
 use crate::types::RouteEntry;
+use crate::windows_api::WindowsUnboundRouteObservation;
 
 const GET_OP: &str = "GetIpForwardTable2";
 const CREATE_OP: &str = "CreateIpForwardEntry2";
@@ -61,8 +62,24 @@ const DELETE_OP: &str = "DeleteIpForwardEntry2";
 const LUID_OP: &str = "ConvertInterfaceIndexToLuid";
 const BEST_INTERFACE_OP: &str = "GetBestInterfaceEx";
 
-/// Take a read-only observation in the calling thread's routing context.
-pub fn observe_unbound_egress(destination: IpAddr) -> Result<NonZeroU64, PlatformError> {
+fn observe_consistent_route(
+    mut query: impl FnMut() -> Result<WindowsUnboundRouteObservation, PlatformError>,
+) -> Result<WindowsUnboundRouteObservation, PlatformError> {
+    let first = query()?;
+    if query()? != first {
+        return Err(PlatformError::Transient {
+            operation: BEST_INTERFACE_OP,
+            detail: "Windows changed the selected interface during the route observation".into(),
+        });
+    }
+    Ok(first)
+}
+
+/// Read the unconstrained route in this thread. Repeated agreement is a
+/// stability check, not an atomic kernel snapshot or packet observation.
+pub fn observe_unbound_route(
+    destination: IpAddr,
+) -> Result<WindowsUnboundRouteObservation, PlatformError> {
     let requires_scope = match destination {
         IpAddr::V4(ip) => ip.is_broadcast(),
         IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
@@ -74,10 +91,16 @@ pub fn observe_unbound_egress(destination: IpAddr) -> Result<NonZeroU64, Platfor
     }
 
     let address = inet_from_ip(destination);
+    observe_consistent_route(|| sample_unbound_route(&address))
+}
+
+fn sample_unbound_route(
+    address: &SOCKADDR_INET,
+) -> Result<WindowsUnboundRouteObservation, PlatformError> {
     let mut index = 0;
     // SAFETY: SOCKADDR_INET stores a valid family-specific sockaddr at offset
     // zero. The address and writable output index live through the call.
-    let status = unsafe { GetBestInterfaceEx(std::ptr::from_ref(&address).cast(), &mut index) };
+    let status = unsafe { GetBestInterfaceEx(std::ptr::from_ref(address).cast(), &mut index) };
     if status != NO_ERROR.0 {
         return Err(PlatformError::Win32 {
             operation: BEST_INTERFACE_OP,
@@ -85,15 +108,19 @@ pub fn observe_unbound_egress(destination: IpAddr) -> Result<NonZeroU64, Platfor
             message: format!("{BEST_INTERFACE_OP} returned 0x{status:08X}"),
         });
     }
-    if index == 0 {
-        return Err(PlatformError::Transient {
-            operation: BEST_INTERFACE_OP,
-            detail: "Windows reported an unspecified interface".into(),
-        });
-    }
-    NonZeroU64::new(interface_luid_for_index(index)?).ok_or_else(|| PlatformError::Transient {
+    let interface_index = NonZeroU32::new(index).ok_or_else(|| PlatformError::Transient {
         operation: BEST_INTERFACE_OP,
-        detail: "Windows reported an unspecified interface LUID".into(),
+        detail: "Windows reported an unspecified interface".into(),
+    })?;
+    let interface_luid = NonZeroU64::new(interface_luid_for_index(index)?).ok_or_else(|| {
+        PlatformError::Transient {
+            operation: BEST_INTERFACE_OP,
+            detail: "Windows reported an unspecified interface LUID".into(),
+        }
+    })?;
+    Ok(WindowsUnboundRouteObservation {
+        interface_index,
+        interface_luid,
     })
 }
 
@@ -432,6 +459,31 @@ mod tests {
     use nrr_platform_api::route_table::RouteTablePort;
 
     #[test]
+    fn windows_route_observation_rejects_replaced_adapter_or_index() {
+        let expected = WindowsUnboundRouteObservation {
+            interface_index: NonZeroU32::new(23).expect("interface index"),
+            interface_luid: NonZeroU64::new(81).expect("interface LUID"),
+        };
+        assert_eq!(
+            observe_consistent_route(|| Ok(expected)).expect("consistent route"),
+            expected
+        );
+        for changed in [
+            WindowsUnboundRouteObservation {
+                interface_index: NonZeroU32::new(24).expect("different interface index"),
+                ..expected
+            },
+            WindowsUnboundRouteObservation {
+                interface_luid: NonZeroU64::new(82).expect("replacement adapter"),
+                ..expected
+            },
+        ] {
+            let mut snapshots = [Ok(expected), Ok(changed)].into_iter();
+            assert!(observe_consistent_route(|| snapshots.next().expect("next sample")).is_err());
+        }
+    }
+
+    #[test]
     fn the_live_unbound_route_selects_the_loopback_interface_for_both_families() {
         let api = ProductionWindowsApi;
         let addresses = api.unicast_ip_addresses().expect("observe local addresses");
@@ -447,10 +499,30 @@ mod tests {
                 .interface_luid_for_index(*expected_index)
                 .expect("loopback LUID");
             let observed = api
-                .observe_unbound_egress(destination)
+                .observe_unbound_route(destination)
                 .expect("Windows must observe the live unconstrained loopback route");
-            assert_eq!(observed.get(), expected, "destination {destination}");
+            assert_eq!(observed.interface_index.get(), *expected_index);
+            assert_eq!(
+                observed.interface_luid.get(),
+                expected,
+                "destination {destination}"
+            );
         }
+    }
+
+    #[test]
+    fn a_successful_unbound_lookup_cannot_confirm_a_windows_sid_or_dns_route() {
+        let api = ProductionWindowsApi;
+        let destination = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let principal =
+            nrr_platform_api::enforcement::UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001")
+                .expect("fixture SID");
+        api.observe_unbound_route(destination)
+            .expect("local unbound route");
+        assert!(matches!(
+            api.observe_principal_egress(destination, &principal),
+            Err(PlatformError::NotSupported { .. })
+        ));
     }
 
     #[test]

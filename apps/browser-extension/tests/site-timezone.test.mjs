@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { siteTimezone } from '../src/site-timezone.js';
+import { regionalTimezone, siteTimezone } from '../src/site-timezone.js';
 
 test('the site override affects only default formatting on the selected top-level host and can be removed', async () => {
   const scripts = new Map();
@@ -22,9 +22,22 @@ test('the site override affects only default formatting on the selected top-leve
     return vm.runInContext(`Intl.DateTimeFormat('en'${options}).resolvedOptions().timeZone`, sandbox);
   };
   const original = render('b.example', true);
+  const plan = {
+    timezone: 'Asia/Tokyo',
+    assignments: {
+      defaultRoute: 'secondary',
+      primary: [{ kind: 'suffix', host: 'a.example' }],
+      secondary: [{ kind: 'exact', host: 'allowed.a.example' }],
+    },
+  };
+  await regionalTimezone(api, plan);
+  assert.equal(render('a.example', true), original);
+  assert.equal(render('allowed.a.example', true), 'Asia/Tokyo');
+  assert.equal(render('b.example', true), 'Asia/Tokyo');
   await assert.rejects(siteTimezone(api, 'a.example', 'Asia/Nicosia'), /permission_required/);
   await assert.rejects(siteTimezone(api, 'b.example', 'Fake/Zone'), /invalid_timezone/);
   await siteTimezone(api, 'b.example', 'America/Toronto');
+  await regionalTimezone(api, plan);
   assert.equal(render('a.example', true), original);
   assert.equal(render('b.example', false), original);
   assert.equal(render('b.example', true), 'America/Toronto');
@@ -32,5 +45,8 @@ test('the site override affects only default formatting on the selected top-leve
   await siteTimezone(api, 'b.example', 'Asia/Tokyo');
   assert.equal(render('b.example', true), 'Asia/Tokyo');
   await siteTimezone(api, 'b.example', null);
+  await regionalTimezone(api, plan);
+  assert.equal(render('b.example', true), 'Asia/Tokyo');
+  await regionalTimezone(api, null);
   assert.equal(render('b.example', true), original);
 });

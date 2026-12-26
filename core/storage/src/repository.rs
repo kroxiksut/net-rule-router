@@ -203,6 +203,14 @@ pub trait CacheRepository {
     /// same reason as the snapshot above.
     fn shared_ip_direct_host_counts(&self) -> StorageResult<Vec<(std::net::Ipv4Addr, u32)>>;
 
+    /// Whether any machine-wide shared-IP census entry exists. Managed
+    /// capture cannot use a scoped DNS view when this census is present.
+    fn shared_ip_census_has_entries(&self) -> StorageResult<bool> {
+        Err(crate::error::StorageError::Internal(
+            "shared-IP census availability cannot be established".into(),
+        ))
+    }
+
     /// The four snapshot reads above cut down to `addresses`, by index
     /// lookups: what a plan about a handful of new addresses needs, asked on
     /// the DNS path, where reading every table on each answer cost tens of

@@ -440,6 +440,8 @@ pub fn healthy_deps() -> Arc<crate::ipc_handlers::IpcHandlerDeps> {
         auto_rules: None,
         browser_policy: None,
         managed_policy_requests: None,
+        managed_policy_change: None,
+        managed_request_decisions: None,
         ip_insight_consent_verifier: None,
         // Block-notice mutes/author absent in test deps; the four
         // `block-notices.mutes.*` ops and `block-notices.route-to-secondary`

@@ -27,6 +27,32 @@ test('a disconnect reports the browser failure category without exposing its raw
   assert.equal(h.connection.failureReason(), null);
 });
 
+test('one temporary unknown service response retries the read under the same consent', async () => {
+  const h = harness();
+  const result = h.connection.connect();
+  h.listeners.message({
+    type: 'hello', protocol: 1, requestId: h.sent.requestId, product: 'NetRuleRouter',
+    service: 'unknown', policyReadVersion: 1,
+  });
+  const first = h.sent;
+  completeServiceCheck(h, 'unknown');
+  assert.equal(h.connection.status(), 'connecting');
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.equal(h.sent.type, 'service-negotiate');
+  assert.notEqual(h.sent.requestId, first.requestId);
+  h.listeners.message({ ...first, product: 'NetRuleRouter', service: 'negotiated' });
+  assert.equal(h.sent.type, 'service-negotiate', 'the old response must not trigger a policy read');
+  completeServiceCheck(h, 'negotiated');
+  assert.equal(h.sent.type, 'secondary-policy-get');
+  h.listeners.message({ ...h.sent, policy: {
+    version: 1, language: { state: 'unknown' },
+    timezone: { state: 'configured', source: 'secondary', value: 'America/Toronto' },
+  } });
+  assert.equal(await result, 'host-responded-unverified');
+  assert.equal(h.connection.secondaryPolicy().timezone.value, 'America/Toronto');
+  assert.equal(h.calls, 1);
+});
+
 function completeHello(h) {
   h.listeners.message({
     type: 'hello', protocol: 1, requestId: h.sent.requestId, product: 'NetRuleRouter',
@@ -151,6 +177,26 @@ test('an absent regional observation does not hide a configured language and tim
   });
   assert.equal(report?.language.value, 'fr-CA');
   assert.equal(report?.timezone.value, 'America/Toronto');
+});
+
+test('the browser accepts bounded rule summaries for both connections without exposing other fields', () => {
+  const report = {
+    version: 1, channel: 'secondary',
+    language: { state: 'unknown' }, timezone: { state: 'unknown' },
+    site_rules: {
+      revision: 'active-7', primary: [{ kind: 'exact', host: 'docs.example' }],
+      secondary: [{ kind: 'suffix', host: 'media.example', hidden: 'discard' }],
+      omitted: 2,
+    },
+  };
+  assert.deepEqual(readSecondaryPolicy(report).siteRules, {
+    revision: 'active-7', primary: [{ kind: 'exact', host: 'docs.example' }],
+    secondary: [{ kind: 'suffix', host: 'media.example' }], omitted: 2,
+  });
+  report.site_rules.secondary[0].host = 'https://media.example/path';
+  assert.equal(readSecondaryPolicy(report).siteRules, undefined);
+  report.site_rules.secondary = Array.from({length: 513}, () => ({kind: 'exact', host: 'media.example'}));
+  assert.equal(readSecondaryPolicy(report).siteRules, undefined);
 });
 
 test('secondary policy accepts a bounded current or stale regional snapshot', async () => {

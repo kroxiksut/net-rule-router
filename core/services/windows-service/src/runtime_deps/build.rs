@@ -7,6 +7,24 @@ use super::*;
 /// without a `Stopped` report is a crash to SCM, which runs its recovery.
 const HUNG_SERVICE_EXIT_CODE: i32 = 3;
 
+fn check_managed_policy_startup(conn: Option<&Connection>) -> Result<(), String> {
+    use nrr_storage::managed_policy_transition::{
+        ManagedPolicyRecoveryState, ManagedPolicyTransitionRepository,
+    };
+
+    let conn = conn.ok_or("managed policy state database is unavailable")?;
+    match ManagedPolicyTransitionRepository::new(conn).recovery_state() {
+        Ok(ManagedPolicyRecoveryState::Stable(snapshot)) if !snapshot.enabled() => Ok(()),
+        Ok(ManagedPolicyRecoveryState::Stable(_)) => {
+            Err("enabled managed policy requires verified Windows startup recovery".into())
+        }
+        Ok(_) => Err("pending managed policy transition requires verified Windows recovery".into()),
+        Err(error) => Err(format!(
+            "cannot verify managed policy startup state: {error}"
+        )),
+    }
+}
+
 /// Build the production dependency bundle that `run_supervised_runtime`
 /// needs. Both SCM mode and console mode call this with the same
 /// artifacts; the only thing they differ on is the
@@ -26,7 +44,25 @@ pub(crate) fn build_supervised_runtime_deps(
     // `ProductionServiceStability`'s writer below so a mid-session
     // "Verbose service logging" Save takes effect live, no service restart.
     verbosity_handle: Option<TracingVerbosityHandle>,
-) -> SupervisedRuntimeDeps {
+) -> Result<SupervisedRuntimeDeps, String> {
+    use nrr_service_runtime::{bootstrap::phases, state::ServiceHealthSeverity};
+
+    // A replacement database may predate a managed transition. Assess it
+    // before ordinary startup can sweep the filters or routes it left behind.
+    if artifacts.report.phases.iter().any(|entry| {
+        entry.phase == phases::STORAGE_STATE && entry.severity == ServiceHealthSeverity::Degraded
+    }) {
+        return Err("state database was restored; managed policy history is uncertain".into());
+    }
+    tracing::info!(target: "nrr::boot", msg_key = "svc-boot-stage-entered", stage = "open-state-db", "boot stage entered");
+    let settings_conn = artifacts
+        .usable_state_db()
+        .and_then(open_settings_connection);
+    {
+        let state = settings_conn.as_ref().and_then(|conn| conn.lock().ok());
+        check_managed_policy_startup(state.as_deref())?;
+    }
+
     nrr_platform_api::source_link::install_interface_pinner(Box::new(
         nrr_platform_windows::source_link::UnicastInterface,
     ));
@@ -106,16 +142,6 @@ pub(crate) fn build_supervised_runtime_deps(
     // Drained by the resume watchdog; filled by whoever notices a binding worth
     // re-resolving (today the fail-closed posture heartbeat).
     let rebind_requests = Arc::new(nrr_service_runtime::power_resume::RebindRequests::new());
-
-    // ── Settings DB connection ──────────────────────────────────────────
-    // Same stage announcements as the SCM boot: everything from here to the
-    // first component log is silent, so a boot that stops answering inside this
-    // function is otherwise indistinguishable from one that stopped at its door.
-    tracing::info!(target: "nrr::boot", msg_key = "svc-boot-stage-entered", stage = "open-state-db", "boot stage entered");
-    // Never behind bootstrap's back: a blocked boot leaves the store alone.
-    let settings_conn = artifacts
-        .usable_state_db()
-        .and_then(open_settings_connection);
 
     // User-configurable FQDN cache refresh cadence (Settings →
     // service-stability). Read once at startup; it becomes the refresh FLOOR
@@ -2021,7 +2047,7 @@ pub(crate) fn build_supervised_runtime_deps(
 
     let dns_resolver_mode =
         nrr_service_runtime::dns_stack::persisted_enforcement_mode(settings_conn.clone());
-    SupervisedRuntimeDeps {
+    Ok(SupervisedRuntimeDeps {
         health: Arc::clone(&health_agg),
         liveness: Some(task_liveness),
         ipc_server,
@@ -2120,5 +2146,83 @@ pub(crate) fn build_supervised_runtime_deps(
                 registry: Arc::clone(&sid_registry),
             }) as Arc<dyn nrr_platform_api::active_principals::ActivePrincipalSource>
         }),
+    })
+}
+
+#[cfg(test)]
+mod managed_policy_startup_tests {
+    use super::*;
+    use nrr_domain::{managed_policy::ManagedPolicyConfiguration, user_principal::UserPrincipal};
+    use nrr_storage::{
+        managed_policy::ManagedPolicyRepository,
+        managed_policy_transition::{
+            BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+            ManagedTransitionManifest, ManagedTransitionSubject,
+        },
+        migration::SqliteMigrationRunner,
+        repository::MigrationRunner,
+    };
+
+    fn migrated() -> Connection {
+        let runner = SqliteMigrationRunner::for_state_db(Connection::open_in_memory().expect("db"));
+        runner.run_pending_migrations().expect("migrate");
+        runner.into_connection()
+    }
+
+    fn enabled() -> (UserPrincipal, ManagedPolicyConfiguration) {
+        let owner = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("owner SID");
+        let config = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("enabled");
+        (owner, config)
+    }
+
+    #[test]
+    fn managed_policy_startup_refuses_enabled_state() {
+        let conn = migrated();
+        let repo = ManagedPolicyRepository::new(&conn);
+        let initial = repo.get().expect("initial policy");
+        assert!(check_managed_policy_startup(Some(&conn)).is_ok());
+        assert!(repo
+            .compare_and_set(&initial, &enabled().1, 1)
+            .expect("enable"));
+        assert!(check_managed_policy_startup(Some(&conn)).is_err());
+        assert!(repo.get().expect("persisted policy").enabled());
+    }
+
+    #[test]
+    fn managed_policy_startup_refuses_pending_even_while_pointer_disabled() {
+        let conn = migrated();
+        let repo = ManagedPolicyRepository::new(&conn);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let initial = repo.get().expect("initial policy");
+        let (owner, config) = enabled();
+        let manifest = ManagedTransitionManifest::new(
+            "test-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: owner.clone(),
+                previous_plan: vec![1],
+                proposed_plan: vec![2],
+            }],
+        )
+        .expect("manifest");
+        assert!(matches!(
+            journal
+                .prepare(&owner, &initial, &config, &manifest, 1)
+                .expect("prepare"),
+            BeginManagedPolicyTransition::Prepared(_)
+        ));
+        let pending = journal.recovery_state().expect("pending transition");
+        assert!(check_managed_policy_startup(Some(&conn)).is_err());
+        assert_eq!(repo.get().expect("persisted policy"), initial);
+        assert_eq!(
+            journal.recovery_state().expect("persisted transition"),
+            pending
+        );
+    }
+
+    #[test]
+    fn managed_policy_startup_refuses_unknown_state() {
+        assert!(check_managed_policy_startup(None).is_err());
+        let conn = Connection::open_in_memory().expect("missing schema fixture");
+        assert!(check_managed_policy_startup(Some(&conn)).is_err());
     }
 }

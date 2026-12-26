@@ -109,6 +109,24 @@ pub struct TunnelServerMemory {
 }
 
 impl TunnelServerMemory {
+    /// Read the current servers without populating or evicting the held set.
+    /// An uncached principal is read from the same persistent source as a
+    /// normal first read, without recording that read in memory.
+    pub fn snapshot_for(&self, sid: &str) -> Vec<Ipv4Addr> {
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        held.iter()
+            .find(|(owner, _)| owner == sid)
+            .map_or_else(|| (self.load)(sid), |(_, ips)| ips.clone())
+    }
+
+    /// What an observation would leave held, without writing or evicting any
+    /// principal's memory. A preview must use the same ordering and cap as observe.
+    pub(crate) fn snapshot_after_observing(&self, sid: &str, live: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+        let mut held = self.snapshot_for(sid);
+        merge_observed(&mut held, live);
+        held
+    }
+
     #[must_use]
     pub fn new(persist: PrincipalServersPersistFn, load: PrincipalServersLoadFn) -> Self {
         Self {
@@ -155,18 +173,7 @@ impl TunnelServerMemory {
         let fresh = {
             let mut guard = self.held.lock().unwrap_or_else(|p| p.into_inner());
             let held = self.set_of(&mut guard, sid);
-            let mut fresh: Vec<Ipv4Addr> = Vec::new();
-            for ip in live {
-                if !held.contains(ip) && !fresh.contains(ip) {
-                    fresh.push(*ip);
-                }
-            }
-            if !fresh.is_empty() {
-                let older = std::mem::replace(held, fresh.clone());
-                held.extend(older);
-                held.truncate(MAX_REMEMBERED);
-            }
-            fresh
+            merge_observed(held, live)
         };
         if !fresh.is_empty() {
             (self.persist)(sid, &fresh);
@@ -179,6 +186,21 @@ impl TunnelServerMemory {
         let mut guard = self.held.lock().unwrap_or_else(|p| p.into_inner());
         self.set_of(&mut guard, sid).clone()
     }
+}
+
+fn merge_observed(held: &mut Vec<Ipv4Addr>, live: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut fresh = Vec::new();
+    for ip in live {
+        if !held.contains(ip) && !fresh.contains(ip) {
+            fresh.push(*ip);
+        }
+    }
+    if !fresh.is_empty() {
+        let older = std::mem::replace(held, fresh.clone());
+        held.extend(older);
+        held.truncate(MAX_REMEMBERED);
+    }
+    fresh
 }
 
 #[cfg(test)]
@@ -208,6 +230,21 @@ mod tests {
             }),
         );
         (memory, writes, loads)
+    }
+
+    #[test]
+    fn snapshot_does_not_insert_or_evict_a_held_principal() {
+        let (memory, writes, loads) = recording(vec![ip(7)]);
+        for n in 0..MAX_OWNERS {
+            let _ = memory.remembered(&format!("user-{n}"));
+        }
+        let before = memory.held.lock().expect("lock").clone();
+        assert_eq!(memory.snapshot_for("new-user"), vec![ip(7)]);
+        assert_eq!(*loads.lock().expect("lock"), MAX_OWNERS + 1);
+        assert!(writes.lock().expect("lock").is_empty());
+        assert_eq!(*memory.held.lock().expect("lock"), before);
+        assert_eq!(memory.snapshot_for("user-0"), vec![ip(7)]);
+        assert_eq!(*loads.lock().expect("lock"), MAX_OWNERS + 1);
     }
 
     #[test]

@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use nrr_shared::ipc::{IpcOperationName, IPC_CONTRACT_REVISION};
-use nrr_shared::ipc_payloads::CtlSecurityAlertsResponse;
 use nrr_shared::ipc_payloads::CtlSecuritySummaryResponse;
 use nrr_shared::ipc_payloads::{
     ContractNegotiateClientKind, CtlConnectionPreviewRequest, CtlConnectionPreviewResponse,
@@ -14,6 +13,9 @@ use nrr_shared::ipc_payloads::{
     CtlSnapshotInterfacesResponse, DnsObservationGetResponse, DnsObservationStartRequest,
     DnsObservationStatus, DnsObservationTicket, MutationConfirmResponse, OperationStatusRequest,
     OperationStatusResponse, RulesListRequest, RulesListResponse, SnapshotInterfacesRequest,
+};
+use nrr_shared::ipc_payloads::{
+    CtlSecurityAckPreview, CtlSecurityAckRequest, CtlSecurityAlertsResponse,
 };
 use nrr_shared::ipc_transport::IpcErrorCode;
 use serde::de::DeserializeOwned;
@@ -38,6 +40,12 @@ fn preview_error_label(response: &Value) -> &'static str {
             "adapter-already-assigned"
         }
         (Some("precondition_failed"), Some("rules changed elsewhere")) => "rules-changed",
+        (Some("precondition_failed"), Some("interactive review required")) => {
+            "interactive-review-required"
+        }
+        (Some("precondition_failed"), Some("alert is no longer active")) => {
+            "alert-no-longer-active"
+        }
         (Some("precondition_failed"), Some("stored rules cannot be safely edited")) => {
             "rules-edit-unavailable"
         }
@@ -277,6 +285,94 @@ fn security_alerts(
         "ctl-observation-1",
         serde_json::json!({}),
     )
+}
+
+fn security_ack_preview(
+    io: &mut (impl Read + Write),
+    request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    negotiate_preview(io)?;
+    let payload = serde_json::to_value(request).map_err(|_| "preview-unavailable")?;
+    const ID: &str = "ctl-security-preview-1";
+    write_frame(
+        io,
+        &build_request_envelope(IpcOperationName::CtlSecurityAckPreview, ID, payload),
+    )
+    .map_err(|_| "preview-unavailable")?;
+    let reply: Value = read_frame(io).map_err(|_| "preview-unavailable")?;
+    if reply.get("request-id").and_then(Value::as_str) != Some(ID) {
+        return Err("preview-unavailable");
+    }
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(preview_error_label(&reply));
+    }
+    let response: CtlSecurityAckPreview =
+        serde_json::from_value(reply.get("payload").ok_or("preview-unavailable")?.clone())
+            .map_err(|_| "preview-unavailable")?;
+    if response.confirmation_token.is_empty() || response.confirmation_token.len() > 128 {
+        return Err("preview-unavailable");
+    }
+    Ok(response)
+}
+
+fn security_ack_confirm(io: &mut (impl Read + Write), token: &str) -> Result<(), &'static str> {
+    if token.is_empty() || token.len() > 128 {
+        return Err("invalid-token");
+    }
+    negotiate_as(io, ContractNegotiateClientKind::CtlSecurityWriter)?;
+    let id = "ctl-security-confirm-1";
+    let request = build_request_envelope(
+        IpcOperationName::CtlSecurityAckConfirm,
+        id,
+        serde_json::json!({"_envelope_confirmation_token": token}),
+    );
+    write_frame(io, &request).map_err(|_| "confirmation-result-unknown")?;
+    let reply: Value = read_frame(io).map_err(|_| "confirmation-result-unknown")?;
+    if reply.get("request-id").and_then(Value::as_str) != Some(id) {
+        return Err("confirmation-result-unknown");
+    }
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = reply
+            .pointer("/error/code")
+            .and_then(|value| serde_json::from_value::<IpcErrorCode>(value.clone()).ok());
+        return match code {
+            Some(
+                IpcErrorCode::ConfirmationUnknown
+                | IpcErrorCode::ConfirmationExpired
+                | IpcErrorCode::PreconditionFailed
+                | IpcErrorCode::Forbidden,
+            ) => Err("confirmation-rejected"),
+            _ => Err("confirmation-result-unknown"),
+        };
+    }
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("confirmation-result-unknown");
+    }
+    let response: MutationConfirmResponse = serde_json::from_value(
+        reply
+            .get("payload")
+            .ok_or("confirmation-result-unknown")?
+            .clone(),
+    )
+    .map_err(|_| "confirmation-result-unknown")?;
+    if response.operation_id.is_empty() || response.operation_id.len() > 128 {
+        return Err("confirmation-result-unknown");
+    }
+    let status: OperationStatusResponse = exchange_reply(
+        io,
+        IpcOperationName::OperationStatusGet,
+        "ctl-security-status-1",
+        serde_json::to_value(OperationStatusRequest {
+            operation_id: response.operation_id,
+        })
+        .map_err(|_| "confirmation-result-unknown")?,
+    )
+    .map_err(|_| "confirmation-result-unknown")?;
+    match status.state.as_str() {
+        "completed" if status.error.is_none() => Ok(()),
+        "failed" => Err("operation-failed"),
+        _ => Err("confirmation-result-unknown"),
+    }
 }
 
 fn connection_preview(
@@ -536,6 +632,24 @@ pub fn read_security_alerts() -> Result<CtlSecurityAlertsResponse, DnsObservatio
 }
 
 #[cfg(windows)]
+pub fn preview_security_ack(
+    request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    with_verified_service(Instant::now() + Duration::from_secs(5), |io| {
+        Some(security_ack_preview(io, request))
+    })
+    .unwrap_or(Err("preview-unavailable"))
+}
+
+#[cfg(windows)]
+pub fn confirm_security_ack(token: &str) -> Result<(), &'static str> {
+    with_verified_service(Instant::now() + Duration::from_secs(5), |io| {
+        Some(security_ack_confirm(io, token))
+    })
+    .unwrap_or(Err("confirmation-result-unknown"))
+}
+
+#[cfg(windows)]
 pub fn read_diagnostic_events(
     request: CtlDiagnosticEventsRequest,
 ) -> Option<CtlDiagnosticEventsResponse> {
@@ -715,6 +829,32 @@ pub fn read_security_alerts_verified(
 ) -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
     with_verified_stream(stream, deadline, peer_alive, |io| Some(security_alerts(io)))
         .unwrap_or(Err(DnsObservationError::Unavailable))
+}
+
+#[cfg(target_os = "linux")]
+pub fn preview_security_ack_verified(
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+    request: CtlSecurityAckRequest,
+) -> Result<CtlSecurityAckPreview, &'static str> {
+    with_verified_stream(stream, deadline, peer_alive, |io| {
+        Some(security_ack_preview(io, request))
+    })
+    .unwrap_or(Err("preview-unavailable"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn confirm_security_ack_verified(
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    peer_alive: impl FnMut() -> bool,
+    token: &str,
+) -> Result<(), &'static str> {
+    with_verified_stream(stream, deadline, peer_alive, |io| {
+        Some(security_ack_confirm(io, token))
+    })
+    .unwrap_or(Err("confirmation-result-unknown"))
 }
 
 #[cfg(target_os = "linux")]
@@ -973,6 +1113,43 @@ mod tests {
             write_frame(io.incoming.get_mut(), &serde_json::json!({"request-id":"ctl-observation-1","ok":false,"error":{"code":code}})).expect("error frame");
             assert!(matches!(security_alerts(&mut io), Err(actual) if actual == expected));
         }
+    }
+
+    #[test]
+    fn security_ack_uses_its_own_profile_and_waits_for_completion() {
+        let mut io = exchange(
+            IPC_CONTRACT_REVISION,
+            "ctl-security-confirm-1",
+            serde_json::json!({"operation-id":"op-1"}),
+        );
+        write_frame(
+            io.incoming.get_mut(),
+            &serde_json::json!({
+                "request-id":"ctl-security-status-1", "ok":true, "payload":{"state":"completed"}
+            }),
+        )
+        .expect("status frame");
+        assert_eq!(security_ack_confirm(&mut io, "token-1"), Ok(()));
+        let mut sent = Cursor::new(io.outgoing);
+        let handshake: Value = read_frame(&mut sent).expect("handshake");
+        assert_eq!(handshake["payload"]["client-kind"], "ctl-security-writer");
+        let confirm: Value = read_frame(&mut sent).expect("confirm");
+        assert_eq!(confirm["operation"], "ctl.security.ack.confirm");
+        let status: Value = read_frame(&mut sent).expect("status");
+        assert_eq!(status["operation"], "operation.status.get");
+    }
+
+    #[test]
+    fn security_ack_never_reports_success_when_confirmation_reply_is_lost() {
+        let mut io = exchange(
+            IPC_CONTRACT_REVISION,
+            "another-request",
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            security_ack_confirm(&mut io, "token-1"),
+            Err("confirmation-result-unknown")
+        );
     }
 
     #[test]

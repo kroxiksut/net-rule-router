@@ -130,6 +130,156 @@ pub struct ProductionPrincipalPlanSource {
     dns_via_secondary: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Explicit database, DNS and machine inputs for one calculation.
+pub struct SuppliedPlanInputs {
+    pub policy: PerSidPolicySnapshot,
+    pub rules: ActiveRulesSnapshot,
+    pub rules_are_baseline: bool,
+    pub dns_snapshot: Arc<crate::fqdn_cache_lookup::FqdnCacheSnapshot>,
+    /// Both halves must be readable. The caller must classify its own route
+    /// rows (including owned tables) when constructing this reading.
+    pub machine: MachineReading,
+    /// Ownership for this pass. `None` explicitly means no owner.
+    pub route_table_owner: Option<UserPrincipal>,
+    pub facts: SuppliedPlanFacts,
+}
+
+/// Policy-specific inputs to the supplied calculation. An empty set or an
+/// absent optional source represents a captured absence, never an unknown read.
+pub struct SuppliedPlanFacts {
+    pub principal: UserPrincipal,
+    pub known_tunnel_servers: Vec<std::net::IpAddr>,
+    pub confirmed_vpn_gateways: Vec<std::net::IpAddr>,
+    pub service_account_dns: Option<Vec<std::net::IpAddr>>,
+    pub dns_via_secondary: Option<bool>,
+    pub local_networks: Option<crate::route_coordinator::LocalNetworkPolicy>,
+}
+
+struct PlanSourceInputs {
+    policy: PerSidPolicySnapshot,
+    dns_snapshot: Option<Arc<crate::fqdn_cache_lookup::FqdnCacheSnapshot>>,
+    rules_are_baseline: Option<bool>,
+}
+
+struct SuppliedPlanState {
+    reading: Arc<MachineReading>,
+    owner: Option<UserPrincipal>,
+    facts: SuppliedPlanFacts,
+    exemptions: CatchAllExemptions,
+}
+
+thread_local! {
+    static SUPPLIED_PLAN: std::cell::RefCell<Option<SuppliedPlanState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct SuppliedPlanRead(Option<SuppliedPlanState>);
+
+impl SuppliedPlanRead {
+    fn enter(
+        reading: MachineReading,
+        owner: Option<UserPrincipal>,
+        facts: SuppliedPlanFacts,
+        exemptions: CatchAllExemptions,
+    ) -> Self {
+        Self(SUPPLIED_PLAN.with(|supplied| {
+            supplied.replace(Some(SuppliedPlanState {
+                reading: Arc::new(reading),
+                owner,
+                facts,
+                exemptions,
+            }))
+        }))
+    }
+}
+
+impl Drop for SuppliedPlanRead {
+    fn drop(&mut self) {
+        SUPPLIED_PLAN.with(|supplied| supplied.replace(self.0.take()));
+    }
+}
+
+fn planning_without_publication() -> bool {
+    SUPPLIED_PLAN.with(|supplied| supplied.borrow().is_some())
+        || crate::applying_revision_overlay::previewing()
+}
+
+// A supplied calculation currently admits only enabled address rules.
+struct NoAppObservations;
+
+impl AppObservationLookup for NoAppObservations {
+    fn ips_for_app(&self, _: &str) -> Vec<std::net::Ipv4Addr> {
+        Vec::new()
+    }
+}
+
+fn supplied_exemptions(inputs: &SuppliedPlanInputs) -> Option<CatchAllExemptions> {
+    let routes = inputs.machine.routes_or_error().ok()?;
+    let adapters = inputs.machine.adapters_or_error().ok()?;
+    let primary = inputs
+        .policy
+        .primary
+        .as_ref()
+        .map(|b| b.display_name.as_str());
+    let secondary = inputs
+        .policy
+        .secondary
+        .as_ref()
+        .map(|b| b.display_name.as_str());
+    let mut exemptions = collect_exemptions(routes, adapters, primary, secondary);
+    if let Some(answers) = inputs
+        .facts
+        .local_networks
+        .as_ref()
+        .filter(|_| crate::catch_all_exemptions::links_resolve(adapters, primary, secondary))
+    {
+        use crate::local_network_source::{
+            apply_stored_answers, opened_pairs, public_v6_for_rules,
+        };
+
+        apply_stored_answers(answers, routes, adapters, &mut exemptions.local_subnets);
+        if let Some(primary) = crate::catch_all_exemptions::bound_adapter(adapters, primary) {
+            let opened = public_v6_for_rules(
+                routes,
+                primary.index,
+                &answers.answers_v6,
+                inputs.policy.local_networks_auto_accept
+                    && !crate::per_sid_orchestrator::protects_everything(&inputs.policy),
+                false,
+                &inputs.rules,
+                &inputs.dns_snapshot,
+            );
+            for pair in opened_pairs(&opened) {
+                if !exemptions.local_subnets_v6.contains(&pair) {
+                    exemptions.local_subnets_v6.push(pair);
+                }
+            }
+        }
+    }
+    extend_tunnel_servers(
+        &mut exemptions,
+        inputs.facts.known_tunnel_servers.iter().copied(),
+    );
+    Some(exemptions)
+}
+
+fn extend_tunnel_servers(
+    exemptions: &mut CatchAllExemptions,
+    servers: impl IntoIterator<Item = std::net::IpAddr>,
+) {
+    for ip in servers {
+        match ip {
+            std::net::IpAddr::V4(v4) if !exemptions.server_ips.contains(&v4) => {
+                exemptions.server_ips.push(v4);
+            }
+            std::net::IpAddr::V6(v6) if !exemptions.server_ips_v6.contains(&v6) => {
+                exemptions.server_ips_v6.push(v6);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// What a pass planned one user from.
 struct FirstContactInputs {
     policy: PerSidPolicySnapshot,
@@ -158,6 +308,14 @@ struct TunnelServerSources {
 impl TunnelServerSources {
     fn pass_peers(&self) -> Arc<[std::net::IpAddr]> {
         let mut cached = self.pass_peers.lock().unwrap_or_else(|p| p.into_inner());
+        if planning_without_publication() && cached.is_none() {
+            return self
+                .endpoints
+                .as_ref()
+                .map(|source| source.tunnel_endpoints())
+                .unwrap_or_default()
+                .into();
+        }
         Arc::clone(cached.get_or_insert_with(|| {
             self.endpoints
                 .as_ref()
@@ -222,6 +380,16 @@ impl ProductionPrincipalPlanSource {
 
     /// Whether `stored` speaks for the service accounts this pass.
     fn is_route_table_owner(&self, stored: &str) -> bool {
+        if let Some(matches) = SUPPLIED_PLAN.with(|supplied| {
+            supplied.borrow().as_ref().map(|machine| {
+                machine
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.as_stored() == stored)
+            })
+        }) {
+            return matches;
+        }
         match &*self.pass_owner.lock().unwrap_or_else(|p| p.into_inner()) {
             None => true,
             Some(owner) => owner.as_ref().is_some_and(|o| o.as_stored() == stored),
@@ -327,6 +495,14 @@ impl ProductionPrincipalPlanSource {
 
     /// The pass's reading of the machine, taken once and reused.
     fn machine_reading(&self) -> Option<Arc<MachineReading>> {
+        if let Some(reading) = SUPPLIED_PLAN.with(|supplied| {
+            supplied
+                .borrow()
+                .as_ref()
+                .map(|machine| Arc::clone(&machine.reading))
+        }) {
+            return Some(reading);
+        }
         let machine = self.machine.as_ref()?;
         let mut cached = machine.reading.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(reading) = cached.as_ref() {
@@ -362,7 +538,9 @@ impl ProductionPrincipalPlanSource {
         let reading = Arc::new(MachineReading::new(Ok(routes), Ok(adapters), |r| {
             crate::route_codegen::is_owned_route(r) || own_tables.is_some_and(|own| own(&r.table))
         }));
-        *cached = Some(Arc::clone(&reading));
+        if !planning_without_publication() {
+            *cached = Some(Arc::clone(&reading));
+        }
         Some(reading)
     }
 
@@ -381,6 +559,47 @@ impl ProductionPrincipalPlanSource {
         })
     }
 
+    /// Calculate without provider reads or publications on the address-rule
+    /// path. Enabled application rules require observations and a strict
+    /// path resolver snapshot that this entry point cannot establish.
+    /// The caller attests source completeness and consistency across reads.
+    pub fn plan_with_supplied_inputs(
+        &self,
+        principal: &UserPrincipal,
+        availability: ChannelAvailability,
+        inputs: SuppliedPlanInputs,
+    ) -> Option<(EnforcementPlan, PlanCoverage)> {
+        let book = &inputs.rules.rule_book;
+        if inputs.facts.principal != *principal
+            || book
+                .primary
+                .rules()
+                .iter()
+                .chain(book.secondary.rules())
+                .any(|rule| rule.enabled && rule.app_match.is_some())
+        {
+            return None;
+        }
+        let exemptions = supplied_exemptions(&inputs)?;
+        let _read = SuppliedPlanRead::enter(
+            inputs.machine,
+            inputs.route_table_owner,
+            inputs.facts,
+            exemptions,
+        );
+        self.plan_for_policy(
+            principal,
+            availability,
+            PlanSourceInputs {
+                policy: inputs.policy,
+                dns_snapshot: Some(inputs.dns_snapshot),
+                rules_are_baseline: Some(inputs.rules_are_baseline),
+            },
+            || Some(inputs.rules),
+            crate::phase_timings::PhaseTimings::start(),
+        )
+    }
+
     /// [`Self::plan_with_coverage`] over the book `read_rules` yields, so a
     /// caller that already read it to tell "unreadable" from "none" plans that
     /// same read rather than a second one that may fail.
@@ -392,7 +611,7 @@ impl ProductionPrincipalPlanSource {
         read_rules: impl FnOnce() -> Option<ActiveRulesSnapshot>,
     ) -> Option<(EnforcementPlan, PlanCoverage)> {
         let stored = principal.as_stored();
-        let mut timings = crate::phase_timings::PhaseTimings::start();
+        let timings = crate::phase_timings::PhaseTimings::start();
         // No stored routing policy means the user never bound their adapters,
         // and a plan built without that would pin nothing.
         // Without a policy or rules nothing is planned, so nothing conflicts.
@@ -406,6 +625,33 @@ impl ProductionPrincipalPlanSource {
             // Routing needs connections; a deny does not.
             return self.plan_denies_without_policy(principal, snapshot, read_rules);
         };
+        self.plan_for_policy(
+            principal,
+            availability,
+            PlanSourceInputs {
+                policy,
+                dns_snapshot: snapshot,
+                rules_are_baseline: None,
+            },
+            read_rules,
+            timings,
+        )
+    }
+
+    fn plan_for_policy(
+        &self,
+        principal: &UserPrincipal,
+        availability: ChannelAvailability,
+        inputs: PlanSourceInputs,
+        read_rules: impl FnOnce() -> Option<ActiveRulesSnapshot>,
+        mut timings: crate::phase_timings::PhaseTimings,
+    ) -> Option<(EnforcementPlan, PlanCoverage)> {
+        let stored = principal.as_stored();
+        let PlanSourceInputs {
+            policy,
+            dns_snapshot,
+            rules_are_baseline,
+        } = inputs;
         timings.mark("policy");
         self.note_pass_links(stored, &policy);
         let Some(rules) = read_rules() else {
@@ -414,13 +660,15 @@ impl ProductionPrincipalPlanSource {
             return None;
         };
         let rules = Arc::new(rules);
-        self.pass_inputs.record(
-            stored,
-            FirstContactInputs {
-                policy: policy.clone(),
-                rules: Arc::clone(&rules),
-            },
-        );
+        if !planning_without_publication() {
+            self.pass_inputs.record(
+                stored,
+                FirstContactInputs {
+                    policy: policy.clone(),
+                    rules: Arc::clone(&rules),
+                },
+            );
+        }
         timings.mark("rules");
         // The user's mode, from the same policy row the Windows planner reads;
         // the rules snapshot only carries a placeholder.
@@ -433,7 +681,7 @@ impl ProductionPrincipalPlanSource {
         // One reading of the cache for the whole plan: the book walks below ask
         // it per host, and against SQLite each ask is a locked query.
         let cache = crate::fqdn_cache_lookup::snapshot_or_live(
-            snapshot.as_deref(),
+            dns_snapshot.as_deref(),
             self.fqdn_cache.as_ref(),
         );
 
@@ -457,19 +705,36 @@ impl ProductionPrincipalPlanSource {
         self.warn_too_wide_local_networks(stored, &policy);
         // Where observations are kept per user, this user's programs alone
         // decide where their application rules send traffic.
-        let own_observations = self.app_observations.for_principal(stored);
-        let observations = own_observations
-            .as_deref()
-            .unwrap_or(self.app_observations.as_ref());
+        let supplied = SUPPLIED_PLAN.with(|state| state.borrow().is_some());
+        let own_observations = if supplied {
+            None
+        } else {
+            self.app_observations.for_principal(stored)
+        };
+        let (app_resolver, observations): (&dyn AppPathResolver, &dyn AppObservationLookup) =
+            if supplied {
+                (
+                    &nrr_platform_api::app_path_resolver::NoopAppPathResolver,
+                    &NoAppObservations,
+                )
+            } else {
+                (
+                    self.app_resolver.as_ref(),
+                    own_observations
+                        .as_deref()
+                        .unwrap_or(self.app_observations.as_ref()),
+                )
+            };
         let input = PlannerInput {
             fqdn_cache: cache,
-            app_resolver: self.app_resolver.as_ref(),
+            app_resolver,
             app_observations: observations,
             zone_priority_over_ip: policy.zone_priority_over_ip,
             app_rules_take_all_addresses: policy.app_rules_take_all_addresses,
             secondary_ip_denylist: &secondary_ip_denylist,
             ipv6,
-            packet_blocks: self.rules.rules_are_baseline_for(stored),
+            packet_blocks: rules_are_baseline
+                .unwrap_or_else(|| self.rules.rules_are_baseline_for(stored)),
         };
         let (mut flows, plan_report) = plan_route_rules(&rules.rule_book, stored, &input);
         // Before the early return below: a book whose every rule was skipped
@@ -608,7 +873,9 @@ impl ProductionPrincipalPlanSource {
                 (fail_closed, blocks)
             }
             _ => {
-                self.network_hold_log.forget(stored);
+                if !planning_without_publication() {
+                    self.network_hold_log.forget(stored);
+                }
                 (Vec::new(), 0)
             }
         };
@@ -628,11 +895,18 @@ impl ProductionPrincipalPlanSource {
         // Another VPN's handshake, before the lockdown joins `flows`. nft has
         // no per-program match: the IKE daemons are known by the system uids
         // they run as.
-        let handshake = crate::enforcement_planner::plan_vpn_handshake_permits(
-            stored,
-            &flows,
-            &crate::vpn_gateway_confirm::global_vpn_gateways().confirmed_addresses(stored),
-        );
+        let vpn_gateways = SUPPLIED_PLAN
+            .with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|plan| plan.facts.confirmed_vpn_gateways.clone())
+            })
+            .unwrap_or_else(|| {
+                crate::vpn_gateway_confirm::global_vpn_gateways().confirmed_addresses(stored)
+            });
+        let handshake =
+            crate::enforcement_planner::plan_vpn_handshake_permits(stored, &flows, &vpn_gateways);
         let ike = crate::enforcement_planner::plan_ike_service_permits(
             &flows,
             crate::enforcement_planner::IkeServiceMatch::AnyServiceProgram,
@@ -809,7 +1083,7 @@ impl ProductionPrincipalPlanSource {
         )>,
     ) {
         // A pre-flight plans a revision that is not in force.
-        if crate::applying_revision_overlay::previewing() {
+        if planning_without_publication() {
             return;
         }
         let Some(status) = self.conflicts.as_ref() else {
@@ -979,10 +1253,22 @@ impl ProductionPrincipalPlanSource {
     /// The main link's resolvers of both families, the only hosts the DNS
     /// permit may name; a v6-only network keeps its resolvers too.
     fn primary_dns(&self) -> Vec<std::net::IpAddr> {
-        self.service_accounts
-            .as_ref()
-            .map(|primary_dns| primary_dns())
-            .unwrap_or_default()
+        self.service_account_dns().unwrap_or_default()
+    }
+
+    fn service_account_dns(&self) -> Option<Vec<std::net::IpAddr>> {
+        SUPPLIED_PLAN
+            .with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|plan| plan.facts.service_account_dns.clone())
+            })
+            .unwrap_or_else(|| {
+                self.service_accounts
+                    .as_ref()
+                    .map(|primary_dns| primary_dns())
+            })
     }
 
     /// What policy may do about IPv6 for this principal's bindings.
@@ -1137,13 +1423,24 @@ impl ProductionPrincipalPlanSource {
         stored: &str,
         book: &nrr_domain::canonical::CanonicalRuleBook,
     ) -> &'static [std::net::Ipv4Addr] {
-        let Some(flag) = self.dns_via_secondary.as_ref() else {
-            return &[];
-        };
         if !self.is_route_table_owner(stored) {
             return &[];
         }
-        let setting_on = flag.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(setting_on) = SUPPLIED_PLAN
+            .with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|plan| plan.facts.dns_via_secondary)
+            })
+            .unwrap_or_else(|| {
+                self.dns_via_secondary
+                    .as_ref()
+                    .map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            })
+        else {
+            return &[];
+        };
         let names_hosts = !setting_on
             && crate::rule_host_index::RuleHostIndex::build(&book.secondary).names_any_host();
         crate::dns_egress::resolvers_via_tunnel(setting_on, names_hosts)
@@ -1290,7 +1587,7 @@ impl ProductionPrincipalPlanSource {
                     .iter()
                     .map(|ip| std::net::IpAddr::V6(*ip)),
             )
-            .chain(self.known_tunnel_servers(stored))
+            .chain(self.known_tunnel_servers(stored, policy))
             .collect();
         let routes = reading.routes().unwrap_or_default();
         let foreign: Vec<u32> = match reading.routes() {
@@ -1313,11 +1610,13 @@ impl ProductionPrincipalPlanSource {
         };
         let facts = NetworkRouteFacts::read(routes, adapters, tunnel, servers)
             .with_foreign_tunnels(routes, &foreign);
-        crate::kept_direct::publish(stored, &facts);
-        self.machine_read
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(stored.to_owned());
+        if !planning_without_publication() {
+            crate::kept_direct::publish(stored, &facts);
+            self.machine_read
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(stored.to_owned());
+        }
         facts
     }
 
@@ -1325,6 +1624,9 @@ impl ProductionPrincipalPlanSource {
     /// for [`Self::publish_pass_links`]. Nothing is recorded while the machine
     /// cannot be read: doubt is "not foreign".
     fn note_pass_links(&self, stored: &str, policy: &PerSidPolicySnapshot) {
+        if planning_without_publication() {
+            return;
+        }
         let Some(reading) = self.machine_reading() else {
             return;
         };
@@ -1389,6 +1691,11 @@ impl ProductionPrincipalPlanSource {
     /// The known servers join even while the links are unresolved: every use
     /// of a server here opens, and a stale one only permits a little more.
     fn exemptions_for(&self, stored: &str, policy: &PerSidPolicySnapshot) -> CatchAllExemptions {
+        if let Some(exemptions) =
+            SUPPLIED_PLAN.with(|state| state.borrow().as_ref().map(|plan| plan.exemptions.clone()))
+        {
+            return exemptions;
+        }
         let Some(reading) = self.machine_reading() else {
             return CatchAllExemptions::default();
         };
@@ -1413,17 +1720,7 @@ impl ProductionPrincipalPlanSource {
                 &mut exemptions,
             );
         }
-        for ip in self.known_tunnel_servers(stored) {
-            match ip {
-                std::net::IpAddr::V4(v4) if !exemptions.server_ips.contains(&v4) => {
-                    exemptions.server_ips.push(v4);
-                }
-                std::net::IpAddr::V6(v6) if !exemptions.server_ips_v6.contains(&v6) => {
-                    exemptions.server_ips_v6.push(v6);
-                }
-                _ => {}
-            }
-        }
+        extend_tunnel_servers(&mut exemptions, self.known_tunnel_servers(stored, policy));
         exemptions
     }
 
@@ -1431,6 +1728,9 @@ impl ProductionPrincipalPlanSource {
     /// exemptions have already left it out. Same latch as the Windows
     /// coordinator, named by the link the user bound.
     fn warn_too_wide_local_networks(&self, stored: &str, policy: &PerSidPolicySnapshot) {
+        if planning_without_publication() {
+            return;
+        }
         let Some(bus) = self.events.as_ref() else {
             return;
         };
@@ -1462,11 +1762,23 @@ impl ProductionPrincipalPlanSource {
     /// Note the tunnel servers this principal's links show live: the bound
     /// tunnel's host routes and the kernel tunnels' peers.
     fn remember_tunnel_servers(&self, stored: &str, policy: &PerSidPolicySnapshot) {
+        if planning_without_publication() {
+            return;
+        }
         let Some(sources) = self.tunnel_servers.as_ref() else {
             return;
         };
+        sources
+            .memory
+            .observe(stored, &self.live_tunnel_servers(policy));
+    }
+
+    fn live_tunnel_servers(&self, policy: &PerSidPolicySnapshot) -> Vec<std::net::Ipv4Addr> {
+        let Some(sources) = self.tunnel_servers.as_ref() else {
+            return Vec::new();
+        };
         let Some(reading) = self.machine_reading() else {
-            return;
+            return Vec::new();
         };
         let mut live = collect_exemptions(
             reading.routes().unwrap_or_default(),
@@ -1479,28 +1791,41 @@ impl ProductionPrincipalPlanSource {
             std::net::IpAddr::V4(v4) => Some(*v4),
             std::net::IpAddr::V6(_) => None,
         }));
-        sources.memory.observe(stored, &live);
+        live
     }
 
     /// The servers known beyond the live host routes: the kernel tunnels'
     /// peers and the ones remembered for this principal alone. Never an address a dropped connection
     /// named: a CDN front a rule host shares would become a hole in the guard.
     /// The only thing a drop may earn is the client's own process.
-    fn known_tunnel_servers(&self, stored: &str) -> Vec<std::net::IpAddr> {
+    fn known_tunnel_servers(
+        &self,
+        stored: &str,
+        policy: &PerSidPolicySnapshot,
+    ) -> Vec<std::net::IpAddr> {
+        if let Some(servers) = SUPPLIED_PLAN.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .map(|plan| plan.facts.known_tunnel_servers.clone())
+        }) {
+            return servers;
+        }
         let Some(sources) = self.tunnel_servers.as_ref() else {
             return Vec::new();
+        };
+        let remembered = if planning_without_publication() {
+            sources
+                .memory
+                .snapshot_after_observing(stored, &self.live_tunnel_servers(policy))
+        } else {
+            sources.memory.remembered(stored)
         };
         sources
             .pass_peers()
             .iter()
             .copied()
-            .chain(
-                sources
-                    .memory
-                    .remembered(stored)
-                    .into_iter()
-                    .map(std::net::IpAddr::V4),
-            )
+            .chain(remembered.into_iter().map(std::net::IpAddr::V4))
             .collect()
     }
 
@@ -1558,7 +1883,9 @@ impl ProductionPrincipalPlanSource {
     ) -> Vec<FlowRule> {
         let protocols = KillSwitchProtocols::from_bits(policy.kill_switch_protocols);
         if !(protocols.tcp || protocols.udp) {
-            self.network_hold_log.forget(stored);
+            if !planning_without_publication() {
+                self.network_hold_log.forget(stored);
+            }
             return Vec::new();
         }
         let mut pinned = Vec::new();
@@ -1586,7 +1913,9 @@ impl ProductionPrincipalPlanSource {
             pinned.push(ip);
         }
         let holds = NetworkHolds::for_pass(ownership, &pinned, || never_blocked(&spared.floor));
-        self.network_hold_log.note(stored, &holds);
+        if !planning_without_publication() {
+            self.network_hold_log.note(stored, &holds);
+        }
         plan_kill_switch_networks(stored, &holds, protocols)
     }
 
@@ -1602,7 +1931,9 @@ impl ProductionPrincipalPlanSource {
     ) -> Vec<FlowRule> {
         let (protected, _) = guarded_destinations(rule_flows, ownership, spared);
         let holds = NetworkHolds::for_pass(ownership, &protected, || never_blocked(&spared.floor));
-        self.network_hold_log.note(stored, &holds);
+        if !planning_without_publication() {
+            self.network_hold_log.note(stored, &holds);
+        }
         let protocols = KillSwitchProtocols::from_bits(policy.kill_switch_protocols);
         let mut flows = plan_fail_closed_destinations(stored, &protected, protocols);
         flows.extend(plan_fail_closed_networks(stored, &holds, protocols));
@@ -1614,7 +1945,7 @@ impl ProductionPrincipalPlanSource {
 /// `None` is "nothing routes or pins this principal's IPv6". A preview leaves
 /// the board alone, as on Windows.
 fn publish_ipv6_disposition(stored: &str, guard: Option<crate::enforcement_planner::Ipv6Guard>) {
-    if crate::applying_revision_overlay::previewing() {
+    if planning_without_publication() {
         return;
     }
     let board = crate::ipv6_disposition::global_ipv6_dispositions();
@@ -1654,7 +1985,7 @@ impl ProductionPrincipalPlanSource {
         ownership: &crate::address_ownership::AddressOwnership,
         spared: &Spared,
     ) {
-        if crate::applying_revision_overlay::previewing() {
+        if planning_without_publication() {
             return;
         }
         let Some(status) = self.shared_ip_exemptions.as_ref() else {
@@ -1695,9 +2026,17 @@ impl ProductionPrincipalPlanSource {
             plan_forwarded_flows_with_foreign, plan_service_account_flows_with_foreign,
             service_account_guard, ServiceAccountInput, ServiceAccountPosture,
         };
-        let Some(primary_dns) = self.service_accounts.as_ref() else {
+        let enabled = SUPPLIED_PLAN
+            .with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|plan| plan.facts.service_account_dns.is_some())
+            })
+            .unwrap_or_else(|| self.service_accounts.is_some());
+        if !enabled {
             return Vec::new();
-        };
+        }
         // Lowering keeps only the owner's; the others' would be built for nothing.
         if !self.is_route_table_owner(stored) {
             return Vec::new();
@@ -1737,7 +2076,7 @@ impl ProductionPrincipalPlanSource {
             )
             .filter_map(|(net, len)| nrr_shared::ip_block::IpBlock::new(net, len))
             .collect();
-        let dns = primary_dns();
+        let dns = self.primary_dns();
         let Some(guard) = service_account_guard(&ServiceAccountInput {
             is_route_table_owner: true,
             posture: Some(posture),
@@ -1749,7 +2088,9 @@ impl ProductionPrincipalPlanSource {
         }) else {
             return Vec::new();
         };
-        self.service_account_dns_log.note(&guard.dns_spared);
+        if !planning_without_publication() {
+            self.service_account_dns_log.note(&guard.dns_spared);
+        }
         // No per-program match on this platform: the service's own traffic
         // leaves by its mark, and the tunnel's servers are subtracted above.
         let foreign = self.foreign_tunnels_for(policy);
@@ -2910,6 +3251,61 @@ mod tests {
         assert_eq!(board.of(stored), Some(Ipv6Guard::Off));
     }
 
+    #[test]
+    fn preview_does_not_replace_the_inputs_used_by_first_contacts() {
+        let principal = user();
+        let stored = principal.as_stored();
+        let planner = source(Arc::new(OneSecondaryRule), Arc::new(Policy::armed()));
+        let _ = planner.plan_with_coverage(&principal, availability(true));
+        let live = planner.pass_inputs.last(stored).expect("live inputs");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let conn = rusqlite::Connection::open(dir.path().join("state.db")).expect("open");
+        {
+            let _preview =
+                crate::applying_revision_overlay::preview_on_this_thread(&conn, stored, "{}");
+            let _ = planner.plan_with_coverage(&principal, availability(true));
+        }
+        let after = planner
+            .pass_inputs
+            .last(stored)
+            .expect("live inputs remain");
+        assert!(Arc::ptr_eq(&live, &after), "preview replaced live inputs");
+    }
+
+    #[test]
+    fn preview_spares_live_tunnel_servers_without_remembering_them() {
+        struct Peers;
+        impl TunnelEndpointSource for Peers {
+            fn tunnel_endpoints(&self) -> Vec<IpAddr> {
+                vec![IpAddr::V4(SERVER)]
+            }
+        }
+        let (api, links) = machine(false);
+        let memory = remembering(Vec::new());
+        let planner = source(Arc::new(OneSecondaryRule), Arc::new(Policy::armed()))
+            .with_machine_facts(
+                api as Arc<dyn nrr_platform_api::route_table::RouteTablePort>,
+                links as Arc<dyn nrr_platform_api::adapters::AdapterEventSource>,
+            )
+            .with_tunnel_servers(Arc::clone(&memory), Some(Arc::new(Peers)));
+        let principal = user();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let conn = rusqlite::Connection::open(dir.path().join("state.db")).expect("open");
+        let preview = {
+            let _preview = crate::applying_revision_overlay::preview_on_this_thread(
+                &conn,
+                principal.as_stored(),
+                "{}",
+            );
+            planner.plan_with_coverage(&principal, availability(true))
+        };
+        assert!(memory.snapshot_for(principal.as_stored()).is_empty());
+        let live = planner.plan_with_coverage(&principal, availability(true));
+        assert!(live.is_some(), "fixture must produce a plan");
+        assert_eq!(preview, live, "preview must still spare the live server");
+        assert_eq!(memory.snapshot_for(principal.as_stored()), vec![SERVER]);
+    }
+
     /// While the tunnel is up the guard is the pin, not a block.
     #[test]
     fn a_live_secondary_needs_no_fail_closed_blocks() {
@@ -2943,6 +3339,279 @@ mod tests {
             coverage.kill_switch_complete,
             "split mode with per-IP blocking is fully covered here",
         );
+    }
+
+    #[test]
+    fn supplied_database_and_dns_inputs_do_not_fall_back_to_live_policy_or_book() {
+        let subject = user();
+        let planner = source(Arc::new(NoRules), Arc::new(NoPolicy));
+        let (actual, coverage) = planner
+            .plan_with_supplied_inputs(
+                &subject,
+                availability(false),
+                supplied_inputs(Policy::armed(), MachineReading::empty()),
+            )
+            .expect("supplied policy and book produce a plan");
+        let (expected, expected_coverage) =
+            source(Arc::new(OneSecondaryRule), Arc::new(Policy::armed()))
+                .with_machine_facts(
+                    Arc::new(nrr_platform_api::MockWindowsApi::new()),
+                    Arc::new(nrr_platform_api::adapters::MockAdapterEventSource::new()),
+                )
+                .plan_with_coverage(&subject, availability(false))
+                .expect("ordinary plan on a readable empty machine");
+        assert_eq!(actual, expected);
+        assert_eq!(coverage, expected_coverage);
+        assert!(planner.pass_inputs.last(subject.as_stored()).is_none());
+        assert!(!planning_without_publication());
+    }
+
+    fn supplied_inputs(policy: Policy, machine: MachineReading) -> SuppliedPlanInputs {
+        use crate::fqdn_cache_lookup::FqdnCacheSnapshot;
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::MigrationRunner;
+        use nrr_storage::store::SqliteCacheStore;
+
+        let subject = user();
+        let policy = policy
+            .load_for_sid(subject.as_stored())
+            .expect("fixture policy");
+        let runner = SqliteMigrationRunner::for_cache_db(
+            rusqlite::Connection::open_in_memory().expect("fixture cache"),
+        );
+        runner.run_pending_migrations().expect("fixture migration");
+        let cache = Mutex::new(SqliteCacheStore::new(
+            runner.into_connection(),
+            nrr_domain::decision_lookup::FreshnessThresholds::default_production(),
+        ));
+        SuppliedPlanInputs {
+            policy,
+            rules: OneSecondaryRule.active_rules().expect("fixture book"),
+            rules_are_baseline: true,
+            dns_snapshot: Arc::new(FqdnCacheSnapshot::take(&cache, None)),
+            machine,
+            route_table_owner: Some(subject.clone()),
+            facts: SuppliedPlanFacts {
+                principal: subject,
+                known_tunnel_servers: Vec::new(),
+                confirmed_vpn_gateways: Vec::new(),
+                service_account_dns: None,
+                dns_via_secondary: None,
+                local_networks: None,
+            },
+        }
+    }
+
+    #[test]
+    fn supplied_dns_routing_and_tunnel_peers_ignore_live_sources() {
+        use nrr_platform_api::adapters::AdapterEventSource;
+        use nrr_platform_api::route_table::RouteTablePort;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Peers;
+        impl TunnelEndpointSource for Peers {
+            fn tunnel_endpoints(&self) -> Vec<IpAddr> {
+                vec![IpAddr::V4(SERVER)]
+            }
+        }
+
+        let subject = user();
+        let (routes, adapters) = machine(false);
+        let snapshot = MachineReading::new(
+            routes.get_ip_forward_table(),
+            adapters.enumerate_all(),
+            |_| false,
+        );
+        let dns_flag = Arc::new(AtomicBool::new(true));
+        let planner = source(
+            Arc::new(OneSecondaryRule),
+            Arc::new(Policy::prefer_secondary()),
+        )
+        .with_machine_facts(routes, adapters)
+        .with_dns_via_secondary(Arc::clone(&dns_flag))
+        .with_tunnel_servers(remembering(Vec::new()), Some(Arc::new(Peers)));
+        let fixed_peer = Ipv4Addr::new(203, 0, 113, 70);
+        let mut inputs = supplied_inputs(Policy::prefer_secondary(), snapshot);
+        inputs.facts.known_tunnel_servers = vec![IpAddr::V4(fixed_peer)];
+        let (supplied, _) = planner
+            .plan_with_supplied_inputs(&subject, availability(true), inputs)
+            .expect("supplied IP rule");
+        let live = || {
+            planner
+                .plan_with_coverage(&subject, availability(true))
+                .expect("ordinary IP rule")
+                .0
+        };
+        let carries_resolver = |plan: &EnforcementPlan| {
+            plan.routes.iter().any(|route| {
+                route.dst == DstMatch::HostV4(crate::dns_egress::PUBLIC_DNS_SERVERS[0])
+            })
+        };
+        let ordinary = live();
+        assert!(carries_resolver(&ordinary));
+        dns_flag.store(false, Ordering::Relaxed);
+        assert!(!carries_resolver(&live()));
+        assert!(exempts(&ordinary, DstMatch::HostV4(SERVER)));
+        assert!(!carries_resolver(&supplied));
+        assert!(!exempts(&supplied, DstMatch::HostV4(SERVER)));
+        assert!(exempts(&supplied, DstMatch::HostV4(fixed_peer)));
+    }
+
+    #[test]
+    fn supplied_plan_refuses_app_rules_without_an_observation_snapshot() {
+        use nrr_domain::canonical::{CanonicalAppMatch, CanonicalAppPattern};
+
+        let subject = user();
+        let mut inputs = supplied_inputs(Policy::armed(), MachineReading::empty());
+        let mut app_rule = secondary_rule(CanonicalAddressMatch::ExactIp(SECONDARY_HOST.into()));
+        app_rule.app_match = Some(CanonicalAppMatch {
+            pattern: CanonicalAppPattern::Exact("app".into()),
+            include_child_processes: false,
+            override_requested: false,
+        });
+        inputs.rules.rule_book.primary = CanonicalRuleSet::from_rules(vec![app_rule]);
+        let planner = source(Arc::new(NoRules), Arc::new(NoPolicy));
+        assert!(planner
+            .plan_with_supplied_inputs(&subject, availability(true), inputs)
+            .is_none());
+    }
+
+    #[test]
+    fn supplied_public_v6_checks_agreed_answers_against_the_supplied_book() {
+        use crate::route_coordinator::LocalNetworkPolicy;
+        use nrr_platform_api::adapters::AdapterEventSource;
+        use nrr_platform_api::route_table::RouteTablePort;
+
+        let subject = user();
+        let (api, adapters) = machine(true);
+        let mut routes = api.get_ip_forward_table().expect("fixture routes");
+        routes.push(nrr_platform_api::RouteEntry {
+            destination: IpAddr::V6(PUBLIC_V6.0),
+            prefix_length: PUBLIC_V6.1,
+            next_hop: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            interface_index: 2,
+            metric: 0,
+            is_ours: false,
+            table: nrr_platform_api::RouteTableRef::Main,
+        });
+        api.set_route_table(routes.clone());
+        let reading = MachineReading::new(Ok(routes), adapters.enumerate_all(), |_| false);
+        let network = nrr_shared::ip_block::IpBlock::new(IpAddr::V6(PUBLIC_V6.0), PUBLIC_V6.1)
+            .expect("fixture network");
+        let live_networks = crate::local_network_source::PolicyLocalNetworkSource::new(
+            api.clone(),
+            adapters.clone(),
+            Arc::new(Policy::prefer_secondary()),
+            Arc::new(OneSecondaryRule),
+            Arc::new(crate::fqdn_cache_lookup::MockFqdnCacheLookup::default()),
+            Arc::new(move |_: &str| LocalNetworkPolicy {
+                answers_v6: vec![(network, false)],
+                ..LocalNetworkPolicy::default()
+            }),
+        );
+        let planner = source(
+            Arc::new(OneSecondaryRule),
+            Arc::new(Policy::prefer_secondary()),
+        )
+        .with_machine_facts(api, adapters)
+        .with_local_networks(Arc::new(live_networks));
+        let live = planner
+            .plan_with_coverage(&subject, availability(true))
+            .expect("live")
+            .0;
+        assert!(!exempts(&live, public_prefix()));
+
+        let fixed = || {
+            let mut inputs = supplied_inputs(Policy::prefer_secondary(), reading.clone());
+            inputs.facts.local_networks = Some(LocalNetworkPolicy {
+                answers_v6: vec![(network, true)],
+                ..LocalNetworkPolicy::default()
+            });
+            inputs
+        };
+        let supplied = planner
+            .plan_with_supplied_inputs(&subject, availability(true), fixed())
+            .expect("supplied")
+            .0;
+        assert!(exempts(&supplied, public_prefix()));
+
+        let mut with_overlap = fixed();
+        with_overlap.rules.rule_book.primary = CanonicalRuleSet::from_rules(vec![secondary_rule(
+            CanonicalAddressMatch::ExactIp(IpAddr::V6(PUBLIC_V6.0)),
+        )]);
+        let supplied = planner
+            .plan_with_supplied_inputs(&subject, availability(true), with_overlap)
+            .expect("supplied with overlapping rule")
+            .0;
+        assert!(!exempts(&supplied, public_prefix()));
+    }
+
+    #[test]
+    fn supplied_machine_is_unchanged_when_live_links_and_routes_disappear() {
+        use nrr_platform_api::adapters::AdapterEventSource;
+        use nrr_platform_api::route_table::RouteTablePort;
+
+        let (routes, adapters) = machine(true);
+        let snapshot = MachineReading::new(
+            routes.get_ip_forward_table(),
+            adapters.enumerate_all(),
+            |_| false,
+        );
+        let subject = user();
+        let planner = source(
+            Arc::new(OneSecondaryRule),
+            Arc::new(Policy::prefer_secondary()),
+        )
+        .with_machine_facts(routes.clone(), adapters.clone());
+        let supplied = || {
+            planner
+                .plan_with_supplied_inputs(
+                    &subject,
+                    availability(true),
+                    supplied_inputs(Policy::prefer_secondary(), snapshot.clone()),
+                )
+                .expect("complete supplied machine")
+        };
+        let live = || {
+            planner
+                .plan_with_coverage(&subject, availability(true))
+                .expect("ordinary plan")
+        };
+        let before = supplied();
+        assert!(exempts(&before.0, DstMatch::HostV4(SERVER)));
+        assert_eq!(before, live());
+        routes.set_route_table(Vec::new());
+        adapters.adapters.lock().expect("fixture adapters").clear();
+        planner
+            .machine
+            .as_ref()
+            .expect("fixture machine")
+            .reading
+            .lock()
+            .expect("fixture reading")
+            .take();
+        assert!(!exempts(&live().0, DstMatch::HostV4(SERVER)));
+        assert_eq!(supplied(), before);
+    }
+
+    #[test]
+    fn supplied_machine_rejects_an_unreadable_route_table() {
+        let planner = source(Arc::new(OneSecondaryRule), Arc::new(Policy::armed()));
+        let machine = MachineReading::new(
+            Err(nrr_platform_api::PlatformError::Transient {
+                operation: "get routes",
+                detail: "fixture failure".to_owned(),
+            }),
+            Ok(Vec::new()),
+            |_| false,
+        );
+        assert!(planner
+            .plan_with_supplied_inputs(
+                &user(),
+                availability(false),
+                supplied_inputs(Policy::armed(), machine),
+            )
+            .is_none());
     }
 
     /// A tunnel host inside a main-link network: the narrower rule carries

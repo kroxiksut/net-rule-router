@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
@@ -9,6 +10,8 @@ ColumnLayout {
     id: panel
     property var root
     property var policy: null
+    property var browserInventory: null
+    property int inventorySerial: 0
     property bool loading: false
     property int requestSerial: 0
     property bool saving: false
@@ -22,6 +25,31 @@ ColumnLayout {
     property bool countryEdited: false
     readonly property var modes: ["unknown", "browser-default", "configured", "follow-route"]
     spacing: root.uiTheme.spacingMd
+
+    function refreshInventory() {
+        inventorySerial += 1
+        var serial = inventorySerial
+        browserInventory = null
+        if (!root || !root.rpc || !root.rpc.bridge || typeof root.rpc.bridge.rpcBrowserInventory !== "function") return
+        var corr = root.rpc.bridge.rpcBrowserInventory()
+        if (!corr) return
+        root.rpc.registerRpcCallback(corr, function(ok, payload) {
+            if (serial === panel.inventorySerial && ok && payload && Array.isArray(payload.profiles))
+                panel.browserInventory = payload
+        })
+    }
+
+    function browserName(name) {
+        var names = { chrome: "Chrome", edge: "Edge", chromium: "Chromium", firefox: "Firefox" }
+        return names[name] || name
+    }
+
+    function extensionText(state) {
+        if (state === "enabled") return root.tr("settings.browser-extension.entry-enabled", "Listed active")
+        if (state === "disabled") return root.tr("settings.browser-extension.entry-disabled", "Listed inactive")
+        if (state === "not-listed") return root.tr("settings.browser-extension.entry-not-listed", "Not listed in this profile")
+        return root.tr("settings.browser-extension.entry-unknown", "Unknown")
+    }
 
     function refreshPolicy() {
         requestSerial += 1
@@ -121,13 +149,14 @@ ColumnLayout {
         if (root && typeof root.setRevertCallback === "function")
             root.setRevertCallback("browser-extension", function() { panel.dirty = false; panel.refreshPolicy() })
         refreshPolicy()
+        refreshInventory()
     }
     Component.onDestruction: {
         if (root && typeof root.setUnsavedChanges === "function") root.setUnsavedChanges("browser-extension", false)
         if (root && typeof root.setRevertCallback === "function") root.setRevertCallback("browser-extension", null)
     }
     onVisibleChanged: {
-        if (visible && requestSerial > 0 && !dirty) refreshPolicy()
+        if (visible && requestSerial > 0 && !dirty) { refreshPolicy(); refreshInventory() }
         else if (!visible) {
             requestSerial += 1
             if (saving) { saving = false; saveMessage = root.tr("settings.browser-extension.save-failed", "Could not save settings. Reload and try again.") }
@@ -296,12 +325,50 @@ ColumnLayout {
     GroupBox {
         Layout.fillWidth: true
         title: panel.root.tr("settings.browser-extension.browsers", "Browsers")
-        Label {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            wrapMode: Text.WordWrap
-            color: panel.root.mutedTextColor
-            text: panel.root.tr("settings.browser-extension.browsers-unknown", "Browser and extension status is not available yet.")
+        ColumnLayout {
+            anchors.fill: parent
+            Repeater {
+                model: panel.browserInventory ? panel.browserInventory.profiles : []
+                delegate: Label {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    color: panel.root.textColor
+                    text: panel.browserName(modelData.browser) + " · " + modelData.profile + " — " + panel.extensionText(modelData.extension)
+                        + (modelData.extension === "not-listed" ? "\n" + panel.root.tr("settings.browser-extension.install-guidance", "Consider installing the NRR extension after checking the browser's extension page.") : "")
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: panel.root.mutedTextColor
+                text: panel.root.tr("settings.browser-extension.inventory-note", "Chromium checks the development ID; store IDs may differ. Profile entries do not confirm a connection to NRR or applied settings.")
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: panel.root.mutedTextColor
+                text: panel.root.tr("settings.browser-extension.connection-unverified", "Connection to NRR: not verified")
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: panel.root.mutedTextColor
+                text: panel.root.tr("settings.browser-extension.application-unverified", "Browser settings applied: not verified")
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: panel.root.mutedTextColor
+                visible: !panel.browserInventory || panel.browserInventory.incomplete || panel.browserInventory.profiles.length === 0
+                text: panel.root.tr("settings.browser-extension.browsers-unknown", "Browser and extension status is not available for all profiles.")
+            }
+            ThemedButton {
+                theme: panel.root.uiTheme
+                text: panel.root.tr("settings.browser-extension.reload", "Reload")
+                onClicked: panel.refreshInventory()
+            }
         }
     }
 }

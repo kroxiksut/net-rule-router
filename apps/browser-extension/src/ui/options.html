@@ -89,6 +89,12 @@
           <button id="add-profile" class="primary" type="button" aria-controls="profile-form" aria-expanded="false" data-i18n="add_site_profile"></button>
         </div>
         <div class="panel site-list-panel">
+          <h2 data-i18n="regional_profile_title"></h2>
+          <p class="help" data-i18n="regional_profile_scope"></p>
+          <p id="regional-profile-status" role="status"></p>
+          <button type="button" id="regional-profile-toggle" data-i18n="regional_profile_enable" disabled></button>
+        </div>
+        <div class="panel site-list-panel">
         <div class="site-toolbar">
           <label for="profile-search" data-i18n="search_site_profiles"></label>
           <input id="profile-search" type="search" maxlength="253" autocomplete="off">
@@ -100,6 +106,7 @@
             <option value="secondary" data-i18n="sites_secondary"></option>
           </select>
         </div>
+        <p class="help" data-i18n="sites_assignments_read_only"></p>
         <p id="site-assignments-status" class="help" role="status" data-i18n="sites_assignments_unavailable"></p>
         <p id="empty-profiles" class="empty-state" data-i18n="sites_empty"></p>
         <p id="no-profile-matches" class="muted" role="status" data-i18n="no_site_profile_matches" hidden></p>
@@ -131,7 +138,11 @@
             </div>
           </div>
           <p class="help" data-i18n="system_override_help"></p>
-          <div class="actions"><button class="primary" type="submit" data-i18n="save_apply"></button><button id="cancel-profile" type="button" data-i18n="cancel_site_profile"></button></div>
+          <div class="actions">
+            <button class="primary" type="submit" data-i18n="save_apply"></button>
+            <button id="edit-site-timezone" type="button" data-i18n="timezone" hidden></button>
+            <button id="cancel-profile" type="button" data-i18n="cancel_site_profile"></button>
+          </div>
         </form>
         <details id="site-timezone-panel" class="panel site-timezone-panel" hidden>
           <summary data-i18n="site_timezone_title"></summary>
@@ -148,7 +159,8 @@
             <label for="timezone-host" data-i18n="hostname"></label>
             <input id="timezone-host" name="host" type="text" maxlength="253" required spellcheck="false" autocomplete="off">
             <label for="site-timezone-value" data-i18n="timezone"></label>
-            <input id="site-timezone-value" name="timezone" type="text" maxlength="127" placeholder="America/Toronto" spellcheck="false" autocomplete="off">
+            <input id="site-timezone-value" name="timezone" type="text" maxlength="127" aria-describedby="site-timezone-input-help" spellcheck="false" autocomplete="off">
+            <p id="site-timezone-input-help" class="help" data-i18n="site_timezone_input_help"></p>
             <p id="site-timezone-nrr" class="muted" role="status" hidden></p>
             <div class="actions">
               <button type="button" id="copy-nrr-timezone" data-i18n="site_timezone_from_nrr" hidden></button>

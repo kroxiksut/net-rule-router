@@ -96,7 +96,11 @@ param(
     # whole, so an unset value never leaves a parameter without its argument.
     # A Windows path cannot hold `|`.
     [Parameter()]
-    [string] $ProvisionSpec
+    [string] $ProvisionSpec,
+
+    # Separate framed argument so an account cannot alter the rule-file spec.
+    [Parameter()]
+    [string] $ManagedOwnerSpec
 )
 
 $ErrorActionPreference = 'Stop'
@@ -505,6 +509,23 @@ switch ($Action) {
                 @('--settings', $Settings), @('--secondary-unset', $SecondaryUnset))) {
             if ($pair[1] -and $pair[1].Trim()) { $stage += @($pair[0], $pair[1].Trim()) }
         }
+        $managedOwner = ''
+        if ($ManagedOwnerSpec -and $ManagedOwnerSpec -ne 'owner=|') {
+            if (-not $ManagedOwnerSpec.StartsWith('owner=', [StringComparison]::Ordinal) -or
+                -not $ManagedOwnerSpec.EndsWith('|', [StringComparison]::Ordinal)) {
+                Write-Host 'Invalid managed owner argument.'
+                $exitCode = 14
+                break
+            }
+            $managedOwner = $ManagedOwnerSpec.Substring(6, $ManagedOwnerSpec.Length - 7).Trim()
+            if ($managedOwner.Length -eq 0 -or $managedOwner.Length -gt 256 -or
+                $managedOwner -match '["|\x00-\x1f]' -or $managedOwner.EndsWith('\')) {
+                Write-Host 'Invalid managed owner argument.'
+                $exitCode = 14
+                break
+            }
+            $stage += @('--managed-owner', $managedOwner)
+        }
         if ($stage.Count -eq 0) { break }
         $service = Join-Path $installDir 'nrr-service.exe'
         if (-not (Test-Path -LiteralPath $service)) {
@@ -512,7 +533,11 @@ switch ($Action) {
             $exitCode = 14
             break
         }
-        Write-Host "==> nrr-service provision-stage $($stage -join ' ')"
+        if ($managedOwner) {
+            Write-Host '==> nrr-service provision-stage (managed owner requested)'
+        } else {
+            Write-Host "==> nrr-service provision-stage $($stage -join ' ')"
+        }
         $exitCode = Invoke-NativeCommand -FilePath $service -ArgumentList (@('provision-stage') + $stage)
     }
     'Rollback' {

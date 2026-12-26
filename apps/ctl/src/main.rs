@@ -8,9 +8,9 @@ use std::process::ExitCode;
 use nrr_platform_api::service_control::{ServiceControlError, ServiceStatusReport};
 use nrr_shared::ipc_payloads::{
     CtlConnectionPreviewRequest, CtlConnectionProposeRequest, CtlDiagnosticEventsRequest,
-    CtlRuleType, CtlRulesPreviewRequest, CtlSavedBinding, CtlSavedBindings,
-    CtlSnapshotInterfacesResponse, DnsObservationGetResponse, DnsObservationStatus,
-    RulesListResponse,
+    CtlRuleAction, CtlRuleMatchType, CtlRuleType, CtlRulesPreviewRequest, CtlSavedBinding,
+    CtlSavedBindings, CtlSecurityAckRequest, CtlSnapshotInterfacesResponse,
+    DnsObservationGetResponse, DnsObservationStatus, RulesListResponse,
 };
 use nrr_shared::ipc_transport::IPC_MAX_MESSAGE_BYTES;
 use serde_json::{json, Value};
@@ -159,6 +159,7 @@ fn connections_response(snapshot: Option<CtlSnapshotInterfacesResponse>) -> Resp
             json!({
                 "id": adapter.persistent_id,
                 "name": adapter.adapter_name,
+                "assignment_name": adapter.name,
                 "state": adapter.oper_status,
                 "usable": adapter.usable,
                 "selected_role": role,
@@ -172,6 +173,7 @@ fn connections_response(snapshot: Option<CtlSnapshotInterfacesResponse>) -> Resp
             "source": snapshot.data_source,
             "connections": rows,
             "saved_bindings": saved,
+            "saved_policy_fingerprint": response.saved_policy_fingerprint,
             "saved_bindings_source": "separate-policy-read",
             "reported_fail_closed_active": snapshot.secondary.map(|state| state.fail_closed_active),
         }),
@@ -227,6 +229,7 @@ fn dns_response(
                 "dns.check",
                 json!({
                     "status": "complete",
+                    "ticket": observation.ticket,
                     "readiness": observation.readiness,
                     "secondary_readiness": observation.secondary_readiness,
                 }),
@@ -387,20 +390,105 @@ fn connection_unbind_propose_response(role: &str, fingerprint: &str) -> Response
     }
 }
 fn rules_preview_response(route: &str, kind: &str, value: &str, base_revision: &str) -> Response {
+    let rule_type = match kind {
+        "domain" => CtlRuleType::Domain,
+        "delete" => CtlRuleType::Delete,
+        "enable" => CtlRuleType::Enable,
+        "disable" => CtlRuleType::Disable,
+        _ => return Response::error("rules.preview", 2, "invalid-argument"),
+    };
+    rules_proposal_response(
+        route,
+        rule_type,
+        value,
+        RuleChange::default(),
+        base_revision,
+    )
+}
+
+#[derive(Default)]
+struct RuleChange<'a> {
+    match_type: Option<&'a str>,
+    match_value: Option<&'a str>,
+    action: Option<CtlRuleAction>,
+    comment: Option<&'a str>,
+}
+
+fn rules_proposal_response(
+    route: &str,
+    rule_type: CtlRuleType,
+    value: &str,
+    change: RuleChange<'_>,
+    base_revision: &str,
+) -> Response {
+    let RuleChange {
+        match_type,
+        match_value,
+        action,
+        comment,
+    } = change;
     let route = match route {
         "primary" => nrr_shared::RouteRole::Primary,
         "secondary" => nrr_shared::RouteRole::Secondary,
         _ => return Response::error("rules.preview", 2, "invalid-route"),
     };
-    let rule_type = match kind {
-        "domain" => CtlRuleType::Domain,
-        "delete" if !base_revision.is_empty() => CtlRuleType::Delete,
-        _ => return Response::error("rules.preview", 2, "invalid-argument"),
+    let match_type = match match_type {
+        Some(slug) => match CtlRuleMatchType::from_slug(slug) {
+            Some(kind) => Some(kind),
+            None => return Response::error("rules.preview", 2, "invalid-argument"),
+        },
+        None => None,
     };
-    if value.is_empty()
-        || value.len() > 253
-        || value.chars().any(char::is_control)
+    let shape_valid = match rule_type {
+        CtlRuleType::Domain => {
+            match_type.is_none() && match_value.is_none() && action.is_none() && comment.is_none()
+        }
+        CtlRuleType::Add => {
+            match_type.is_some() && match_value.is_none() && action.is_none() && comment.is_none()
+        }
+        CtlRuleType::Edit => {
+            match_type.is_some()
+                && match_value.is_some()
+                && action.is_none()
+                && comment.is_none()
+                && !base_revision.is_empty()
+        }
+        CtlRuleType::Delete | CtlRuleType::Enable | CtlRuleType::Disable => {
+            match_type.is_none()
+                && match_value.is_none()
+                && action.is_none()
+                && comment.is_none()
+                && !base_revision.is_empty()
+        }
+        CtlRuleType::SetAction => {
+            match_type.is_none()
+                && match_value.is_none()
+                && action.is_some()
+                && comment.is_none()
+                && !base_revision.is_empty()
+        }
+        CtlRuleType::SetComment => {
+            match_type.is_none()
+                && match_value.is_none()
+                && action.is_none()
+                && comment.is_some()
+                && !base_revision.is_empty()
+        }
+    };
+    let valid_text = |text: &str, max: usize| {
+        !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+    };
+    let value_limit = if rule_type == CtlRuleType::Add {
+        4096
+    } else {
+        253
+    };
+    if !shape_valid
+        || !valid_text(value, value_limit)
+        || match_value.is_some_and(|text| !valid_text(text, 4096))
+        || comment.is_some_and(|text| text.len() > 512 || text.chars().any(char::is_control))
         || base_revision.len() > 64
+        || base_revision.chars().any(char::is_control)
     {
         return Response::error("rules.preview", 2, "invalid-argument");
     }
@@ -409,6 +497,10 @@ fn rules_preview_response(route: &str, kind: &str, value: &str, base_revision: &
         rule_type,
         value: value.to_owned(),
         base_revision: base_revision.to_owned(),
+        match_type,
+        match_value: match_value.map(str::to_owned),
+        action,
+        comment: comment.map(str::to_owned),
     };
     match platform::preview_rules(request) {
         Ok(preview) => Response::success("rules.preview", json!(preview)),
@@ -443,6 +535,24 @@ fn run_with_summary(
     >,
 ) -> Response {
     match args {
+        [command, subcommand, alert_id] if command == "security" && subcommand == "ack-preview" => {
+            if alert_id.trim().is_empty()
+                || alert_id.len() > 1024
+                || alert_id.chars().any(char::is_control)
+            {
+                return Response::error("security.ack-preview", 2, "invalid-alert-id");
+            }
+            match platform::preview_security_ack(CtlSecurityAckRequest {
+                alert_id: alert_id.clone(),
+            }) {
+                Ok(preview) => Response::success("security.ack-preview", json!(preview)),
+                Err(code) => Response::error(
+                    "security.ack-preview",
+                    if code == "access-denied" { 3 } else { 5 },
+                    code,
+                ),
+            }
+        }
         [command, subcommand] if command == "security" && subcommand == "alerts" => {
             match platform::read_security_alerts() {
                 Ok(alerts) => Response::success("security.alerts", json!(alerts)),
@@ -526,10 +636,99 @@ fn run_with_summary(
         [command, subcommand, route, kind, value, flag, base]
             if command == "rules"
                 && subcommand == "preview"
-                && (kind == "domain" || kind == "delete")
+                && matches!(kind.as_str(), "domain" | "delete" | "enable" | "disable")
                 && flag == "--base-revision" =>
         {
             rules_preview_response(route, kind, value, base)
+        }
+        [command, subcommand, route, op, kind, value, flag, base]
+            if command == "rules"
+                && subcommand == "preview"
+                && op == "add"
+                && flag == "--base-revision" =>
+        {
+            rules_proposal_response(
+                route,
+                CtlRuleType::Add,
+                value,
+                RuleChange {
+                    match_type: Some(kind),
+                    ..RuleChange::default()
+                },
+                base,
+            )
+        }
+        [command, subcommand, route, op, kind, value, flag]
+            if command == "rules"
+                && subcommand == "preview"
+                && op == "add"
+                && flag == "--no-rules" =>
+        {
+            rules_proposal_response(
+                route,
+                CtlRuleType::Add,
+                value,
+                RuleChange {
+                    match_type: Some(kind),
+                    ..RuleChange::default()
+                },
+                "",
+            )
+        }
+        [command, subcommand, route, op, id, kind, value, flag, base]
+            if command == "rules"
+                && subcommand == "preview"
+                && op == "edit"
+                && flag == "--base-revision" =>
+        {
+            rules_proposal_response(
+                route,
+                CtlRuleType::Edit,
+                id,
+                RuleChange {
+                    match_type: Some(kind),
+                    match_value: Some(value),
+                    ..RuleChange::default()
+                },
+                base,
+            )
+        }
+        [command, subcommand, route, op, id, action, flag, base]
+            if command == "rules"
+                && subcommand == "preview"
+                && op == "action"
+                && flag == "--base-revision" =>
+        {
+            match CtlRuleAction::from_slug(action) {
+                Some(action) => rules_proposal_response(
+                    route,
+                    CtlRuleType::SetAction,
+                    id,
+                    RuleChange {
+                        action: Some(action),
+                        ..RuleChange::default()
+                    },
+                    base,
+                ),
+                None => Response::error("rules.preview", 2, "invalid-argument"),
+            }
+        }
+        [command, subcommand, route, op, id, comment, flag, base]
+            if command == "rules"
+                && subcommand == "preview"
+                && op == "comment"
+                && flag == "--base-revision" =>
+        {
+            rules_proposal_response(
+                route,
+                CtlRuleType::SetComment,
+                id,
+                RuleChange {
+                    comment: Some(comment),
+                    ..RuleChange::default()
+                },
+                base,
+            )
         }
         [command, subcommand, route, kind, value, flag]
             if command == "rules"
@@ -556,7 +755,7 @@ fn run_with_summary(
         ),
         [command] if command == "help" || command == "--help" => Response::success(
             "help",
-            json!({ "commands": ["status", "security status", "security alerts", "build-info", "connections list", "connections preview <primary|secondary> <adapter-id>", "connections preview <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections propose <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections unbind-propose <primary|secondary> [--expect-fingerprint <fingerprint>]", "connections confirm (token on stdin)", "rules list", "rules preview <primary|secondary> domain <domain> (--base-revision <revision>|--no-rules)", "rules preview <primary|secondary> delete <rule-id> --base-revision <revision>", "rules confirm (token on stdin)", "dns check", "events list", "events list --cursor <cursor>", "help"] }),
+            json!({ "commands": ["status", "security status", "security alerts", "security ack-preview <alert-id>", "security ack-confirm (token on stdin)", "build-info", "connections list", "connections preview <primary|secondary> <adapter-id>", "connections preview <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections propose <primary|secondary> <adapter-id> --expect-fingerprint <fingerprint>", "connections unbind-propose <primary|secondary> [--expect-fingerprint <fingerprint>]", "connections confirm (token on stdin)", "rules list", "rules preview <primary|secondary> domain <domain> (--base-revision <revision>|--no-rules)", "rules preview <primary|secondary> delete <rule-id> --base-revision <revision>", "rules preview <primary|secondary> add <kind> <value> (--base-revision <revision>|--no-rules)", "rules preview <primary|secondary> edit <rule-id> <kind> <value> --base-revision <revision>", "rules preview <primary|secondary> enable|disable <rule-id> --base-revision <revision>", "rules preview <primary|secondary> action <rule-id> <route|block|verify-primary> --base-revision <revision>", "rules preview <primary|secondary> comment <rule-id> <text> --base-revision <revision>", "rules confirm (token on stdin)", "dns check", "events list", "events list --cursor <cursor>", "help"] }),
         ),
         _ => Response::error("unknown", 2, "invalid-command"),
     }
@@ -580,6 +779,22 @@ fn main() -> ExitCode {
             .map(|arg| arg.into_string().ok())
             .collect();
         match args {
+            Some(args) if args.as_slice() == ["security", "ack-confirm"] => {
+                let mut token = String::new();
+                if io::stdin().take(130).read_to_string(&mut token).is_err()
+                    || token.trim().is_empty()
+                    || token.trim().len() > 128
+                {
+                    Response::error("security.ack-confirm", 2, "invalid-token")
+                } else {
+                    match platform::confirm_security_ack(token.trim()) {
+                        Ok(()) => {
+                            Response::success("security.ack-confirm", json!({"state":"completed"}))
+                        }
+                        Err(code) => Response::error("security.ack-confirm", 5, code),
+                    }
+                }
+            }
             Some(args) if args.as_slice() == ["rules", "confirm"] => {
                 let mut token = String::new();
                 if io::stdin().take(130).read_to_string(&mut token).is_err()
@@ -631,6 +846,86 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completed_dns_check_identifies_the_service_observation() {
+        let observation = DnsObservationGetResponse {
+            ticket: nrr_shared::ipc_payloads::DnsObservationTicket {
+                instance_id: "service-instance".into(),
+                check_id: 42,
+            },
+            status: DnsObservationStatus::Complete,
+            readiness: Some(Default::default()),
+            secondary_readiness: None,
+        };
+        let response = dns_response(Ok(observation));
+        assert_eq!(
+            response.body["result"]["ticket"]["instance-id"],
+            "service-instance"
+        );
+        assert_eq!(response.body["result"]["ticket"]["check-id"], 42);
+    }
+
+    #[test]
+    fn invalidated_dns_check_never_returns_a_previous_readiness() {
+        let observation = DnsObservationGetResponse {
+            ticket: nrr_shared::ipc_payloads::DnsObservationTicket {
+                instance_id: "service-instance".into(),
+                check_id: 42,
+            },
+            status: DnsObservationStatus::Invalidated,
+            readiness: Some(Default::default()),
+            secondary_readiness: None,
+        };
+        let response = dns_response(Ok(observation));
+        assert_eq!(response.body["error"]["code"], "observation-invalidated");
+        assert!(response.body.get("result").is_none());
+    }
+    #[test]
+    fn rule_enable_rejects_control_characters_as_an_invalid_rule_id() {
+        let args = [
+            "rules",
+            "preview",
+            "primary",
+            "enable",
+            "bad\nID",
+            "--base-revision",
+            "rev-1",
+        ]
+        .map(str::to_owned);
+        let response = super::run(&args, || Ok(None));
+        assert_eq!(response.body["command"], "rules.preview");
+        assert_eq!(response.body["error"]["code"], "invalid-argument");
+    }
+
+    #[test]
+    fn rule_edit_rejects_unknown_match_kind_before_contacting_service() {
+        let args = [
+            "rules",
+            "preview",
+            "primary",
+            "edit",
+            "R-1",
+            "unknown",
+            "example.org",
+            "--base-revision",
+            "rev-1",
+        ]
+        .map(str::to_owned);
+        let response = super::run(&args, || Ok(None));
+        assert_eq!(response.body["command"], "rules.preview");
+        assert_eq!(response.body["error"]["code"], "invalid-argument");
+    }
+
+    #[test]
+    fn security_ack_preview_rejects_an_empty_alert_id_before_contacting_service() {
+        let response = super::run(
+            &["security".into(), "ack-preview".into(), "".into()],
+            || Ok(None),
+        );
+        assert_eq!(response.body["command"], "security.ack-preview");
+        assert_eq!(response.body["error"]["code"], "invalid-alert-id");
+    }
+
     #[test]
     fn security_alerts_distinguish_denial_from_service_failure() {
         assert_eq!(

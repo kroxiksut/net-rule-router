@@ -87,6 +87,34 @@ fn submit(fx: &Fixture, hash: &str) -> RevisionId {
     submit_for(fx, nrr_storage::BASELINE_PRINCIPAL, hash)
 }
 
+#[test]
+fn ctl_security_review_shows_each_principals_complete_rules() {
+    use sha2::{Digest, Sha256};
+    let fx = build_fixture(ApplyFailurePolicy::AllOrNothing);
+    let book = r#"{"schema-version":1,"primary":[{"id":"r1","enabled":true,"address-match":{"kind":"exact-fqdn","value":"example.invalid"}}],"secondary":[]}"#;
+    let content_hash = format!("{:x}", Sha256::digest(book.as_bytes()));
+    for (principal, hash) in [("S-1", "hash-1"), ("S-2", "hash-2")] {
+        let revision = submit_for(&fx, principal, hash);
+        fx.conn
+            .lock()
+            .expect("database")
+            .execute(
+                "UPDATE revisions SET status = 'active', rules_json = ?1, content_hash = ?2 WHERE principal = ?3 AND revision_id = ?4",
+                rusqlite::params![book, content_hash, principal, revision.as_str()],
+            )
+            .expect("activate fixture");
+    }
+    let review = fx.coordinator.ctl_active_rules().expect("complete review");
+    let wire = serde_json::to_value(review).expect("json");
+    let expected: serde_json::Value = serde_json::from_str(book).expect("book");
+    for principal in ["S-1", "S-2"] {
+        assert_eq!(
+            wire[principal]["rules"], expected,
+            "every active book must be visible"
+        );
+    }
+}
+
 fn submit_for(fx: &Fixture, principal: &str, hash: &str) -> RevisionId {
     fx.coordinator
         .submit_candidate(CandidateSubmission {

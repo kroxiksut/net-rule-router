@@ -17,6 +17,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod browser_dns_settings;
+pub mod browser_extension_inventory;
 /// No installer here records an accepted agreement.
 pub mod installer_agreement;
 /// Linux implementation of the system display-language probe.
@@ -219,6 +220,7 @@ pub mod nft_merge;
 /// into `nft` is Linux-gated. A direct-netlink crate will replace this
 /// mechanism behind the same IR.
 pub mod nft_apply;
+pub mod nft_managed_hold;
 
 /// The Linux `EnforcementBackend` — the neutral plan reconciled onto nftables.
 /// Thin by design: it joins [`lower_linux`] (pure) with [`nft_apply`] (the
@@ -240,6 +242,8 @@ pub mod drop_tag;
 /// host; the socket and the observer are Linux-only.
 pub mod nflog;
 
+#[cfg(target_os = "linux")]
+pub mod managed_owner;
 /// Which uids are the machine's service accounts, for the filters and the
 /// routing table that follow the route-table owner. Pure but for one file read.
 pub mod service_account_uids;

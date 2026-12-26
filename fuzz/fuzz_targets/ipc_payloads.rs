@@ -20,6 +20,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };
+    if let Some(host) = value.get("hostname").and_then(serde_json::Value::as_str) {
+        let _ = valid_browser_hostname(host);
+    }
     try_every!(value;
         ContractNegotiateRequest,
         ContractNegotiateResponse,

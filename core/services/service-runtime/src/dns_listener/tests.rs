@@ -2143,9 +2143,9 @@ fn a_full_source_table_makes_room_once_its_sources_fall_quiet() {
     assert_eq!(limiter.buckets.len(), 1);
 }
 
-/// A flood from one socket is answered with failures on the receive thread
-/// and never waits on the network; a query from another socket still gets
-/// through, promptly.
+/// A flood from one socket must not prevent another socket from getting a
+/// prompt answer. Drain the noisy socket's replies so the kernel's UDP receive
+/// buffer cannot drop the quiet socket's packet before NRR sees it.
 #[test]
 fn a_flood_from_one_program_does_not_stall_another() {
     let l = Arc::new(listener(
@@ -2153,10 +2153,36 @@ fn a_flood_from_one_program_does_not_stall_another() {
         Ok(resolved(&[Ipv4Addr::new(100, 64, 0, 9)])),
     ));
     let (addr, stop, thread) = serving(l);
-    let noisy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("noisy socket");
-    for _ in 0..(SOURCE_BURST as usize + 300) {
-        let _ = noisy.send_to(&query("routed.example", QTYPE_A), addr);
-    }
+    let flooding = Arc::new(AtomicBool::new(true));
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let flood_thread = std::thread::spawn({
+        let flooding = Arc::clone(&flooding);
+        move || {
+            let noisy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("noisy socket");
+            noisy
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("noisy timeout");
+            let packet = query("routed.example", QTYPE_A);
+            let mut reply = [0u8; 512];
+            let mut count = 0;
+            let mut saw_refusal = false;
+            let mut signalled = false;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while flooding.load(Ordering::SeqCst) && Instant::now() < deadline {
+                noisy.send_to(&packet, addr).expect("send noisy query");
+                let (size, _) = noisy.recv_from(&mut reply).expect("receive noisy reply");
+                saw_refusal |= size >= 4 && reply[3] & 0x0F == RCODE_SERVFAIL;
+                count += 1;
+                if count >= SOURCE_BURST as usize + 300 && saw_refusal && !signalled {
+                    ready_tx.send(()).expect("signal flood ready");
+                    signalled = true;
+                }
+            }
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(35))
+        .expect("flood reached the source limit");
     let quiet = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("quiet socket");
     quiet
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -2172,6 +2198,8 @@ fn a_flood_from_one_program_does_not_stall_another() {
         started.elapsed() < Duration::from_secs(2),
         "and not after the flood drained"
     );
+    flooding.store(false, Ordering::SeqCst);
+    flood_thread.join().expect("flood thread");
     stop.store(true, Ordering::SeqCst);
     thread.join().expect("serve loop");
 }

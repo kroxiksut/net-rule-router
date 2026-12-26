@@ -123,6 +123,7 @@ pub fn handle_local_request(
         "local.rule-values-verdicts" => handle_rule_values_verdicts(payload),
         "local.service-info" => handle_service_info(client),
         "local.vpn.discover" => handle_vpn_discover(),
+        "local.browser.inventory" => Ok(json!(browser_inventory())),
         "local.app-groups.discover" => handle_app_groups_discover(),
         "local.vm-inventory.list" => handle_vm_inventory_list(payload),
         "local.vm-nat.bind" => handle_vm_nat_bind(payload),
@@ -202,6 +203,26 @@ fn hosts_file_answer(path: &std::path::Path) -> Value {
 fn handle_vpn_discover() -> LocalHandlerResult {
     let candidates = discover_vpn_candidates_os();
     Ok(json!({ "candidates": candidates }))
+}
+
+#[cfg(windows)]
+fn browser_inventory() -> nrr_platform_api::browser_extension_inventory::BrowserInventory {
+    use nrr_platform_api::browser_extension_inventory::BrowserExtensionInventory;
+    nrr_platform_windows::browser_extension_inventory::WindowsBrowserExtensionInventory.inspect()
+}
+
+#[cfg(target_os = "linux")]
+fn browser_inventory() -> nrr_platform_api::browser_extension_inventory::BrowserInventory {
+    use nrr_platform_api::browser_extension_inventory::BrowserExtensionInventory;
+    nrr_platform_linux::browser_extension_inventory::LinuxBrowserExtensionInventory.inspect()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn browser_inventory() -> nrr_platform_api::browser_extension_inventory::BrowserInventory {
+    nrr_platform_api::browser_extension_inventory::BrowserInventory {
+        incomplete: true,
+        ..Default::default()
+    }
 }
 
 #[cfg(target_os = "windows")]

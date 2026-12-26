@@ -29,7 +29,7 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         IpcOperationName::DnsCompatibilityRecheck
         | IpcOperationName::DnsObservationStart
         | IpcOperationName::DnsObservationGet => Duration::from_secs(2),
-        IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionPropose | IpcOperationName::CtlConnectionConfirm => Duration::from_secs(5),
+        IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlSecurityAckPreview | IpcOperationName::CtlSecurityAckConfirm | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionPropose | IpcOperationName::CtlConnectionConfirm => Duration::from_secs(5),
         IpcOperationName::LogsList | IpcOperationName::AuditList => Duration::from_secs(5),
         IpcOperationName::SecurityAlertsList => Duration::from_secs(1),
         // `rules.list` shares the state-DB connection mutex with the mutation
@@ -52,6 +52,8 @@ pub fn ipc_operation_timeout(op: IpcOperationName) -> Duration {
         // going (active revision committed server-side but the GUI lost the
         // response → no refetch, divergence).
         IpcOperationName::MutationSubmit => CONFIRM_PHASE_BUDGET,
+        IpcOperationName::ManagedPolicyRequestsApprove
+        | IpcOperationName::ManagedPolicyChange => CONFIRM_PHASE_BUDGET,
         IpcOperationName::OperationStatusGet => Duration::from_secs(1),
         // Both read live adapters and the route table before answering, the
         // same enumeration the interfaces snapshot budgets 5s for.

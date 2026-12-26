@@ -4,8 +4,8 @@
 //! Transactions group filter add/delete calls into atomic batches —
 //! the apply layer relies on them for the all-or-nothing guarantee
 //! across `WfpFilterSpec` lists. `Begin0(handle, 0)` opens a
-//! read-write transaction; flag `FWPM_TXN_READ_ONLY = 1` is the
-//! read-only variant we don't currently use.
+//! read-write transaction. Strict filter snapshots use a separate read-only
+//! transaction.
 //!
 //! Abort during guard destruction is best-effort. An RPC failure cannot
 //! confirm rollback; callers retain attempted keys after an uncertain commit.
@@ -13,7 +13,7 @@
 #![allow(unsafe_code)]
 
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_TXN_READ_ONLY,
 };
 
 use crate::error::PlatformError;
@@ -24,17 +24,23 @@ use super::wfp_engine::token_to_handle;
 const BEGIN_OP: &str = "FwpmTransactionBegin0";
 const COMMIT_OP: &str = "FwpmTransactionCommit0";
 
-/// Read-write transaction flags (`0`); `FWPM_TXN_READ_ONLY` would be
-/// `1`, but we don't currently use it.
 const TXN_READ_WRITE: u32 = 0;
 
 /// Begin a read-write WFP transaction on the given engine handle.
 pub fn transaction_begin(token: &WfpEngineToken) -> Result<(), PlatformError> {
     super::wfp_sublayer::forget_ensured_sublayer(token);
+    transaction_begin_with_flags(token, TXN_READ_WRITE)
+}
+
+pub(super) fn transaction_begin_read_only(token: &WfpEngineToken) -> Result<(), PlatformError> {
+    transaction_begin_with_flags(token, FWPM_TXN_READ_ONLY)
+}
+
+fn transaction_begin_with_flags(token: &WfpEngineToken, flags: u32) -> Result<(), PlatformError> {
     let handle = token_to_handle(token);
     // SAFETY: `handle` was produced by a successful `FwpmEngineOpen0`
     // and outlives this call (caller owns the token).
-    let code = unsafe { FwpmTransactionBegin0(handle, TXN_READ_WRITE) };
+    let code = unsafe { FwpmTransactionBegin0(handle, flags) };
     if code != 0 {
         return Err(PlatformError::Win32 {
             operation: BEGIN_OP,

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,24 @@ pub fn output_with_timeout(exe: &str, args: &[&str], timeout: Duration) -> io::R
     run_with_budget(exe, args, None, timeout)
 }
 
+/// Run a readback with a limit for each output stream.
+#[cfg(target_os = "linux")]
+pub(crate) fn output_with_limit(
+    exe: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<Output> {
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_piped(exe, args, Stdio::null())?;
+    let result = collect_bounded_output(&mut child, deadline, max_bytes);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 /// [`output_with_timeout`] with `input` written to the child's stdin.
 pub fn output_with_input(
     exe: &str,
@@ -129,24 +147,29 @@ pub(crate) fn tool_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+fn spawn_piped(exe: &str, args: &[&str], stdin: Stdio) -> io::Result<Child> {
+    tool_command(program_path(exe)?)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
 fn run_with_budget(
     exe: &str,
     args: &[&str],
     input: Option<Vec<u8>>,
     timeout: Duration,
 ) -> io::Result<Output> {
-    let mut child = tool_command(program_path(exe)?)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = spawn_piped(exe, args, stdin)?;
 
     // Written on its own thread and then closed: a child that reads its whole
     // input before answering waits for the end of it.
@@ -160,22 +183,10 @@ fn run_with_budget(
     // Drained on their own threads: a child that fills a pipe buffer blocks on
     // the write, and a parent that only polls `try_wait` would then wait for a
     // child that is waiting for the parent.
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || drain_pipe(stdout_pipe));
+    let stderr_reader = std::thread::spawn(move || drain_pipe(stderr_pipe));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -193,13 +204,98 @@ fn run_with_budget(
         }
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
     })
+}
+
+fn drain_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn collect_bounded_output(
+    child: &mut Child,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<Output> {
+    use std::os::fd::AsRawFd;
+
+    let missing_pipe = || io::Error::new(io::ErrorKind::InvalidData, "command pipe is missing");
+    let mut stdout = child.stdout.take().ok_or_else(missing_pipe)?;
+    let mut stderr = child.stderr.take().ok_or_else(missing_pipe)?;
+    let mut descriptors = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let pipes: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
+    let mut captured = [Vec::new(), Vec::new()];
+    let mut chunk = [0; 8192];
+    let mut exit_status = None;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command or its output pipes exceeded the readback deadline",
+            ));
+        };
+        if exit_status.is_none() {
+            exit_status = child.try_wait()?;
+        }
+        if let Some(status) = exit_status {
+            if descriptors.iter().all(|descriptor| descriptor.fd < 0) {
+                let [stdout, stderr] = captured;
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+        }
+
+        let wait_ms = remaining.as_millis().clamp(1, 20) as libc::c_int;
+        // SAFETY: poll sees exactly two initialized descriptors for the two
+        // pipes we own, and the array stays live for the duration of the call.
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, wait_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+        for (index, descriptor) in descriptors.iter_mut().enumerate() {
+            if descriptor.revents == 0 {
+                continue;
+            }
+            // These are pipes with one reader. A readable or hung-up pipe
+            // returns available bytes or EOF without waiting for more data.
+            let bytes = &mut captured[index];
+            let space = max_bytes - bytes.len();
+            let read_len = space.saturating_add(1).min(chunk.len());
+            let count = pipes[index]
+                .read(&mut chunk[..read_len])
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if count > space {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("command output exceeds {max_bytes} bytes"),
+                ));
+            }
+            if count == 0 {
+                descriptor.fd = -1;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+    }
 }
 
 // The tests spawn POSIX tools (`sh`, `echo`, `sleep`). The crate itself
@@ -208,6 +304,19 @@ fn run_with_budget(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_readback_times_out_when_an_inherited_pipe_remains_open() {
+        let error = output_with_limit(
+            "/bin/sh",
+            &["-c", "sleep 1 & exit 0"],
+            Duration::from_millis(100),
+            1024,
+        )
+        .expect_err("an inherited open pipe must not outlive the readback deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn a_command_that_never_returns_is_killed_at_the_budget() {

@@ -12,11 +12,15 @@ Opening the extension does not opt the user into changes. Saving a language prof
 - In supported Chromium browsers, the user can explicitly request the WebRTC setting `disable_non_proxied_udp` after reviewing its consequences and granting `privacy` permission. The requested `regular` scope covers the browser profile and may be inherited by incognito windows. Availability and behavior depend on the browser; a successful readback confirms the setting's value, not its network effect or route. Calls and screen sharing may be affected. Releasing it clears this extension's value when it still controls the expected setting.
 - Firefox WebRTC control is disabled in this version: the same setting has different behavior when no proxy is configured. The extension does not substitute a stronger setting silently.
 
-An experimental native host can answer a user-initiated local check and attempt a read-only protocol negotiation with the NRR service. The result describes that check at the displayed time. Host identity as seen by the extension remains unverified. Browser profiles continue to work standalone, and the check leaves browser and NRR settings alone. The extension build does not register the host. Route-following language, route-derived time zones, desktop policy inheritance, and returning browser choices to NRR are not implemented.
+An experimental native host can answer a user-initiated local check and attempt a read-only protocol negotiation with the NRR service. The result describes that check at the displayed time. Host identity as seen by the extension remains unverified. Browser profiles continue to work standalone, and the check leaves browser and NRR settings alone. The extension build does not register the host.
 
 The extension reads capabilities when the host advertises `capabilitiesVersion: 1` in its `hello` response. With a protocol-1 host that supports only `hello` and `service-negotiate`, the extension can still check service status. The versioned capability report leaves browser state, source and inheritance `unknown`. Stored NRR preferences use the separate policy response below.
 
-On Linux, a host advertising `policyReadVersion: 1` can return the caller's stored language and time zone preferences for the additional connection after an explicit connection check. A returned language can be copied into an exact-site draft and applied using **Save and apply**, which requests permission for that site. Removing the explicit site profile restores inheritance. The time zone is displayed as a stored preference. The extension cannot apply it.
+On Windows and Linux, a compatible host can return the caller's stored language and time zone preferences for the additional connection after an explicit connection check. If the service supplies domain rules, **Sites** shows exact domains and rules that include subdomains for both connections alongside local overrides. The list is informational and may omit rules. The open settings page marks the last received list as out of date if the connection ends.
+
+A returned language can be copied into a site draft and applied using **Save and apply**, which requests permission for that site. **Sites → Apply the NRR profile** opts in to future updates for the additional connection. It requests access to all HTTP(S) sites so it can follow new rules and the configured default. With mixed rules it sends the hostnames of open HTTP(S) tabs to the local NRR service after opt-in. The service uses its cached addresses and rule matcher. Unknown or conflicting decisions keep the local or browser settings. Reload the site after the decision arrives. Local site overrides take priority.
+
+The standard Chromium build applies a time zone after the user enables **Allow User Scripts** in the extension details and explicitly applies a profile. It changes default `Intl.DateTimeFormat` formatting in the main document. Open or reload a page after applying or restoring the inherited setting. Country is shown as NRR information. Synchronization of local overrides through NRR is pending.
 
 ## Source and outputs
 
@@ -33,6 +37,8 @@ On Linux, a host advertising `policyReadVersion: 1` can return the caller's stor
 | `policy/target/` | Generated Rust and WASM artifacts |
 
 The build copies the application's icons from `assets/icons/app/`. Generated directories are ignored by Git. Editing `dist/` does not change the source.
+
+Unpacked Chrome and Edge builds share the stable ID declared in `manifests/chromium-id.txt`. The build verifies it against the public `key` in the Chromium manifest. Keep that key across builds so browser profiles and Native Messaging registrations continue to refer to the same extension. A store release uses the ID assigned by its publisher dashboard. Record that ID in NRR before releasing the corresponding store package.
 
 ## License
 

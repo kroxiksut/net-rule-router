@@ -768,6 +768,21 @@ pub(crate) const STATE_MIGRATIONS: &[MigrationDef] = &[
             "CREATE TABLE managed_policy_request_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id INTEGER NOT NULL UNIQUE REFERENCES managed_policy_requests(id) ON DELETE CASCADE, reviewed_base TEXT NOT NULL CHECK (length(reviewed_base) IN (0, 64)), address_kind TEXT NOT NULL CHECK (address_kind IN ('host', 'ip')), address TEXT NOT NULL CHECK (length(CAST(address AS BLOB)) BETWEEN 1 AND 253 AND instr(address, char(0)) = 0), desired_route TEXT NOT NULL CHECK (desired_route IN ('primary', 'secondary')), claimed_at INTEGER NOT NULL CHECK (typeof(claimed_at) = 'integer' AND claimed_at >= 0), activated_revision TEXT CHECK (activated_revision IS NULL OR length(CAST(activated_revision AS BLOB)) BETWEEN 1 AND 128), activated_hash TEXT CHECK (activated_hash IS NULL OR length(activated_hash) = 64), decision_kind TEXT CHECK (decision_kind IN ('activated', 'already-fulfilled')), CHECK ((activated_revision IS NULL AND activated_hash IS NULL AND decision_kind IS NULL) OR (activated_revision IS NOT NULL AND activated_hash IS NOT NULL AND decision_kind IS NOT NULL)))",
         ],
     },
+    MigrationDef {
+        version: 94,
+        name: "pin_managed_transition_manifest",
+        stmts: &[
+            "ALTER TABLE managed_policy_transition ADD COLUMN manifest BLOB CHECK (manifest IS NULL OR (typeof(manifest) = 'blob' AND length(manifest) BETWEEN 1 AND 4194304))",
+            "ALTER TABLE managed_policy_transition ADD COLUMN manifest_hash BLOB CHECK (manifest_hash IS NULL OR (typeof(manifest_hash) = 'blob' AND length(manifest_hash) = 32))",
+        ],
+    },
+    MigrationDef {
+        version: 95,
+        name: "pin_managed_transition_guard_binding",
+        stmts: &[
+            "ALTER TABLE managed_policy_transition ADD COLUMN guard_binding BLOB CHECK (guard_binding IS NULL OR (typeof(guard_binding) = 'blob' AND length(guard_binding) = 33))",
+        ],
+    },
 ];
 
 // nrr_conn_history.db. Rebuildable and versioned on its own, like the traffic

@@ -135,6 +135,11 @@ pub enum MutationOutcome {
 /// router's mutation-queue slot for the duration of the call. Long-
 /// running work is fine; the queue serialises mutations by design.
 pub trait MutationExecutor: Send + Sync {
+    /// The complete active rule identities that a rollback acknowledgement accepts.
+    /// An unavailable snapshot must never be treated as an empty rule book.
+    fn ctl_security_rules_review(&self) -> Option<nrr_shared::ipc_payloads::CtlActiveRules> {
+        None
+    }
     /// Compute a `ReviewSummary` for `dry_run` requests. Pure: must
     /// not persist, must not call into the apply layer.
     ///

@@ -2998,6 +2998,10 @@ ApplicationWindow {
         // applied is live, so re-read it rather than leave the window on the
         // failure. Unsaved edits are not clobbered, as on reconnect.
         onLateResponse: function(correlationId, operation, wasLong, ok, errorCode) {
+            if (operation === "managed-policy.change") {
+                if (window.bridgeAvailable) window.refreshManagedPolicyStatus()
+                return
+            }
             if (!ok || !wasLong || !window.bridgeAvailable) return
             // The status line still reports the timeout as a failure.
             window.statusLine = window.tr("status.screen.change-applied-late.success",
@@ -6194,6 +6198,7 @@ ApplicationWindow {
 
     property var managedPolicyStatus: null
     property bool managedPolicyStatusAvailable: false
+    property bool managedPolicyChangePending: false
     property int _managedPolicyStatusSerial: 0
     readonly property var managedPolicyView: Pure.managedPolicyView(
         managedPolicyStatusAvailable && _routingBackendConnected() ? managedPolicyStatus : null)
@@ -6277,6 +6282,32 @@ ApplicationWindow {
                 return
             }
             window.adoptManagedPolicyStatus(payload, serial)
+        })
+    }
+
+    function changeManagedPolicy(revision, enabled, owner) {
+        if (managedPolicyChangePending || !managedPolicyView.configurationSupported) return
+        var request = Pure.managedPolicyChange(managedPolicyStatus, revision, enabled, owner)
+        if (!request) {
+            statusLine = tr("managed-policy.change.review-again", "Refresh the policy status and check the owner identifier before trying again.")
+            return
+        }
+        var corr = rpcTransport.rpcManagedPolicyChange(request)
+        if (!corr) {
+            statusLine = tr("managed-policy.change.unconfirmed", "The service could not confirm the policy change.")
+            return
+        }
+        managedPolicyChangePending = true
+        reserveManagedPolicyStatusRead()
+        rpcTransport.registerLongRpcCallback(corr, function(ok, payload, code) {
+            window.managedPolicyStatusAvailable = false
+            window.managedPolicyChangePending = false
+            var confirmed = ok && payload && (payload.outcome === "applied" || payload.outcome === "unchanged")
+            window.statusLine = confirmed
+                ? window.tr("managed-policy.change.checked", "The service processed the change. Check the refreshed policy status.")
+                : code ? window.ipcErrorLabel(code)
+                    : window.tr("managed-policy.change.unconfirmed", "The service could not confirm the policy change.")
+            window.refreshManagedPolicyStatus()
         })
     }
 

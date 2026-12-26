@@ -563,8 +563,17 @@ pub(crate) fn effective_route_policy_record(
     sid: &str,
 ) -> Result<(RoutePolicyRecord, bool), String> {
     let configuration = crate::managed_policy_authority::load(conn)?;
-    let owner =
-        crate::managed_policy_authority::effective_principal(configuration.configuration(), sid);
+    effective_route_policy_record_for_configuration(conn, sid, configuration.configuration())
+}
+
+/// Read protection under a supplied configuration and preserve the actual
+/// subject's bindings and local preferences. This does not publish the mode.
+pub(crate) fn effective_route_policy_record_for_configuration(
+    conn: &Connection,
+    sid: &str,
+    configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+) -> Result<(RoutePolicyRecord, bool), String> {
+    let owner = crate::managed_policy_authority::effective_principal(configuration, sid);
     let managed =
         configuration.enabled() && !sid.is_empty() && sid != nrr_storage::BASELINE_PRINCIPAL;
     let repo = RouteBindingsRepository::new(conn);
@@ -590,6 +599,31 @@ pub(crate) fn effective_route_policy_record(
 }
 
 impl ProductionRoutePolicySource {
+    /// Read a policy for a proposed configuration without publishing it or
+    /// consulting the live DNS cache. The caller supplies the captured DoH
+    /// addresses for this subject. A failed provider read invalidates capture.
+    pub fn snapshot_for_configuration(
+        &self,
+        sid: &str,
+        configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+        doh_resolver_ips: Vec<std::net::IpAddr>,
+    ) -> Result<Option<PerSidPolicySnapshot>, String> {
+        let conn = self.conn.lock().map_err(|_| "state DB mutex poisoned")?;
+        // All policy and provider rows must come from the same SQLite view.
+        let read =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)
+                .map_err(|error| error.to_string())?;
+        let snapshot = route_policy_for_configuration(
+            &read,
+            sid,
+            configuration,
+            self.doh_lockdown_forced,
+            doh_resolver_ips,
+        )?;
+        read.commit().map_err(|error| error.to_string())?;
+        Ok(snapshot)
+    }
+
     fn note_read(&self, sid: &str, failure: Option<String>) {
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
         match failure {
@@ -651,52 +685,116 @@ impl RoutePolicySource for ProductionRoutePolicySource {
             .into_iter()
             .map(|a| a.exe_path)
             .collect();
-        let doh_lockdown_enabled = record.doh_lockdown_enabled || self.doh_lockdown_forced;
-        let doh_lockdown_scope = if self.doh_lockdown_forced {
-            nrr_storage::doh_lockdown::DohLockdownScope::Always
-        } else {
-            record.doh_lockdown_scope
-        };
-        // Forced is on for everyone; automatic is decided by the planner from
-        // the rule book, so the list is resolved for it too.
-        let doh_lockdown_auto = record.doh_lockdown_auto && !self.doh_lockdown_forced;
-        // Resolve the DoH-resolver list only when the lockdown can be
-        // on (avoid the list read + cache lookups otherwise).
-        let doh_resolver_ips = if doh_lockdown_enabled || doh_lockdown_auto {
+        let doh_resolver_ips = if record.doh_lockdown_enabled
+            || self.doh_lockdown_forced
+            || record.doh_lockdown_auto
+        {
             self.resolve_doh_resolver_ips(&conn)
         } else {
             Vec::new()
         };
         let secondary_unset_blocks = secondary_unset_blocks(&conn, &record);
-        let mut snapshot = PerSidPolicySnapshot {
-            primary: record.primary.map(record_binding_to_per_sid),
-            secondary: record.secondary.map(record_binding_to_per_sid),
-            mode: behavior_mode_to_per_sid(record.mode),
-            leak_protection: record.leak_protection,
-            kill_switch_protocols: record.kill_switch_protocols,
-            allow_dns_over_primary: record.allow_dns_over_primary,
-            shared_ip_policy: record.shared_ip_policy,
-            kill_switch_strict_shared_ips: record.kill_switch_strict_shared_ips,
+        Some(route_snapshot_from_record(
+            record,
             link_provider_exe_paths,
-            doh_lockdown_enabled,
-            doh_lockdown_scope,
-            doh_lockdown_auto,
+            self.doh_lockdown_forced,
             doh_resolver_ips,
-            auto_rules_mode: record.auto_rules_mode,
-            primary_probe_auto: record.primary_probe_auto,
-            primary_probe_timeout_ms: record.primary_probe_timeout_ms,
-            primary_probe_max_targets: record.primary_probe_max_targets,
-            primary_probe_repeat_secs: record.primary_probe_repeat_secs,
-            local_networks_auto_accept: record.local_networks_auto_accept,
-            zone_priority_over_ip: record.zone_priority_over_ip,
-            app_rules_take_all_addresses: record.app_rules_take_all_addresses,
-            guard_forwarded_traffic: record.forwarded_outage != "unprotected",
-        };
-        if secondary_unset_blocks {
-            refuse_unbound_secondary_rules(&mut snapshot);
-        }
-        Some(snapshot)
+            secondary_unset_blocks,
+        ))
     }
+}
+
+/// Read from the caller's SQLite snapshot without consulting live providers.
+pub(crate) fn route_policy_for_configuration(
+    conn: &Connection,
+    sid: &str,
+    configuration: &nrr_domain::managed_policy::ManagedPolicyConfiguration,
+    doh_lockdown_forced: bool,
+    doh_resolver_ips: Vec<std::net::IpAddr>,
+) -> Result<Option<PerSidPolicySnapshot>, String> {
+    let (record, managed) =
+        effective_route_policy_record_for_configuration(conn, sid, configuration)?;
+    if record.primary.is_none() && record.secondary.is_none() {
+        return if managed {
+            Err("no connection bindings are confirmed for this subject".into())
+        } else {
+            Ok(None)
+        };
+    }
+    let providers = RouteBindingsRepository::new(conn)
+        .load_link_provider_apps(sid, "secondary")
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|app| app.exe_path)
+        .collect();
+    let secondary_blocks = if record.primary.is_some() && record.secondary.is_none() {
+        use nrr_storage::install_policy::{InstallPolicyRepository, SecondaryUnset};
+        InstallPolicyRepository::new(conn)
+            .get()
+            .map_err(|error| error.to_string())?
+            .secondary_unset
+            == SecondaryUnset::Block
+    } else {
+        false
+    };
+    Ok(Some(route_snapshot_from_record(
+        record,
+        providers,
+        doh_lockdown_forced,
+        doh_resolver_ips,
+        secondary_blocks,
+    )))
+}
+
+fn route_snapshot_from_record(
+    record: RoutePolicyRecord,
+    link_provider_exe_paths: Vec<String>,
+    doh_lockdown_forced: bool,
+    doh_resolver_ips: Vec<std::net::IpAddr>,
+    secondary_unset_blocks: bool,
+) -> PerSidPolicySnapshot {
+    let doh_lockdown_enabled = record.doh_lockdown_enabled || doh_lockdown_forced;
+    let doh_lockdown_scope = if doh_lockdown_forced {
+        nrr_storage::doh_lockdown::DohLockdownScope::Always
+    } else {
+        record.doh_lockdown_scope
+    };
+    // Forced is on for everyone; automatic is decided by the planner from
+    // the rule book, so the list is resolved for it too.
+    let doh_lockdown_auto = record.doh_lockdown_auto && !doh_lockdown_forced;
+    let doh_resolver_ips = if doh_lockdown_enabled || doh_lockdown_auto {
+        doh_resolver_ips
+    } else {
+        Vec::new()
+    };
+    let mut snapshot = PerSidPolicySnapshot {
+        primary: record.primary.map(record_binding_to_per_sid),
+        secondary: record.secondary.map(record_binding_to_per_sid),
+        mode: behavior_mode_to_per_sid(record.mode),
+        leak_protection: record.leak_protection,
+        kill_switch_protocols: record.kill_switch_protocols,
+        allow_dns_over_primary: record.allow_dns_over_primary,
+        shared_ip_policy: record.shared_ip_policy,
+        kill_switch_strict_shared_ips: record.kill_switch_strict_shared_ips,
+        link_provider_exe_paths,
+        doh_lockdown_enabled,
+        doh_lockdown_scope,
+        doh_lockdown_auto,
+        doh_resolver_ips,
+        auto_rules_mode: record.auto_rules_mode,
+        primary_probe_auto: record.primary_probe_auto,
+        primary_probe_timeout_ms: record.primary_probe_timeout_ms,
+        primary_probe_max_targets: record.primary_probe_max_targets,
+        primary_probe_repeat_secs: record.primary_probe_repeat_secs,
+        local_networks_auto_accept: record.local_networks_auto_accept,
+        zone_priority_over_ip: record.zone_priority_over_ip,
+        app_rules_take_all_addresses: record.app_rules_take_all_addresses,
+        guard_forwarded_traffic: record.forwarded_outage != "unprotected",
+    };
+    if secondary_unset_blocks {
+        refuse_unbound_secondary_rules(&mut snapshot);
+    }
+    snapshot
 }
 
 /// The administrator's install-time answer for additional-route rules while
@@ -2876,6 +2974,53 @@ mod install_policy_tests {
     }
 
     #[test]
+    fn proposed_route_snapshot_does_not_publish_the_owner_policy() {
+        use nrr_domain::managed_policy::ManagedPolicyConfiguration;
+        use nrr_domain::user_principal::UserPrincipal;
+        use nrr_storage::managed_policy::ManagedPolicyRepository;
+        const OWNER: &str = "S-1-5-21-99-99-99-1001";
+        const SUBJECT: &str = "S-1-5-21-99-99-99-1002";
+        let conn = conn();
+        store(&conn, OWNER, true, SecondaryUnset::Block);
+        store(&conn, SUBJECT, true, SecondaryUnset::Block);
+        let proposed = ManagedPolicyConfiguration::new(
+            true,
+            Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
+        )
+        .expect("configuration");
+        let initial = {
+            let guard = conn.lock().expect("DB");
+            let repo = RouteBindingsRepository::new(&guard);
+            let mut owner = repo.load_for_sid(OWNER).expect("owner");
+            owner.leak_protection = nrr_domain::LeakProtection::Everything;
+            repo.update_for_sid(OWNER, &owner, 2).expect("owner policy");
+            ManagedPolicyRepository::new(&guard).get().expect("initial")
+        };
+        let source = ProductionRoutePolicySource::new(Arc::clone(&conn));
+        let preview = source
+            .snapshot_for_configuration(SUBJECT, &proposed, Vec::new())
+            .expect("capture")
+            .expect("bound subject");
+        assert_eq!(
+            preview.leak_protection,
+            nrr_domain::LeakProtection::Everything
+        );
+        assert_ne!(source.load_for_sid(SUBJECT).expect("live"), preview);
+        {
+            let guard = conn.lock().expect("DB");
+            let repo = ManagedPolicyRepository::new(&guard);
+            assert_eq!(repo.get().expect("still initial"), initial);
+            assert!(repo
+                .compare_and_set(&initial, &proposed, 3)
+                .expect("publish"));
+        }
+        assert_eq!(
+            source.load_for_sid(SUBJECT).expect("live after publish"),
+            preview
+        );
+    }
+
+    #[test]
     fn managed_route_policy_reads_owner_protection_and_keeps_subject_bindings() {
         use nrr_domain::managed_policy::ManagedPolicyConfiguration;
         use nrr_domain::user_principal::UserPrincipal;
@@ -2910,6 +3055,20 @@ mod install_policy_tests {
                 Some(UserPrincipal::from_windows_sid(OWNER).expect("owner")),
             )
             .expect("mode");
+            let (proposed, managed_read) =
+                effective_route_policy_record_for_configuration(&guard, SUBJECT, &managed)
+                    .expect("read proposed configuration");
+            assert!(managed_read);
+            assert_eq!(
+                proposed.leak_protection,
+                nrr_domain::LeakProtection::Everything
+            );
+            let stored_subject = bindings
+                .load_for_sid(SUBJECT)
+                .expect("stored subject policy");
+            assert_eq!(proposed.primary, stored_subject.primary);
+            assert_eq!(proposed.secondary, stored_subject.secondary);
+            assert_eq!(repository.get().expect("unmodified configuration"), initial);
             assert!(repository
                 .compare_and_set(&initial, &managed, 3)
                 .expect("enable"));

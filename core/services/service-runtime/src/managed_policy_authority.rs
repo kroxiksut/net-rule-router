@@ -170,8 +170,10 @@ pub(crate) fn check_ipc(
         | BrowserPolicySecondarySet => true,
         ContractNegotiate
         | ManagedPolicyStatusGet
+        | ManagedPolicyChange
         | ManagedPolicyRequestsList
         | ManagedPolicyRequestsSubmit
+        | ManagedPolicyRequestsApprove
         | ManagedPolicyRequestsReject
         | BrowserPolicyGet
         | IpInsightConsentGet
@@ -230,6 +232,8 @@ pub(crate) fn check_ipc(
         | CtlDiagnosticEventsList
         | CtlSecuritySummary
         | CtlSecurityAlertsList
+        | CtlSecurityAckPreview
+        | CtlSecurityAckConfirm
         | CtlConnectionPreview
         | CtlConnectionPropose
         | BlockNoticeMutesSet

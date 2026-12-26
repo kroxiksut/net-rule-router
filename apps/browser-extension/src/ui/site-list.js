@@ -4,10 +4,25 @@ export function siteRows(profiles, assignments) {
     profile.host, { host: profile.host, profile, channels: [] },
   ]));
   for (const channel of ['primary', 'secondary']) {
-    for (const host of assignments?.[channel] ?? []) {
+    for (const rule of assignments?.[channel] ?? []) {
+      const host = rule.kind === 'suffix' ? `*.${rule.host}` : rule.host;
       if (!rows.has(host)) rows.set(host, { host, profile: null, channels: [] });
       const row = rows.get(host);
       if (!row.channels.includes(channel)) row.channels.push(channel);
+    }
+  }
+  for (const profile of profiles) {
+    const row = rows.get(profile.host);
+    if (row.channels.length) continue;
+    let best = 0;
+    for (const channel of ['primary', 'secondary']) {
+      for (const rule of assignments?.[channel] ?? []) {
+        if (rule.kind !== 'suffix'
+            || (profile.host !== rule.host && !profile.host.endsWith(`.${rule.host}`))) continue;
+        if (rule.host.length > best) row.channels = [];
+        if (rule.host.length >= best && !row.channels.includes(channel)) row.channels.push(channel);
+        best = Math.max(best, rule.host.length);
+      }
     }
   }
   return [...rows.values()].sort((a, b) => a.host.localeCompare(b.host));

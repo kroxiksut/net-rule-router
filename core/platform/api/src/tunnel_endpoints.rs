@@ -13,13 +13,21 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use crate::PlatformError;
+
 /// Where the machine's kernel tunnels send their encapsulated traffic.
 pub trait TunnelEndpointSource: Send + Sync {
-    /// The configured peer addresses of every kernel tunnel present now,
-    /// deduplicated. Empty when there are none or they cannot be read — the
-    /// caller falls back on what it remembered, so a failed read must not
-    /// pass for an answer.
+    /// Best-effort configured peer addresses, deduplicated. Callers may fall
+    /// back to remembered endpoints when this read returns an empty list.
     fn tunnel_endpoints(&self) -> Vec<IpAddr>;
+
+    /// Read all configured peers covered by this kernel-tunnel backend.
+    /// Empty is a successful observation; incomplete evidence is an error.
+    fn tunnel_endpoints_complete(&self) -> Result<Vec<IpAddr>, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "complete kernel tunnel endpoint observation is unavailable",
+        })
+    }
 }
 
 /// The address of one `host:port` endpoint as tunnel tools print it

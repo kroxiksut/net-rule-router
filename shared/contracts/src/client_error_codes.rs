@@ -128,6 +128,7 @@ pub const CLIENT_ERROR_CODES: &[&str] = &[
     "alert-not-found",
     "illegal-state-transition",
     "alert-rows-not-adopted",
+    "invalid-reviewed-rules",
     "rules-record-not-saved",
     "alerts-storage-failure",
     "alerts-store-unavailable",

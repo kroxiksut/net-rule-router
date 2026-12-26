@@ -82,12 +82,14 @@ pub enum IpcClientProfile {
     CtlAutomation,
     /// Automation may confirm its own reviewed connection assignment.
     CtlConnectionWriter,
+    /// Automation may confirm a reviewed rules-store rollback alert.
+    CtlSecurityWriter,
     /// Internal result of incompatible automation profile negotiation.
     Denied,
 }
 
 impl IpcClientProfile {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::GuiInteractive,
         Self::TrayLightweight,
         Self::AdminConsole,
@@ -97,6 +99,7 @@ impl IpcClientProfile {
         Self::CtlRulesWriter,
         Self::CtlAutomation,
         Self::CtlConnectionWriter,
+        Self::CtlSecurityWriter,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -110,6 +113,7 @@ impl IpcClientProfile {
             Self::CtlRulesWriter => "ctl-rules-writer",
             Self::CtlAutomation => "ctl-automation",
             Self::CtlConnectionWriter => "ctl-connection-writer",
+            Self::CtlSecurityWriter => "ctl-security-writer",
             Self::Denied => "denied",
         }
     }
@@ -132,7 +136,10 @@ impl IpcClientProfile {
             // and the personal browser policy read.
             Self::BrowserNative => matches!(class, C::ReadSnapshot),
             Self::CtlReadOnly => matches!(class, C::ReadSnapshot | C::DiagnosticAction),
-            Self::CtlRulesWriter | Self::CtlConnectionWriter | Self::CtlAutomation => matches!(
+            Self::CtlRulesWriter
+            | Self::CtlConnectionWriter
+            | Self::CtlSecurityWriter
+            | Self::CtlAutomation => matches!(
                 class,
                 C::ReadSnapshot | C::DiagnosticAction | C::UserScopedMutation
             ),
@@ -163,12 +170,16 @@ impl IpcClientProfile {
                 | Self::CtlReadOnly
                 | Self::CtlRulesWriter
                 | Self::CtlConnectionWriter => declared,
+                Self::CtlSecurityWriter => declared,
                 _ => Self::Denied,
             };
         }
         if declared == Self::CtlAutomation {
             return match self {
-                Self::CtlReadOnly | Self::CtlRulesWriter | Self::CtlConnectionWriter => self,
+                Self::CtlReadOnly
+                | Self::CtlRulesWriter
+                | Self::CtlConnectionWriter
+                | Self::CtlSecurityWriter => self,
                 _ => Self::Denied,
             };
         }
@@ -184,6 +195,8 @@ impl IpcClientProfile {
             || declared == Self::CtlRulesWriter
             || self == Self::CtlConnectionWriter
             || declared == Self::CtlConnectionWriter
+            || self == Self::CtlSecurityWriter
+            || declared == Self::CtlSecurityWriter
         {
             return if self == declared { self } else { Self::Denied };
         }
@@ -241,6 +254,7 @@ impl FromStr for IpcClientProfile {
             "ctl-rules-writer" => Ok(Self::CtlRulesWriter),
             "ctl-automation" => Ok(Self::CtlAutomation),
             "ctl-connection-writer" => Ok(Self::CtlConnectionWriter),
+            "ctl-security-writer" => Ok(Self::CtlSecurityWriter),
             _ => Err("unknown ipc client profile"),
         }
     }

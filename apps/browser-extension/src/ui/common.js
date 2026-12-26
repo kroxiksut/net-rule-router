@@ -89,19 +89,20 @@ export function setBusy(form, busy) {
   for (const button of form.querySelectorAll('button')) button.disabled = busy;
 }
 
-export function renderIntegration(integration) {
-  const status = String(integration || 'disconnected').replaceAll('-', '_');
+export function renderIntegration(integration, reason) {
+  const ended = integration === 'unavailable' && reason === 'ended';
+  const status = ended ? 'ended' : String(integration || 'disconnected').replaceAll('-', '_');
   document.getElementById('connection').textContent = tr(`connection_${status}`);
   const detail = document.getElementById('connection-detail');
-  if (detail) detail.textContent = tr(`connection_${status}_detail`);
+  if (detail) detail.textContent = tr(ended ? 'nrr_connection_failure_ended' : `connection_${status}_detail`);
 }
 
 export function renderConnection(reply) {
-  renderIntegration(reply.integration);
+  renderIntegration(reply.integration, reply.nrrConnectionFailure);
   const failure = document.getElementById('nrr-connection-failure');
   if (failure) {
     const reason = reply.nrrConnectionFailure;
-    const known = ['not-found', 'permission', 'launch', 'exited', 'protocol', 'timeout', 'disconnected', 'ended'].includes(reason);
+    const known = ['not-found', 'permission', 'launch', 'exited', 'protocol', 'timeout', 'disconnected'].includes(reason);
     failure.hidden = !known;
     failure.textContent = known ? tr(`nrr_connection_failure_${reason.replaceAll('-', '_')}`) : '';
   }

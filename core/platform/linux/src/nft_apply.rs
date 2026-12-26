@@ -700,6 +700,9 @@ impl std::error::Error for NftApplyError {}
 /// second; past this it is wedged, and the whole enforcement pass waits on it.
 const NFT_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[cfg(target_os = "linux")]
+const MAX_NFT_READBACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// `nft`'s exit status when it cannot open a netlink socket to the kernel.
 const NFT_EXIT_NONL: i32 = 3;
 
@@ -937,7 +940,7 @@ impl NftCliEnforcement {
     /// Apply a batch saved as `nft -j` reads it: the early table at boot.
     #[cfg(target_os = "linux")]
     pub fn apply_json(&self, payload: &str) -> Result<(), NftApplyError> {
-        self.run(&["-j", "-f", "-"], Some(payload))
+        self.run(&["-j", "-f", "-"], Some(payload), None)
             .map(drop)
             .map_err(classify)
     }
@@ -947,7 +950,7 @@ impl NftCliEnforcement {
     /// rule the user expects to be enforced.
     #[cfg(target_os = "linux")]
     pub fn probe(&self) -> Result<(), NftApplyError> {
-        self.run(&["-j", "list", "tables"], None)
+        self.run(&["-j", "list", "tables"], None, None)
             .map(drop)
             .map_err(classify)
     }
@@ -962,8 +965,14 @@ impl NftCliEnforcement {
         table: &str,
         chain: &str,
     ) -> Result<Option<usize>, NftApplyError> {
-        match self.run(&["-j", "-t", "list", "chain", "inet", table, chain], None) {
-            Ok(stdout) => count_listed_rules(&String::from_utf8_lossy(&stdout))
+        match self.run(
+            &["-j", "-t", "list", "chain", "inet", table, chain],
+            None,
+            Some(MAX_NFT_READBACK_BYTES),
+        ) {
+            Ok(stdout) => std::str::from_utf8(&stdout)
+                .ok()
+                .and_then(|json| count_listed_rules(json, table, chain))
                 .map(Some)
                 .ok_or_else(|| NftApplyError::Rejected {
                     detail: "nft listed the chain in a form that could not be read".to_owned(),
@@ -981,24 +990,37 @@ impl NftCliEnforcement {
         })?;
         let mut args = extra.to_vec();
         args.extend(["-j", "-f", "-"]);
-        self.run(&args, Some(&payload)).map(drop)
+        self.run(&args, Some(&payload), None).map(drop)
     }
 
     /// One `nft` run under a deadline, in the C locale, with both pipes
     /// drained — so a wedged `nft` cannot stall the enforcement pass and its
     /// words can be classified whatever the system language. Returns stdout.
     #[cfg(target_os = "linux")]
-    fn run(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>, NftRunFailure> {
+    fn run(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+        readback_limit: Option<usize>,
+    ) -> Result<Vec<u8>, NftRunFailure> {
         let program = self.program.unwrap_or("nft");
         let mut full: Vec<&str> = self.leading_args.to_vec();
         full.extend_from_slice(args);
-        let output = match input {
-            Some(text) => crate::command::output_with_input(program, &full, text, self.timeout),
-            None => crate::command::output_with_timeout(program, &full, self.timeout),
+        let output = match (input, readback_limit) {
+            (Some(text), _) => {
+                crate::command::output_with_input(program, &full, text, self.timeout)
+            }
+            (None, Some(limit)) => {
+                crate::command::output_with_limit(program, &full, self.timeout, limit)
+            }
+            (None, None) => crate::command::output_with_timeout(program, &full, self.timeout),
         };
         match output {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 Err(NftRunFailure::TimedOut(e.to_string()))
+            }
+            Err(e) if readback_limit.is_some() && e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(NftRunFailure::Readback(e.to_string()))
             }
             Err(e) => Err(NftRunFailure::Spawn(format!(
                 "unable to execute {program}: {e}"
@@ -1065,6 +1087,7 @@ enum NftRunFailure {
     /// a TABLE is only ever read from [`Self::Exited`].
     Spawn(String),
     TimedOut(String),
+    Readback(String),
     Exited {
         code: Option<i32>,
         stderr: String,
@@ -1078,6 +1101,7 @@ fn classify(failure: NftRunFailure) -> NftApplyError {
     match failure {
         NftRunFailure::Spawn(detail) => NftApplyError::NftUnavailable { detail },
         NftRunFailure::TimedOut(detail) => NftApplyError::TimedOut { detail },
+        NftRunFailure::Readback(detail) => NftApplyError::Rejected { detail },
         NftRunFailure::Exited { code, stderr } => {
             let environment =
                 code == Some(NFT_EXIT_NONL) || is_permission_or_kernel_refusal(&stderr);
@@ -1315,10 +1339,43 @@ fn is_absent_object(detail: &str) -> bool {
 
 /// The rules in an `nft -j list chain` answer; `None` when it is not one.
 #[cfg(any(target_os = "linux", test))]
-fn count_listed_rules(json: &str) -> Option<usize> {
+fn count_listed_rules(json: &str, table: &str, chain: &str) -> Option<usize> {
     let listing: serde_json::Value = serde_json::from_str(json).ok()?;
     let objects = listing.get("nftables")?.as_array()?;
-    Some(objects.iter().filter(|o| o.get("rule").is_some()).count())
+    let belongs_to_table = |object: &serde_json::Value| {
+        object.get("family").and_then(serde_json::Value::as_str) == Some("inet")
+            && object.get("table").and_then(serde_json::Value::as_str) == Some(table)
+    };
+    let mut found_chain = false;
+    let mut rules = 0;
+    for row in objects {
+        let object = row.as_object().filter(|object| object.len() == 1)?;
+        if object
+            .get("metainfo")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            continue;
+        }
+        if let Some(record) = object.get("chain") {
+            if found_chain
+                || !belongs_to_table(record)
+                || record.get("name").and_then(serde_json::Value::as_str) != Some(chain)
+            {
+                return None;
+            }
+            found_chain = true;
+        } else {
+            let record = object.get("rule")?;
+            if !found_chain
+                || !belongs_to_table(record)
+                || record.get("chain").and_then(serde_json::Value::as_str) != Some(chain)
+            {
+                return None;
+            }
+            rules += 1;
+        }
+    }
+    found_chain.then_some(rules)
 }
 
 /// Does this `nft` failure describe the environment rather than our ruleset?
@@ -1336,6 +1393,15 @@ fn is_permission_or_kernel_refusal(detail: &str) -> bool {
     let lowered = detail.to_ascii_lowercase();
     MARKERS.iter().any(|marker| lowered.contains(marker))
 }
+
+#[cfg(any(target_os = "linux", test))]
+mod managed_guard;
+#[cfg(target_os = "linux")]
+pub use managed_guard::ManagedEgressGuardV1;
+#[cfg(target_os = "linux")]
+mod managed_hold_release;
+#[cfg(target_os = "linux")]
+pub use managed_hold_release::NftManagedHoldIdentity;
 
 #[cfg(test)]
 mod tests {
@@ -1789,13 +1855,61 @@ mod tests {
     fn a_chain_listing_counts_its_rules_only() {
         let listing = r#"{"nftables":[{"metainfo":{"json_schema_version":1}},
             {"chain":{"family":"inet","table":"nrr","name":"output"}},
-            {"rule":{"handle":4}},{"rule":{"handle":5}}]}"#;
-        assert_eq!(count_listed_rules(listing), Some(2));
+            {"rule":{"family":"inet","table":"nrr","chain":"output","handle":4}},
+            {"rule":{"family":"inet","table":"nrr","chain":"output","handle":5}}]}"#;
+        assert_eq!(count_listed_rules(listing, "nrr", "output"), Some(2));
         assert_eq!(
-            count_listed_rules(r#"{"nftables":[{"chain":{}}]}"#),
+            count_listed_rules(
+                r#"{"nftables":[{"chain":{"family":"inet","table":"nrr","name":"output"}}]}"#,
+                "nrr",
+                "output",
+            ),
             Some(0)
         );
-        assert_eq!(count_listed_rules("Error: something"), None);
+        assert_eq!(
+            count_listed_rules("Error: something", "nrr", "output"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tagged_chain_readback_rejects_another_tables_rule_even_at_the_same_count() {
+        let cli = NftCliEnforcement::with_program(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"printf '%s' '{"nftables":[{"chain":{"family":"inet","table":"nrr","name":"output"}},{"rule":{"family":"inet","table":"foreign","chain":"output","handle":5}}]}'"#,
+                "nft",
+            ],
+            NFT_TIMEOUT,
+        );
+        assert!(matches!(
+            cli.installed_rule_count("nrr", "output"),
+            Err(NftApplyError::Rejected { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nft_readback_refuses_oversized_output_with_a_valid_json_prefix() {
+        let cli = NftCliEnforcement::with_program(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"printf '{"nftables":[{"chain":{"family":"inet","table":"nrr","name":"output"}}]}'; head -c 16777216 /dev/zero | tr '\000' ' '"#,
+                "nft",
+            ],
+            NFT_TIMEOUT,
+        );
+
+        assert!(
+            matches!(
+                cli.installed_rule_count("nrr", "output"),
+                Err(NftApplyError::Rejected { .. })
+            ),
+            "an oversized listing must be refused even if its JSON prefix is valid"
+        );
     }
 
     /// Once the bare probe table was accepted, even an errno `classify` reads

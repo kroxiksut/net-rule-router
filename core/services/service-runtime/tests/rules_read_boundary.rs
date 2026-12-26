@@ -93,6 +93,16 @@ const STORED_ROW_READERS: &[StoredRowReader] = &[
                  candidate count, which are facts about the stored chain",
         reads_rules: None,
     },
+    StoredRowReader {
+        file: "rules_anchor/ctl_review.rs",
+        function: "read_ctl_active_rules",
+        reason: "security alert acknowledgement reviews the committed revisions for \
+                 every principal and records those identities in the rules anchor",
+        reads_rules: Some(
+            "the administrator reviews the full stored rule books that the acknowledgement \
+             accepts; preview and confirmation check their content against the stored hashes",
+        ),
+    },
 ];
 
 fn src_root() -> PathBuf {

@@ -209,6 +209,65 @@ impl ActivationCoordinator {
             .ok_or(PolicyError::ActivationBusy)
     }
 
+    /// Run a managed-policy transition under the same gates as rule writers.
+    /// The caller context must come from the authenticated IPC transport. The
+    /// platform port must apply directly without re-entering these gates.
+    pub fn change_managed_policy<P: crate::managed_policy_transition::ManagedTransitionPort>(
+        &self,
+        caller: &crate::ipc::IpcRequestContext,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+        pause: &crate::routing_pause::RoutingPauseCoordinator,
+        port: &mut P,
+        now_ms: i64,
+    ) -> Result<
+        crate::managed_policy_transition::TransitionOutcome,
+        crate::managed_policy_transition::TransitionError,
+    > {
+        use crate::managed_policy_transition::{TransitionError, TransitionOutcome};
+        let administrator = caller
+            .caller_principal
+            .as_ref()
+            .filter(|principal| caller.caller_is_elevated && principal.has_valid_os_user_key())
+            .ok_or(TransitionError::Unauthorized)?;
+        let Ok(_policy_write) = self.begin_managed_policy_write() else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let Some(_activation) = self.activation_gate.enter(self.activation_wait) else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let _pause = pause
+            .guard_managed_mode_readiness()
+            .map_err(|error| TransitionError::Precondition(error.to_string()))?;
+        crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+            .change(administrator, expected, next, now_ms)
+    }
+
+    /// Startup recovery uses the same writer gates. A pending journal alone
+    /// never authorizes release of the platform guard.
+    pub fn recover_managed_policy<P: crate::managed_policy_transition::ManagedTransitionPort>(
+        &self,
+        pause: &crate::routing_pause::RoutingPauseCoordinator,
+        port: &mut P,
+        now_ms: i64,
+    ) -> Result<
+        crate::managed_policy_transition::TransitionOutcome,
+        crate::managed_policy_transition::TransitionError,
+    > {
+        use crate::managed_policy_transition::{TransitionError, TransitionOutcome};
+        let Ok(_policy_write) = self.begin_managed_policy_write() else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let Some(_activation) = self.activation_gate.enter(self.activation_wait) else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let _pause = pause
+            .guard_managed_mode_readiness()
+            .map_err(|error| TransitionError::Precondition(error.to_string()))?;
+        crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+            .recover(now_ms)
+    }
+
     pub(crate) fn managed_policy_configuration(
         &self,
     ) -> Result<ManagedPolicySnapshot, PolicyError> {
@@ -422,6 +481,30 @@ impl ActivationCoordinator {
             }
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn ctl_active_rules(&self) -> Option<nrr_shared::ipc_payloads::CtlActiveRules> {
+        let conn = lock_state(&self.conn);
+        crate::rules_anchor::read_ctl_active_rules(&conn)
+    }
+
+    pub(crate) fn re_record_reviewed_rules_anchor(
+        &self,
+        expected: &nrr_shared::ipc_payloads::CtlActiveRules,
+    ) -> Result<(), PolicyError> {
+        let anchor = self
+            .rules_anchor
+            .as_ref()
+            .ok_or_else(|| PolicyError::StorageFailure {
+                operation: "re_record_reviewed_rules_anchor",
+                message: "rules anchor unavailable".into(),
+            })?;
+        anchor
+            .re_record_ctl_checked(&self.conn, expected)
+            .map_err(|message| PolicyError::StorageFailure {
+                operation: "re_record_reviewed_rules_anchor",
+                message,
+            })
     }
 
     /// Principals whose active rules moved past this coordinator.

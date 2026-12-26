@@ -23,9 +23,38 @@ nrr-client-logic = { path = "../core/client-logic" }
 nrr-browser-native-host = { path = "../apps/browser-native-host", features = ["fuzzing"] }
 nrr-diagnostics = { path = "../core/diagnostics", features = ["fuzzing"] }
 nrr-domain = { path = "../core/domain" }
+nrr-storage = { path = "../core/storage", features = ["fuzzing"] }
 nrr-platform-api = { path = "../core/platform/api", features = ["fuzzing"] }
 nrr-platform-linux = { path = "../core/platform/linux", features = ["fuzzing"] }
 nrr-service-runtime = { path = "../core/services/service-runtime", features = ["fuzzing"] }
+
+[[bin]]
+name = "managed_plan"
+path = "fuzz_targets/managed_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_managed_hold"
+path = "fuzz_targets/nft_managed_hold.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_managed_hold_index"
+path = "fuzz_targets/nft_managed_hold_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "managed_transition_manifest"
+path = "fuzz_targets/managed_transition_manifest.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "linux_route_lookup"
@@ -65,6 +94,13 @@ bench = false
 [[bin]]
 name = "browser_native_message"
 path = "fuzz_targets/browser_native_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "browser_extension_metadata"
+path = "fuzz_targets/browser_extension_metadata.rs"
 test = false
 doc = false
 bench = false

@@ -7,6 +7,10 @@ import "../../lib/pure.js" as Pure
 GroupBox {
     id: panel
     property var root
+    property string draftRevision: ""
+    readonly property string currentRevision: view.configurationSupported && root.managedPolicyStatus
+        ? root.managedPolicyStatus.revision : ""
+    onCurrentRevisionChanged: draftRevision = ""
     readonly property var view: root.managedPolicyView || Pure.managedPolicyView(null)
     title: root.tr("managed-policy.title", "Managed routing policy")
     Layout.fillWidth: true
@@ -112,6 +116,42 @@ GroupBox {
             text: root.tr("managed-policy.configuration-unavailable", "Changing managed mode and choosing its owner are unavailable until enforcement and recovery can be confirmed.")
             color: root.mutedTextColor
             wrapMode: Text.WordWrap
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: view.configurationSupported
+            enabled: !root.managedPolicyChangePending
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: root.tr("managed-policy.change.owner-help", "Enter the owner’s OS identifier (a Windows SID or a Unix UID in the form unix:uid:1000). Administrative authority is required.")
+                color: root.mutedTextColor
+            }
+            ThemedTextField {
+                id: ownerInput
+                property string searchTargetId: "setting.managed-policy.owner-id"
+                Layout.fillWidth: true
+                theme: root.uiTheme
+                maximumLength: 184
+                placeholderText: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
+                accessibleLabel: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
+                onTextEdited: panel.draftRevision = panel.currentRevision
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                text: root.tr("managed-policy.change.apply", "Apply managed mode with this owner")
+                enabled: !!panel.currentRevision
+                    && !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.draftRevision, true, ownerInput.text.trim())
+                onClicked: root.changeManagedPolicy(panel.draftRevision, true, ownerInput.text.trim())
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                text: root.tr("managed-policy.change.disable", "Return to independent rule books")
+                visible: view.mode === "managed"
+                enabled: !!panel.currentRevision
+                onClicked: root.changeManagedPolicy(panel.currentRevision, false, "")
+            }
         }
     }
 }

@@ -178,6 +178,12 @@ english.ProvisionNotChecked=The files given to Setup could not be checked: the c
 russian.ProvisionNotChecked=Не удалось проверить файлы, переданные установке: проверка не запустилась (код %1), поэтому ничего не установлено. Запустите установку снова; если ошибка повторится, сообщите этот код.
 english.ProvisionNotStaged=NetRuleRouter is installed, but the files given to Setup could not be prepared for the service (code %1). Details: %2
 russian.ProvisionNotStaged=NetRuleRouter установлена, но переданные установке файлы не удалось подготовить для службы (код %1). Подробности: %2
+english.ManagedPolicyInvalid=Enter a valid Windows account to request managed routing policy.
+russian.ManagedPolicyInvalid=Для запроса управляемой политики введите допустимую учётную запись Windows.
+english.ManagedPolicyUpgrade=Setup preserves the existing routing policy on an upgrade. Remove the managed owner request and run Setup again.
+russian.ManagedPolicyUpgrade=При обновлении установка сохраняет действующую политику маршрутизации. Уберите запрос владельца и запустите установку снова.
+english.ManagedPolicyRefused=This package cannot safely activate managed policy (check code %1). Setup stopped before making changes. Remove the managed owner request to continue.
+russian.ManagedPolicyRefused=Этот пакет не может безопасно включить управляемую политику (код проверки %1). Установка остановлена до внесения изменений. Уберите запрос владельца, чтобы продолжить.
 english.UninstallModeTitle=How should NetRuleRouter be removed?
 russian.UninstallModeTitle=Как удалить NetRuleRouter?
 english.UninstallModeText=Either way the background service is removed and the network settings it changed are put back.
@@ -386,10 +392,36 @@ begin
   Result := Trim(ExpandConstant('{param:' + Name + '|}'));
 end;
 
+function ExistingSetup(): Boolean;
+begin
+  Result := RegKeyExists(HKLM64, OwnUninstallKey);
+end;
+
+function RequestedManagedOwner(): String;
+begin
+  Result := SetupParam('MANAGED_OWNER');
+end;
+
+function ManagedOwnerValid(const Owner: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if (Length(Owner) > 256) or (Pos('"', Owner) <> 0) or (Pos('|', Owner) <> 0) then
+    Exit;
+  if (Owner <> '') and (Copy(Owner, Length(Owner), 1) = '\') then
+    Exit;
+  for I := 1 to Length(Owner) do
+    if Ord(Owner[I]) < 32 then
+      Exit;
+  Result := True;
+end;
+
 function HasProvisioning(): Boolean;
 begin
   Result := (SetupParam('PROVISION') <> '') or (SetupParam('PROVISION_SECONDARY') <> '') or
-    (SetupParam('PROVISION_SETTINGS') <> '') or (SetupParam('SECONDARY_UNSET') <> '');
+    (SetupParam('PROVISION_SETTINGS') <> '') or (SetupParam('SECONDARY_UNSET') <> '') or
+    (RequestedManagedOwner() <> '');
 end;
 
 { The provision verbs' options for what was given. }
@@ -404,6 +436,8 @@ begin
     Result := Result + ' --settings ' + AddQuotes(SetupParam('PROVISION_SETTINGS'));
   if SetupParam('SECONDARY_UNSET') <> '' then
     Result := Result + ' --secondary-unset ' + AddQuotes(SetupParam('SECONDARY_UNSET'));
+  if RequestedManagedOwner() <> '' then
+    Result := Result + ' --managed-owner ' + AddQuotes(RequestedManagedOwner());
 end;
 
 { The same values as setup-actions.ps1 -ProvisionSpec takes them. }
@@ -490,7 +524,10 @@ begin
       Arguments + ' -LogPath "' + ActionLog() + '"',
       '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Code := -1;
-  Log(Format('setup-actions.ps1 %s: exit %d', [Arguments, Code]));
+  if Pos('-ManagedOwnerSpec ', Arguments) <> 0 then
+    Log(Format('setup-actions.ps1 Provision (managed owner requested): exit %d', [Code]))
+  else
+    Log(Format('setup-actions.ps1 %s: exit %d', [Arguments, Code]));
   Result := Code;
 end;
 
@@ -585,7 +622,25 @@ begin
     Exit;
   end;
   Result := '';
+  if RequestedManagedOwner() <> '' then
+  begin
+    if ExistingSetup() then
+    begin
+      Result := CustomMessage('ManagedPolicyUpgrade');
+      Exit;
+    end;
+    if not ManagedOwnerValid(RequestedManagedOwner()) then
+    begin
+      Result := CustomMessage('ManagedPolicyInvalid');
+      Exit;
+    end;
+  end;
   Refused := CheckProvisioning();
+  if (RequestedManagedOwner() <> '') and (Refused <> 0) then
+  begin
+    Result := FmtMessage(CustomMessage('ManagedPolicyRefused'), [IntToStr(Refused)]);
+    Exit;
+  end;
   { Outside 10-14 the binary did not run (a loader status such as 0xC0000135 is
     negative here), which says nothing about the files. }
   if (Refused >= 10) and (Refused <= 14) then
@@ -627,6 +682,8 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Arguments: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -634,12 +691,18 @@ begin
   if HasProvisioning() then
   begin
     ShowStatus('StatusProvision');
-    ProvisionExitCode := RunAction(ExpandConstant('{app}\scripts\setup-actions.ps1'),
-      '-Action Provision -ProvisionSpec "' + ProvisionSpec() + '"');
+    Arguments := '-Action Provision -ProvisionSpec "' + ProvisionSpec() + '"';
+    if RequestedManagedOwner() <> '' then
+      Arguments := Arguments + ' -ManagedOwnerSpec "owner=' + RequestedManagedOwner() + '|"';
+    ProvisionExitCode := RunAction(ExpandConstant('{app}\scripts\setup-actions.ps1'), Arguments);
     if ProvisionExitCode <> 0 then
+    begin
       { A line may not start with a bracket: Inno reads it as a section. }
       SuppressibleMsgBox(FmtMessage(CustomMessage('ProvisionNotStaged'), [
         IntToStr(ProvisionExitCode), ActionLog()]), mbError, MB_OK, IDOK);
+      if RequestedManagedOwner() <> '' then
+        Exit;
+    end;
   end;
   ShowStatus('StatusRegister');
   RegisterFailed := RunAction(ExpandConstant('{app}\scripts\setup-actions.ps1'), '-Action Register') <> 0;

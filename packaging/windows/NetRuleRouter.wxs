@@ -26,6 +26,9 @@
             PROVISION_SETTINGS=<settings export> SECONDARY_UNSET=direct|block
   A file that is refused fails the installation (msiexec exit 1603); the reason,
   with the service binary's own code 10-14, is in the verbose log (/l*v).
+  MANAGED_OWNER=<Windows account> requests managed policy on a fresh install.
+  Until the service supports safe activation and recovery, this request fails
+  before any installation actions.
 
   Service and data steps run through scripts\setup-actions.ps1, which reuses the
   console and the user scripts; the package registers no service itself.
@@ -95,6 +98,10 @@
     <Property Id="PROVISION_SECONDARY" Secure="yes" />
     <Property Id="PROVISION_SETTINGS" Secure="yes" />
     <Property Id="SECONDARY_UNSET" Secure="yes" />
+    <Property Id="MANAGED_OWNER" Secure="yes" Hidden="yes" />
+    <!-- A later supported build needs a service preflight before replacing this
+         refusal. Never interpolate the unchecked account in a deferred action. -->
+    <Launch Condition="NOT MANAGED_OWNER" Message="!(loc.NrrManagedPolicyRefused)" />
 
     <!-- The account whose wizard accepted the licence page ([UserSID], the
          one that started msiexec). Set by that page alone: a value from the

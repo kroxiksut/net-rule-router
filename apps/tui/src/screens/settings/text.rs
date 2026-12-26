@@ -9,6 +9,27 @@ use crate::i18n::{key, Key};
 pub const SECTIONS: Key = key("tui.settings.sections", "Settings sections");
 pub const NOTIFICATIONS: Key = key("settings.category.notifications", "Notifications");
 pub const ROUTING: Key = key("settings.group.routing-behavior", "Routing behavior");
+pub const MANAGED_CHANGE_OWNER_HELP: Key = key("managed-policy.change.owner-help", "Enter the owner’s OS identifier (a Windows SID or a Unix UID in the form unix:uid:1000). Administrative authority is required.");
+pub const MANAGED_CHANGE_APPLY: Key = key(
+    "managed-policy.change.apply",
+    "Apply managed mode with this owner",
+);
+pub const MANAGED_CHANGE_DISABLE: Key = key(
+    "managed-policy.change.disable",
+    "Return to independent rule books",
+);
+pub const MANAGED_CHANGE_REVIEW_AGAIN: Key = key(
+    "managed-policy.change.review-again",
+    "Refresh the policy status and check the owner identifier before trying again.",
+);
+pub const MANAGED_CHANGE_UNCONFIRMED: Key = key(
+    "managed-policy.change.unconfirmed",
+    "The service could not confirm the policy change.",
+);
+pub const MANAGED_CHANGE_CHECKED: Key = key(
+    "managed-policy.change.checked",
+    "The service processed the change. Check the refreshed policy status.",
+);
 pub const BROWSER_EXTENSION: Key = key("settings.browser-extension.title", "Browser extension");
 pub const IP_INSIGHT_TITLE: Key = key("ip-insight.sources.title", "IP information sources");
 pub const IP_INSIGHT_DISCLOSURE: Key = key("ip-insight.sources.disclosure", "This choice applies only to your account. Allowing IP2Location.io permits sending the additional connection's public IP address to that provider to obtain country, language and time zone information.");
@@ -84,6 +105,33 @@ pub const BROWSER_FOLLOW_UNAVAILABLE: Key = key(
 pub const BROWSER_LIST_UNKNOWN: Key = key(
     "settings.browser-extension.browsers-unknown",
     "Browser and extension status is not available yet.",
+);
+pub const BROWSER_ENTRY_ENABLED: Key =
+    key("settings.browser-extension.entry-enabled", "Listed active");
+pub const BROWSER_ENTRY_DISABLED: Key = key(
+    "settings.browser-extension.entry-disabled",
+    "Listed inactive",
+);
+pub const BROWSER_ENTRY_NOT_LISTED: Key = key(
+    "settings.browser-extension.entry-not-listed",
+    "Not listed in this profile",
+);
+pub const BROWSER_ENTRY_UNKNOWN: Key = key("settings.browser-extension.entry-unknown", "Unknown");
+pub const BROWSER_INSTALL_GUIDANCE: Key = key(
+    "settings.browser-extension.install-guidance",
+    "Consider installing the NRR extension after checking the browser's extension page.",
+);
+pub const BROWSER_INVENTORY_NOTE: Key = key(
+    "settings.browser-extension.inventory-note",
+    "Chromium checks the development ID; store IDs may differ. Profile entries do not confirm a connection to NRR or applied settings.",
+);
+pub const BROWSER_CONNECTION_UNVERIFIED: Key = key(
+    "settings.browser-extension.connection-unverified",
+    "Connection to NRR: not verified",
+);
+pub const BROWSER_APPLICATION_UNVERIFIED: Key = key(
+    "settings.browser-extension.application-unverified",
+    "Browser settings applied: not verified",
 );
 pub const FAILURE_POLICY: Key = key(
     "settings.routing.failure-policy.title",
@@ -1579,6 +1627,12 @@ pub fn all() -> Vec<Key> {
         BROWSER_FOLLOW,
         BROWSER_FOLLOW_UNAVAILABLE,
         BROWSER_LIST_UNKNOWN,
+        BROWSER_ENTRY_ENABLED,
+        BROWSER_ENTRY_DISABLED,
+        BROWSER_ENTRY_NOT_LISTED,
+        BROWSER_ENTRY_UNKNOWN,
+        BROWSER_INSTALL_GUIDANCE,
+        BROWSER_INVENTORY_NOTE,
         IP_INSIGHT_TITLE,
         IP_INSIGHT_DISCLOSURE,
         IP_INSIGHT_UNAVAILABLE,

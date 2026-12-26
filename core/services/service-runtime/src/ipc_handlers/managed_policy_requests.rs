@@ -11,7 +11,9 @@ use nrr_domain::managed_policy_request::{
 };
 use nrr_domain::user_principal::UserPrincipal;
 use nrr_shared::ipc_payloads::{
-    ManagedPolicyRequestDto, ManagedPolicyRequestOutcomeDto, ManagedPolicyRequestsListRequest,
+    ManagedPolicyRequestDto, ManagedPolicyRequestOutcomeDto,
+    ManagedPolicyRequestsApproveOutcomeDto, ManagedPolicyRequestsApproveRequest,
+    ManagedPolicyRequestsApproveResponse, ManagedPolicyRequestsListRequest,
     ManagedPolicyRequestsListResponse, ManagedPolicyRequestsRejectOutcomeDto,
     ManagedPolicyRequestsRejectRequest, ManagedPolicyRequestsRejectResponse,
     ManagedPolicyRequestsSubmitRequest, ManagedPolicyRequestsSubmitResponse,
@@ -33,10 +35,14 @@ use crate::ipc::{
 
 type State = Option<Arc<Mutex<Connection>>>;
 
-pub(super) struct Status(pub State);
-pub(super) struct List(pub State);
+pub(super) struct Status(pub State, pub bool);
+pub(super) struct List(pub State, pub bool);
 pub(super) struct Submit(pub State);
 pub(super) struct Reject(pub State);
+pub(super) struct Approve(
+    pub State,
+    pub Option<Arc<crate::managed_policy_request_decision::ManagedRequestDecisionService>>,
+);
 
 pub(super) struct Checked {
     draft: ManagedRequestDraft,
@@ -48,7 +54,13 @@ pub(super) struct CheckedReject {
     revision: u64,
 }
 
-fn error(code: IpcErrorCode, message: &'static str) -> IpcError {
+pub(super) struct CheckedApprove {
+    request_id: i64,
+    revision: u64,
+    reviewed_base: String,
+}
+
+pub(super) fn error(code: IpcErrorCode, message: &'static str) -> IpcError {
     IpcError {
         code,
         message: message.into(),
@@ -95,6 +107,7 @@ fn response(
     phase: Option<nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase>,
     ctx: &IpcRequestContext,
     caller: &UserPrincipal,
+    configuration_supported: bool,
 ) -> ManagedPolicyStatusResponse {
     ManagedPolicyStatusResponse {
         enabled: snapshot.enabled(),
@@ -105,9 +118,7 @@ fn response(
             None
         },
         caller_is_owner: snapshot.effective_owner() == Some(caller),
-        // Reading the configuration is already supported. Configuration-only
-        // writes cannot be offered until transition/recovery is available.
-        configuration_supported: false,
+        configuration_supported,
         enforcement_confirmed: false,
         recovery_required: phase.is_some(),
         last_transition_phase: phase.map(|phase| {
@@ -179,7 +190,8 @@ impl IpcHandler for Status {
             })?;
         let conn = crate::state_lock::lock_state(self.0.as_ref().ok_or_else(unavailable)?);
         let (active, phase) = snapshot(&conn)?;
-        serde_json::to_value(response(&active, phase, ctx, caller)).map_err(|_| unavailable())
+        serde_json::to_value(response(&active, phase, ctx, caller, self.1))
+            .map_err(|_| unavailable())
     }
 }
 
@@ -229,7 +241,7 @@ impl IpcHandler for List {
                 .collect()
         });
         serde_json::to_value(ManagedPolicyRequestsListResponse {
-            policy: response(&active, phase, ctx, caller),
+            policy: response(&active, phase, ctx, caller, self.1),
             own_requests,
             owner_inbox,
         })
@@ -237,7 +249,7 @@ impl IpcHandler for List {
     }
 }
 
-fn revision(value: &str) -> Option<u64> {
+pub(super) fn revision(value: &str) -> Option<u64> {
     if value.is_empty() || value.len() > 19 {
         return None;
     }
@@ -344,7 +356,7 @@ impl CheckedIpcHandler for Reject {
                     "invalid managed request rejection",
                 )
             })?;
-        let revision = revision(&payload.expected_policy_revision).ok_or_else(|| {
+        let policy_revision = revision(&payload.expected_policy_revision).ok_or_else(|| {
             error(
                 IpcErrorCode::MalformedRequest,
                 "invalid managed policy revision",
@@ -368,7 +380,7 @@ impl CheckedIpcHandler for Reject {
         }
         Ok(CheckedReject {
             request_id,
-            revision,
+            revision: policy_revision,
         })
     }
 
@@ -410,6 +422,108 @@ impl CheckedIpcHandler for Reject {
             _ => return Err(unavailable()),
         };
         serde_json::to_value(ManagedPolicyRequestsRejectResponse { outcome, request })
+            .map_err(|_| unavailable())
+    }
+}
+
+impl CheckedIpcHandler for Approve {
+    type Checked = CheckedApprove;
+
+    fn precheck(
+        &self,
+        request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> Result<Self::Checked, IpcError> {
+        let caller = principal(ctx)?;
+        let payload: ManagedPolicyRequestsApproveRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| {
+                error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid managed request approval",
+                )
+            })?;
+        let policy_revision = revision(&payload.expected_policy_revision).ok_or_else(|| {
+            error(
+                IpcErrorCode::MalformedRequest,
+                "invalid managed policy revision",
+            )
+        })?;
+        let request_id = revision(&payload.request_id)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                error(
+                    IpcErrorCode::MalformedRequest,
+                    "invalid managed request identity",
+                )
+            })? as i64;
+        if !payload.reviewed_base.is_empty()
+            && (payload.reviewed_base.len() != 64
+                || !payload.reviewed_base.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(error(
+                IpcErrorCode::MalformedRequest,
+                "invalid reviewed rule book",
+            ));
+        }
+        let conn = crate::state_lock::lock_state(self.0.as_ref().ok_or_else(unavailable)?);
+        let active = snapshot_for_mutation(&conn)?;
+        if active.effective_owner() != Some(caller) {
+            return Err(error(
+                IpcErrorCode::Forbidden,
+                "managed policy owner required",
+            ));
+        }
+        Ok(CheckedApprove {
+            request_id,
+            revision: policy_revision,
+            reviewed_base: payload.reviewed_base,
+        })
+    }
+
+    fn execute(
+        &self,
+        checked: Prechecked<Self::Checked>,
+        _request: &IpcRequestEnvelope,
+        ctx: &IpcRequestContext,
+    ) -> HandlerOutcome {
+        let caller = principal(ctx)?;
+        let active = {
+            let conn = crate::state_lock::lock_state(self.0.as_ref().ok_or_else(unavailable)?);
+            snapshot_for_mutation(&conn)?
+        };
+        if active.effective_owner() != Some(caller) {
+            return Err(error(
+                IpcErrorCode::Forbidden,
+                "managed policy owner required",
+            ));
+        }
+        let outcome = if active.revision() != checked.revision {
+            ManagedRequestDecisionOutcome::StalePolicy
+        } else {
+            let decisions = self.1.as_ref().ok_or_else(unavailable)?;
+            decisions
+                .approve_reviewed(
+                    caller,
+                    &active,
+                    checked.request_id,
+                    &checked.reviewed_base,
+                    crate::timed_window::now_ms(),
+                )
+                .map_err(|_| unavailable())?
+        };
+        use ManagedPolicyRequestsApproveOutcomeDto as Dto;
+        let (outcome, request) = match outcome {
+            ManagedRequestDecisionOutcome::Decided(record) => (Dto::Decided, Some(dto(record))),
+            ManagedRequestDecisionOutcome::Claimed(_)
+            | ManagedRequestDecisionOutcome::InFlight(_) => (Dto::InFlight, None),
+            ManagedRequestDecisionOutcome::Released => (Dto::Released, None),
+            ManagedRequestDecisionOutcome::StalePolicy => (Dto::StalePolicy, None),
+            ManagedRequestDecisionOutcome::StaleBook => (Dto::StaleBook, None),
+            ManagedRequestDecisionOutcome::Busy => (Dto::Busy, None),
+            ManagedRequestDecisionOutcome::Conflict => (Dto::Conflict, None),
+            ManagedRequestDecisionOutcome::NotFound => (Dto::NotFound, None),
+        };
+        serde_json::to_value(ManagedPolicyRequestsApproveResponse { outcome, request })
             .map_err(|_| unavailable())
     }
 }
@@ -468,7 +582,7 @@ mod tests {
     #[test]
     fn managed_policy_ipc_read_only_status_reflects_configuration_without_claiming_enforcement() {
         let state = state();
-        let status = Status(Some(Arc::clone(&state)));
+        let status = Status(Some(Arc::clone(&state)), false);
         let ordinary = ctx(1001, false);
         let request = req(IpcOperationName::ManagedPolicyStatusGet, json!({}));
         let initial: ManagedPolicyStatusResponse =
@@ -553,7 +667,7 @@ mod tests {
         assert_eq!(record.requester, "unix:uid:1001");
         assert_eq!(record.owner, "unix:uid:1000");
         assert_eq!(record.address, "example.test");
-        let list = List(Some(state));
+        let list = List(Some(state), false);
         let query = req(IpcOperationName::ManagedPolicyRequestsList, json!({}));
         let applicant: ManagedPolicyRequestsListResponse =
             serde_json::from_value(list.handle(&query, &sender).expect("applicant"))
@@ -654,6 +768,7 @@ mod tests {
     fn pending_managed_transition_reports_recovery_and_suspends_request_mutations() {
         use nrr_storage::managed_policy_transition::{
             BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+            ManagedTransitionManifest, ManagedTransitionSubject,
         };
 
         let state = state();
@@ -661,6 +776,15 @@ mod tests {
         let applicant = ctx(1001, false);
         let administrator = UserPrincipal::from_linux_uid(0);
         let replacement = UserPrincipal::from_linux_uid(1002);
+        let manifest = ManagedTransitionManifest::new(
+            "test-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: replacement.clone(),
+                previous_plan: vec![1],
+                proposed_plan: vec![2],
+            }],
+        )
+        .expect("manifest");
         let active = {
             let conn = crate::state_lock::lock_state(&state);
             let repo = ManagedPolicyRepository::new(&conn);
@@ -673,8 +797,8 @@ mod tests {
             repo.get().expect("managed")
         };
         let revision = active.revision().to_string();
-        let status = Status(Some(Arc::clone(&state)));
-        let list = List(Some(Arc::clone(&state)));
+        let status = Status(Some(Arc::clone(&state)), false);
+        let list = List(Some(Arc::clone(&state)), false);
         let submit_handler = Submit(Some(Arc::clone(&state)));
         let reject_handler = Reject(Some(Arc::clone(&state)));
         let status_query = req(IpcOperationName::ManagedPolicyStatusGet, json!({}));
@@ -702,7 +826,7 @@ mod tests {
             let next = ManagedPolicyConfiguration::new(true, Some(replacement.clone()))
                 .expect("replacement");
             let BeginManagedPolicyTransition::Prepared(record) = journal
-                .prepare(&administrator, &active, &next, 2)
+                .prepare(&administrator, &active, &next, &manifest, 2)
                 .expect("prepare")
             else {
                 panic!("new transition");
@@ -776,6 +900,7 @@ mod tests {
                     &administrator,
                     &current,
                     &ManagedPolicyConfiguration::default(),
+                    &manifest,
                     7,
                 )
                 .expect("prepare again")

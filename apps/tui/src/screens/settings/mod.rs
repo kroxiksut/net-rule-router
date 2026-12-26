@@ -452,6 +452,8 @@ pub enum RollbackOffer {
 
 #[derive(Debug)]
 pub struct SettingsState {
+    pub managed_policy_change_pending: bool,
+    managed_policy_edit_revision: Option<(String, u64)>,
     pub ip_insight_serial: u64,
     pub browser_policy_dirty: bool,
     pub browser_policy_saving: bool,
@@ -460,6 +462,7 @@ pub struct SettingsState {
     pub browser_country_draft: Option<BrowserRegionalChoiceDto>,
     /// Discards an older browser-policy read when a newer one starts.
     pub browser_policy_read_serial: u64,
+    pub browser_inventory: Option<nrr_platform_api::browser_extension_inventory::BrowserInventory>,
     /// The open section; `None` lists the sections.
     pub open: Option<Category>,
     /// Read-only agreement viewer; separate from the first-run acceptance gate.
@@ -535,6 +538,8 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
+            managed_policy_change_pending: false,
+            managed_policy_edit_revision: None,
             ip_insight_serial: 0,
             browser_policy_dirty: false,
             browser_policy_saving: false,
@@ -542,6 +547,7 @@ impl Default for SettingsState {
             browser_timezone_draft: None,
             browser_country_draft: None,
             browser_policy_read_serial: 0,
+            browser_inventory: None,
             open: None,
             license_info: false,
             recovery_script_info: false,
@@ -1200,6 +1206,15 @@ fn enter(app: &mut AppState) {
 }
 
 fn begin(app: &mut AppState, item: &Item) {
+    app.settings.managed_policy_edit_revision = matches!(
+        item.id,
+        ItemId::ManagedPolicyOwner | ItemId::ManagedPolicyDisable
+    )
+    .then(|| {
+        crate::screens::managed_policy::current_status(app)
+            .map(|status| (status.revision.clone(), app.dns_connection_generation))
+    })
+    .flatten();
     let mode = match &item.kind {
         Kind::Toggle(_) => {
             activate(app, item, Input::Toggle);
@@ -1247,6 +1262,14 @@ fn commit(app: &mut AppState, typed: &str) {
         },
         Kind::Text(_) => activate(app, &item, Input::Text(typed.trim().to_owned())),
         _ => {}
+    }
+}
+
+fn commit_editing(app: &mut AppState, typed: &str) {
+    if app.settings.managed_policy_edit_revision.is_some() {
+        change_managed_policy(app, true, typed.trim());
+    } else {
+        commit(app, typed);
     }
 }
 
@@ -1396,8 +1419,8 @@ fn on_key(app: &mut AppState, key: KeyEvent) -> bool {
     match mode {
         Mode::Editing { mut buffer } => {
             match key.code {
-                KeyCode::Enter => commit(app, &buffer),
-                KeyCode::Esc => {}
+                KeyCode::Enter => commit_editing(app, &buffer),
+                KeyCode::Esc => app.settings.managed_policy_edit_revision = None,
                 KeyCode::Backspace => {
                     buffer.pop();
                     app.settings.mode = Mode::Editing { buffer };
@@ -1436,6 +1459,7 @@ fn on_key(app: &mut AppState, key: KeyEvent) -> bool {
             if key.code == KeyCode::Enter {
                 run_confirmed(app, &item);
             }
+            app.settings.managed_policy_edit_revision = None;
             true
         }
         Mode::ConfirmingPick { id, slug, .. } => {
@@ -1488,8 +1512,10 @@ fn on_line(app: &mut AppState, line: &str) -> bool {
     }
     match std::mem::take(&mut app.settings.mode) {
         Mode::Editing { .. } => {
-            if !line.is_empty() {
-                commit(app, line);
+            if line.is_empty() {
+                app.settings.managed_policy_edit_revision = None;
+            } else {
+                commit_editing(app, line);
             }
             return true;
         }
@@ -1503,6 +1529,7 @@ fn on_line(app: &mut AppState, line: &str) -> bool {
             if is_yes(line) {
                 run_confirmed(app, &item);
             }
+            app.settings.managed_policy_edit_revision = None;
             return true;
         }
         Mode::ConfirmingPick { id, slug, .. } => {
@@ -1546,6 +1573,14 @@ fn on_line(app: &mut AppState, line: &str) -> bool {
         return true;
     };
     if rest.is_empty() {
+        begin(app, &item);
+        return true;
+    }
+    if matches!(
+        item.id,
+        ItemId::ManagedPolicyOwner | ItemId::ManagedPolicyDisable
+    ) {
+        // Keep the explicit edit or confirmation even in plain-terminal mode.
         begin(app, &item);
         return true;
     }
@@ -1652,6 +1687,7 @@ fn load(app: &mut AppState) {
             queue.push(jobs::load_third_party());
         }
         Category::BrowserExtension => {
+            s.browser_inventory = Some(crate::platform::browser_inventory());
             s.ip_insight_serial = s.ip_insight_serial.saturating_add(1);
             s.data.ip_insight_consent = Loadable::Loading;
             queue.push(ip_insight::load(s.ip_insight_serial, connection_generation));
@@ -1883,6 +1919,10 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
             None
         }
         (ItemId::BrowserReload, Input::Run) => {
+            app.settings.browser_inventory = Some(crate::platform::browser_inventory());
+            if !app.link.is_connected() {
+                return;
+            }
             app.settings.browser_policy_dirty = false;
             app.settings.browser_policy_read_serial =
                 app.settings.browser_policy_read_serial.saturating_add(1);
@@ -2174,6 +2214,10 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         (ItemId::RulesPause, Input::Toggle) => {
             Some(jobs::set_rules_paused(!toggled, app.settings.pause_term))
         }
+        (ItemId::ManagedPolicyDisable, Input::Run) => {
+            change_managed_policy(app, false, "");
+            None
+        }
         (ItemId::RulesPauseTerm, Input::Pick(slug)) => {
             app.settings.pause_term = slug;
             None
@@ -2423,6 +2467,35 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         app.settings.say(Words::Key(text::SAVING), None);
         app.outbox.push(job);
     }
+}
+
+fn change_managed_policy(app: &mut AppState, enabled: bool, owner: &str) {
+    if app.settings.managed_policy_change_pending {
+        return;
+    }
+    let revision = app.settings.managed_policy_edit_revision.take();
+    let request = revision.as_ref().and_then(|(revision, generation)| {
+        if *generation != app.dns_connection_generation {
+            return None;
+        }
+        nrr_client_logic::managed_policy::managed_policy_change(
+            crate::screens::managed_policy::current_status(app)?,
+            revision,
+            enabled,
+            owner,
+        )
+    });
+    let Some(request) = request else {
+        app.settings
+            .refuse(Words::Key(text::MANAGED_CHANGE_REVIEW_AGAIN));
+        return;
+    };
+    app.settings.managed_policy_change_pending = true;
+    app.settings.say(Words::Key(text::SAVING), None);
+    app.outbox.push(jobs::change_managed_policy(
+        request,
+        app.dns_connection_generation,
+    ));
 }
 
 fn policy_field<T>(app: &AppState, read: fn(&Map<String, Value>, &str) -> T, key: &str) -> T

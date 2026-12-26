@@ -792,6 +792,9 @@ impl ProductionMutationExecutor {
 
 #[allow(deprecated)] // PresetExport / SettingsExport variants remain wire-stable
 impl MutationExecutor for ProductionMutationExecutor {
+    fn ctl_security_rules_review(&self) -> Option<nrr_shared::ipc_payloads::CtlActiveRules> {
+        self.coordinator.ctl_active_rules()
+    }
     fn preview(
         &self,
         kind: MutationKind,

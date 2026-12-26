@@ -40,6 +40,27 @@ use crate::{
 /// succeeds on Linux/macOS CI runners.
 pub struct ProductionWindowsApi;
 
+/// Two agreeing read-only interface selections in the caller's Windows
+/// routing context. This value carries no subject SID or DNS observation.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowsUnboundRouteObservation {
+    pub interface_index: std::num::NonZeroU32,
+    pub interface_luid: std::num::NonZeroU64,
+}
+
+#[cfg(windows)]
+impl ProductionWindowsApi {
+    /// Observe the interface for an unconstrained destination without opening
+    /// a socket. This does not resolve a network compartment for another SID.
+    pub fn observe_unbound_route(
+        &self,
+        destination: std::net::IpAddr,
+    ) -> Result<WindowsUnboundRouteObservation, PlatformError> {
+        crate::win32_ffi::route_table::observe_unbound_route(destination)
+    }
+}
+
 /// Reads uptime including sleep and hibernation.
 pub struct WindowsObservationClock;
 
@@ -76,7 +97,19 @@ impl RouteTablePort for ProductionWindowsApi {
         &self,
         destination: std::net::IpAddr,
     ) -> Result<std::num::NonZeroU64, PlatformError> {
-        crate::win32_ffi::route_table::observe_unbound_egress(destination)
+        self.observe_unbound_route(destination)
+            .map(|route| route.interface_luid)
+    }
+
+    #[cfg(windows)]
+    fn observe_principal_egress(
+        &self,
+        _destination: std::net::IpAddr,
+        _principal: &nrr_platform_api::enforcement::UserPrincipal,
+    ) -> Result<std::num::NonZeroU64, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "Windows unbound route lookup cannot establish the egress or DNS path of a SID",
+        })
     }
 
     fn create_ip_forward_entry(&self, entry: &RouteEntry) -> Result<(), PlatformError> {
@@ -181,15 +214,14 @@ impl WfpEnginePort for ProductionWindowsApi {
 
     fn wfp_enumerate_our_filters_complete(
         &self,
-        token: &WfpEngineToken,
+        _token: &WfpEngineToken,
     ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
         #[cfg(target_os = "windows")]
         {
-            crate::win32_ffi::wfp_filter::enumerate_our_filters_complete(token)
+            crate::win32_ffi::wfp_filter::enumerate_our_filters_complete()
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = token;
             Err(PlatformError::NotSupported {
                 reason: "complete WFP filter enumeration requires Windows",
             })

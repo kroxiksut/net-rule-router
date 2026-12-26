@@ -38,6 +38,11 @@ QString NrrNativeBridge::rpcManagedPolicyStatusGet() {
     return emitRpcRequest(QStringLiteral("managed-policy.status.get"), QJsonObject());
 }
 
+QString NrrNativeBridge::rpcManagedPolicyChange(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("managed-policy.change"),
+                          QJsonObject::fromVariantMap(payload));
+}
+
 QString NrrNativeBridge::rpcManagedPolicyRequestsList() {
     return emitRpcRequest(QStringLiteral("managed-policy.requests.list"), QJsonObject());
 }
@@ -49,6 +54,11 @@ QString NrrNativeBridge::rpcManagedPolicyRequestsSubmit(const QVariantMap &paylo
 
 QString NrrNativeBridge::rpcManagedPolicyRequestsReject(const QVariantMap &payload) {
     return emitRpcRequest(QStringLiteral("managed-policy.requests.reject"),
+                          QJsonObject::fromVariantMap(payload));
+}
+
+QString NrrNativeBridge::rpcManagedPolicyRequestsApprove(const QVariantMap &payload) {
+    return emitRpcRequest(QStringLiteral("managed-policy.requests.approve"),
                           QJsonObject::fromVariantMap(payload));
 }
 

@@ -43,6 +43,7 @@
   <String Id="NrrProgressCloseApps" Value="Closing the NetRuleRouter window and tray icon" />
   <String Id="NrrProgressMarkStop" Value="Preparing the background service to stop" />
   <String Id="NrrProgressProvision" Value="Handing the given rule files to the background service" />
+  <String Id="NrrManagedPolicyRefused" Value="This package cannot safely activate managed policy. Setup stopped before making changes. Remove MANAGED_OWNER to continue. Upgrades preserve existing policy." />
   <String Id="NrrProgressRegister" Value="Registering and starting the background service" />
   <String Id="NrrProgressRollback" Value="Undoing the background service changes" />
   <String Id="NrrProgressConsoleLinks" Value="Adding the console tools" />

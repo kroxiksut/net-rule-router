@@ -160,6 +160,46 @@ pub fn public_v6_networks(
         .collect()
 }
 
+/// Evaluate public IPv6 prefixes against the supplied book and its scoped
+/// DNS answers. No live policy or DNS provider is consulted.
+#[must_use]
+pub fn public_v6_for_rules(
+    routes: &[RouteEntry],
+    primary: u32,
+    answers: &[(IpBlock, bool)],
+    auto_accept: bool,
+    for_display: bool,
+    rules: &crate::per_sid_orchestrator::ActiveRulesSnapshot,
+    cache: &crate::fqdn_cache_lookup::FqdnCacheSnapshot,
+) -> Vec<PublicV6Network> {
+    public_v6_networks(
+        routes,
+        primary,
+        answers,
+        auto_accept,
+        for_display,
+        names_rule_from(|| {
+            Some(crate::address_ownership::AddressOwnership::resolve(
+                &rules.rule_book,
+                cache,
+            ))
+        }),
+    )
+}
+
+/// Resolve ownership once, and only if a prefix needs a rule check.
+fn names_rule_from(
+    load: impl Fn() -> Option<crate::address_ownership::AddressOwnership>,
+) -> impl Fn(IpBlock) -> bool {
+    let ownership = std::cell::OnceCell::new();
+    move |block| {
+        ownership
+            .get_or_init(&load)
+            .as_ref()
+            .is_some_and(|o| o.names_inside(block))
+    }
+}
+
 /// The opened prefixes as exemption pairs.
 pub fn opened_pairs(networks: &[PublicV6Network]) -> Vec<(Ipv6Addr, u8)> {
     networks
@@ -331,24 +371,18 @@ impl PolicyLocalNetworkSource {
     /// Whether a rule of `sid` names an address inside a block. The book is
     /// resolved once, on the first block asked about.
     fn names_rule<'a>(&'a self, sid: &'a str) -> impl Fn(IpBlock) -> bool + 'a {
-        let ownership = std::cell::OnceCell::new();
-        move |block| {
-            ownership
-                .get_or_init(|| {
-                    let rules = self.rules.active_rules_for(sid)?;
-                    let snapshot = self.fqdn_cache.snapshot_for_compute();
-                    let cache = crate::fqdn_cache_lookup::snapshot_or_live(
-                        snapshot.as_deref(),
-                        self.fqdn_cache.as_ref(),
-                    );
-                    Some(crate::address_ownership::AddressOwnership::resolve(
-                        &rules.rule_book,
-                        cache,
-                    ))
-                })
-                .as_ref()
-                .is_some_and(|o| o.names_inside(block))
-        }
+        names_rule_from(move || {
+            let rules = self.rules.active_rules_for(sid)?;
+            let snapshot = self.fqdn_cache.snapshot_for_compute();
+            let cache = crate::fqdn_cache_lookup::snapshot_or_live(
+                snapshot.as_deref(),
+                self.fqdn_cache.as_ref(),
+            );
+            Some(crate::address_ownership::AddressOwnership::resolve(
+                &rules.rule_book,
+                cache,
+            ))
+        })
     }
 
     fn public_v6(
@@ -514,6 +548,131 @@ mod tests {
         let listed = public_v6_networks(&home_routes(), 2, &[(block, true)], false, true, |_| true);
         assert!(listed[0].names_rule && !listed[0].allowed);
         assert!(opened_pairs(&listed).is_empty());
+    }
+
+    #[test]
+    fn explicit_book_uses_only_its_scoped_dns_to_decide_ipv6_exemptions() {
+        use crate::fqdn_cache_lookup::{
+            FqdnCacheLookup, MockFqdnCacheLookup, SqliteFqdnCacheLookup,
+        };
+        use crate::per_sid_orchestrator::{ActiveRulesSnapshot, RoutePolicySource, RulesProvider};
+        use nrr_domain::canonical::{
+            CanonicalAddressMatch, CanonicalRule, CanonicalRuleBook, CanonicalRuleSet,
+        };
+        use nrr_domain::decision_lookup::FreshnessThresholds;
+        use nrr_domain::{RuleAction, RuleId};
+        use nrr_storage::dto::ResolutionEntry;
+        use nrr_storage::migration::SqliteMigrationRunner;
+        use nrr_storage::repository::{CacheRepository, MigrationRunner};
+        use nrr_storage::resolution_source::StorageResolutionSource;
+        use nrr_storage::store::SqliteCacheStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        let runner = SqliteMigrationRunner::for_cache_db(
+            rusqlite::Connection::open_in_memory().expect("cache"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let thresholds = FreshnessThresholds::default_production();
+        let store = SqliteCacheStore::new(runner.into_connection(), thresholds.clone());
+        for (sid, address) in [
+            (
+                "S-1-5-21-1",
+                IpAddr::V6(Ipv6Addr::from(u128::from(PUBLIC_V6) + 1)),
+            ),
+            ("S-1-5-21-2", "2001:db8:2::1".parse().expect("address")),
+        ] {
+            store
+                .upsert_resolution_for(
+                    sid,
+                    ResolutionEntry {
+                        canonical_hostname: "same.example".into(),
+                        raw_hostname_sample: None,
+                        resolved_ips: vec![address],
+                        ttl_seconds: Some(300),
+                        source: StorageResolutionSource::Dns,
+                        resolved_at: SystemTime::now(),
+                        active_revision_id: None,
+                    },
+                )
+                .expect("store");
+        }
+        let cache: Arc<Mutex<dyn CacheRepository + Send>> = Arc::new(Mutex::new(store));
+        let lookup = SqliteFqdnCacheLookup::new(cache, thresholds).with_principal_cache();
+        let rules = ActiveRulesSnapshot {
+            rule_book: CanonicalRuleBook {
+                primary: CanonicalRuleSet::from_rules(vec![]),
+                secondary: CanonicalRuleSet::from_rules(vec![CanonicalRule {
+                    id: RuleId("host".into()),
+                    enabled: true,
+                    address_match: Some(CanonicalAddressMatch::ExactFqdn("same.example".into())),
+                    app_match: None,
+                    comment: String::new(),
+                    action: RuleAction::Route,
+                    origin: None,
+                }]),
+            },
+        };
+        struct LiveRules {
+            calls: Arc<AtomicUsize>,
+            rules: ActiveRulesSnapshot,
+        }
+        impl RulesProvider for LiveRules {
+            fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.rules.clone())
+            }
+        }
+        struct NoPolicy;
+        impl RoutePolicySource for NoPolicy {
+            fn load_for_sid(&self, _: &str) -> Option<PerSidPolicySnapshot> {
+                None
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live_dns = MockFqdnCacheLookup::new();
+        live_dns.set_addresses(
+            "same.example",
+            vec!["2001:db8:2::1".parse().expect("address")],
+        );
+        let live = PolicyLocalNetworkSource::new(
+            Arc::new(nrr_platform_api::MockWindowsApi::new()),
+            Arc::new(nrr_platform_api::adapters::MockAdapterEventSource::new()),
+            Arc::new(NoPolicy),
+            Arc::new(LiveRules {
+                calls: Arc::clone(&calls),
+                rules: rules.clone(),
+            }),
+            Arc::new(live_dns),
+            Arc::new(|_| Default::default()),
+        );
+        let block = IpBlock::new(IpAddr::V6(PUBLIC_V6), 64).expect("block");
+        for (sid, names_rule) in [("S-1-5-21-1", true), ("S-1-5-21-2", false)] {
+            let snapshot = lookup
+                .snapshot_for_principal(sid)
+                .expect("read")
+                .expect("scoped");
+            let result = public_v6_for_rules(
+                &home_routes(),
+                2,
+                &[(block, true)],
+                false,
+                false,
+                &rules,
+                &snapshot,
+            );
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].names_rule, names_rule);
+            assert_eq!(result[0].allowed, !names_rule);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "explicit reads stay isolated"
+        );
+        assert!(!live.names_rule("S-1-5-21-1")(block), "live DNS differs");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

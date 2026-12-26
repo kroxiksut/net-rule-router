@@ -415,6 +415,10 @@ QtObject {
         return (bridgeAvailable && typeof bridge.rpcManagedPolicyStatusGet === "function")
             ? bridge.rpcManagedPolicyStatusGet() : ""
     }
+    function rpcManagedPolicyChange(payload) {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyChange === "function")
+            ? bridge.rpcManagedPolicyChange(payload) : ""
+    }
     function rpcManagedPolicyRequestsList() {
         return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsList === "function")
             ? bridge.rpcManagedPolicyRequestsList() : ""
@@ -427,6 +431,10 @@ QtObject {
         return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsReject === "function")
             ? bridge.rpcManagedPolicyRequestsReject(payload)
             : ""
+    }
+    function rpcManagedPolicyRequestsApprove(payload) {
+        return (bridgeAvailable && typeof bridge.rpcManagedPolicyRequestsApprove === "function")
+            ? bridge.rpcManagedPolicyRequestsApprove(payload) : ""
     }
     function rpcAutoRuleCandidatesAccept(payload) {
         return (bridgeAvailable && typeof bridge.rpcAutoRuleCandidatesAccept === "function")

@@ -542,17 +542,14 @@ fn handshake(pipe: &SendableHandle) -> HandshakeResult {
     let request = build_contract_negotiate(CLIENT_PROTOCOL_VERSION);
     let mut io = match PipeIo::new(pipe.0) {
         Ok(io) => io,
-        Err(e) => return HandshakeResult::TransportError(e.to_string()),
+        Err(e) => return HandshakeResult::TransportError(format!("handshake setup failed: {e}")),
     };
     // A handshake that never answers must not hold the worker: the whole point
     // of this call is to decide quickly whether the pipe is usable.
     io.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT));
-    if let Err(e) = write_frame(&mut io, &request) {
-        return HandshakeResult::TransportError(e.to_string());
-    }
-    let response: Value = match read_frame(&mut io) {
+    let response = match handshake_exchange(&mut io, &request) {
         Ok(r) => r,
-        Err(e) => return HandshakeResult::TransportError(e.to_string()),
+        Err(reason) => return HandshakeResult::TransportError(reason),
     };
 
     // Interpretation is transport-neutral, shared with the Unix client.
@@ -564,6 +561,11 @@ fn handshake(pipe: &SendableHandle) -> HandshakeResult {
         NegotiateParse::Refused { message } => HandshakeResult::Refused { message },
         NegotiateParse::Unexpected(msg) => HandshakeResult::TransportError(msg),
     }
+}
+
+fn handshake_exchange<T: Read + Write>(io: &mut T, request: &Value) -> Result<Value, String> {
+    write_frame(io, request).map_err(|e| format!("handshake write failed: {e}"))?;
+    read_frame(io).map_err(|e| format!("handshake read failed: {e}"))
 }
 
 fn serve_requests(
@@ -1023,6 +1025,121 @@ mod resubscribe_scripted_pipe_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingHandshakeIo {
+        fail_write: bool,
+    }
+
+    impl Read for FailingHandshakeIo {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        }
+    }
+
+    impl Write for FailingHandshakeIo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            } else {
+                Ok(bytes.len())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn handshake_reports_whether_writing_or_reading_failed() {
+        let request = build_contract_negotiate(CLIENT_PROTOCOL_VERSION);
+        for (fail_write, expected) in [
+            (true, "handshake write failed:"),
+            (false, "handshake read failed:"),
+        ] {
+            let mut io = FailingHandshakeIo { fail_write };
+            let error = handshake_exchange(&mut io, &request).expect_err("the transport fails");
+            assert!(error.starts_with(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn handshake_on_a_real_pipe_distinguishes_a_silent_peer() {
+        use std::os::windows::io::FromRawHandle;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        fn serve(
+            server: transport::SendableHandle,
+            silent: bool,
+            release: std::sync::mpsc::Receiver<()>,
+        ) {
+            // SAFETY: ownership of the connected server handle passes to File.
+            let mut pipe = unsafe { std::fs::File::from_raw_handle(server.0 .0) };
+            let _: Value = read_frame(&mut pipe).expect("read handshake request");
+            if !silent {
+                write_frame(&mut pipe, &serde_json::json!({"ok": true}))
+                    .expect("write handshake response");
+            }
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        }
+
+        for silent in [false, true] {
+            let name = format!(
+                r"\\.\pipe\nrr-handshake-stage-{}-{silent}",
+                std::process::id()
+            );
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: the test owns this unique pipe and transfers the server handle to File.
+            let server = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            assert!(!server.is_invalid());
+            let client = transport::open_pipe(&wide).expect("connect test client");
+            // SAFETY: the client is already connected to this server instance.
+            unsafe {
+                let _ = ConnectNamedPipe(server, None);
+            }
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let server = transport::SendableHandle(server);
+            let worker = thread::spawn(move || serve(server, silent, release_rx));
+            let mut io = PipeIo::new(client).expect("client adapter");
+            io.set_read_timeout(Some(Duration::from_millis(500)));
+            let started = Instant::now();
+            let result =
+                handshake_exchange(&mut io, &build_contract_negotiate(CLIENT_PROTOCOL_VERSION));
+            client_trace!(
+                "silent={silent} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            if silent {
+                assert!(result
+                    .expect_err("silent peer must time out")
+                    .starts_with("handshake read failed:"));
+            } else {
+                assert_eq!(
+                    result.expect("responsive peer"),
+                    serde_json::json!({"ok": true})
+                );
+            }
+            let _ = release_tx.send(());
+            worker.join().expect("server thread");
+            drop(io);
+            transport::close_pipe(client);
+        }
+    }
 
     // The transport-neutral protocol helpers (envelope building, operation-class
     // resolution, handshake/response parsing) live in `crate::protocol` and are

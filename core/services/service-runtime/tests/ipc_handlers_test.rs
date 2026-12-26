@@ -1708,6 +1708,14 @@ fn production_handlers_register_every_operation_in_catalog() {
                 serde_json::json!({"request-id":"1", "expected-policy-revision":"0"}),
                 None,
             ),
+            IpcOperationName::ManagedPolicyRequestsApprove => (
+                serde_json::json!({
+                    "request-id": "1",
+                    "expected-policy-revision": "0",
+                    "reviewed-base": "0".repeat(64),
+                }),
+                None,
+            ),
             // ExplainGet requires exactly one of
             // decision-id / input-sample. Synthetic with empty fields
             // is a valid request — the facade returns Unavailable.
@@ -1723,14 +1731,53 @@ fn production_handlers_register_every_operation_in_catalog() {
         if matches!(
             op,
             IpcOperationName::ManagedPolicyStatusGet
+                | IpcOperationName::ManagedPolicyChange
                 | IpcOperationName::ManagedPolicyRequestsList
                 | IpcOperationName::ManagedPolicyRequestsSubmit
                 | IpcOperationName::ManagedPolicyRequestsReject
+                | IpcOperationName::ManagedPolicyRequestsApprove
         ) {
             context.caller_principal =
                 Some(nrr_service_runtime::UserPrincipal::from_linux_uid(1000));
         }
+        match op {
+            IpcOperationName::CtlSecurityAckPreview => {
+                context.client_profile = IpcClientProfile::CtlReadOnly;
+            }
+            IpcOperationName::CtlSecurityAckConfirm => {
+                context.client_profile = IpcClientProfile::CtlSecurityWriter;
+                // Reach the handler's token lookup past the router's presence check.
+                env.confirmation_token = Some("never-issued".into());
+            }
+            _ => {}
+        }
         let resp = router.dispatch(env, context);
+
+        match op {
+            IpcOperationName::ManagedPolicyChange => {
+                let err = resp.error.expect("managed transition port is absent");
+                assert_eq!(err.code, IpcErrorCode::UnsupportedOperation);
+                continue;
+            }
+            IpcOperationName::ManagedPolicyRequestsApprove => {
+                let err = resp.error.expect("managed policy storage is not wired");
+                assert_eq!(err.code, IpcErrorCode::RecoveryRequired);
+                assert_eq!(err.message, "managed policy state is unavailable");
+                continue;
+            }
+            IpcOperationName::CtlSecurityAckPreview => {
+                let err = resp.error.expect("preview requires an alert id");
+                assert_eq!(err.code, IpcErrorCode::MalformedRequest);
+                assert_eq!(err.message, "invalid alert request");
+                continue;
+            }
+            IpcOperationName::CtlSecurityAckConfirm => {
+                let err = resp.error.expect("unknown token cannot confirm an alert");
+                assert_eq!(err.code, IpcErrorCode::ConfirmationUnknown);
+                continue;
+            }
+            _ => {}
+        }
 
         if matches!(
             op,

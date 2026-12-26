@@ -4,11 +4,16 @@ const [family, executable, ...ids] = process.argv.slice(2);
 const localAbsolutePath = process.platform === 'win32' ? /^[a-z]:[\\/]/i : /^\/[^/]/;
 const validPath = executable && localAbsolutePath.test(executable) && !/[\u0000-\u001f]/u.test(executable);
 const validFirefox = family === 'firefox' && ids.length === 0;
-const validChromium = family === 'chromium' && ids.length === 1 && /^[a-p]{32}$/u.test(ids[0]);
+const pinnedId = readFileSync(new URL(
+  '../../browser-extension/manifests/chromium-id.txt', import.meta.url,
+), 'utf8').trim();
+const chromiumId = ids[0] ?? pinnedId;
+const validChromium = ['chromium', 'chrome', 'edge'].includes(family)
+  && ids.length <= 1 && /^[a-p]{32}$/u.test(chromiumId);
 
 if (!validPath || !(validFirefox || validChromium)) {
   process.stderr.write('Usage: node manifest.mjs firefox <absolute-host-path>\n'
-    + '       node manifest.mjs chromium <absolute-host-path> <chromium-extension-id>\n');
+    + '       node manifest.mjs <chrome|edge|chromium> <absolute-host-path> [chromium-extension-id]\n');
   process.exitCode = 1;
 } else {
   let allowed;
@@ -18,7 +23,7 @@ if (!validPath || !(validFirefox || validChromium)) {
     ), 'utf8'));
     allowed = { allowed_extensions: [extension.browser_specific_settings.gecko.id] };
   } else {
-    allowed = { allowed_origins: ['chrome-extension://' + ids[0] + '/'] };
+    allowed = { allowed_origins: ['chrome-extension://' + chromiumId + '/'] };
   }
   const descriptor = {
     name: 'netrulerouter',

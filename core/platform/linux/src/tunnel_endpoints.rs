@@ -12,6 +12,9 @@ use nrr_platform_api::tunnel_endpoints::{parse_endpoint, TunnelEndpointSource};
 
 use crate::vpn_discovery::{kernel_tunnel_links_in, run_system_helper, HelperRunner};
 
+#[cfg(target_os = "linux")]
+mod complete;
+
 /// The answer comes from the kernel; anything slower is a wedged helper.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -20,6 +23,8 @@ const SHOW_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct LinuxTunnelEndpoints {
     sysfs_net: PathBuf,
     run: HelperRunner,
+    #[cfg(target_os = "linux")]
+    run_complete: HelperRunner,
 }
 
 impl Default for LinuxTunnelEndpoints {
@@ -31,12 +36,22 @@ impl Default for LinuxTunnelEndpoints {
 impl LinuxTunnelEndpoints {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_roots(PathBuf::from("/sys/class/net"), run_system_helper)
+        Self {
+            sysfs_net: PathBuf::from("/sys/class/net"),
+            run: run_system_helper,
+            #[cfg(target_os = "linux")]
+            run_complete: complete::run_helper,
+        }
     }
 
     #[must_use]
     pub fn with_roots(sysfs_net: PathBuf, run: HelperRunner) -> Self {
-        Self { sysfs_net, run }
+        Self {
+            sysfs_net,
+            run,
+            #[cfg(target_os = "linux")]
+            run_complete: run,
+        }
     }
 }
 
@@ -58,6 +73,11 @@ impl TunnelEndpointSource for LinuxTunnelEndpoints {
             }
         }
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tunnel_endpoints_complete(&self) -> Result<Vec<IpAddr>, nrr_platform_api::PlatformError> {
+        complete::read(&self.sysfs_net, self.run_complete)
     }
 }
 
@@ -81,6 +101,48 @@ fn parse_show_endpoints(text: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_endpoints_distinguish_empty_inventory_from_a_failed_peer_read() {
+        fn unavailable(_: &str, _: &[&str], _: Duration) -> Option<String> {
+            None
+        }
+        let dir = tempfile::tempdir().expect("inventory");
+        let source = LinuxTunnelEndpoints::with_roots(dir.path().to_path_buf(), unavailable);
+        assert!(source
+            .tunnel_endpoints_complete()
+            .expect("inventory")
+            .is_empty());
+
+        let link = dir.path().join("wg0");
+        std::fs::create_dir(&link).expect("link");
+        std::fs::write(
+            link.join("uevent"),
+            "DEVTYPE=wireguard\nINTERFACE=wg0\nIFINDEX=7\n",
+        )
+        .expect("uevent");
+        assert!(source.tunnel_endpoints_complete().is_err());
+        assert!(source.tunnel_endpoints().is_empty());
+
+        fn endpoint_free(_: &str, _: &[&str], _: Duration) -> Option<String> {
+            Some("peer=\t(none)\n".to_owned())
+        }
+        let source = LinuxTunnelEndpoints::with_roots(dir.path().to_path_buf(), endpoint_free);
+        assert!(source
+            .tunnel_endpoints_complete()
+            .expect("no peer address")
+            .is_empty());
+        let missing_inventory =
+            LinuxTunnelEndpoints::with_roots(dir.path().join("missing"), endpoint_free);
+        assert!(missing_inventory.tunnel_endpoints_complete().is_err());
+
+        fn malformed(_: &str, _: &[&str], _: Duration) -> Option<String> {
+            Some("peer=\t198.51.100.4:51820\npeer=\tinvalid\n".to_owned())
+        }
+        let source = LinuxTunnelEndpoints::with_roots(dir.path().to_path_buf(), malformed);
+        assert!(source.tunnel_endpoints_complete().is_err());
+    }
 
     #[test]
     fn every_peer_with_an_endpoint_counts() {
@@ -124,11 +186,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = dir.path().join("wg0");
         std::fs::create_dir(&link).expect("link dir");
-        std::fs::write(link.join("uevent"), "DEVTYPE=wireguard\nINTERFACE=wg0\n").expect("uevent");
+        std::fs::write(
+            link.join("uevent"),
+            "DEVTYPE=wireguard\nINTERFACE=wg0\nIFINDEX=7\n",
+        )
+        .expect("uevent");
         let source = LinuxTunnelEndpoints::with_roots(dir.path().to_path_buf(), wg_only);
         assert_eq!(
             source.tunnel_endpoints(),
             vec!["198.51.100.4".parse::<IpAddr>().expect("ip")]
+        );
+        assert_eq!(
+            source
+                .tunnel_endpoints_complete()
+                .expect("complete peer read"),
+            source.tunnel_endpoints()
         );
     }
 }

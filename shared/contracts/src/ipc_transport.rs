@@ -287,6 +287,8 @@ pub enum IpcOperationClass {
     /// Single-step — there is nothing to dry-run, only something to confirm in
     /// the UI before asking for rights.
     MachineScopedAction,
+    /// An administrative change to the configuration shared by all users.
+    MachineScopedConfiguration,
 }
 
 /// Editing the policy every user falls back to. The one operation where a
@@ -400,7 +402,7 @@ pub fn is_needs_administrator(message: &str) -> bool {
 impl IpcOperationClass {
     /// Every class, so a caller that has to reason about all of them (the
     /// polkit action file, an audit of the gates) cannot miss one added later.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ReadSnapshot,
         Self::DiagnosticQuery,
         Self::DiagnosticAction,
@@ -410,6 +412,7 @@ impl IpcOperationClass {
         Self::UserScopedConfiguration,
         Self::UserScopedMutation,
         Self::MachineScopedAction,
+        Self::MachineScopedConfiguration,
     ];
 
     /// Whether this class flows through the single-writer mutation queue.
@@ -423,7 +426,8 @@ impl IpcOperationClass {
             | Self::SafeDisable
             | Self::UserScopedConfiguration
             | Self::UserScopedMutation
-            | Self::MachineScopedAction => true,
+            | Self::MachineScopedAction
+            | Self::MachineScopedConfiguration => true,
         }
     }
 
@@ -441,6 +445,7 @@ impl IpcOperationClass {
             Self::MutationRequest | Self::ReviewConfirmation => Some(ACTION_EDIT_BASELINE),
             Self::SafeDisable => Some(ACTION_DISABLE_PROTECTION),
             Self::MachineScopedAction => Some(ACTION_CLEAR_SHARED_DATA),
+            Self::MachineScopedConfiguration => Some(ACTION_CHANGE_MACHINE_SETTINGS),
             Self::ReadSnapshot
             | Self::DiagnosticQuery
             | Self::DiagnosticAction
@@ -486,6 +491,7 @@ impl IpcOperationClass {
             Self::UserScopedConfiguration => "user-scoped-configuration",
             Self::UserScopedMutation => "user-scoped-mutation",
             Self::MachineScopedAction => "machine-scoped-action",
+            Self::MachineScopedConfiguration => "machine-scoped-configuration",
         }
     }
 }
@@ -675,7 +681,7 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         IpcOperationName::InterfacesRefreshRequest => IpcOperationClass::DiagnosticQuery,
         IpcOperationName::DnsCompatibilityRecheck => IpcOperationClass::DiagnosticAction,
         IpcOperationName::DnsObservationStart => IpcOperationClass::DiagnosticAction,
-        IpcOperationName::DnsObservationGet | IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlConnectionPropose => IpcOperationClass::ReadSnapshot,
+        IpcOperationName::DnsObservationGet | IpcOperationName::CtlSecuritySummary | IpcOperationName::CtlSecurityAlertsList | IpcOperationName::CtlSecurityAckPreview | IpcOperationName::CtlDiagnosticEventsList | IpcOperationName::CtlConnectionPreview | IpcOperationName::CtlRulesPreview | IpcOperationName::CtlConnectionPropose => IpcOperationClass::ReadSnapshot,
         // The baseline form; the payload branch above picks between the two.
         IpcOperationName::RollbackRequest => IpcOperationClass::MutationRequest,
         IpcOperationName::ProductImpactDisableTemporary => IpcOperationClass::SafeDisable,
@@ -691,7 +697,7 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         | IpcOperationName::RouteLinkProviderSet
         | IpcOperationName::MigrationMarkComplete
         | IpcOperationName::RoutingPauseToggle => IpcOperationClass::UserScopedConfiguration,
-        IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionConfirm => IpcOperationClass::UserScopedMutation,
+        IpcOperationName::CtlRulesConfirm | IpcOperationName::CtlConnectionConfirm | IpcOperationName::CtlSecurityAckConfirm => IpcOperationClass::UserScopedMutation,
         // Service-global mutations admin-gated upstream. Service stability
         // config shares the same envelope class as other service-global
         // settings writes.
@@ -742,7 +748,9 @@ fn fixed_operation_class(op: IpcOperationName) -> IpcOperationClass {
         IpcOperationName::AutoRuleCandidatesProbe => IpcOperationClass::UserScopedConfiguration,
         IpcOperationName::AutoRuleDiscoveryFeedback => IpcOperationClass::UserScopedConfiguration,
         IpcOperationName::ManagedPolicyRequestsSubmit
+        | IpcOperationName::ManagedPolicyRequestsApprove
         | IpcOperationName::ManagedPolicyRequestsReject => IpcOperationClass::UserScopedConfiguration,
+        IpcOperationName::ManagedPolicyChange => IpcOperationClass::MachineScopedConfiguration,
         // Marking a site as refusing main-link addresses records the caller's
         // own observation about their own site: per-SID configuration.
         IpcOperationName::RefusingAnchorSet => IpcOperationClass::UserScopedConfiguration,
@@ -1176,6 +1184,7 @@ mod tests {
             IpcOperationClass::SafeDisable,
             IpcOperationClass::UserScopedConfiguration,
             IpcOperationClass::MachineScopedAction,
+            IpcOperationClass::MachineScopedConfiguration,
         ] {
             assert!(
                 IpcOperationName::ALL

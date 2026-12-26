@@ -5,12 +5,16 @@ pub enum IpcOperationName {
     ContractNegotiate,
     /// The authenticated session's configured managed-policy state.
     ManagedPolicyStatusGet,
+    /// Change the machine-wide managed policy after guarded reconciliation.
+    ManagedPolicyChange,
     /// The caller's own requests and, for the current owner, their inbox.
     ManagedPolicyRequestsList,
     /// Ask the current owner to review a routing change. No rule is changed.
     ManagedPolicyRequestsSubmit,
     /// Reject a request from the current owner's inbox.
     ManagedPolicyRequestsReject,
+    /// Approve exactly the request and rule-book preview reviewed by the owner.
+    ManagedPolicyRequestsApprove,
     /// Read the authenticated caller's global browser preferences.
     BrowserPolicyGet,
     BrowserPolicySecondarySet,
@@ -292,6 +296,8 @@ pub enum IpcOperationName {
     CtlDiagnosticEventsList,
     CtlSecuritySummary,
     CtlSecurityAlertsList,
+    CtlSecurityAckPreview,
+    CtlSecurityAckConfirm,
     CtlConnectionPreview,
     CtlRulesPreview,
     CtlRulesConfirm,
@@ -426,12 +432,14 @@ pub enum IpcOperationName {
 }
 
 impl IpcOperationName {
-    pub const ALL: [Self; 108] = [
+    pub const ALL: [Self; 112] = [
         Self::ContractNegotiate,
         Self::ManagedPolicyStatusGet,
+        Self::ManagedPolicyChange,
         Self::ManagedPolicyRequestsList,
         Self::ManagedPolicyRequestsSubmit,
         Self::ManagedPolicyRequestsReject,
+        Self::ManagedPolicyRequestsApprove,
         Self::BrowserPolicyGet,
         Self::BrowserPolicySecondarySet,
         Self::IpInsightConsentGet,
@@ -508,6 +516,8 @@ impl IpcOperationName {
         Self::CtlDiagnosticEventsList,
         Self::CtlSecuritySummary,
         Self::CtlSecurityAlertsList,
+        Self::CtlSecurityAckPreview,
+        Self::CtlSecurityAckConfirm,
         Self::CtlConnectionPreview,
         Self::CtlRulesPreview,
         Self::CtlRulesConfirm,
@@ -541,9 +551,11 @@ impl IpcOperationName {
         match self {
             Self::ContractNegotiate => "contract.negotiate",
             Self::ManagedPolicyStatusGet => "managed-policy.status.get",
+            Self::ManagedPolicyChange => "managed-policy.change",
             Self::ManagedPolicyRequestsList => "managed-policy.requests.list",
             Self::ManagedPolicyRequestsSubmit => "managed-policy.requests.submit",
             Self::ManagedPolicyRequestsReject => "managed-policy.requests.reject",
+            Self::ManagedPolicyRequestsApprove => "managed-policy.requests.approve",
             Self::BrowserPolicyGet => "browser.policy.get",
             Self::BrowserPolicySecondarySet => "browser.policy.secondary.set",
             Self::IpInsightConsentGet => "ip-insight.consent.get",
@@ -620,6 +632,8 @@ impl IpcOperationName {
             Self::CtlDiagnosticEventsList => "ctl.diagnostic-events.list",
             Self::CtlSecuritySummary => "ctl.security.summary",
             Self::CtlSecurityAlertsList => "ctl.security.alerts.list",
+            Self::CtlSecurityAckPreview => "ctl.security.ack.preview",
+            Self::CtlSecurityAckConfirm => "ctl.security.ack.confirm",
             Self::CtlConnectionPreview => "ctl.connection.preview",
             Self::CtlRulesPreview => "ctl.rules.preview",
             Self::CtlRulesConfirm => "ctl.rules.confirm",

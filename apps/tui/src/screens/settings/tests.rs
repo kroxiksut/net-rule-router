@@ -20,6 +20,57 @@ use crate::testing::{
 const NOW_MS: i64 = 1_700_000_000_000;
 
 #[test]
+fn managed_policy_settings_discards_stale_edits_and_rereads_after_a_refusal() {
+    let status = |revision: &str, recovery: bool| {
+        json!({
+            "enabled": false, "revision": revision, "selected-owner": null,
+            "caller-is-owner": false, "configuration-supported": true,
+            "enforcement-confirmed": false, "recovery-required": recovery,
+        })
+    };
+    let fake = service();
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("41", false),
+    );
+    fake.refuse(
+        IpcOperationName::ManagedPolicyChange,
+        IpcErrorCode::PreconditionFailed,
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    let locate = |app: &AppState| row_of(app, Category::Routing, ItemId::ManagedPolicyOwner);
+    let row = locate(&app);
+    answer(&mut app, &format!("i{row}"));
+    let next_status = serde_json::from_value(status("42", false)).expect("managed status");
+    crate::screens::managed_policy::adopt(&mut app, Some(next_status));
+    answer(&mut app, "unix:uid:1001");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    assert_eq!(
+        said(&app),
+        texts_en().get(text::MANAGED_CHANGE_REVIEW_AGAIN)
+    );
+
+    let row = locate(&app);
+    answer(&mut app, &format!("i{row}"));
+    answer(&mut app, "unix:uid:1001");
+    assert!(app.settings.managed_policy_change_pending);
+    fake.answer(IpcOperationName::ManagedPolicyStatusGet, status("43", true));
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyChange),
+        [json!({"expected-revision":"42", "enabled":true, "selected-owner":"unix:uid:1001"})],
+    );
+    assert!(crate::screens::managed_policy::view(&app).recovery_required);
+    assert!(!app.settings.managed_policy_change_pending);
+    assert!(!items::items(&app, Category::Routing)
+        .iter()
+        .any(|item| item.id == ItemId::ManagedPolicyOwner));
+}
+
+#[test]
 fn ip_insight_read_never_grants_and_confirmed_write_keeps_the_displayed_revision() {
     let fake = service();
     let revision = "a".repeat(64);

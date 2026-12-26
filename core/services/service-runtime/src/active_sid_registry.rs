@@ -171,6 +171,7 @@ impl ActiveSidRegistry {
             | IpcClientProfile::CtlReadOnly
             | IpcClientProfile::CtlRulesWriter
             | IpcClientProfile::CtlConnectionWriter
+            | IpcClientProfile::CtlSecurityWriter
             | IpcClientProfile::CtlAutomation
             | IpcClientProfile::Denied => {}
         }
@@ -218,6 +219,7 @@ impl ActiveSidRegistry {
                 | IpcClientProfile::CtlReadOnly
                 | IpcClientProfile::CtlRulesWriter
                 | IpcClientProfile::CtlConnectionWriter
+                | IpcClientProfile::CtlSecurityWriter
                 | IpcClientProfile::CtlAutomation
                 | IpcClientProfile::Denied => {}
             }

@@ -20,6 +20,15 @@
     "owner-help": "Your account is the appointed policy owner.",
     "independent-help": "Each user retains their own rule book.",
     "configuration-unavailable": "Changing managed mode and choosing its owner are unavailable until enforcement and recovery can be confirmed.",
+    "change": {
+      "owner-help": "Enter the owner’s OS identifier (a Windows SID or a Unix UID in the form unix:uid:1000). Administrative authority is required.",
+      "owner-id": "Owner’s OS identifier",
+      "apply": "Apply managed mode with this owner",
+      "disable": "Return to independent rule books",
+      "review-again": "Refresh the policy status and check the owner identifier before trying again.",
+      "unconfirmed": "The service could not confirm the policy change.",
+      "checked": "The service processed the change. Check the refreshed policy status."
+    },
     "recovery-required": "Managed policy recovery is required. Rule changes, new requests and request decisions are paused until recovery completes.",
     "verification-unconfirmed": "Enforcement of this configured mode has not been confirmed.",
     "requests": {
@@ -58,6 +67,20 @@
       "tui-decline-input": "Enter the request ID to decline.",
       "reject-not-pending": "This request is not awaiting your decision.",
       "reject-confirmed": "The service confirmed the request was declined.",
+      "approve": "Approve reviewed request",
+      "tui-approve": "v: approve a reviewed request by ID",
+      "tui-approve-input": "Enter the ID of the request whose preview you reviewed.",
+      "approve-result": {
+        "decided": "The service recorded the decision. Refresh to see the request status.",
+        "in-flight": "The decision is awaiting confirmation.",
+        "released": "The approval was not applied. Review the request again.",
+        "stale-policy": "The policy changed. Review the request again.",
+        "stale-book": "The rules changed. Review the updated preview.",
+        "busy": "A decision is already in progress.",
+        "conflict": "The request conflicts with an existing rule.",
+        "not-found": "The request is no longer available.",
+        "unknown": "The service could not confirm approval."
+      },
       "reject-status-changed": "The request is now {status}.",
       "reject-busy": "A decision is already in progress.",
       "reject-not-found": "The request is no longer available.",
@@ -315,7 +338,15 @@
       "offline-draft": "Connection lost; your draft remains here. Reconnect before saving.",
       "unavailable": "Editing these settings is not available yet.",
       "browsers": "Browsers",
-      "browsers-unknown": "Browser and extension status is not available yet."
+      "browsers-unknown": "Browser and extension status is not available for all profiles.",
+      "entry-enabled": "Listed active",
+      "entry-disabled": "Listed inactive",
+      "entry-not-listed": "Not listed in this profile",
+      "entry-unknown": "Unknown",
+      "install-guidance": "Consider installing the NRR extension after checking the browser's extension page.",
+      "inventory-note": "Chromium checks the development ID; store IDs may differ. Profile entries do not confirm a connection to NRR or applied settings.",
+      "connection-unverified": "Connection to NRR: not verified",
+      "application-unverified": "Browser settings applied: not verified"
     },
     "category": {
       "application": "Application",
@@ -5154,6 +5185,7 @@
     "alert-not-found": "The service no longer has this alert.",
     "illegal-state-transition": "This alert has already been handled, so it cannot be changed again.",
     "alert-rows-not-adopted": "The rules this alert lists were not accepted, so it stays open. Open it again and review them.",
+    "invalid-reviewed-rules": "The service could not validate the reviewed rules. Review the rules again before acknowledging the alert.",
     "rules-record-not-saved": "The service could not save the rules as they are now, so the alert stays open. Try again; if it fails again, export a diagnostics archive.",
     "alerts-storage-failure": "The service could not read or save the security alerts.",
     "alerts-store-unavailable": "Security alerts are not available in the service.",
