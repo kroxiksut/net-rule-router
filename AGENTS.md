@@ -48,6 +48,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\purge-data.ps1
 
 ## Quality Checks
 
+**HARD RULE — format code as it is written.** Follow the existing formatter conventions while editing. After each implementation change, run the relevant formatter and its check on a designated test laptop before handing off the work. For Rust, run `cargo fmt -p <crate-name>` for each changed crate, then `cargo fmt -p <crate-name> -- --check`. Include newly added modules and repeat the check after any subsequent edits. Never run formatters on the primary workstation without the owner's explicit approval for that run.
+
 Keep temporary task artifacts out of the repository root. Place temporary scripts, captures, logs, staging files and other disposable work under the ignored `errors/` directory, in a clearly named task-specific subdirectory. Preserve evidence and other agents' active or retained files; clean up only verified disposable artifacts belonging to your work.
 
 **HARD RULE — clean up task-owned temporary resources.** Before creating task-specific files, directories or other temporary resources, identify their owner, intended retention and cleanup plan. After checks, retain the evidence needed to reproduce the result, remove obsolete task-owned builds, caches, extracted images and staging copies, and verify that no task-owned process or disposable resource remains. A deferred cleanup must name the resource and reason in the handoff. Check resolved paths, reparse points, shared references and active users before deletion; never remove existing, user-owned or another agent's active or retained resources. A registered VM or its disks are not disposable merely because they live under `errors/`.

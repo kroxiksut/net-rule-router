@@ -110,7 +110,8 @@ mod tests {
             ..route(3)
         };
         let rows = [tracked.clone(), foreign.clone()];
-        let result = reconcile_ownership(&rows, &[tracked.clone()]).expect("reconciled");
+        let result =
+            reconcile_ownership(&rows, std::slice::from_ref(&tracked)).expect("reconciled");
         assert_eq!(result, vec![(tracked.clone(), Some(true)), (foreign, None)]);
         let changed = RouteEntry {
             next_hop: std::net::Ipv4Addr::new(192, 0, 2, 9).into(),
@@ -122,10 +123,12 @@ mod tests {
     #[test]
     fn managed_route_ownership_refuses_ambiguous_or_untracked_signed_rows() {
         let tracked = route(2);
-        assert!(
-            reconcile_ownership(&[tracked.clone(), tracked.clone()], &[tracked.clone()]).is_err()
-        );
-        assert!(reconcile_ownership(&[tracked.clone()], &[]).is_err());
+        assert!(reconcile_ownership(
+            &[tracked.clone(), tracked.clone()],
+            std::slice::from_ref(&tracked)
+        )
+        .is_err());
+        assert!(reconcile_ownership(std::slice::from_ref(&tracked), &[]).is_err());
         assert!(reconcile_ownership(&[], &[tracked.clone(), tracked]).is_err());
     }
 

@@ -117,7 +117,9 @@ use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use crate::error::PlatformError;
 mod managed_static_readback;
 mod readback_coverage;
-pub use managed_static_readback::{verify_managed_static_filter_set, verify_managed_static_filters};
+pub use managed_static_readback::{
+    verify_managed_static_filter_set, verify_managed_static_filters,
+};
 #[cfg(test)]
 mod transition_guard_experiment;
 pub mod transition_guard_v1;
@@ -728,7 +730,13 @@ fn enumerate_our_filters_in_scope(
     ];
     let total = layers.len();
     for layer in layers {
-        match enumerate_layer(handle, layer, require_complete, managed_namespace, budget.as_mut()) {
+        match enumerate_layer(
+            handle,
+            layer,
+            require_complete,
+            managed_namespace,
+            budget.as_mut(),
+        ) {
             Ok(records) => {
                 answered += 1;
                 out.extend(records);
@@ -887,7 +895,9 @@ fn collect_enum_pages(
             // SAFETY: a non-null row belongs to this live WFP page.
             let row = unsafe { row_ptr.as_ref() };
             if managed_namespace && row.is_some_and(|row| !managed_namespace_allowed(row)) {
-                return Err(incomplete_filter_snapshot("foreign or misplaced NRR WFP filter"));
+                return Err(incomplete_filter_snapshot(
+                    "foreign or misplaced NRR WFP filter",
+                ));
             }
             if let Some(record) = decode_enumerated_filter(row, require_complete)? {
                 out.push(record);

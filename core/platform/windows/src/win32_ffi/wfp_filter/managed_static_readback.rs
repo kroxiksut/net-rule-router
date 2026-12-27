@@ -51,15 +51,27 @@ mod tests {
     fn managed_full_set_rejects_missing_extra_duplicate_and_unprojectable_rows() {
         let spec = static_spec();
         let row = projected(&spec);
-        assert!(complete_set_matches(&[spec.clone()], &[row.clone()]));
-        assert!(!complete_set_matches(&[spec.clone()], &[]));
-        assert!(!complete_set_matches(&[spec.clone()], &[row.clone(), row.clone()]));
+        assert!(complete_set_matches(
+            std::slice::from_ref(&spec),
+            std::slice::from_ref(&row)
+        ));
+        assert!(!complete_set_matches(std::slice::from_ref(&spec), &[]));
+        assert!(!complete_set_matches(
+            std::slice::from_ref(&spec),
+            &[row.clone(), row.clone()]
+        ));
         let mut extra = row.clone();
         extra.id = WfpFilterId::from_raw(999);
-        assert!(!complete_set_matches(&[spec.clone()], &[row.clone(), extra]));
+        assert!(!complete_set_matches(
+            std::slice::from_ref(&spec),
+            &[row.clone(), extra]
+        ));
         let mut unknown = row.clone();
         unknown.address_projection_complete = false;
-        assert!(!complete_set_matches(&[spec.clone()], &[unknown]));
+        assert!(!complete_set_matches(
+            std::slice::from_ref(&spec),
+            &[unknown]
+        ));
         let mut changed = row;
         changed.weight += 1;
         assert!(!complete_set_matches(&[spec], &[changed]));

@@ -1,3 +1,7 @@
+# Keep text files in LF format in both the index and the working tree, including
+# on Windows with core.autocrlf enabled. Binary files are detected automatically.
+* text=auto eol=lf
+
 # Shell scripts run on Linux and must keep LF regardless of core.autocrlf on a
 # Windows checkout: a CRLF shebang line fails as `bad interpreter: ...^M`.
 *.sh text eol=lf
