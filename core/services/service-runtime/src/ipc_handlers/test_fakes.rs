@@ -465,6 +465,7 @@ pub fn healthy_deps() -> Arc<crate::ipc_handlers::IpcHandlerDeps> {
                 unrecognized: 0,
                 main_route_pending: 0,
                 base_revision: None,
+                book_source: None,
             }),
             last_filter: Mutex::new(None),
         }),

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="popup.css">
   <script type="module" src="popup.js"></script>
 </head>
 <body class="popup" data-title="popup_title">
@@ -13,17 +14,38 @@
     <button id="open-options" type="button" data-i18n="all_sites"></button>
   </header>
   <main>
-    <p id="connection" class="badge" data-i18n="standalone"></p>
     <h1 id="current-host" data-i18n="current_site"></h1>
+    <p id="connection" class="muted" data-i18n="standalone"></p>
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
     <p id="pending" class="notice" role="status" aria-live="polite" data-tone="warning" data-i18n="pending_changes" hidden></p>
-    <section id="site-panel" class="panel" hidden>
-      <p id="inherited-profile" class="scope" hidden></p>
-      <form id="site-form">
+    <section class="panel summary-panel" data-i18n-label="popup_summary_title">
+      <dl class="site-facts">
+        <div id="assignment" hidden>
+          <dt data-i18n="popup_summary_assignment"></dt>
+          <dd id="assigned-channel"></dd>
+        </div>
+        <div id="language-row" hidden>
+          <dt data-i18n="language_choice"></dt>
+          <dd><strong id="summary-language"></strong><small id="language-source"></small></dd>
+        </div>
+        <div id="timezone-row" hidden>
+          <dt data-i18n="timezone"></dt>
+          <dd><strong id="summary-timezone"></strong><small id="timezone-source"></small></dd>
+        </div>
+        <div><dt data-i18n="webrtc"></dt><dd id="webrtc-state"></dd></div>
+      </dl>
+    </section>
+    <section id="site-panel" hidden>
+      <p class="help" data-i18n="popup_summary_coverage"></p>
+      <div class="actions">
+        <button class="primary" type="button" id="edit-language" aria-controls="site-form" aria-expanded="false" data-i18n="popup_summary_edit_language"></button>
+        <button id="edit-timezone" type="button" data-i18n="popup_summary_edit_timezone"></button>
+      </div>
+      <form id="site-form" class="panel" hidden>
         <input name="host" type="hidden">
         <label for="language-mode" data-i18n="language_mode"></label>
         <select id="language-mode" name="languageMode">
-          <option value="inherit" data-i18n="mode_inherit"></option>
+          <option value="inherit" data-i18n="mode_global_inherit"></option>
           <option value="system" data-i18n="mode_system"></option>
           <option value="manual" data-i18n="mode_manual"></option>
           <option value="route" disabled data-i18n="mode_route_unavailable"></option>
@@ -44,18 +66,17 @@
         <p class="scope" id="scope"></p>
         <div class="actions">
           <button class="primary" type="submit" data-i18n="save_apply"></button>
-          <button id="inherit" type="button" data-i18n="restore_inheritance"></button>
+          <button id="inherit" type="button" data-i18n="popup_summary_reset"></button>
         </div>
       </form>
     </section>
     <details id="popup-capabilities">
       <summary data-i18n="capabilities"></summary>
-      <dl class="facts">
-        <div><dt data-i18n="route"></dt><dd data-i18n="route_unavailable"></dd></div>
-        <div><dt data-i18n="timezone"></dt><dd data-i18n="timezone_unavailable"></dd></div>
-        <div><dt data-i18n="webrtc"></dt><dd id="webrtc-state"></dd></div>
-      </dl>
+      <p class="help" id="nrr-service-status"></p>
+      <p class="help" id="nrr-service-checked-at"></p>
+      <p class="help" data-i18n="popup_summary_unverified"></p>
       <p class="help" data-i18n="language_partial"></p>
+      <p class="help" data-i18n="site_timezone_help"></p>
     </details>
   </main>
 </body>

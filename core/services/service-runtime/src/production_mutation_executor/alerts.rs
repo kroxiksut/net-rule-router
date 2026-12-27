@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use nrr_diagnostics::audit::alert::SecurityAlert;
 use nrr_diagnostics::audit::kind::{ActorKind, AuditEventKind, AuditEventResult};
 use nrr_diagnostics::audit::writer::{AuditEventInput, AuditEventLocation};
-use nrr_diagnostics::reason::integrity;
-use nrr_shared::ipc_payloads::{IntegrityRowRef, UnverifiedRowDto};
+use nrr_diagnostics::reason::{integrity, ReasonCode};
+use nrr_shared::ipc_payloads::{CtlActiveRules, IntegrityRowRef, UnverifiedRowDto};
 use nrr_storage::revision_hmac::HmacVerification;
 use nrr_storage::revisions::{AdoptionOutcome, ScannedRow};
 
@@ -28,6 +28,14 @@ const ALERT_ROWS_NOT_ADOPTED: &str = "alert-rows-not-adopted";
 /// The refusal of an acknowledgement whose record of the rules could not be
 /// written.
 const RULES_RECORD_NOT_SAVED: &str = "rules-record-not-saved";
+
+fn alert_change_error(code: &str, message: impl Into<String>) -> OperationError {
+    OperationError {
+        args: Default::default(),
+        code: code.into(),
+        message: message.into(),
+    }
+}
 
 /// What an acknowledgement adopted, and what it was shown but left alone.
 #[derive(Clone, Copy, Debug, Default)]
@@ -142,66 +150,54 @@ impl ProductionMutationExecutor {
                 ),
             });
         }
-        // Accepting rules that went back means recording them as they are now;
-        // left unrecorded, the next start would raise the same alert again.
-        if rules_store {
-            // The administrative path must have an audit destination before
-            // changing the protected anchor.
-            if payload.get("ctl-reviewed-active").is_some() && self.audit_writer.is_none() {
-                return MutationOutcome::Failed(OperationError {
-                    args: Default::default(),
-                    code: "audit-write-failed".into(),
-                    message: "Audit writer unavailable for administrative acknowledgement".into(),
-                });
-            }
-            let recorded = match payload.get("ctl-reviewed-active") {
-                Some(value) => {
-                    match serde_json::from_value::<nrr_shared::ipc_payloads::CtlActiveRules>(
-                        value.clone(),
-                    ) {
-                        Ok(expected) => self.coordinator.re_record_reviewed_rules_anchor(&expected),
-                        Err(_) => {
-                            return MutationOutcome::Failed(OperationError {
-                                args: Default::default(),
-                                code: "invalid-reviewed-rules".into(),
-                                message: "Reviewed rule identities are invalid".into(),
-                            })
-                        }
-                    }
-                }
-                None => self.coordinator.re_record_rules_anchor(),
+        if let Some(value) = payload.get("ctl-reviewed-active") {
+            let Ok(expected) = serde_json::from_value::<CtlActiveRules>(value.clone()) else {
+                return MutationOutcome::Failed(alert_change_error(
+                    "invalid-reviewed-rules",
+                    "Reviewed rule identities are invalid",
+                ));
             };
-            if let Err(e) = recorded {
-                return MutationOutcome::Failed(OperationError {
-                    args: Default::default(),
-                    code: RULES_RECORD_NOT_SAVED.into(),
-                    message: format!("alert {} stays open: {e}", parsed.alert_id),
-                });
+            if !rules_store || target != SecurityAlertState::Acknowledged {
+                return MutationOutcome::Failed(alert_change_error(
+                    "invalid-reviewed-rules",
+                    "Reviewed rules require an active rollback alert",
+                ));
             }
-        }
-        // Recorded before the state moves: an acknowledgement the trail cannot
-        // show did not happen.
-        let recorded = match self.record_alert_state_change(&alert, target, principal, now_ms) {
-            Ok(location) => location,
-            Err(e) => return MutationOutcome::Failed(e),
-        };
-        if let Err(e) = repo.update_state(
-            &parsed.alert_id,
-            target,
-            recorded.seq,
-            &recorded.file_name,
-            now_ms,
-        ) {
-            return MutationOutcome::Failed(OperationError {
-                args: Default::default(),
-                code: "alerts-storage-failure".into(),
-                message: format!("alerts update_state failed: {e}"),
-            });
-        }
-        // Every session re-reads the list: the gate is machine-wide, and the
-        // adoption may have raised alerts for rows changed since shown.
-        if let Some(bus) = self.event_bus.as_ref() {
-            bus.publish(StatusUpdateEvent::SecurityAlertsChanged);
+            if let Err(error) = self.commit_reviewed_alert_ack(
+                repo.as_ref(),
+                &alert,
+                &expected,
+                now_ms,
+                |receipt| self.record_reviewed_alert_ack(&alert, principal, now_ms, receipt),
+            ) {
+                return MutationOutcome::Failed(error);
+            }
+        } else {
+            if rules_store {
+                if let Err(error) = self.coordinator.re_record_rules_anchor() {
+                    return MutationOutcome::Failed(alert_change_error(
+                        RULES_RECORD_NOT_SAVED,
+                        format!("alert {} stays open: {error}", parsed.alert_id),
+                    ));
+                }
+            }
+            let recorded = match self.record_alert_state_change(&alert, target, principal, now_ms) {
+                Ok(location) => location,
+                Err(e) => return MutationOutcome::Failed(e),
+            };
+            if let Err(error) = repo.update_state(
+                &parsed.alert_id,
+                target,
+                recorded.seq,
+                &recorded.file_name,
+                now_ms,
+            ) {
+                return MutationOutcome::Failed(alert_change_error(
+                    "alerts-storage-failure",
+                    format!("alerts update_state failed: {error}"),
+                ));
+            }
+            self.publish_alert_state_change();
         }
         let action_slug = match target {
             SecurityAlertState::Acknowledged => "acknowledged",
@@ -218,6 +214,83 @@ impl ProductionMutationExecutor {
             "rows-adopted": adoption.adopted,
             "rows-changed": adoption.changed,
         }))
+    }
+
+    pub(super) fn commit_reviewed_alert_ack(
+        &self,
+        repo: &dyn SecurityAlertsRepository,
+        alert: &SecurityAlert,
+        expected: &CtlActiveRules,
+        now_ms: i64,
+        mut record: impl FnMut(
+            Option<&AuditEventLocation>,
+        ) -> Result<AuditEventLocation, OperationError>,
+    ) -> Result<(), OperationError> {
+        if self.audit_writer.is_none() {
+            return Err(alert_change_error(
+                "audit-write-failed",
+                "Audit writer unavailable for administrative acknowledgement",
+            ));
+        }
+        let receipt = self
+            .coordinator
+            .re_record_reviewed_rules_anchor(expected, || {
+                let receipt = record(None)?;
+                let changed = repo
+                    .acknowledge_if_active(&alert.alert_id, receipt.seq, &receipt.file_name, now_ms)
+                    .map_err(|error| {
+                        alert_change_error("alerts-storage-failure", error.to_string())
+                    })?;
+                if !changed {
+                    return Err(alert_change_error(
+                        "illegal-state-transition",
+                        "Alert is no longer active",
+                    ));
+                }
+                Ok(receipt)
+            })
+            .map_err(|error| {
+                alert_change_error(
+                    RULES_RECORD_NOT_SAVED,
+                    format!("alert {} stays open: {error}", alert.alert_id),
+                )
+            })??;
+
+        self.publish_alert_state_change();
+        record(Some(&receipt)).map_err(|_| {
+            alert_change_error(
+                "confirmation-result-unknown",
+                "Alert state committed but completion audit could not be recorded",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn publish_alert_state_change(&self) {
+        if let Some(bus) = self.event_bus.as_ref() {
+            bus.publish(StatusUpdateEvent::SecurityAlertsChanged);
+        }
+    }
+
+    pub(super) fn record_reviewed_alert_ack(
+        &self,
+        alert: &SecurityAlert,
+        principal: &str,
+        now_ms: i64,
+        receipt: Option<&AuditEventLocation>,
+    ) -> Result<AuditEventLocation, OperationError> {
+        let (kind, reason) = if receipt.is_some() {
+            (
+                AuditEventKind::TamperAlertAcknowledged,
+                integrity::ALERT_ACKNOWLEDGED,
+            )
+        } else {
+            (
+                AuditEventKind::TamperAlertAcknowledgementPrepared,
+                integrity::RULES_STORE_ROLLED_BACK,
+            )
+        };
+        self.record_alert_event(alert, principal, now_ms, kind, reason, receipt)
     }
 
     /// Writes the audit event for an alert moving to `target` and says where it
@@ -240,12 +313,33 @@ impl ProductionMutationExecutor {
                 integrity::ALERT_ACKNOWLEDGED,
             ),
         };
+        self.record_alert_event(alert, principal, now_ms, kind, reason, None)
+    }
+
+    fn record_alert_event(
+        &self,
+        alert: &SecurityAlert,
+        principal: &str,
+        now_ms: i64,
+        kind: AuditEventKind,
+        reason: ReasonCode,
+        receipt: Option<&AuditEventLocation>,
+    ) -> Result<AuditEventLocation, OperationError> {
         let Some(writer) = self.audit_writer.as_ref() else {
             return Ok(AuditEventLocation {
                 file_name: String::new(),
                 seq: 0,
             });
         };
+        let mut summary = serde_json::json!({
+            "alert_id": alert.alert_id,
+            "alert_kind": alert.kind,
+            "previous_state": alert.state.as_str(),
+        });
+        if let Some(receipt) = receipt {
+            summary["prepared"] =
+                serde_json::json!({"file": receipt.file_name, "seq": receipt.seq});
+        }
         writer
             .append_located(AuditEventInput {
                 event_id: crate::production_ipc_audit::next_audit_event_id(),
@@ -257,14 +351,7 @@ impl ProductionMutationExecutor {
                 risk_level: None,
                 result: AuditEventResult::Success,
                 reason_code: reason,
-                payload_summary_json: Some(
-                    serde_json::json!({
-                        "alert_id": alert.alert_id,
-                        "alert_kind": alert.kind,
-                        "previous_state": alert.state.as_str(),
-                    })
-                    .to_string(),
-                ),
+                payload_summary_json: Some(summary.to_string()),
             })
             .map_err(|e| OperationError {
                 args: Default::default(),

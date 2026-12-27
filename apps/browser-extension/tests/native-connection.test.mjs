@@ -76,6 +76,26 @@ function completeServiceCheck(h, service = 'unknown') {
   h.listeners.message({ ...h.sent, product: 'NetRuleRouter', service });
 }
 
+test('Windows Chromium cannot select a legacy Chrome host that shadows the Yandex registration', async () => {
+  for (const [scheme, os, expected] of [
+    ['chrome-extension:', 'win', 'netrulerouter.chromium.v1'],
+    ['chrome-extension:', 'linux', 'netrulerouter'],
+    ['moz-extension:', 'win', 'netrulerouter'],
+    ['moz-extension:', 'linux', 'netrulerouter'],
+    ['chrome-extension:', undefined, null],
+  ]) {
+    const calls = [];
+    const runtime = {
+      getURL: () => scheme + '//example/',
+      connectNative(name) { calls.push(name); throw new Error('host not installed'); },
+    };
+    const connection = createNativeConnection({ runtime }, os);
+    assert.deepEqual(calls, []);
+    assert.equal(await connection.connect(), 'unavailable');
+    assert.deepEqual(calls, expected ? [expected] : [], scheme + ' ' + os);
+  }
+});
+
 test('opening the extension never launches the native host without a request', () => {
   const h = harness();
   assert.equal(h.connection.status(), 'disconnected');

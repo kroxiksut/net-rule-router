@@ -7,19 +7,28 @@ function canonicalZone(value) {
   }
 }
 
+export function policyTimezone(profile) {
+  if (profile?.timezone?.state === 'configured') return canonicalZone(profile.timezone.value);
+  if (profile?.timezone?.state === 'follow-route' && profile.regionalSnapshot?.state === 'current') {
+    return canonicalZone(profile.regionalSnapshot.timezone);
+  }
+  return null;
+}
+
 export function decideSiteRegion({ host, mode, choice = {}, profile, remembered }) {
   if (mode === 'inherit') return { status: 'inherit' };
   if (!host || profile?.channel !== 'secondary') {
     return { status: mode === 'manual' ? 'manual-unverified' : 'exit-unknown' };
   }
-  const baseline = profile.timezone?.state === 'configured' ? canonicalZone(profile.timezone.value) : null;
+  const baseline = policyTimezone(profile);
   const country = profile.country?.state === 'configured' ? profile.country.value : null;
   const chosenZone = canonicalZone(choice.timezone);
   if (choice.timezone && !chosenZone) return { status: 'invalid' };
   if (!baseline) return { status: mode === 'manual' ? 'manual-unverified' : 'timezone-unknown' };
   if (chosenZone && chosenZone !== baseline) {
     const acknowledgement = JSON.stringify([host, profile.channel, baseline, chosenZone,
-      country, profile.language?.value ?? null, choice.language ?? null]);
+      country, profile.language?.value ?? null, choice.language ?? null,
+      profile.regionalSnapshot?.state === 'current' ? profile.regionalSnapshot.generation : null]);
     return { status: mode === 'manual' && remembered === acknowledgement ? 'acknowledged' : 'conflict',
       timezone: baseline, acknowledgement: mode === 'manual' ? acknowledgement : null };
   }

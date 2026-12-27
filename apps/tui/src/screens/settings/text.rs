@@ -18,6 +18,14 @@ pub const MANAGED_CHANGE_DISABLE: Key = key(
     "managed-policy.change.disable",
     "Return to independent rule books",
 );
+pub const MANAGED_CONFIRM_ENABLE: Key = key(
+    "managed-policy.change.confirm-enable",
+    "Enable managed mode with owner {owner}?",
+);
+pub const MANAGED_CONFIRM_DISABLE: Key = key(
+    "managed-policy.change.confirm-disable",
+    "Return to independent rule books?",
+);
 pub const MANAGED_CHANGE_REVIEW_AGAIN: Key = key(
     "managed-policy.change.review-again",
     "Refresh the policy status and check the owner identifier before trying again.",
@@ -106,6 +114,22 @@ pub const BROWSER_LIST_UNKNOWN: Key = key(
     "settings.browser-extension.browsers-unknown",
     "Browser and extension status is not available yet.",
 );
+pub const BROWSER_LAUNCHER_ONLY: Key = key(
+    "settings.browser-extension.launcher-only",
+    "Standard launcher found; no profile found in supported locations.",
+);
+pub const BROWSER_LAUNCHER_UNCONFIRMED: Key = key(
+    "settings.browser-extension.launcher-unconfirmed",
+    "Browser installation could not be confirmed in standard locations.",
+);
+pub const BROWSER_LAUNCHER_FOUND: Key = key(
+    "settings.browser-extension.launcher-found",
+    "Standard browser launcher found.",
+);
+pub const BROWSER_SUPPORT_UNVERIFIED: Key = key(
+    "settings.browser-extension.support-unverified",
+    "Extension support for this browser version is unverified.",
+);
 pub const BROWSER_ENTRY_ENABLED: Key =
     key("settings.browser-extension.entry-enabled", "Listed active");
 pub const BROWSER_ENTRY_DISABLED: Key = key(
@@ -117,6 +141,34 @@ pub const BROWSER_ENTRY_NOT_LISTED: Key = key(
     "Not listed in this profile",
 );
 pub const BROWSER_ENTRY_UNKNOWN: Key = key("settings.browser-extension.entry-unknown", "Unknown");
+pub const BROWSER_VERSION_MATCHES: Key = key(
+    "settings.browser-extension.version-matches",
+    "Extension %1 matches this NRR release",
+);
+pub const BROWSER_VERSION_OLDER: Key = key(
+    "settings.browser-extension.version-older",
+    "Extension %1 is older than expected by NRR",
+);
+pub const BROWSER_VERSION_NEWER: Key = key(
+    "settings.browser-extension.version-newer",
+    "Extension %1 is newer than expected by NRR",
+);
+pub const BROWSER_VERSION_UNKNOWN: Key = key(
+    "settings.browser-extension.version-unknown",
+    "Extension version unknown",
+);
+pub const BROWSER_INSTALLATION_UNKNOWN: Key = key(
+    "settings.browser-extension.installation-unknown",
+    "installation source unknown",
+);
+pub const BROWSER_INSTALLATION_SNAP: Key =
+    key("settings.browser-extension.installation-snap", "Snap");
+pub const BROWSER_INSTALLATION_FLATPAK: Key =
+    key("settings.browser-extension.installation-flatpak", "Flatpak");
+pub const BROWSER_YANDEX: Key = key(
+    "settings.browser-extension.browser-yandex",
+    "Yandex Browser",
+);
 pub const BROWSER_INSTALL_GUIDANCE: Key = key(
     "settings.browser-extension.install-guidance",
     "Consider installing the NRR extension after checking the browser's extension page.",
@@ -1608,6 +1660,14 @@ pub fn all() -> Vec<Key> {
         SECTIONS,
         NOTIFICATIONS,
         ROUTING,
+        MANAGED_CHANGE_OWNER_HELP,
+        MANAGED_CHANGE_APPLY,
+        MANAGED_CHANGE_DISABLE,
+        MANAGED_CONFIRM_ENABLE,
+        MANAGED_CONFIRM_DISABLE,
+        MANAGED_CHANGE_REVIEW_AGAIN,
+        MANAGED_CHANGE_UNCONFIRMED,
+        MANAGED_CHANGE_CHECKED,
         BROWSER_EXTENSION,
         BROWSER_REGIONAL,
         BROWSER_SCOPE,
@@ -1627,10 +1687,22 @@ pub fn all() -> Vec<Key> {
         BROWSER_FOLLOW,
         BROWSER_FOLLOW_UNAVAILABLE,
         BROWSER_LIST_UNKNOWN,
+        BROWSER_LAUNCHER_ONLY,
+        BROWSER_LAUNCHER_UNCONFIRMED,
+        BROWSER_LAUNCHER_FOUND,
+        BROWSER_SUPPORT_UNVERIFIED,
         BROWSER_ENTRY_ENABLED,
         BROWSER_ENTRY_DISABLED,
         BROWSER_ENTRY_NOT_LISTED,
         BROWSER_ENTRY_UNKNOWN,
+        BROWSER_VERSION_MATCHES,
+        BROWSER_VERSION_OLDER,
+        BROWSER_VERSION_NEWER,
+        BROWSER_VERSION_UNKNOWN,
+        BROWSER_INSTALLATION_UNKNOWN,
+        BROWSER_INSTALLATION_SNAP,
+        BROWSER_INSTALLATION_FLATPAK,
+        BROWSER_YANDEX,
         BROWSER_INSTALL_GUIDANCE,
         BROWSER_INVENTORY_NOTE,
         IP_INSIGHT_TITLE,

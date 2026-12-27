@@ -119,3 +119,109 @@ fn check(pair: &ExpectedPairV1, rows: [Option<&FWPM_FILTER0>; 4]) -> bool {
     // for the duration of this synchronous comparison.
     unsafe { pair.matches_readback(|_| Ok(rows.next().flatten())) }.expect("complete test lookup")
 }
+
+#[test]
+fn native_snapshot_never_confirms_missing_sublayer_or_unreadable_key() {
+    let pair = expected();
+    let mut keys = Vec::new();
+    let missing = readback::read_snapshot(false, pair.keys(), [], [], |key| {
+        keys.push(key);
+        Ok(false)
+    })
+    .expect("missing objects are observable");
+    assert!(!missing);
+    assert_eq!(keys, pair.keys());
+    let unreadable = readback::read_snapshot(true, pair.keys(), [], [], |key| {
+        if key == pair.keys()[3] {
+            Err(unconfirmed("test unreadable key"))
+        } else {
+            Ok(true)
+        }
+    });
+    assert!(unreadable.is_err());
+}
+
+#[test]
+fn native_snapshot_rejects_an_extra_visible_sublayer_filter() {
+    let pair = expected();
+    let [permit, block, _, _] = pair.keys();
+    let unexpected = GUID::from_u128(0x1234);
+    let exact = readback::read_snapshot(
+        true,
+        pair.keys(),
+        [permit, block],
+        [permit, block, unexpected],
+        |_| Ok(true),
+    )
+    .expect("readable snapshot");
+    assert!(
+        !exact,
+        "an extra filter in the dedicated sublayer is unsafe"
+    );
+    for visible in [vec![permit], vec![permit, permit], vec![block, permit]] {
+        let exact =
+            readback::read_snapshot(true, pair.keys(), [permit, block], visible.clone(), |_| {
+                Ok(true)
+            })
+            .expect("readable snapshot");
+        assert_eq!(exact, visible == [block, permit]);
+    }
+}
+
+#[test]
+fn readback_report_distinguishes_layer_inventory_and_reserved_keys() {
+    let pair = expected();
+    let [permit, block, _, _] = pair.keys();
+    let report = readback::read_snapshot_report(
+        false,
+        pair.keys(),
+        [permit, block],
+        [permit, block],
+        |key| Ok(key != block),
+    )
+    .expect("readable snapshot");
+    assert!(!report.sublayer_matches);
+    assert!(report.visible_inventory_matches);
+    assert!(!report.reserved_keys_match);
+    assert!(!report.matches_visible_configuration());
+
+    let report =
+        readback::read_snapshot_report(true, pair.keys(), [permit, block], [permit], |_| Ok(true))
+            .expect("readable snapshot");
+    assert!(report.sublayer_matches);
+    assert!(!report.visible_inventory_matches);
+    assert!(report.reserved_keys_match);
+    assert!(!report.matches_visible_configuration());
+}
+
+#[test]
+fn readback_report_propagates_unreadable_reserved_keys() {
+    let pair = expected();
+    let report = readback::read_snapshot_report(false, pair.keys(), [], [], |_| {
+        Err(unconfirmed("test unreadable key"))
+    });
+    assert!(report.is_err());
+}
+
+#[test]
+#[ignore = "read-only WFP/BFE smoke test; requires access to the filter engine"]
+fn native_readback_does_not_confirm_an_uninstalled_batch() {
+    let batch = BoundBatch::new(
+        7,
+        1,
+        [1; 32],
+        vec![BoundScope {
+            sid: SID,
+            destination: DESTINATION.into(),
+            old_luid: Some(91),
+            new_luid: Some(91),
+        }],
+    )
+    .expect("fixture batch");
+    assert!(
+        !batch
+            .read_native_configuration()
+            .expect("read-only WFP snapshot"),
+        "an uninstalled synthetic batch cannot be confirmed"
+    );
+}

@@ -45,6 +45,9 @@ use nrr_shared::ip_block::IpBlock;
 
 use crate::route_codegen::{OVERLAY_HIGH, OVERLAY_LOW};
 
+mod managed_ownership;
+pub use managed_ownership::ManagedRouteOwnership;
+
 /// Identity of a route for diffing — everything but `metric`/`is_ours`.
 /// Two routes with the same key are "the same route"; a metric-only change
 /// is not a meaningful diff for our `/32` host routes. The table is part of

@@ -87,45 +87,77 @@ impl ManagedPolicyTransition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedGuardBinding {
     nonce: [u8; 32],
+    platform_context: Option<[u8; 32]>,
 }
 
 impl ManagedGuardBinding {
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
+    const LEGACY_VERSION: u8 = 1;
 
     pub fn nonce(&self) -> &[u8; 32] {
         &self.nonce
     }
 
-    fn generate() -> StorageResult<Self> {
+    /// A versioned platform fingerprint captured before the attempt was
+    /// journaled. It is correlation evidence, never authority to release.
+    pub fn require_platform_context(&self) -> StorageResult<&[u8; 32]> {
+        self.platform_context
+            .as_ref()
+            .ok_or_else(|| invalid("legacy guard has no platform context"))
+    }
+
+    fn generate(platform_context: Option<[u8; 32]>) -> StorageResult<Self> {
         let mut nonce = [0; 32];
         getrandom::fill(&mut nonce)
             .map_err(|error| invalid(&format!("OS guard identity generation failed: {error}")))?;
-        Self::from_nonce(nonce)
+        Self::from_parts(nonce, platform_context)
     }
 
-    fn from_nonce(nonce: [u8; 32]) -> StorageResult<Self> {
-        if nonce == [0; 32] {
-            return Err(invalid("invalid zero guard identity"));
+    fn from_parts(nonce: [u8; 32], platform_context: Option<[u8; 32]>) -> StorageResult<Self> {
+        if nonce == [0; 32] || platform_context == Some([0; 32]) {
+            return Err(invalid("invalid zero guard identity or context"));
         }
-        Ok(Self { nonce })
+        Ok(Self {
+            nonce,
+            platform_context,
+        })
     }
 
-    fn encode(&self) -> [u8; 33] {
-        let mut bytes = [Self::VERSION; 33];
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(65);
+        bytes.push(if self.platform_context.is_some() {
+            Self::VERSION
+        } else {
+            Self::LEGACY_VERSION
+        });
+        bytes.extend_from_slice(self.nonce());
+        if let Some(context) = self.platform_context {
+            bytes.extend_from_slice(&context);
+        }
+        bytes
+    }
+
+    // Schema v95 constrains guard_binding to 33 bytes. The context is stored
+    // separately, while encode() binds both parts into the manifest digest.
+    fn encode_identity(&self) -> [u8; 33] {
+        let mut bytes = [Self::LEGACY_VERSION; 33];
         bytes[1..].copy_from_slice(self.nonce());
         bytes
     }
 
     fn decode(bytes: &[u8]) -> StorageResult<Self> {
-        match bytes.split_first() {
-            Some((&Self::VERSION, payload)) => {
-                let nonce = payload
-                    .try_into()
-                    .map_err(|_| invalid("invalid guard identity length"))?;
-                Self::from_nonce(nonce)
-            }
-            _ => Err(invalid("unknown guard binding version")),
+        let (version, payload) = bytes
+            .split_first()
+            .ok_or_else(|| invalid("empty guard binding"))?;
+        if *version != Self::LEGACY_VERSION || payload.len() != 32 {
+            return Err(invalid("unknown guard binding version or length"));
         }
+        Self::from_parts(
+            payload
+                .try_into()
+                .map_err(|_| invalid("invalid guard identity length"))?,
+            None,
+        )
     }
 }
 
@@ -163,6 +195,42 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         manifest: &ManagedTransitionManifest,
         now_ms: i64,
     ) -> StorageResult<BeginManagedPolicyTransition> {
+        self.prepare_with_binding(administrator, expected, next, manifest, None, now_ms)
+    }
+
+    /// Prepare a transition bound to the platform context captured before
+    /// journaling. New service transitions must use this entry point.
+    pub fn prepare_bound(
+        &self,
+        administrator: &UserPrincipal,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+        manifest: &ManagedTransitionManifest,
+        platform_context: [u8; 32],
+        now_ms: i64,
+    ) -> StorageResult<BeginManagedPolicyTransition> {
+        if platform_context == [0; 32] {
+            return Err(invalid("invalid zero guard context"));
+        }
+        self.prepare_with_binding(
+            administrator,
+            expected,
+            next,
+            manifest,
+            Some(platform_context),
+            now_ms,
+        )
+    }
+
+    fn prepare_with_binding(
+        &self,
+        administrator: &UserPrincipal,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+        manifest: &ManagedTransitionManifest,
+        platform_context: Option<[u8; 32]>,
+        now_ms: i64,
+    ) -> StorageResult<BeginManagedPolicyTransition> {
         validate_time(now_ms)?;
         if !administrator.has_valid_os_user_key() {
             return Err(invalid("administrator identity is invalid"));
@@ -186,13 +254,13 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         }
         let proposed = ManagedPolicySnapshot::new(next.clone(), current.revision() + 1);
         let manifest_bytes = manifest.encode();
-        let guard_binding = ManagedGuardBinding::generate()?;
+        let guard_binding = ManagedGuardBinding::generate(platform_context)?;
         tx.execute(
             "INSERT INTO managed_policy_transition (
                 singleton, administrator_principal, previous_enabled, previous_owner,
                 previous_revision, next_enabled, next_owner, phase, created_at, updated_at,
-                manifest, guard_binding
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7, ?7, ?8, ?9)",
+                manifest, guard_binding, guard_context
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7, ?7, ?8, ?9, ?10)",
             params![
                 administrator.as_stored(),
                 current.enabled(),
@@ -202,7 +270,8 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
                 next.selected_owner().map(UserPrincipal::as_stored),
                 now_ms,
                 manifest_bytes,
-                guard_binding.encode().as_slice(),
+                guard_binding.encode_identity().as_slice(),
+                platform_context.as_ref().map(|context| context.as_slice()),
             ],
         )
         .map_err(sql_error)?;
@@ -439,7 +508,7 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
             .prepare(
                 "SELECT id, singleton, administrator_principal, previous_enabled, previous_owner,
                 previous_revision, next_enabled, next_owner, phase, created_at, updated_at,
-                manifest, manifest_hash, guard_binding
+                manifest, manifest_hash, guard_binding, guard_context
              FROM managed_policy_transition LIMIT 2",
             )
             .map_err(sql_error)?;
@@ -479,8 +548,25 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         let proposed = ManagedPolicySnapshot::new(proposed, next_revision as u64);
         let guard_binding = match row.get_ref(13).map_err(sql_error)? {
             rusqlite::types::ValueRef::Null => None,
-            rusqlite::types::ValueRef::Blob(bytes) => Some(ManagedGuardBinding::decode(bytes)?),
+            rusqlite::types::ValueRef::Blob(bytes) if bytes.len() == 33 => {
+                Some(ManagedGuardBinding::decode(bytes)?)
+            }
             _ => return Err(invalid("invalid guard binding storage")),
+        };
+        let guard_binding = match (guard_binding, row.get_ref(14).map_err(sql_error)?) {
+            (binding, rusqlite::types::ValueRef::Null) => binding,
+            (Some(binding), rusqlite::types::ValueRef::Blob(bytes))
+                if binding.platform_context.is_none() =>
+            {
+                let context = bytes
+                    .try_into()
+                    .map_err(|_| invalid("invalid guard context length"))?;
+                Some(ManagedGuardBinding::from_parts(
+                    binding.nonce,
+                    Some(context),
+                )?)
+            }
+            _ => return Err(invalid("invalid guard context storage")),
         };
         let manifest = match (
             row.get_ref(11).map_err(sql_error)?,
@@ -708,6 +794,60 @@ mod tests {
             params![first_binding, second.id],
         )
         .expect("simulate stale binding");
+        assert!(journal.recovery_state().is_err());
+    }
+
+    #[test]
+    fn a_bound_context_is_persisted_and_covered_by_the_journal_digest() {
+        let (_dir, conn) = migrated();
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let previous = ManagedPolicyRepository::new(&conn).get().expect("current");
+        let administrator = UserPrincipal::from_linux_uid(0);
+        assert!(journal
+            .prepare_bound(
+                &administrator,
+                &previous,
+                &enabled(1001),
+                &manifest(),
+                [0; 32],
+                10
+            )
+            .is_err());
+        let BeginManagedPolicyTransition::Prepared(record) = journal
+            .prepare_bound(
+                &administrator,
+                &previous,
+                &enabled(1001),
+                &manifest(),
+                [7; 32],
+                10,
+            )
+            .expect("prepare bound")
+        else {
+            panic!("expected prepared transition");
+        };
+        assert_eq!(
+            record
+                .require_guard_binding()
+                .expect("binding")
+                .require_platform_context()
+                .expect("context"),
+            &[7; 32]
+        );
+        let mut bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT guard_context FROM managed_policy_transition WHERE id = ?1",
+                [record.id],
+                |row| row.get(0),
+            )
+            .expect("context bytes");
+        assert_eq!(bytes.len(), 32);
+        bytes[31] ^= 1;
+        conn.execute(
+            "UPDATE managed_policy_transition SET guard_context = ?1 WHERE id = ?2",
+            params![bytes, record.id],
+        )
+        .expect("simulate changed context");
         assert!(journal.recovery_state().is_err());
     }
 

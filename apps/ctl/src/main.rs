@@ -212,6 +212,7 @@ fn rules_response(snapshot: Option<RulesListResponse>) -> Response {
             "revision": snapshot.base_revision,
             "unrecognized": snapshot.unrecognized,
             "rules": rows,
+            "book_source": snapshot.book_source.unwrap_or_default(),
         }),
     )
 }
@@ -1005,6 +1006,28 @@ mod tests {
         );
         assert!(response.body["result"]["rules"][1]["match_value"].is_null());
         assert!(!response.body.to_string().contains("private-app-path"));
+    }
+
+    #[test]
+    fn rules_list_preserves_book_source_without_claiming_ownership_for_older_peers() {
+        for (source, expected) in [
+            (None, "unknown"),
+            (Some("newer-peer-value"), "unknown"),
+            (Some("caller"), "caller"),
+            (Some("baseline"), "baseline"),
+            (Some("managed"), "managed"),
+            (Some("applying"), "applying"),
+        ] {
+            let mut wire = json!({
+                "rows": [], "supported-rule-types": [], "base-revision": "test-revision"
+            });
+            if let Some(source) = source {
+                wire["book-source"] = json!(source);
+            }
+            let snapshot: RulesListResponse = serde_json::from_value(wire).expect("rules fixture");
+            let response = rules_response(Some(snapshot));
+            assert_eq!(response.body["result"]["book_source"], expected);
+        }
     }
 
     #[test]

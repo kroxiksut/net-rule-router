@@ -81,6 +81,12 @@ pub struct VpnGatewayBook {
 }
 
 impl VpnGatewayBook {
+    /// Read only an already loaded entry. An absent entry is unknown, not an
+    /// empty confirmation list. Does not call the store or populate the book.
+    pub(crate) fn confirmed_snapshot_if_loaded(&self, sid: &str) -> Option<Vec<VpnGatewayDto>> {
+        self.confirmed.read().ok()?.get(sid).cloned()
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -268,6 +274,25 @@ impl VpnGatewayBook {
         if let Some(push) = self.push.get() {
             push(sid, list);
         }
+    }
+}
+
+#[cfg(test)]
+mod managed_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn managed_snapshot_never_loads_or_treats_an_unread_user_as_empty() {
+        let book = VpnGatewayBook::new();
+        assert!(book.confirmed_snapshot_if_loaded("unread").is_none());
+        book.confirmed
+            .write()
+            .expect("lock")
+            .insert("loaded".into(), Vec::new());
+        assert_eq!(
+            book.confirmed_snapshot_if_loaded("loaded"),
+            Some(Vec::new())
+        );
     }
 }
 

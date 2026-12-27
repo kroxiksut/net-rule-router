@@ -639,7 +639,9 @@ fn browser_extension(app: &AppState) -> Vec<Item> {
     rows.push(info(Words::Key(t::BROWSER_INVENTORY_NOTE)));
     rows.push(info(Words::Key(t::BROWSER_CONNECTION_UNVERIFIED)));
     rows.push(info(Words::Key(t::BROWSER_APPLICATION_UNVERIFIED)));
-    use nrr_platform_api::browser_extension_inventory::ExtensionEntry;
+    use nrr_platform_api::browser_extension_inventory::{
+        BrowserFamily, BrowserInstallation, ExtensionEntry, ExtensionVersionStatus,
+    };
     if let Some(inventory) = &app.settings.browser_inventory {
         for profile in &inventory.profiles {
             let status = match profile.extension {
@@ -648,13 +650,90 @@ fn browser_extension(app: &AppState) -> Vec<Item> {
                 ExtensionEntry::NotListed => t::BROWSER_ENTRY_NOT_LISTED,
                 ExtensionEntry::Unknown => t::BROWSER_ENTRY_UNKNOWN,
             };
-            rows.push(info(Words::Join(vec![
-                Words::Raw(format!("{:?} · {} — ", profile.browser, profile.profile)),
+            let installation = match profile.installation {
+                BrowserInstallation::Unknown => Some(t::BROWSER_INSTALLATION_UNKNOWN),
+                BrowserInstallation::Native => None,
+                BrowserInstallation::Snap => Some(t::BROWSER_INSTALLATION_SNAP),
+                BrowserInstallation::Flatpak => Some(t::BROWSER_INSTALLATION_FLATPAK),
+            };
+            let mut label = vec![if profile.browser == BrowserFamily::Yandex {
+                Words::Key(t::BROWSER_YANDEX)
+            } else {
+                Words::Raw(format!("{:?}", profile.browser))
+            }];
+            if let Some(installation) = installation {
+                label.extend([
+                    Words::Raw(" (".to_owned()),
+                    Words::Key(installation),
+                    Words::Raw(")".to_owned()),
+                ]);
+            }
+            label.extend([
+                Words::Raw(format!(" · {} — ", profile.profile)),
                 Words::Key(status),
-            ])));
+            ]);
+            rows.push(info(Words::Join(label)));
+            if matches!(
+                profile.extension,
+                ExtensionEntry::Enabled | ExtensionEntry::Disabled
+            ) {
+                let text = match profile.extension_version_status {
+                    ExtensionVersionStatus::Matches => Some(t::BROWSER_VERSION_MATCHES),
+                    ExtensionVersionStatus::Older => Some(t::BROWSER_VERSION_OLDER),
+                    ExtensionVersionStatus::Newer => Some(t::BROWSER_VERSION_NEWER),
+                    ExtensionVersionStatus::Unknown => None,
+                };
+                let version = match (&profile.extension_version, text) {
+                    (Some(value), Some(key)) => {
+                        Words::Numbered(key, vec![Words::Raw(value.clone())])
+                    }
+                    _ => Words::Key(t::BROWSER_VERSION_UNKNOWN),
+                };
+                rows.push(info(version));
+            }
+            let launcher_found = inventory.installations.iter().any(|browser| {
+                browser.browser == profile.browser && browser.installation == profile.installation
+            });
+            rows.push(info(Words::Key(if launcher_found {
+                t::BROWSER_LAUNCHER_FOUND
+            } else {
+                t::BROWSER_LAUNCHER_UNCONFIRMED
+            })));
+            rows.push(info(Words::Key(t::BROWSER_SUPPORT_UNVERIFIED)));
             if profile.extension == ExtensionEntry::NotListed {
                 rows.push(info(Words::Key(t::BROWSER_INSTALL_GUIDANCE)));
             }
+        }
+        for browser in &inventory.installations {
+            if inventory.profiles.iter().any(|profile| {
+                profile.browser == browser.browser && profile.installation == browser.installation
+            }) {
+                continue;
+            }
+            let mut label = vec![if browser.browser == BrowserFamily::Yandex {
+                Words::Key(t::BROWSER_YANDEX)
+            } else {
+                Words::Raw(format!("{:?}", browser.browser))
+            }];
+            let installation = match browser.installation {
+                BrowserInstallation::Unknown => Some(t::BROWSER_INSTALLATION_UNKNOWN),
+                BrowserInstallation::Native => None,
+                BrowserInstallation::Snap => Some(t::BROWSER_INSTALLATION_SNAP),
+                BrowserInstallation::Flatpak => Some(t::BROWSER_INSTALLATION_FLATPAK),
+            };
+            if let Some(installation) = installation {
+                label.extend([
+                    Words::Raw(" (".to_owned()),
+                    Words::Key(installation),
+                    Words::Raw(")".to_owned()),
+                ]);
+            }
+            label.extend([
+                Words::Raw(" · ".to_owned()),
+                Words::Key(t::BROWSER_LAUNCHER_ONLY),
+            ]);
+            rows.push(info(Words::Join(label)));
+            rows.push(info(Words::Key(t::BROWSER_SUPPORT_UNVERIFIED)));
         }
         if inventory.incomplete || inventory.profiles.is_empty() {
             rows.push(info(Words::Key(t::BROWSER_LIST_UNKNOWN)));

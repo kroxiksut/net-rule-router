@@ -6,8 +6,17 @@
 
 use std::sync::mpsc::{self, Receiver, RecvError, SyncSender, TryRecvError};
 
+#[cfg(all(debug_assertions, feature = "lab-wintun-ingress"))]
+mod ingress;
+#[cfg(all(test, debug_assertions, feature = "lab-wintun-ingress"))]
+mod ingress_tests;
+#[cfg(all(debug_assertions, feature = "lab-wintun-ingress"))]
+mod markers;
+
 /// Producer half, owned by the reader thread.
 pub(crate) struct PacketFeeder {
+    #[cfg(all(debug_assertions, feature = "lab-wintun-ingress"))]
+    ingress: Option<ingress::Ingress>,
     filled: SyncSender<Vec<u8>>,
     free: Receiver<Vec<u8>>,
     allocated: usize,
@@ -41,6 +50,8 @@ pub(crate) fn packet_relay(depth: usize, slot_capacity: usize) -> (PacketFeeder,
     let (free_tx, free_rx) = mpsc::sync_channel(depth);
     (
         PacketFeeder {
+            #[cfg(all(debug_assertions, feature = "lab-wintun-ingress"))]
+            ingress: ingress::Ingress::armed(),
             filled: filled_tx,
             free: free_rx,
             allocated: 0,
@@ -58,6 +69,11 @@ impl PacketFeeder {
     /// Copies `packet` into a pooled buffer and queues it. Blocks while every
     /// buffer is in flight; `Err` means the drain is gone.
     pub(crate) fn push(&mut self, packet: &[u8]) -> Result<(), RecvError> {
+        // A successful driver read counts even if the relay is already closed.
+        #[cfg(all(debug_assertions, feature = "lab-wintun-ingress"))]
+        if let Some(ingress) = &mut self.ingress {
+            ingress.observe(packet);
+        }
         let mut slot = self.take_slot()?;
         slot.clear();
         slot.extend_from_slice(packet);

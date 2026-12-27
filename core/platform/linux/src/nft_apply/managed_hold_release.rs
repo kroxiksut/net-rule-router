@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 
 use serde_json::json;
 
+use super::managed_hold_context::{HoldMutation, NftManagedHoldBinding};
 use super::{classify, NftApplyError, NftCliEnforcement};
 use crate::nft_managed_hold::{table_index, NftManagedHoldPlan, MAX_LISTING_BYTES};
 
@@ -36,7 +37,81 @@ impl NftManagedHoldIdentity {
     }
 }
 
+/// A name in the managed namespace. The name and handle do not establish
+/// ownership, contents, or authority to remove the table.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NftManagedHoldCandidate {
+    table: String,
+    handle: NonZeroU64,
+}
+
+impl NftManagedHoldCandidate {
+    pub fn table_name(&self) -> &str {
+        &self.table
+    }
+
+    pub fn table_handle(&self) -> NonZeroU64 {
+        self.handle
+    }
+}
+
 impl NftCliEnforcement {
+    /// Observe candidate names in a pinned context. A matching prefix is
+    /// deliberately not interpreted as an owned or effective hold.
+    pub fn observe_managed_hold_candidates(
+        &self,
+        binding: &NftManagedHoldBinding,
+    ) -> Result<Vec<NftManagedHoldCandidate>, NftApplyError> {
+        const MAX_CANDIDATES: usize = 4096;
+        let observation = HoldMutation::begin(binding)?;
+        let read_index = || {
+            let bytes = self
+                .run(
+                    &["-j", "-n", "-a", "list", "tables", "inet"],
+                    None,
+                    Some(MAX_LISTING_BYTES),
+                )
+                .map_err(classify)?;
+            table_index(&bytes).ok_or_else(|| rejected("managed hold table index is malformed"))
+        };
+        let first = read_index()?;
+        let candidates: Vec<_> = first
+            .iter()
+            .filter(|(name, _)| name.starts_with("nrr_mh_"))
+            .map(|(name, handle)| NftManagedHoldCandidate {
+                table: name.clone(),
+                handle: *handle,
+            })
+            .take(MAX_CANDIDATES + 1)
+            .collect();
+        if candidates.len() > MAX_CANDIDATES {
+            return Err(rejected("managed hold candidate count exceeds its limit"));
+        }
+        if first != read_index()? {
+            return Err(rejected(
+                "managed hold table index changed during observation",
+            ));
+        }
+        observation.verify()?;
+        Ok(candidates)
+    }
+
+    /// Observe the hold in the expected boot and network namespace. The local
+    /// mutation gate excludes this process's concurrent hold operations while
+    /// the namespace is pinned. Other privileged writers can still change nft
+    /// state between reads. The result is neither release authority nor proof
+    /// of the active policy or packet path.
+    pub fn inspect_managed_hold_in_context(
+        &self,
+        expected: &NftManagedHoldPlan,
+        binding: &NftManagedHoldBinding,
+    ) -> Result<Option<NftManagedHoldIdentity>, NftApplyError> {
+        let observation = HoldMutation::begin(binding)?;
+        let identity = self.inspect_managed_hold(expected)?;
+        observation.verify()?;
+        Ok(identity)
+    }
+
     /// Observe the exact expected table. Absence is established by a successful
     /// bounded table listing. A failed or malformed readback is an error.
     /// Absence after a crash does not establish that protection survived.
@@ -94,17 +169,21 @@ impl NftCliEnforcement {
     /// The read, authorization, recheck and kernel commit are separate
     /// operations. A privileged concurrent writer can change the table after
     /// the recheck. Handles also do not survive a reboot or namespace change.
-    /// Production use requires independent serialization and namespace/boot
-    /// binding across the operation. This primitive does not establish them.
+    /// The process gate and pinned namespace cover this operation. Production
+    /// use also requires the service's daemon and journal locks across the
+    /// entire attempt, plus independently verified release authority.
     pub fn release_managed_hold_after_authorization(
         &self,
         expected: &NftManagedHoldPlan,
+        binding: &NftManagedHoldBinding,
         authorize: impl FnOnce(&NftManagedHoldIdentity) -> Result<(), String>,
     ) -> Result<(), NftApplyError> {
+        let mutation = HoldMutation::begin(binding)?;
         let identity = self
             .inspect_managed_hold(expected)?
             .ok_or_else(|| rejected("managed hold is absent; release requires reconciliation"))?;
         authorize(&identity).map_err(|detail| NftApplyError::Rejected { detail })?;
+        mutation.verify()?;
         if self.inspect_managed_hold(expected)?.as_ref() != Some(&identity) {
             return Err(rejected(
                 "managed hold instance changed during authorization",
@@ -115,7 +194,9 @@ impl NftCliEnforcement {
         let batch = json!({"nftables": [
             {"delete": {"table": {"family": "inet", "handle": identity.handle.get()}}}
         ]});
+        mutation.verify()?;
         self.apply_json(&batch.to_string())?;
+        mutation.verify()?;
         if self.inspect_managed_hold(expected)?.is_some() {
             return Err(rejected("managed hold remains after release"));
         }
@@ -200,6 +281,104 @@ mod tests {
     }
 
     #[test]
+    fn candidate_inventory_does_not_hide_unrecognized_managed_names() {
+        let _serial = super::super::managed_hold_context::test_serial();
+        let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
+        let dir = tempfile::tempdir().expect("fixture");
+        write_listings(dir.path(), &plan, 2);
+        let (mut index, _) = listing(&plan, 2);
+        index["nftables"]
+            .as_array_mut()
+            .expect("tables")
+            .push(json!({
+                "table": {"family": "inet", "name": "nrr_mh_unrecognized", "handle": 99}
+            }));
+        index["nftables"]
+            .as_array_mut()
+            .expect("tables")
+            .push(json!({
+                "table": {"family": "inet", "name": "unrelated", "handle": 100}
+            }));
+        std::fs::write(dir.path().join("index"), index.to_string()).expect("index");
+        let candidates = fake_cli(dir.path(), &plan)
+            .observe_managed_hold_candidates(&binding)
+            .expect("candidate inventory");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .any(|entry| entry.table_name() == plan.table_name()));
+        assert!(candidates
+            .iter()
+            .any(|entry| entry.table_name() == "nrr_mh_unrecognized"
+                && entry.table_handle().get() == 99));
+        assert!(!dir.path().join("submitted").exists());
+    }
+
+    #[test]
+    fn candidate_inventory_rejects_unreadable_or_busy_context() {
+        let _serial = super::super::managed_hold_context::test_serial();
+        let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
+        let dir = tempfile::tempdir().expect("fixture");
+        write_listings(dir.path(), &plan, 2);
+        let cli = fake_cli(dir.path(), &plan);
+        std::fs::write(dir.path().join("index"), b"{}").expect("invalid index");
+        assert!(cli.observe_managed_hold_candidates(&binding).is_err());
+        std::fs::write(dir.path().join("index"), b"{\"nftables\":[]}").expect("invalid index");
+        let _mutation = HoldMutation::begin(&binding).expect("managed mutation");
+        assert!(cli.observe_managed_hold_candidates(&binding).is_err());
+        assert!(!dir.path().join("submitted").exists());
+    }
+
+    #[test]
+    fn bound_readback_rejects_a_concurrent_managed_mutation() {
+        let _serial = super::super::managed_hold_context::test_serial();
+        let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
+        let dir = tempfile::tempdir().expect("fixture");
+        write_listings(dir.path(), &plan, 2);
+        let cli = fake_cli(dir.path(), &plan);
+        let _mutation = HoldMutation::begin(&binding).expect("managed mutation");
+        assert!(cli
+            .inspect_managed_hold_in_context(&plan, &binding)
+            .is_err());
+        assert!(!dir.path().join("submitted").exists());
+    }
+
+    #[test]
+    fn bound_readback_distinguishes_absence_from_an_unreadable_table() {
+        let _serial = super::super::managed_hold_context::test_serial();
+        let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
+        let dir = tempfile::tempdir().expect("fixture");
+        write_listings(dir.path(), &plan, 2);
+        let cli = fake_cli(dir.path(), &plan);
+        assert_eq!(
+            cli.inspect_managed_hold_in_context(&plan, &binding)
+                .expect("present")
+                .expect("identity")
+                .table_handle()
+                .get(),
+            2
+        );
+        std::fs::write(dir.path().join("full"), b"{}").expect("changed listing");
+        assert!(cli
+            .inspect_managed_hold_in_context(&plan, &binding)
+            .is_err());
+        std::fs::write(
+            dir.path().join("index"),
+            br#"{"nftables":[{"metainfo":{"json_schema_version":1}}]}"#,
+        )
+        .expect("empty index");
+        assert!(cli
+            .inspect_managed_hold_in_context(&plan, &binding)
+            .expect("absence")
+            .is_none());
+        assert!(!dir.path().join("submitted").exists());
+    }
+
+    #[test]
     fn crash_recovery_distinguishes_absence_from_a_failed_or_changed_readback() {
         let plan = plan();
         let dir = tempfile::tempdir().expect("fixture");
@@ -227,22 +406,26 @@ mod tests {
 
     #[test]
     fn release_requires_independent_authorization_and_rechecks_the_instance() {
+        let _serial = super::super::managed_hold_context::test_serial();
         let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
         let dir = tempfile::tempdir().expect("fixture");
         write_listings(dir.path(), &plan, 2);
         let cli = fake_cli(dir.path(), &plan);
         assert!(cli
-            .release_managed_hold_after_authorization(&plan, |_| Err("journal pending".into()))
+            .release_managed_hold_after_authorization(&plan, &binding, |_| {
+                Err("journal pending".into())
+            })
             .is_err());
         assert!(!dir.path().join("submitted").exists());
         assert!(cli
-            .release_managed_hold_after_authorization(&plan, |_| {
+            .release_managed_hold_after_authorization(&plan, &binding, |_| {
                 write_listings(dir.path(), &plan, 99);
                 Ok(())
             })
             .is_err());
         assert!(!dir.path().join("submitted").exists());
-        cli.release_managed_hold_after_authorization(&plan, |identity| {
+        cli.release_managed_hold_after_authorization(&plan, &binding, |identity| {
             assert_eq!(identity.table_name(), plan.table_name());
             assert_eq!(identity.table_handle().get(), 99);
             Ok(())
@@ -256,8 +439,27 @@ mod tests {
             json!({"nftables": [{"delete": {"table": {"family": "inet", "handle": 99}}}]})
         );
         assert!(cli
-            .release_managed_hold_after_authorization(&plan, |_| Ok(()))
+            .release_managed_hold_after_authorization(&plan, &binding, |_| Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn a_reentrant_release_cannot_delete_the_hold_during_authorization() {
+        let _serial = super::super::managed_hold_context::test_serial();
+        let plan = plan();
+        let binding = NftManagedHoldBinding::capture().expect("kernel identity");
+        let dir = tempfile::tempdir().expect("fixture");
+        write_listings(dir.path(), &plan, 2);
+        let cli = fake_cli(dir.path(), &plan);
+        let result = cli.release_managed_hold_after_authorization(&plan, &binding, |_| {
+            assert!(cli
+                .release_managed_hold_after_authorization(&plan, &binding, |_| Ok(()))
+                .is_err());
+            assert!(!dir.path().join("submitted").exists());
+            Err("outer authorization refused".into())
+        });
+        assert!(result.is_err());
+        assert!(!dir.path().join("submitted").exists());
     }
 
     #[test]

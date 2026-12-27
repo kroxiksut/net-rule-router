@@ -45,6 +45,21 @@ pub struct RulesListResponse {
     /// failed: nothing to build on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision: Option<String>,
+    /// Origin of the same book that supplied the rows and base revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_source: Option<RulesBookSource>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RulesBookSource {
+    Caller,
+    Baseline,
+    Managed,
+    Applying,
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// The `rules-update` / `preset-import` payload member naming the rules the

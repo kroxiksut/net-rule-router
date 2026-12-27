@@ -26,6 +26,8 @@ pub enum AuditEventKind {
     RollbackCompleted,
     /// A tamper alert was raised (e.g., audit chain mismatch, unexpected delta).
     TamperAlertRaised,
+    /// An administrator approved a rollback acknowledgement before its state changed.
+    TamperAlertAcknowledgementPrepared,
     /// A user acknowledged a tamper alert.
     TamperAlertAcknowledged,
     /// A user marked a tamper alert resolved.
@@ -91,6 +93,7 @@ impl AuditEventKind {
             Self::RollbackStarted => "rollback_started",
             Self::RollbackCompleted => "rollback_completed",
             Self::TamperAlertRaised => "tamper_alert_raised",
+            Self::TamperAlertAcknowledgementPrepared => "tamper_alert_acknowledgement_prepared",
             Self::TamperAlertAcknowledged => "tamper_alert_acknowledged",
             Self::TamperAlertResolved => "tamper_alert_resolved",
             Self::IntegrityFailureDetected => "integrity_failure_detected",
@@ -119,6 +122,9 @@ impl AuditEventKind {
             "rollback_started" => Some(Self::RollbackStarted),
             "rollback_completed" => Some(Self::RollbackCompleted),
             "tamper_alert_raised" => Some(Self::TamperAlertRaised),
+            "tamper_alert_acknowledgement_prepared" => {
+                Some(Self::TamperAlertAcknowledgementPrepared)
+            }
             "tamper_alert_acknowledged" => Some(Self::TamperAlertAcknowledged),
             "tamper_alert_resolved" => Some(Self::TamperAlertResolved),
             "integrity_failure_detected" => Some(Self::IntegrityFailureDetected),
@@ -224,6 +230,7 @@ mod tests {
             AuditEventKind::RollbackStarted,
             AuditEventKind::RollbackCompleted,
             AuditEventKind::TamperAlertRaised,
+            AuditEventKind::TamperAlertAcknowledgementPrepared,
             AuditEventKind::TamperAlertAcknowledged,
             AuditEventKind::TamperAlertResolved,
             AuditEventKind::IntegrityFailureDetected,

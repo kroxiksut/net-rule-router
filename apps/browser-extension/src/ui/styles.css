@@ -45,7 +45,6 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; }
-body.popup { width: 360px; }
 .brand-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .brand-row > strong { min-width: 0; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .brand-row > :last-child { margin-left: auto; flex: 0 0 auto; min-width: max-content; white-space: nowrap; }
@@ -107,6 +106,16 @@ dd { margin: 0; }
 .options .profile-list li button { flex-shrink: 0; }
 .site-editor { margin-top: 16px; }
 .options form { max-width: 48rem; }
+.options form.site-editor { max-width: none; overflow-wrap: anywhere; }
+.editor-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 20px; margin-block: 16px; }
+.editor-column { min-width: 0; display: grid; gap: 8px; align-content: start; }
+.editor-column > :is(p, label, .actions) { margin: 0; }
+.editor-column > label:first-child { font-weight: 650; }
+.editor-column :is(input, select, button) { min-width: 0; max-width: 100%; }
+.editor-column .actions:not(:has(button:not([hidden]))), .editor-column p:empty { display: none; }
+.editor-column .zone-clock { font-variant-numeric: tabular-nums; font-weight: 650; }
+.editor-coverage { padding: 12px 0; border-top: 1px solid var(--border); }
+.editor-actions { justify-content: flex-end; }
 .language-field { display: grid; gap: 6px; }
 .language-field [data-custom-language] { margin-top: 4px; }
 summary { cursor: pointer; color: var(--muted); }

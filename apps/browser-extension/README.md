@@ -1,13 +1,19 @@
 # NetRuleRouter browser extension
 
-An initial standalone extension for Chromium 120+ and Firefox 128+. It works without the NetRuleRouter desktop application. The popup edits the current site's profile; Settings provides global defaults, profiles, and the supported browser-wide setting.
+The extension runs on Chromium 120+ and Firefox 128+ with or without the NetRuleRouter desktop application. The popup summarizes the active site, including the source of each setting and any missing permissions. **All sites** opens the list. You can add a site before visiting it or open its editor directly from the popup.
 
 Opening the extension does not opt the user into changes. Saving a language profile requests the necessary site permission and applies that selection. An interrupted, explicitly requested operation can resume when the background starts again.
+
+## Check the installed version
+
+The extension settings show the version loaded by the browser, even offline. In NRR, the browser list compares each available profile version with the extension version for that NRR release. An unpacked extension can have no version in the browser's profile metadata. If NRR shows an unknown version, check the extension settings. This check does not download updates.
+
+After upgrading from 0.1.0 to 0.1.1 on Windows, [register the local component](../browser-native-host/README.md) once to reconnect Chrome, Edge or Yandex Browser to NRR. Use the Windows account that runs the browser. Local profiles work without registration.
 
 ## Current behavior
 
 - Language profiles change the `Accept-Language` request header for matching HTTP(S) **destination hosts**. They do not change `navigator.language`, `navigator.languages`, JavaScript workers, time zones, browser UI language, or other fingerprint properties. A page's third-party requests follow their own destination profiles and available host permissions.
-- Global language can use the browser default or a manual language tag, such as `en-US`. Site profiles can select a manual language or preserve the browser default. An explicit browser-default profile stops inheritance for its scope. Choosing inheritance removes the site's explicit profile and restores the next matching broader profile or the global default. More specific hosts take precedence; subdomain scope is optional.
+- The default language follows the browser or a manual choice. An exact or more specific rule overrides a broader one. A site can use the browser language even when it would otherwise inherit a different language. Subdomain scope applies only to language. Restoring language inheritance preserves the exact site's time zone.
 - Changes affect subsequent requests. Reloading is an explicit user action; the extension does not reload tabs automatically. Sites can still choose language through cookies, account settings, or their own code.
 - In supported Chromium browsers, the user can explicitly request the WebRTC setting `disable_non_proxied_udp` after reviewing its consequences and granting `privacy` permission. The requested `regular` scope covers the browser profile and may be inherited by incognito windows. Availability and behavior depend on the browser; a successful readback confirms the setting's value, not its network effect or route. Calls and screen sharing may be affected. Releasing it clears this extension's value when it still controls the expected setting.
 - Firefox WebRTC control is disabled in this version: the same setting has different behavior when no proxy is configured. The extension does not substitute a stronger setting silently.
@@ -20,7 +26,17 @@ On Windows and Linux, a compatible host can return the caller's stored language 
 
 A returned language can be copied into a site draft and applied using **Save and apply**, which requests permission for that site. **Sites → Apply the NRR profile** opts in to future updates for the additional connection. It requests access to all HTTP(S) sites so it can follow new rules and the configured default. With mixed rules it sends the hostnames of open HTTP(S) tabs to the local NRR service after opt-in. The service uses its cached addresses and rule matcher. Unknown or conflicting decisions keep the local or browser settings. Reload the site after the decision arrives. Local site overrides take priority.
 
-The standard Chromium build applies a time zone after the user enables **Allow User Scripts** in the extension details and explicitly applies a profile. It changes default `Intl.DateTimeFormat` formatting in the main document. Open or reload a page after applying or restoring the inherited setting. Country is shown as NRR information. Synchronization of local overrides through NRR is pending.
+In **Sites**, pick a city, enter a time zone such as `Asia/Tokyo`, or copy the last received zone from NRR. Check the local time and offset before saving. Copying fills the draft once. Leaving the field empty restores time zone inheritance without changing language. Search by host, language code or zone. The list also includes sites with a time zone alone.
+
+In Firefox and Yandex Browser, choose **Sites → Apply the NRR profile** to follow the time zone of the additional connection. If you already enabled language on an older version, choose **Enable automatic time zone** separately. No user scripts switch is needed. Without current site rules, the extension keeps browser time or your local override.
+
+In Chrome and Edge, enable **Allow User Scripts** in the extension details and grant site access when saving.
+
+In all four browsers a manually entered or copied time zone takes priority for that exact host. Clearing it restores the current NRR time zone if automatic application is enabled and the site belongs to the additional connection. Otherwise the browser time zone applies. Disabling the shared profile keeps your manual choices.
+
+Reload after saving or clearing the time zone. By default only `Intl.DateTimeFormat` in the main document uses the selected zone. In Firefox and Yandex Browser you can opt in to extended formatting separately in the additional connection profile and in a site's time zone settings. Save the choice and reload. An explicit site time zone uses its own formatting choice. Clearing it restores both settings from the shared profile when applicable.
+
+Extended formatting also covers `Date.toLocaleString()`, `toLocaleDateString()` and `toLocaleTimeString()` and HTTP(S) frames whose entire chain of parents shares the main document's origin. Other origins, opaque frames, blank documents and workers remain outside the scope. Explicit time zones, the system clock, date construction, arithmetic, offsets and `Date.toString()` keep their original behavior. A site may therefore show different times in different places. Country information describes the NRR profile. The extension cannot confirm a site's network route.
 
 ## Source and outputs
 
@@ -66,26 +82,25 @@ node scripts/build.mjs
 node --test tests/*.test.mjs
 ```
 
-The optional visible-browser acceptance test uses a disposable profile and a loopback HTTP server. Build the extension first on a designated test machine, set `NRR_VISIBLE_ROOT` to a new absolute directory on a drive with sufficient free space, and set `NRR_VISIBLE_EXTENSION` and `NRR_VISIBLE_EDGE` to the unpacked Chromium build and test-browser executable. Run `node tests/permission-browser.mjs` from `apps/browser-extension/` in the interactive desktop session. Grant only the displayed request for `127.0.0.1`; the test checks the original `Accept-Language`, the manually selected `fr-CA`, and the return to inheritance. The result is written to `events.jsonl` in the test directory. The test closes its browser but leaves its profile and log for inspection and safe cleanup; it is not part of the normal Node suite.
+The optional visible-browser acceptance test uses a disposable profile and a loopback HTTP server. Build the extension first on a designated test machine, set `NRR_VISIBLE_ROOT` to a new absolute directory on a drive with sufficient free space, and set `NRR_VISIBLE_EXTENSION` and `NRR_VISIBLE_EDGE` to the unpacked Chromium build and test-browser executable. Run `node tests/permission-browser.mjs` from `apps/browser-extension/` in the interactive desktop session. Grant the displayed request for `127.0.0.1`, then confirm removal of that test profile when prompted. The test checks the original `Accept-Language`, the manually selected `fr-CA`, and the return to inheritance. The result is written to `events.jsonl` in the test directory. The test closes its browser but leaves its profile and log for inspection and safe cleanup; it is not part of the normal Node suite.
 
 ## Load for development
 
 For Chrome, open `chrome://extensions`; for Edge, open `edge://extensions`. Enable Developer mode, choose **Load unpacked**, and select `apps/browser-extension/dist/chromium`. After rebuilding, reload the extension on that page and reopen the popup or Settings.
 
-Yandex Browser with Alice is a target for the first release, but this extension's installation and capabilities have not yet been verified there. Yandex may disable extensions from outside supported stores; its [extension verification guidance](https://yandex.ru/support/browser/ru/security/check-extensions) recommends the beta browser for extension development. Do not bypass browser security checks or managed policies.
+Yandex Browser with Alice uses the Chromium package. Check user script availability separately from Native Messaging. Some builds may restrict unpacked extensions. See [Yandex extension verification guidance](https://yandex.ru/support/browser/ru/security/check-extensions).
 
 For Firefox, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `apps/browser-extension/dist/firefox/manifest.json`. This temporary installation lasts until Firefox closes. Use its **Reload** action after rebuilding. A signed distribution package is not produced by this build.
 
 ## Permissions and stored state
 
-Required permissions are `storage`, `activeTab`, and `declarativeNetRequestWithHostAccess`. Host permissions are optional: a site change requests that host, an included-subdomains change requests that scope, and a manual global language requests all HTTP(S) hosts. Chromium WebRTC control separately requests optional `privacy` permission.
+Both builds declare `storage`, `activeTab`, `alarms`, `webNavigation` and `declarativeNetRequestWithHostAccess`. Chromium also declares `userScripts`. Access to sites, `nativeMessaging` for NRR and Chromium's `privacy` for WebRTC require separate permission. A manual global language needs access to all HTTP(S) hosts.
 
-Profiles are stored locally, without account sync. If applying a requested change fails or is interrupted, the UI can show it as pending. Browser changes are limited to requested language rules and explicit WebRTC actions.
+Local profiles retain the requested values even when application is interrupted. Pending operations and script registrations describe browser state. Reload the page and check the result separately. Profiles are stored in this browser without account sync.
 
 ## Integration work remaining
 
-- An authenticated, versioned native messaging host and desktop-side browser settings contract.
-- Explicit global/route/site precedence shared with NRR, capability negotiation, consent scope, and synchronization of browser edits back to the application.
-- Connection freshness, offline behavior, and verified route status before exposing route-following settings.
-- A supported, scoped time-zone mechanism with clear limits for documents, frames and workers before offering that control.
+- Confirm host identity and connection freshness, and distinguish the intended rule from the actual route.
+- Offer opt-in synchronization of selected local exceptions through NRR.
+- Verify upgrades, permission changes and time zone coverage across browsers.
 - Signed packaging and distribution.

@@ -488,10 +488,11 @@ impl ActivationCoordinator {
         crate::rules_anchor::read_ctl_active_rules(&conn)
     }
 
-    pub(crate) fn re_record_reviewed_rules_anchor(
+    pub(crate) fn re_record_reviewed_rules_anchor<T>(
         &self,
         expected: &nrr_shared::ipc_payloads::CtlActiveRules,
-    ) -> Result<(), PolicyError> {
+        commit: impl FnOnce() -> T,
+    ) -> Result<T, PolicyError> {
         let anchor = self
             .rules_anchor
             .as_ref()
@@ -500,7 +501,7 @@ impl ActivationCoordinator {
                 message: "rules anchor unavailable".into(),
             })?;
         anchor
-            .re_record_ctl_checked(&self.conn, expected)
+            .re_record_ctl_checked(&self.conn, expected, commit)
             .map_err(|message| PolicyError::StorageFailure {
                 operation: "re_record_reviewed_rules_anchor",
                 message,

@@ -351,6 +351,7 @@ $userScripts = @(
     'service-status.ps1',
     'uninstall-service.ps1',
     'purge-data.ps1',
+    'register-browser-native-host.ps1',
     'lib\service-paths.ps1'
 )
 
@@ -1029,6 +1030,7 @@ Copy-Payload 'locales' (Join-Path $packageRoot 'locales')
 Copy-Payload 'presets' (Join-Path $packageRoot 'presets')
 Copy-Payload 'configs' (Join-Path $packageRoot 'configs')
 Copy-UserScripts (Join-Path $packageRoot 'scripts')
+Copy-Payload 'apps\browser-extension\manifests\chromium-id.txt' (Join-Path $packageRoot 'scripts\chromium-id.txt')
 if ($Headless) {
     # The installers take the app icon from the package.
     Copy-Payload 'assets\icons\app' (Join-Path $packageRoot 'assets\icons\app')
@@ -1165,6 +1167,13 @@ scripts\reset-network.ps1 does the same recovery and also works when the
 console cannot start. scripts\uninstall-service.ps1 and scripts\purge-data.ps1
 remove the service and the data it left.
 
+For the unpacked extension 0.1.1 or later, register the local component as the Windows user who runs the browser. Choose Chrome, Edge, ChromeAndYandex or All. Yandex Browser needs the shared Chrome entry. Browsers can use that entry even without a separate registration. Run Install once after upgrading from 0.1.0.
+
+    powershell.exe -NoProfile -File .\scripts\register-browser-native-host.ps1 -Action Install -Browser All
+    powershell.exe -NoProfile -File .\scripts\register-browser-native-host.ps1 -Action Check -Browser All
+
+Check shows registrations. Verify the loaded version and connection separately in the extension settings. Use -Action Remove before moving or uninstalling NRR.
+
 Without a window - over SSH, or if you prefer the keyboard - nrr-tui.exe does
 what the app does, in the terminal. Run it from a terminal in this folder;
 --plain suits screen readers.
@@ -1239,6 +1248,13 @@ English: см. README.txt.
 scripts\reset-network.ps1 делает то же восстановление и работает, даже когда
 консоль не запускается. scripts\uninstall-service.ps1 и scripts\purge-data.ps1
 удаляют службу и оставленные ею данные.
+
+Для распакованного расширения версии 0.1.1 или новее зарегистрируйте локальный компонент из этой папки под пользователем браузера. Выберите Chrome, Edge, ChromeAndYandex или All. Яндекс Браузеру нужна общая запись Chrome. Браузеры могут использовать её и без отдельной регистрации. После перехода с 0.1.0 один раз выполните Install.
+
+    powershell.exe -NoProfile -File .\scripts\register-browser-native-host.ps1 -Action Install -Browser All
+    powershell.exe -NoProfile -File .\scripts\register-browser-native-host.ps1 -Action Check -Browser All
+
+Check показывает регистрации. Загруженную версию и связь проверьте отдельно в настройках расширения. Перед переносом или удалением NRR выполните команду с -Action Remove.
 
 Без окна - по SSH или если удобнее клавиатура - nrr-tui.exe делает то же, что
 программа, прямо в терминале. Запускайте его из терминала в этой папке;

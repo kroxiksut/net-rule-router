@@ -8,6 +8,8 @@ GroupBox {
     id: panel
     property var root
     property string draftRevision: ""
+    property var reviewedChange: null
+    property bool reviewCheckPending: false
     readonly property string currentRevision: view.configurationSupported && root.managedPolicyStatus
         ? root.managedPolicyStatus.revision : ""
     onCurrentRevisionChanged: draftRevision = ""
@@ -16,6 +18,63 @@ GroupBox {
     Layout.fillWidth: true
 
     Component.onCompleted: if (typeof root.refreshManagedPolicyStatus === "function") root.refreshManagedPolicyStatus()
+
+    function reviewChange(enabled, owner) {
+        if (root.managedPolicyChangePending || reviewCheckPending || !view.configurationSupported) return
+        var revision = enabled ? draftRevision : currentRevision
+        var request = Pure.managedPolicyChange(root.managedPolicyStatus, revision, enabled, owner)
+        if (!request) return
+        reviewedChange = request
+        changeReview.open()
+    }
+
+    function cancelReview() {
+        reviewedChange = null
+        changeReview.close()
+    }
+
+    function reviewAgain() {
+        cancelReview()
+        root.statusLine = root.tr("managed-policy.change.review-again",
+            "Refresh the policy status and check the owner identifier before trying again.")
+    }
+
+    function confirmReview() {
+        var request = reviewedChange
+        if (!request || root.managedPolicyChangePending || !view.configurationSupported
+                || (request.enabled && ownerInput.text.trim() !== request["selected-owner"])
+                || !Pure.managedPolicyChange(root.managedPolicyStatus, request["expected-revision"],
+                    request.enabled, request["selected-owner"])) {
+            reviewAgain()
+            return
+        }
+        var oldOwner = root.managedPolicyStatus["selected-owner"] || null
+        var oldEnabled = root.managedPolicyStatus.enabled
+        cancelReview()
+        reviewCheckPending = true
+        root.refreshManagedPolicyStatus(function(ok, status) {
+            if (!panel) return
+            panel.reviewCheckPending = false
+            if (!ok || !status || panel.root.managedPolicyChangePending
+                    || status.enabled !== oldEnabled || (status["selected-owner"] || null) !== oldOwner
+                    || (request.enabled && ownerInput.text.trim() !== request["selected-owner"])
+                    || !Pure.managedPolicyChange(status, request["expected-revision"],
+                        request.enabled, request["selected-owner"])) {
+                panel.reviewAgain()
+                return
+            }
+            panel.root.changeManagedPolicy(request["expected-revision"], request.enabled,
+                request.enabled ? request["selected-owner"] : "")
+        })
+    }
+
+    // A refreshed status invalidates the review even when the displayed owner
+    // looks unchanged. The service remains the authority for the final request.
+    Connections {
+        target: panel.root
+        function onManagedPolicyStatusChanged() { panel.cancelReview() }
+        function onManagedPolicyStatusAvailableChanged() { panel.cancelReview() }
+    }
 
     function transitionLabel(phase) {
         var labels = {
@@ -120,7 +179,7 @@ GroupBox {
         ColumnLayout {
             Layout.fillWidth: true
             visible: view.configurationSupported
-            enabled: !root.managedPolicyChangePending
+            enabled: !root.managedPolicyChangePending && !panel.reviewCheckPending
 
             Label {
                 Layout.fillWidth: true
@@ -130,6 +189,7 @@ GroupBox {
             }
             ThemedTextField {
                 id: ownerInput
+                objectName: "managedPolicyOwnerInput"
                 property string searchTargetId: "setting.managed-policy.owner-id"
                 Layout.fillWidth: true
                 theme: root.uiTheme
@@ -137,20 +197,71 @@ GroupBox {
                 placeholderText: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
                 accessibleLabel: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
                 onTextEdited: panel.draftRevision = panel.currentRevision
+                onTextChanged: if (panel.reviewedChange && panel.reviewedChange.enabled
+                        && text.trim() !== panel.reviewedChange["selected-owner"]) panel.cancelReview()
             }
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("managed-policy.change.apply", "Apply managed mode with this owner")
                 enabled: !!panel.currentRevision
                     && !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.draftRevision, true, ownerInput.text.trim())
-                onClicked: root.changeManagedPolicy(panel.draftRevision, true, ownerInput.text.trim())
+                onClicked: panel.reviewChange(true, ownerInput.text.trim())
             }
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("managed-policy.change.disable", "Return to independent rule books")
                 visible: view.mode === "managed"
                 enabled: !!panel.currentRevision
-                onClicked: root.changeManagedPolicy(panel.currentRevision, false, "")
+                onClicked: panel.reviewChange(false, "")
+            }
+        }
+    }
+
+    Dialog {
+        id: changeReview
+        objectName: "managedPolicyChangeReview"
+        modal: true
+        popupType: Popup.Item
+        anchors.centerIn: parent
+        width: Math.min(480, parent ? Math.max(200, parent.width - 32) : 480)
+        title: panel.root.tr("action.confirm", "Confirm")
+        standardButtons: Dialog.NoButton
+        closePolicy: Popup.CloseOnEscape
+        onClosed: panel.reviewedChange = null
+        contentItem: ColumnLayout {
+            spacing: panel.root.uiTheme.spacingSm
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: panel.root.textColor
+                text: panel.reviewedChange && panel.reviewedChange.enabled
+                    ? panel.root.tr("managed-policy.change.confirm-enable", "Apply managed mode for {owner}? Other users will use the owner’s rules.")
+                        .replace("{owner}", panel.reviewedChange["selected-owner"])
+                    : panel.root.tr("managed-policy.change.confirm-disable", "Return to independent rule books for all users?")
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WrapAnywhere
+                textFormat: Text.PlainText
+                color: panel.root.textColor
+                visible: !!panel.reviewedChange
+                text: panel.root.tr("managed-policy.owner", "Selected policy owner: {owner}")
+                    .replace("{owner}", panel.reviewedChange ? panel.reviewedChange["selected-owner"] : "")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                ThemedButton {
+                    theme: panel.root.uiTheme
+                    text: panel.root.tr("action.cancel", "Cancel")
+                    onClicked: panel.cancelReview()
+                }
+                ThemedButton {
+                    theme: panel.root.uiTheme
+                    text: panel.root.tr("action.confirm", "Confirm")
+                    enabled: !!panel.reviewedChange
+                    onClicked: panel.confirmReview()
+                }
             }
         }
     }

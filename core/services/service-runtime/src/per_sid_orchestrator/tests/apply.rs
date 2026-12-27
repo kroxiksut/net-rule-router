@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn managed_local_tracking_preserves_uncertainty_and_ignores_empty_entries() {
+    let (_, orch, _, _, _) = fixture();
+    {
+        let mut state = orch.state.lock().expect("tracking state");
+        for (sid, installed, uncertain, replay_required) in [
+            ("S-1-5-21-1-2-3-1001", vec![1], vec![], false),
+            ("S-1-5-21-1-2-3-1002", vec![], vec![2], true),
+            ("S-1-5-21-1-2-3-1003", vec![], vec![], false),
+            ("S-1-5-21-1-2-3-1004", vec![4], vec![], true),
+        ] {
+            state.insert(
+                sid.into(),
+                PerSidFilterSet {
+                    sid: sid.into(),
+                    installed: installed
+                        .into_iter()
+                        .map(|raw| WfpFilterId { raw })
+                        .collect(),
+                    uncertain: uncertain
+                        .into_iter()
+                        .map(|raw| WfpFilterId { raw })
+                        .collect(),
+                    replay_required,
+                    ..PerSidFilterSet::default()
+                },
+            );
+        }
+    }
+    let snapshot = orch.managed_local_tracking().expect("local snapshot");
+    assert_eq!(snapshot.acknowledged, ["S-1-5-21-1-2-3-1001"]);
+    assert_eq!(
+        snapshot.uncertain,
+        ["S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1004"]
+    );
+}
+
+#[test]
+fn managed_local_tracking_refuses_pending_orphans() {
+    let (_, orch, _, _, _) = fixture();
+    *orch.pending_orphans.lock().expect("pending orphans") = Some(vec![7]);
+    assert!(orch.managed_local_tracking().is_err());
+}
+
+#[test]
 fn unreadable_principal_cache_rejects_filter_computation() {
     use crate::fqdn_cache_lookup::{FqdnCacheLookup, FqdnCacheSnapshot};
     struct UnreadableCache;

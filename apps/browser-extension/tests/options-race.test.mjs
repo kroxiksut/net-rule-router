@@ -38,7 +38,7 @@ test('disconnect while the native permission prompt is open cancels the pending 
   globalThis.browser = {
     i18n: { getMessage: key => key, getUILanguage: () => 'en' },
     permissions: { request: () => permission },
-    runtime: { sendMessage: async message => {
+    runtime: { getManifest: () => ({ version: '1.0' }), sendMessage: async message => {
       calls.push(message.type);
       if (message.type === 'getState') return { ok: true, integration: 'disconnected',
         state: { revision: 0, pending: false, global: { languageMode: 'system', language: 'en' },

@@ -55,7 +55,7 @@ pub fn assemble(
     let observed: Vec<_> = external
         .subjects()
         .iter()
-        .map(|row| row.presence.principal.clone())
+        .map(|row| row.principal.clone())
         .collect();
     check_subjects(&expected, &observed, facts.iter().map(|row| &row.principal))?;
     for owner in [
@@ -79,7 +79,7 @@ pub fn assemble(
     let external: BTreeMap<_, _> = external
         .subjects()
         .iter()
-        .map(|row| (row.presence.principal.as_stored(), row))
+        .map(|row| (row.principal.as_stored(), row))
         .collect();
     let mut plans = Vec::with_capacity(expected.len());
     for row in &db.subjects {

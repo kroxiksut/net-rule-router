@@ -39,9 +39,30 @@ ColumnLayout {
         })
     }
 
-    function browserName(name) {
-        var names = { chrome: "Chrome", edge: "Edge", chromium: "Chromium", firefox: "Firefox" }
-        return names[name] || name
+    function browserName(name, installation) {
+        var names = { chrome: "Chrome", edge: "Edge", chromium: "Chromium", firefox: "Firefox", opera: "Opera" }
+        var browser = name === "yandex" ? root.tr("settings.browser-extension.browser-yandex", "Yandex Browser") : (names[name] || name)
+        if (installation === "snap")
+            return browser + " (" + root.tr("settings.browser-extension.installation-snap", "Snap") + ")"
+        if (installation === "flatpak")
+            return browser + " (" + root.tr("settings.browser-extension.installation-flatpak", "Flatpak") + ")"
+        if (installation === "native")
+            return browser
+        return browser + " (" + root.tr("settings.browser-extension.installation-unknown", "installation source unknown") + ")"
+    }
+
+    function hasProfile(installation) {
+        var profiles = browserInventory ? browserInventory.profiles : []
+        return profiles.some(function(profile) {
+            return profile.browser === installation.browser && profile.installation === installation.installation
+        })
+    }
+
+    function hasLauncher(profile) {
+        var installations = browserInventory && browserInventory.installations ? browserInventory.installations : []
+        return installations.some(function(installation) {
+            return profile.browser === installation.browser && profile.installation === installation.installation
+        })
     }
 
     function extensionText(state) {
@@ -49,6 +70,17 @@ ColumnLayout {
         if (state === "disabled") return root.tr("settings.browser-extension.entry-disabled", "Listed inactive")
         if (state === "not-listed") return root.tr("settings.browser-extension.entry-not-listed", "Not listed in this profile")
         return root.tr("settings.browser-extension.entry-unknown", "Unknown")
+    }
+
+    function extensionVersionText(profile) {
+        if (profile.extension !== "enabled" && profile.extension !== "disabled") return ""
+        if (profile.extension_version) {
+            var status = profile.extension_version_status
+            if (status === "matches") return "\n" + root.tr("settings.browser-extension.version-matches", "Extension %1 matches this NRR release").replace("%1", profile.extension_version)
+            if (status === "older") return "\n" + root.tr("settings.browser-extension.version-older", "Extension %1 is older than expected by NRR").replace("%1", profile.extension_version)
+            if (status === "newer") return "\n" + root.tr("settings.browser-extension.version-newer", "Extension %1 is newer than expected by NRR").replace("%1", profile.extension_version)
+        }
+        return "\n" + root.tr("settings.browser-extension.version-unknown", "Extension version unknown")
     }
 
     function refreshPolicy() {
@@ -335,8 +367,23 @@ ColumnLayout {
                     wrapMode: Text.WordWrap
                     textFormat: Text.PlainText
                     color: panel.root.textColor
-                    text: panel.browserName(modelData.browser) + " · " + modelData.profile + " — " + panel.extensionText(modelData.extension)
+                    text: panel.browserName(modelData.browser, modelData.installation) + " · " + modelData.profile + " — " + panel.extensionText(modelData.extension)
+                        + panel.extensionVersionText(modelData)
+                        + "\n" + (panel.hasLauncher(modelData) ? panel.root.tr("settings.browser-extension.launcher-found", "Standard browser launcher found.") : panel.root.tr("settings.browser-extension.launcher-unconfirmed", "Browser installation could not be confirmed in standard locations."))
+                        + "\n" + panel.root.tr("settings.browser-extension.support-unverified", "Extension support for this browser version is unverified.")
                         + (modelData.extension === "not-listed" ? "\n" + panel.root.tr("settings.browser-extension.install-guidance", "Consider installing the NRR extension after checking the browser's extension page.") : "")
+                }
+            }
+            Repeater {
+                model: panel.browserInventory && panel.browserInventory.installations ? panel.browserInventory.installations : []
+                delegate: Label {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    visible: !panel.hasProfile(modelData)
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    color: panel.root.mutedTextColor
+                    text: panel.browserName(modelData.browser, modelData.installation) + " · " + panel.root.tr("settings.browser-extension.launcher-only", "Standard launcher found; no profile found in supported locations.") + "\n" + panel.root.tr("settings.browser-extension.support-unverified", "Extension support for this browser version is unverified.")
                 }
             }
             Label {

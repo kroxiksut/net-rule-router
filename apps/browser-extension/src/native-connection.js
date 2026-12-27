@@ -1,4 +1,5 @@
-const HOST = 'netrulerouter';
+const WINDOWS_CHROMIUM_HOST = 'netrulerouter.chromium.v1';
+const STANDARD_HOST = 'netrulerouter';
 const TIMEOUT_MS = 5000;
 const SERVICE_RETRY_DELAY_MS = 350;
 const CAPABILITY_NAMES = ['language', 'timezone', 'webrtc'];
@@ -121,7 +122,11 @@ function readBrowserSettings(report) {
   return settings;
 }
 
-export function createNativeConnection(api) {
+export function createNativeConnection(api, os) {
+  // On Windows a legacy Chrome registration can shadow the Yandex entry.
+  const chromium = api.runtime.getURL?.('')?.startsWith('chrome-extension:');
+  const host = !chromium ? STANDARD_HOST : os === 'win' ? WINDOWS_CHROMIUM_HOST
+    : os ? STANDARD_HOST : null;
   let state = 'disconnected';
   let capabilityStates = null;
   let browserSettings = null;
@@ -160,7 +165,8 @@ export function createNativeConnection(api) {
     close('disconnected');
     let port;
     try {
-      port = api.runtime.connectNative(HOST);
+      if (!host) throw new Error('platform_unknown');
+      port = api.runtime.connectNative(host);
     } catch {
       close('unavailable', 'launch');
       return state;

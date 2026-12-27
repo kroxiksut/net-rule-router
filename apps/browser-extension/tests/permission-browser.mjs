@@ -53,9 +53,11 @@ async function connect(url) {
     throw error;
   }
   let nextId = 0;
+  let confirmation;
   const pending = new Map();
   socket.addEventListener('message', event => {
     const data = JSON.parse(event.data);
+    if (data.method === 'Page.javascriptDialogClosed') confirmation = data.params.result;
     const request = pending.get(data.id);
     if (!request) return;
     pending.delete(data.id);
@@ -69,6 +71,7 @@ async function connect(url) {
     socket.send(JSON.stringify({ id, method, params }));
   });
   call.close = () => { socket.close(); const index = sockets.indexOf(socket); if (index >= 0) sockets.splice(index, 1); };
+  call.confirmation = () => confirmation;
   return call;
 }
 let browser;
@@ -125,11 +128,14 @@ try {
         catch (error) { Object.assign(window.__permission, { state: 'rejected', name: error?.name, message: error?.message }); throw error; }
       }});
     } catch (error) { return { patchError: error.message }; }
+    document.querySelector('#add-profile').click();
     const form = document.querySelector('#profile-form');
+    if (form.hidden) throw new Error('Add site did not open the editor');
     form.elements.host.value = '127.0.0.1';
     form.elements.languageMode.value = 'manual';
     form.elements.languageMode.dispatchEvent(new Event('change', { bubbles: true }));
-    form.elements.language.value = 'fr-CA';
+    form.elements.languageChoice.value = 'fr-CA';
+    form.elements.languageChoice.dispatchEvent(new Event('change', { bubbles: true }));
     const button = form.querySelector('button[type="submit"]');
     button.scrollIntoView({ block: 'center' });
     const box = button.getBoundingClientRect();
@@ -152,14 +158,15 @@ try {
     return result?.state?.profiles?.some(item => item.host === '127.0.0.1' && item.language === 'fr-CA') && !result.state.pending;
   }, 'manual profile applied');
   if (!profileApplied) throw new Error('Manual profile was not applied');
-  await poll(async () => await evaluate("!document.querySelector('#profile-form button[type=submit]').disabled") || null, 'profile form ready');
+  await poll(async () => await evaluate("document.querySelector('#profile-form').hidden && document.querySelector('#profile-list button')?.disabled === false") || null, 'saved site ready to edit');
   await browser('Target.createTarget', { url: `http://127.0.0.1:${port}/after-manual` });
   await poll(async () => hits.some(hit => hit.path === '/after-manual') || null, 'request after manual profile');
   const manual = hits.find(hit => hit.path === '/after-manual').language;
   if (manual !== 'fr-CA') throw new Error(`Manual profile was not reflected in the request: ${manual}`);
   const inherit = await evaluate(`(() => {
+    document.querySelector('#profile-list button').click();
     const form = document.querySelector('#profile-form');
-    form.elements.host.value = '127.0.0.1';
+    if (form.hidden || form.elements.host.value !== '127.0.0.1') throw new Error('Expected the saved site editor');
     form.elements.languageMode.value = 'inherit';
     form.elements.languageMode.dispatchEvent(new Event('change', { bubbles: true }));
     const button = form.querySelector('button[type="submit"]');
@@ -168,13 +175,16 @@ try {
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   })()`);
   await cdp('Page.bringToFront');
+  await log({ phase: 'inheritance_confirmation', host: '127.0.0.1' });
   await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: inherit.x, y: inherit.y });
   await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: inherit.x, y: inherit.y, button: 'left', clickCount: 1 });
   await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: inherit.x, y: inherit.y, button: 'left', clickCount: 1 });
+  await poll(() => cdp.confirmation() !== undefined, 'confirm removal of the local test profile in the editor');
+  if (!cdp.confirmation()) throw new Error('Inheritance confirmation was cancelled');
   await poll(async () => {
     const result = await evaluate("chrome.runtime.sendMessage({type:'getState'})");
     return result?.state?.revision >= 2 && !result.state.pending && !result.state.profiles.some(item => item.host === '127.0.0.1');
-  }, 'inheritance restored');
+  }, 'inheritance restored after confirming removal in the editor');
   await browser('Target.createTarget', { url: `http://127.0.0.1:${port}/after-inherit` });
   await poll(async () => hits.some(hit => hit.path === '/after-inherit') || null, 'request after inheritance');
   const inherited = hits.find(hit => hit.path === '/after-inherit').language;

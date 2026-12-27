@@ -21,6 +21,21 @@ use crate::managed_policy_capture::{
 use crate::managed_policy_manifest::{self, AttestedMachineInputs, AttestedSubjectInputs};
 use crate::production_principal_plan::ProductionPrincipalPlanSource;
 
+mod live_census;
+mod local_tracking;
+mod phase_facts;
+mod reconciliation;
+mod route_checked;
+mod subject_census;
+pub use live_census::{
+    KernelSubjectInventory, ManagedKernelSubjectSource, ReconciledManagedCensus,
+};
+pub use local_tracking::reconcile_local_tracking;
+pub use phase_facts::{read_unchanged_phase_facts, UnchangedPhaseFacts};
+pub use reconciliation::{reconcile, SubjectInventory};
+pub use route_checked::{RouteCheckedAttester, RouteCheckedEvidence};
+pub use subject_census::{AffectedPolicyCensus, ManagedSubjectCensus};
+
 const MAX_KERNEL_PEERS: usize = 4096;
 
 pub struct CapturePorts<'a> {
@@ -95,16 +110,35 @@ pub fn capture_manifest(
     request: CaptureRequest<'_>,
     planner: &ProductionPrincipalPlanSource,
     attester: &impl CaptureAttester,
+    census: &impl ManagedSubjectCensus,
 ) -> Result<ManagedTransitionManifest, String> {
     let started = Instant::now();
+    let affected = census.read_affected(request.expected, request.proposed)?;
+    let requested: Vec<_> = request
+        .subjects
+        .iter()
+        .map(|s| s.principal.clone())
+        .collect();
+    if !affected.matches_capture(request.subjects, &requested) {
+        return Err("managed capture subjects differ from independent affected census".into());
+    }
     let kernel_peers = read_kernel_peers(ports.kernel_tunnels)?;
-    let external = managed_external_inputs::capture(
+    let external = managed_external_inputs::capture_for_subjects(
         ports.presence,
         ports.dns,
         ports.route_table,
         ports.adapters,
+        &requested,
         request.max_age,
     )?;
+    let observed: Vec<_> = external
+        .subjects()
+        .iter()
+        .map(|s| s.principal.clone())
+        .collect();
+    if !affected.matches_capture(request.subjects, &observed) {
+        return Err("managed capture subjects differ from independent affected census".into());
+    }
     let database = request.read_db()?;
     check_age(started, request.max_age)?;
     let observations = Observations {
@@ -136,7 +170,8 @@ pub fn capture_manifest(
         return Err("managed database inputs changed during capture".into());
     }
     finish_capture(started, request.max_age, manifest, || {
-        attester.revalidate(&observations, &evidence)
+        attester.revalidate(&observations, &evidence)?;
+        affected.revalidate(census, request.expected, request.proposed)
     })
 }
 

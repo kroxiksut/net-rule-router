@@ -1,0 +1,1 @@
+{"nftables":[{"metainfo":{"json_schema_version":1}},{"table":{"family":"inet","name":"nrr","handle":1}},{"chain":{"family":"inet","table":"nrr","name":"output","type":"filter","hook":"output","prio":-10,"policy":"accept","handle":2}}]}

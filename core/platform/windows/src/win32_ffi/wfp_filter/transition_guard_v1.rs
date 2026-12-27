@@ -5,11 +5,21 @@ use super::*;
 use nrr_platform_api::enforcement::UserPrincipal;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLAG_PERSISTENT;
 
+mod bound_batch;
+mod readback;
+pub use bound_batch::{BoundBatch, BoundScope};
+pub use readback::SnapshotReport;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Permit,
+    Block,
+}
+
 // Compile the native adapter with the synthetic tests. Managed transitions
 // have no callable native installation path until live enforcement is proven.
 #[cfg(test)]
 mod lifecycle;
-#[cfg(test)]
 mod restricted_acl;
 
 /// The v1 sublayer is independent of the normal NRR and experimental sublayers.

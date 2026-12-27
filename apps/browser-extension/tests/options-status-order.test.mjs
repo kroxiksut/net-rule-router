@@ -29,7 +29,7 @@ test('a delayed older status cannot overwrite a newer unavailable state', async 
   globalThis.browser = {
     i18n: { getMessage: key => key, getUILanguage: () => 'en' },
     permissions: { request: async () => true },
-    runtime: { sendMessage: message => {
+    runtime: { getManifest: () => ({ version: '1.0' }), sendMessage: message => {
       if (message.type === 'getState') return Promise.resolve({ ok: true, integration: 'disconnected',
         state: { revision: 0, pending: false, global: { languageMode: 'system', language: 'en' },
           profiles: [], webRtc: { enabled: false, owned: false } }, capabilities: { webRtc: true } });

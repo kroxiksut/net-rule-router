@@ -20,6 +20,8 @@ path = "src/lib.rs"
 # Default off — minimises attack surface.
 browser-stub = []
 lab-http-sys-doh = ["dep:base64", "windows/Win32_Networking_HttpServer"]
+# Isolated Wintun observer fixture, excluded from release builds.
+lab-wintun-ingress = []
 
 [dependencies]
 # Neutral platform-port definitions this crate implements. The

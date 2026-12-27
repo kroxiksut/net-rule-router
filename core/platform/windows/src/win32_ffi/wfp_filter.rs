@@ -88,6 +88,7 @@
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
@@ -114,7 +115,9 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 
 use crate::error::PlatformError;
+mod managed_static_readback;
 mod readback_coverage;
+pub use managed_static_readback::{verify_managed_static_filter_set, verify_managed_static_filters};
 #[cfg(test)]
 mod transition_guard_experiment;
 pub mod transition_guard_v1;
@@ -150,6 +153,44 @@ const NRR_FILTER_KEY_DATA3: u16 = 0x4E52;
 /// compromise — well below the 500-filter transaction cap and small
 /// enough to keep peak buffer use modest.
 const ENUM_PAGE_SIZE: u32 = 64;
+
+// Bound strict readback across all layers, including foreign visible rows.
+// The time budget is checked between synchronous WFP calls. It cannot
+// interrupt a call that is itself blocked.
+const MAX_COMPLETE_ENUM_ROWS: usize = 65_536;
+const COMPLETE_ENUM_BUDGET: Duration = Duration::from_secs(10);
+
+struct CompleteEnumerationBudget {
+    started: Instant,
+    rows: usize,
+}
+
+impl CompleteEnumerationBudget {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            rows: 0,
+        }
+    }
+
+    fn charge_page(&mut self, rows: usize) -> Result<(), PlatformError> {
+        self.charge_page_at(rows, self.started.elapsed())
+    }
+
+    fn charge_page_at(&mut self, rows: usize, elapsed: Duration) -> Result<(), PlatformError> {
+        if elapsed >= COMPLETE_ENUM_BUDGET {
+            return Err(incomplete_filter_snapshot(
+                "WFP enumeration exceeded its time budget",
+            ));
+        }
+        self.rows = self
+            .rows
+            .checked_add(rows)
+            .filter(|&count| count <= MAX_COMPLETE_ENUM_ROWS)
+            .ok_or_else(|| incomplete_filter_snapshot("WFP enumeration exceeded its row budget"))?;
+        Ok(())
+    }
+}
 
 /// `FWP_E_FILTER_NOT_FOUND` (0x80320003). Surfaces from
 /// [`FwpmFilterDeleteByKey0`] when a caller tries to delete a filter
@@ -614,7 +655,8 @@ pub fn enumerate_our_filters(
 }
 
 /// Enumerate each configured layer in one read-only transaction or return an
-/// error. This confirms enumeration completeness, not packet classification.
+/// error. It covers only the configured layers and filters readable by the
+/// caller, and does not establish ownership or packet classification.
 pub fn enumerate_our_filters_complete() -> Result<Vec<WfpFilterRecord>, PlatformError> {
     // Keep this snapshot separate from the shared enforcement session, which
     // may concurrently be replacing filters.
@@ -642,6 +684,17 @@ fn enumerate_our_filters_with_coverage(
     token: &WfpEngineToken,
     require_complete: bool,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
+    enumerate_our_filters_in_scope(token, require_complete, false)
+}
+
+/// Enumerate within the caller's existing transaction. Managed verification
+/// additionally rejects foreign keys in our sublayer and our keys in another
+/// sublayer. Unrelated filters outside both namespaces remain out of scope.
+fn enumerate_our_filters_in_scope(
+    token: &WfpEngineToken,
+    require_complete: bool,
+    managed_namespace: bool,
+) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     let handle = token_to_handle(token);
     // Enumerate every layer we ever add filters at. Rule/route filters live
     // at ALE_AUTH_CONNECT_V4; the agnostic per-IP kill-switch pairs live at
@@ -662,6 +715,7 @@ fn enumerate_our_filters_with_coverage(
     let mut out = Vec::new();
     let mut answered = 0usize;
     let mut first_error: Option<PlatformError> = None;
+    let mut budget = require_complete.then(CompleteEnumerationBudget::new);
     let layers = [
         FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_OUTBOUND_IPPACKET_V4,
@@ -674,7 +728,7 @@ fn enumerate_our_filters_with_coverage(
     ];
     let total = layers.len();
     for layer in layers {
-        match enumerate_layer(handle, layer, require_complete) {
+        match enumerate_layer(handle, layer, require_complete, managed_namespace, budget.as_mut()) {
             Ok(records) => {
                 answered += 1;
                 out.extend(records);
@@ -721,6 +775,8 @@ fn enumerate_layer(
     handle: HANDLE,
     layer_key: windows::core::GUID,
     require_complete: bool,
+    managed_namespace: bool,
+    budget: Option<&mut CompleteEnumerationBudget>,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     // Build the enum template: scope to one layer, every action mask,
     // every weight.
@@ -746,7 +802,13 @@ fn enumerate_layer(
         });
     }
 
-    let result = collect_enum_pages(handle, enum_handle, require_complete);
+    let result = collect_enum_pages(
+        handle,
+        enum_handle,
+        require_complete,
+        managed_namespace,
+        budget,
+    );
 
     // SAFETY: `enum_handle` was returned by
     // `FwpmFilterCreateEnumHandle0`; destroy is the matching teardown.
@@ -763,10 +825,15 @@ fn collect_enum_pages(
     engine: HANDLE,
     enum_handle: HANDLE,
     require_complete: bool,
+    managed_namespace: bool,
+    mut budget: Option<&mut CompleteEnumerationBudget>,
 ) -> Result<Vec<WfpFilterRecord>, PlatformError> {
     let mut out: Vec<WfpFilterRecord> = Vec::new();
 
     loop {
+        if let Some(budget) = budget.as_deref_mut() {
+            budget.charge_page(0)?;
+        }
         let mut entries_ptr: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
         let mut returned: u32 = 0;
 
@@ -789,6 +856,16 @@ fn collect_enum_pages(
                 message: format!("Win32 error 0x{code:08X}"),
             });
         }
+        if let Some(budget) = budget.as_deref_mut() {
+            if let Err(error) = budget.charge_page(returned as usize) {
+                if !entries_ptr.is_null() {
+                    let mut allocation: *mut c_void = entries_ptr.cast();
+                    // SAFETY: the successful enumeration allocated this page.
+                    unsafe { FwpmFreeMemory0(&mut allocation) };
+                }
+                return Err(error);
+            }
+        }
         if returned == 0 || entries_ptr.is_null() || returned > ENUM_PAGE_SIZE {
             // Even an empty page must be freed if non-null.
             if !entries_ptr.is_null() {
@@ -809,6 +886,9 @@ fn collect_enum_pages(
         let projected = entries_slice.iter().try_for_each(|&row_ptr| {
             // SAFETY: a non-null row belongs to this live WFP page.
             let row = unsafe { row_ptr.as_ref() };
+            if managed_namespace && row.is_some_and(|row| !managed_namespace_allowed(row)) {
+                return Err(incomplete_filter_snapshot("foreign or misplaced NRR WFP filter"));
+            }
             if let Some(record) = decode_enumerated_filter(row, require_complete)? {
                 out.push(record);
             }
@@ -828,6 +908,10 @@ fn collect_enum_pages(
     }
 
     Ok(out)
+}
+
+fn managed_namespace_allowed(row: &FWPM_FILTER0) -> bool {
+    filter_id_from_guid(&row.filterKey).is_some() == (row.subLayerKey == NRR_SUBLAYER_GUID)
 }
 
 /// Build an `FWPM_CONDITION_IP_PROTOCOL == proto` condition. The protocol
@@ -1636,6 +1720,21 @@ fn descriptor_from_sddl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_enumeration_rejects_excess_rows_across_layers() {
+        let mut budget = CompleteEnumerationBudget::new();
+        assert!(budget.charge_page_at(64, Duration::ZERO).is_ok());
+        assert!(budget
+            .charge_page_at(MAX_COMPLETE_ENUM_ROWS, Duration::ZERO)
+            .is_err());
+    }
+
+    #[test]
+    fn complete_enumeration_rejects_a_page_after_its_time_budget() {
+        let mut budget = CompleteEnumerationBudget::new();
+        assert!(budget.charge_page_at(0, COMPLETE_ENUM_BUDGET).is_err());
+    }
 
     #[test]
     fn a_non_equality_address_condition_never_reports_positive_host_coverage() {

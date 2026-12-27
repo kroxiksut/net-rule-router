@@ -1629,6 +1629,7 @@ fn a_full_rule_book_fits_one_ipc_frame() {
             unrecognized: 0,
             main_route_pending: 0,
             base_revision: Some("0".repeat(64)),
+            book_source: None,
         },
     }))
     .expect("list serialises");

@@ -5,7 +5,8 @@ const api = globalThis.browser || globalThis.chrome;
 const controller = (async () => {
   const response = await fetch(api.runtime.getURL('policy.wasm'));
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
-  const connection = createNativeConnection(api);
+  const platform = await api.runtime.getPlatformInfo?.().catch(() => null);
+  const connection = createNativeConnection(api, platform?.os);
   const result = createController(api, instance.exports.resolve_mode, {
     webRtc: !api.runtime.getURL('').startsWith('moz-extension:'),
   }, connection);
@@ -29,9 +30,11 @@ api.alarms.onAlarm.addListener(alarm => {
     void controller.then(value => value.refreshRegionalConnection()).catch(() => {});
   }
 });
-api.permissions.onRemoved.addListener(() => {
-  void controller.then(value => value.resetSiteDecisions()).catch(() => {});
-});
+function permissionsChanged(change, removed) {
+  void controller.then(value => value.permissionsChanged(change, removed)).catch(() => {});
+}
+api.permissions.onAdded?.addListener(change => permissionsChanged(change, false));
+api.permissions.onRemoved.addListener(change => permissionsChanged(change, true));
 api.webNavigation.onBeforeNavigate.addListener(details => {
   if (details.frameId === 0 && details.tabId >= 0) {
     void controller.then(value => value.trackSite(details.tabId, details.url)).catch(() => {});

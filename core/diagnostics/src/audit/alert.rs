@@ -150,6 +150,19 @@ pub trait SecurityAlertsRepository: Send + Sync {
         updated_at: i64,
     ) -> DiagnosticsResult<()>;
 
+    /// Atomically acknowledges an active alert using its durable review receipt.
+    fn acknowledge_if_active(
+        &self,
+        _alert_id: &str,
+        _event_seq: u64,
+        _event_file: &str,
+        _updated_at: i64,
+    ) -> DiagnosticsResult<bool> {
+        Err(DiagnosticsError::AuditWriteFailed {
+            reason: "conditional alert acknowledgement unavailable".into(),
+        })
+    }
+
     /// Returns all alerts that match `state`, in ascending `created_at` order.
     fn list_by_state(&self, state: SecurityAlertState) -> DiagnosticsResult<Vec<SecurityAlert>>;
 

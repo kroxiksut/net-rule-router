@@ -30,8 +30,9 @@ function harness(stored = undefined, overrides = {}, connection = null) {
     },
     ...overrides,
   };
+  const restart = () => createController(api, resolveMode, { webRtc: true }, connection);
   return {
-    controller: createController(api, resolveMode, { webRtc: true }, connection), calls,
+    controller: restart(), calls, restart,
     readStored: () => structuredClone(current.profilesV1),
     sender: { id: 'test-extension', url: 'moz-extension://test-extension/ui/popup.html' },
   };
@@ -118,6 +119,34 @@ test('mixed rules use only service-confirmed hosts after explicit consent', asyn
   mixedPolicy = null;
   await h.controller.resetSiteDecisions();
   assert.deepEqual(session, []);
+});
+
+test('revoking site access while a mixed batch is in flight stops disclosure of later hosts', async () => {
+  const policy = { language: { state: 'configured', value: 'fr-CA' },
+    siteRules: { revision: 'mixed', primary: [], secondary: [], omitted: 1 } };
+  const sent = [];
+  let allowed = true;
+  const firstBatch = Promise.withResolvers();
+  const hold = Promise.withResolvers();
+  const h = harness({ ...emptyState(), regionalEnabled: true, regionalHostConsent: true }, {
+    permissions: { contains: async () => allowed },
+  }, {
+    secondaryPolicy: () => policy,
+    sitePolicy: async host => {
+      sent.push(host);
+      if (sent.length === 4) firstBatch.resolve();
+      await hold.promise;
+      return { ...policy, siteDecision: 'secondary' };
+    },
+  });
+  for (let i = 0; i < 6; ++i) h.controller.trackSite(i, `https://site${i}.example/`, false);
+  const pending = h.controller.refreshSites();
+  await firstBatch.promise;
+  allowed = false;
+  await h.controller.resetSiteDecisions();
+  hold.resolve();
+  await pending;
+  assert.deepEqual(sent, ['site0.example', 'site1.example', 'site2.example', 'site3.example']);
 });
 
 test('native reports are shown as assertions and never modify local browser settings', async () => {
@@ -445,4 +474,245 @@ test('the release WASM policy export is linked and drives the controller rules',
   const state = emptyState();
   state.profiles = [{ host: 'example.com', includeSubdomains: false, languageMode: 'manual', language: 'fr' }];
   assert.equal(buildLanguageRules(state, resolve)[0].action.requestHeaders[0].value, 'fr');
+});
+
+const route = { host: 'route.example.com', languageMode: 'route', language: '', includeSubdomains: false };
+const parent = { host: 'example.com', languageMode: 'manual', language: 'ja', includeSubdomains: true };
+const manual = { host: 'local.example.com', languageMode: 'manual', language: 'ko', includeSubdomains: false };
+
+function routePermissionHarness() {
+  let language = 'fr-CA';
+  let nativeAllowed = true;
+  let dynamicFailure = false;
+  let sessionFailure = false;
+  let revokeOnNextRouteCheck = false;
+  const scripts = new Map();
+  const revokedOrigins = new Set();
+  const dynamicRules = new Map();
+  const sessionRules = new Map();
+  const update = (rules, { removeRuleIds, addRules }) => {
+    for (const id of removeRuleIds) rules.delete(id);
+    for (const rule of addRules) rules.set(rule.id, rule);
+  };
+  const connection = {
+    status: () => language ? 'host-responded-unverified' : 'unavailable',
+    secondaryPolicy: () => language ? {
+      language: { state: 'configured', value: language },
+      timezone: { state: 'configured', value: 'Asia/Tokyo' },
+      siteRules: { revision: 'rules-1', defaultRoute: 'secondary', omitted: 0, primary: [], secondary: [] },
+    } : null,
+    disconnect: () => { language = null; },
+  };
+  const h = harness(undefined, {
+    permissions: { contains: async ({ permissions, origins }) => {
+      const allowed = (!permissions?.includes('nativeMessaging') || nativeAllowed)
+        && !origins?.some(origin => revokedOrigins.has(origin));
+      const routeOrigin = `*://${route.host}/*`;
+      if (revokeOnNextRouteCheck && origins?.includes(routeOrigin)) revokedOrigins.add(routeOrigin);
+      return allowed;
+    } },
+    userScripts: {
+      getScripts: async () => [...scripts.values()],
+      register: async values => { for (const script of values) scripts.set(script.id, script); },
+      update: async values => { for (const script of values) scripts.set(script.id, script); },
+      unregister: async ({ ids }) => { for (const id of ids) scripts.delete(id); },
+    },
+    declarativeNetRequest: {
+      getDynamicRules: async () => [...dynamicRules.values()],
+      updateDynamicRules: async change => {
+        if (dynamicFailure) throw new Error('dynamic update failed');
+        update(dynamicRules, change);
+      },
+      getSessionRules: async () => {
+        if (sessionFailure) throw new Error('session read failed');
+        return [...sessionRules.values()];
+      },
+      updateSessionRules: async change => update(sessionRules, change),
+    },
+  }, connection);
+  async function save(profile) {
+    return h.controller.handle({
+      type: 'saveProfile', profile, confirmed: true, baseRevision: h.readStored()?.revision ?? 0,
+    }, h.sender);
+  }
+  function languageAt(host) {
+    const rules = [...sessionRules.values(), ...dynamicRules.values()];
+    return rules.filter(rule => new RegExp(rule.condition.regexFilter).test(`https://${host}/`))
+      .sort((left, right) => right.priority - left.priority)[0]?.action.requestHeaders?.[0]?.value;
+  }
+  return {
+    ...h, save, languageAt,
+    setLanguage: value => { language = value; },
+    failDynamicUpdates: () => { dynamicFailure = true; },
+    failSessionRead: () => { sessionFailure = true; },
+    revokeAfterRouteCheck: () => { revokeOnNextRouteCheck = true; },
+    hasRegionalTimezone: () => scripts.has('nrr-regional-timezone'),
+    revokeNativePermission: () => { nativeAllowed = false; },
+    grantNativePermission: () => { nativeAllowed = true; },
+    revokeHostPermission: host => { revokedOrigins.add(`*://${host}/*`); },
+    grantHostPermission: host => { revokedOrigins.delete(`*://${host}/*`); },
+  };
+}
+
+test('loss and recovery of NRR language preserves local rules and restores the route with its new value', async () => {
+  const h = routePermissionHarness();
+  await h.save(parent);
+  await h.save(route);
+  await h.save(manual);
+  assert.equal(h.languageAt(route.host), 'fr-CA');
+  assert.equal(h.languageAt(manual.host), 'ko');
+
+  h.setLanguage(null);
+  await h.controller.resetSiteDecisions();
+  assert.equal(h.languageAt(route.host), 'ja', 'the route site should inherit the parent site while NRR is unavailable');
+  assert.equal(h.languageAt(manual.host), 'ko');
+
+  h.setLanguage('de-DE');
+  await h.controller.syncRegionalProfile();
+  assert.equal(h.languageAt(route.host), 'de-DE', 'the returning connection must supply the fresh language');
+  assert.equal(h.languageAt(manual.host), 'ko');
+});
+
+test('native permission revocation clears a route language even while policy is still cached', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  assert.equal(h.languageAt(route.host), 'fr-CA');
+
+  h.revokeNativePermission();
+  await h.controller.resetSiteDecisions();
+  assert.equal(h.languageAt(route.host), undefined);
+});
+
+test('an offline saved route does not block saving a local exception', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  h.setLanguage(null);
+  await h.controller.resetSiteDecisions();
+
+  await h.save(manual);
+  assert.equal(h.languageAt(manual.host), 'ko');
+  await assert.rejects(h.save({ ...route, host: 'other.example.com' }), /route_unavailable/);
+});
+
+test('revoking one route origin preserves the other route and the local exception', async () => {
+  const h = routePermissionHarness();
+  const otherRoute = { ...route, host: 'other.example.com' };
+  await h.save(parent);
+  await h.save(route);
+  await h.save(otherRoute);
+  await h.save(manual);
+  h.revokeHostPermission(route.host);
+  await h.controller.resetSiteDecisions();
+
+  assert.equal(h.languageAt(route.host), 'ja');
+  assert.equal(h.languageAt(otherRoute.host), 'fr-CA');
+  assert.equal(h.languageAt(manual.host), 'ko');
+  await assert.rejects(h.save(route), /permission_required/);
+});
+
+test('granting one route origin again restores its language without editing the saved profile', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  await h.save(manual);
+  h.revokeHostPermission(route.host);
+  await h.controller.resetSiteDecisions();
+  assert.equal(h.languageAt(route.host), undefined);
+  const before = h.readStored();
+  h.grantHostPermission(route.host);
+  await h.controller.permissionsChanged({ origins: [`*://${route.host}/*`] }, false);
+  assert.equal(h.languageAt(route.host), 'fr-CA');
+  assert.equal(h.languageAt(manual.host), 'ko');
+  assert.deepEqual(h.readStored(), before);
+});
+
+test('revoking Native Messaging closes the live port and discards a cached policy without waiting for an alarm', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  await h.save(manual);
+  const { intent } = await h.controller.handle({ type: 'beginConnectNrr', confirmed: true }, h.sender);
+  h.revokeNativePermission();
+  await h.controller.permissionsChanged({ permissions: ['nativeMessaging'] }, true);
+  const status = await h.controller.handle({ type: 'getIntegration' }, h.sender);
+  assert.equal(status.nrrSecondaryPolicy, null);
+  assert.equal(status.nrrServiceStatus, 'unknown');
+  assert.equal(h.languageAt(route.host), undefined);
+  assert.equal(h.languageAt(manual.host), 'ko');
+  h.grantNativePermission();
+  await assert.rejects(h.controller.handle({ type: 'connectNrr', confirmed: true, intent }, h.sender), /conflict/);
+});
+
+test('returning privacy retries only a requested WebRTC cleanup when host permissions are missing', async () => {
+  const state = { ...emptyState(), webRtc: { owned: true, enabled: false },
+    global: { languageMode: 'manual', language: 'ja' }, pending: true, pendingLanguage: true, pendingWebRtc: true };
+  let clears = 0;
+  const h = harness(state, {
+    permissions: { contains: async ({ origins }) => !origins },
+    privacy: { network: { webRTCIPHandlingPolicy: {
+      get: async () => ({ value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_this_extension' }),
+      clear: async () => { clears++; },
+      set: async () => assert.fail('granting privacy must not enable a setting'),
+    } } },
+  });
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, false);
+  assert.equal(clears, 1);
+  assert.equal(h.readStored().pendingWebRtc, false);
+  assert.equal(h.readStored().pendingLanguage, true);
+});
+
+test('disconnect clears route language even without the regional profile enabled', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  const reply = await h.controller.handle({ type: 'disconnectNrr', confirmed: true }, h.sender);
+  assert.equal(reply.ok, true);
+  assert.equal(h.languageAt(route.host), undefined);
+});
+
+test('a new controller clears retained route rules during startup without pending state', async () => {
+  const h = routePermissionHarness();
+  await h.save(parent);
+  await h.save(route);
+  assert.equal(h.languageAt(route.host), 'fr-CA');
+
+  h.setLanguage(null);
+  await h.restart().recover();
+  assert.equal(h.languageAt(route.host), 'ja');
+});
+
+test('saving a new route without its origin leaves storage and rules unchanged', async () => {
+  const h = routePermissionHarness();
+  h.revokeHostPermission(route.host);
+  await assert.rejects(h.save(route), /permission_required/);
+  const reply = await h.controller.handle(getState, h.sender);
+  assert.equal(reply.state.revision, 0);
+  assert.deepEqual(reply.state.profiles, []);
+  assert.equal(h.languageAt(route.host), undefined);
+});
+
+test('disconnect clears regional session rules even if clearing dynamic rules fails', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  await h.controller.handle({ type: 'setRegionalProfile', enabled: true, confirmed: true, baseRevision: 1 }, h.sender);
+  assert.equal(h.languageAt('unmatched.example.net'), 'fr-CA');
+
+  h.failDynamicUpdates();
+  await assert.rejects(h.controller.handle({ type: 'disconnectNrr', confirmed: true }, h.sender), /dynamic update failed/);
+  assert.equal(h.languageAt('unmatched.example.net'), undefined);
+});
+
+test('disconnect clears the regional timezone when session DNR cannot be read', async () => {
+  const h = routePermissionHarness();
+  await h.save(route);
+  await h.controller.handle({ type: 'setRegionalProfile', enabled: true, confirmed: true, baseRevision: 1 }, h.sender);
+  assert.equal(h.hasRegionalTimezone(), true);
+
+  h.failSessionRead();
+  await assert.rejects(h.controller.handle({ type: 'disconnectNrr', confirmed: true }, h.sender), /session read failed/);
+  assert.equal(h.hasRegionalTimezone(), false);
+});
+
+test('a route origin revoked after planning makes the explicit save fail', async () => {
+  const h = routePermissionHarness();
+  h.revokeAfterRouteCheck();
+  await assert.rejects(h.save(route), /permission_required/);
+  assert.equal(h.languageAt(route.host), undefined);
 });

@@ -193,6 +193,26 @@ impl SecurityAlertsRepository for ProductionSecurityAlertsRepository {
         Ok(())
     }
 
+    fn acknowledge_if_active(
+        &self,
+        alert_id: &str,
+        event_seq: u64,
+        event_file: &str,
+        updated_at: i64,
+    ) -> DiagnosticsResult<bool> {
+        self.lock()?
+            .execute(
+                "UPDATE security_alerts SET state = 'acknowledged', \
+                 ack_event_seq = ?1, ack_file = ?2, updated_at = ?3 \
+                 WHERE alert_id = ?4 AND state = 'active'",
+                params![event_seq as i64, event_file, updated_at, alert_id],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|error| DiagnosticsError::AuditWriteFailed {
+                reason: format!("security_alerts conditional acknowledgement failed: {error}"),
+            })
+    }
+
     fn list_by_state(&self, state: SecurityAlertState) -> DiagnosticsResult<Vec<SecurityAlert>> {
         let conn = self.lock()?;
         let mut stmt = conn

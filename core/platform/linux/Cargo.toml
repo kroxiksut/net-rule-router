@@ -35,6 +35,7 @@ tracing = "0.1"
 # credentials; `libc` is the idiomatic route. MIT/Apache, allowed by policy.
 # Linux-only: the module is `#[cfg(target_os = "linux")]`.
 libc = "0.2"
+sha2 = "0.10"
 # Reading `loginctl --output=json`. Both crates are already in the graph via
 # `nftables`; declaring them directly is what lets this crate parse a documented
 # JSON interface instead of hand-rolling a parser — the hand-rolled one read a

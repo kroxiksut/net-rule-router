@@ -18,7 +18,8 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     language: node('site-language'), includeSubdomains: node('include-subdomains') };
   for (const id of ['global-form', 'profile-form']) attachLanguageControls(node(id), node);
   node('webrtc-form').elements = { acknowledge: node('acknowledge') };
-  node('site-timezone-form').elements = { host: node('timezone-host'), timezone: node('site-timezone-value') };
+  node('profile-form').hidden = true;
+  node('profile-form').reset = () => {};
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } }, hidden: false,
     getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], createElement: () => ({}), addEventListener() {},
@@ -33,16 +34,20 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   };
   let integration = { ok: true, integration: 'unavailable' };
   const requests = [];
+  let removePermission;
   const originalSetInterval = globalThis.setInterval;
   globalThis.setInterval = (callback, delay) => { timer = callback; interval = delay; return 1; };
   globalThis.browser = {
     i18n: { getMessage: (key, value) => value ? `${key}: ${value}` : key, getUILanguage: () => 'en' },
-    permissions: { request: async () => true },
+    permissions: {
+      request: async () => true,
+      onRemoved: { addListener: fn => { removePermission = fn; } },
+    },
     userScripts: { getScripts: async () => {
       if (!scriptsAllowed) throw new Error('permission unavailable');
       return [];
     } },
-    runtime: { id: 'test-extension', getManifest: () => ({ permissions: ['userScripts'] }), sendMessage: async message => {
+    runtime: { id: 'test-extension', getManifest: () => ({ version: '2.10.3', permissions: ['userScripts'] }), sendMessage: async message => {
       requests.push(message.type);
       if (message.type === 'getState') return { ok: true, integration: 'host-responded-unverified',
         nrrServiceStatus: 'negotiated', nrrServiceCheckedAt: 1700000000000,
@@ -63,6 +68,7 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   try {
     await import('../src/ui/options.js');
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(node('extension-version').textContent, '2.10.3', 'show the installed version even without NRR');
     assert.equal(node('site-timezone-permission').textContent, 'site_timezone_permission_off');
     assert.equal(node('site-timezone-permission-help').hidden, false);
     assert.equal(node('connection').textContent, 'connection_host_responded_unverified');
@@ -108,17 +114,20 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.match(node('site-assignments-status').textContent, /^sites_assignments_stale/);
     assert.equal(node('copy-nrr-timezone').hidden, false, 'the last time zone must survive termination of the host session');
     assert.equal(node('site-timezone-nrr').textContent, 'site_timezone_last_received: America/Toronto');
-    node('site-host').value = 'shop.example';
-    node('timezone-host').value = 'other.example';
+    listeners.get('add-profile:click')();
+    node('site-host').value = 'other.example';
     node('site-timezone-value').value = 'Europe/Paris';
-    listeners.get('edit-site-timezone:click')();
-    assert.equal(node('site-timezone-panel').open, true);
-    assert.equal(node('timezone-host').value, 'shop.example');
+    listeners.get('cancel-profile:click')();
+    listeners.get('add-profile:click')();
+    assert.equal(node('profile-form').hidden, false);
+    assert.equal(node('site-host').value, '');
+    node('site-host').value = 'shop.example';
     assert.equal(node('site-timezone-value').value, '', 'the draft for another site is never carried over');
     listeners.get('copy-nrr-timezone:click')();
     assert.equal(node('site-timezone-value').value, 'America/Toronto');
     assert.equal(node('site-timezone-status').textContent, 'site_timezone_copied: America/Toronto');
     assert.equal(requests.includes('setSiteTimezone'), false, 'copy fills the draft without applying it');
+    assert.equal(requests.includes('saveProfile'), false);
     integration = { ok: true, integration: 'host-responded-unverified', nrrSecondaryPolicy: {
       ...policy, timezone: { state: 'unknown' }, siteRules: undefined,
     } };
@@ -126,6 +135,12 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('copy-nrr-timezone').hidden, true, 'a newer policy with no time zone supersedes the last value');
     assert.match(node('site-assignments-status').textContent, /^sites_assignments_stale/);
     integration = { ok: true, integration: 'host-responded-unverified', nrrSecondaryPolicy: policy };
+    await timer();
+    assert.equal(node('copy-nrr-timezone').hidden, false);
+    removePermission({ permissions: ['nativeMessaging'] });
+    assert.equal(node('copy-nrr-timezone').hidden, true, 'revocation discards the previously received time zone');
+    assert.match(node('site-assignments-status').textContent, /^sites_assignments_unavailable/);
+    assert.equal(node('site-timezone-value').value, 'America/Toronto', 'revocation preserves the draft');
     await timer();
     await listeners.get('disconnect-nrr:click')();
     assert.equal(node('copy-nrr-timezone').hidden, true, 'explicit disconnect clears the reusable value');

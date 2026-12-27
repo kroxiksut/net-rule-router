@@ -42,17 +42,29 @@ impl Drop for Descriptor {
 /// # Safety
 /// The descriptor and referenced native buffers must be valid and remain
 /// live for the comparison apart from a null descriptor, which is rejected.
+#[cfg(test)]
 pub(super) unsafe fn matches_restricted_acl(
     observed: PSECURITY_DESCRIPTOR,
 ) -> Result<bool, PlatformError> {
     let expected = Descriptor::new(RESTRICTED_OBJECT_SDDL)?;
+    // SAFETY: the caller keeps observed live; expected owns its descriptor.
+    unsafe { matches_descriptor(observed, expected.handle()) }
+}
+
+/// # Safety
+/// Both descriptors and their referenced native buffers must remain live
+/// throughout the comparison.
+pub(super) unsafe fn matches_descriptor(
+    observed: PSECURITY_DESCRIPTOR,
+    expected: PSECURITY_DESCRIPTOR,
+) -> Result<bool, PlatformError> {
     // SAFETY: caller provides a live observed descriptor; expected owns its
     // own allocation throughout this comparison.
     let Some(actual) = (unsafe { protected_parts(observed) }) else {
         return Ok(false);
     };
     // SAFETY: expected owns the descriptor and keeps its parts live.
-    let Some(reference) = (unsafe { protected_parts(expected.0) }) else {
+    let Some(reference) = (unsafe { protected_parts(expected) }) else {
         return Err(unconfirmed("reference descriptor is not protected"));
     };
     // SAFETY: both sets of pointers came from live validated descriptors.
@@ -149,6 +161,7 @@ unsafe fn acls_equal(actual: NonNull<ACL>, reference: NonNull<ACL>) -> bool {
     actual == reference
 }
 
+#[cfg(test)]
 fn matches(sddl: &str) -> bool {
     let descriptor = Descriptor::new(sddl).expect("fixture descriptor");
     // SAFETY: descriptor owns its native buffers through the comparison.

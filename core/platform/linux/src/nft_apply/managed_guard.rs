@@ -111,9 +111,13 @@ impl super::NftCliEnforcement {
     pub fn create_managed_hold(
         &self,
         expected: &crate::nft_managed_hold::NftManagedHoldPlan,
+        binding: &super::managed_hold_context::NftManagedHoldBinding,
     ) -> Result<(), super::NftApplyError> {
+        let mutation = super::managed_hold_context::HoldMutation::begin(binding)?;
         self.apply_json(&expected.creation_batch().to_string())?;
-        self.verify_managed_hold(expected)
+        mutation.verify()?;
+        self.verify_managed_hold(expected)?;
+        mutation.verify()
     }
 
     /// Check the entire named table without adopting it or changing it.

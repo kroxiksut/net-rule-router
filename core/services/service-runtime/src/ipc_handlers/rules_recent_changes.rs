@@ -98,6 +98,7 @@ mod tests {
                 unrecognized: 0,
                 main_route_pending: 0,
                 base_revision: None,
+                book_source: None,
             }
         }
 

@@ -1399,9 +1399,22 @@ mod managed_guard;
 #[cfg(target_os = "linux")]
 pub use managed_guard::ManagedEgressGuardV1;
 #[cfg(target_os = "linux")]
+mod managed_hold_context;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use managed_hold_context::test_serial as managed_hold_test_serial;
+#[cfg(target_os = "linux")]
+pub use managed_hold_context::NftManagedHoldBinding;
+#[cfg(target_os = "linux")]
 mod managed_hold_release;
 #[cfg(target_os = "linux")]
-pub use managed_hold_release::NftManagedHoldIdentity;
+pub use managed_hold_release::{NftManagedHoldCandidate, NftManagedHoldIdentity};
+#[cfg(target_os = "linux")]
+mod managed_hold_inventory;
+#[cfg(target_os = "linux")]
+pub use managed_hold_inventory::NftManagedHoldInventory;
+
+mod managed_policy_readback;
+pub use managed_policy_readback::matches_managed_policy_bytes;
 
 #[cfg(test)]
 mod tests {

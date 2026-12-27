@@ -23,13 +23,15 @@ test('the browser manifest scopes the native host to exactly one extension', () 
     ['firefox', [], { allowed_extensions: [geckoId] }],
     ['chrome', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
     ['edge', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
+    ['yandex', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
     ['chromium', [], { allowed_origins: [`chrome-extension://${pinnedId}/`] }],
     ['chromium', [chromiumId], { allowed_origins: [`chrome-extension://${chromiumId}/`] }],
   ]) {
     const result = run(family, executable, ...id);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), {
-      name: 'netrulerouter',
+      name: process.platform === 'win32' && family !== 'firefox'
+        ? 'netrulerouter.chromium.v1' : 'netrulerouter',
       description: 'NetRuleRouter browser diagnostic host',
       path: executable,
       type: 'stdio',

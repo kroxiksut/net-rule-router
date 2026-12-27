@@ -387,12 +387,15 @@ mod tests {
         );
         let args = Box::leak(Box::new(["-c", script, "nft"]));
         let cli = NftCliEnforcement::with_program("/bin/sh", args, Duration::from_secs(5));
-        cli.create_managed_hold(&plan).expect("exact readback");
+        let _serial = crate::nft_apply::managed_hold_test_serial();
+        let binding = crate::nft_apply::NftManagedHoldBinding::capture().expect("kernel identity");
+        cli.create_managed_hold(&plan, &binding)
+            .expect("exact readback");
         let submitted: Value =
             serde_json::from_slice(&std::fs::read(&batch).expect("batch")).expect("JSON");
         assert_eq!(submitted, plan.creation_batch());
         std::fs::write(&listing, b"{}").expect("broken listing");
-        assert!(cli.create_managed_hold(&plan).is_err());
+        assert!(cli.create_managed_hold(&plan, &binding).is_err());
         assert_eq!(
             std::fs::read_to_string(calls).expect("calls"),
             "create\nread\ncreate\nread\n"

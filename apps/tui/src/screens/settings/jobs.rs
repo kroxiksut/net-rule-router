@@ -107,6 +107,24 @@ pub fn load_policy() -> Job {
     })
 }
 
+pub(super) fn review_managed_policy(
+    enabled: bool,
+    owner: String,
+    review: super::ManagedPolicyReview,
+) -> Job {
+    job(move |client| {
+        let status = read::<nrr_shared::ipc_payloads::ManagedPolicyStatusResponse>(
+            client,
+            Op::ManagedPolicyStatusGet,
+            json!({}),
+        )
+        .ok();
+        Reply::new(move |app| {
+            super::apply_reviewed_managed_policy(app, status, enabled, owner, review);
+        })
+    })
+}
+
 pub(super) fn change_managed_policy(
     request: nrr_shared::ipc_payloads::ManagedPolicyChangeRequest,
     generation: u64,

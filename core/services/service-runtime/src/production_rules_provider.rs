@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nrr_domain::rules_json_codec;
+use nrr_shared::ipc_payloads::RulesBookSource;
 use nrr_shared::rules_json;
 use nrr_storage::revisions::{RevisionRecord, RevisionsRepository};
 use nrr_storage::BASELINE_PRINCIPAL;
@@ -740,6 +741,7 @@ pub(crate) struct BookInForce {
     /// `None` for a revision mid-activation, which has no committed row yet.
     pub(crate) revision_id: Option<String>,
     pub(crate) rules_json: String,
+    pub(crate) source: RulesBookSource,
 }
 
 impl BookInForce {
@@ -777,6 +779,7 @@ pub(crate) fn book_for_configuration(
             return Ok(Some(BookInForce {
                 revision_id: None,
                 rules_json: json.to_string(),
+                source: RulesBookSource::Applying,
             }));
         }
         repo.get_active_for(p)
@@ -784,6 +787,15 @@ pub(crate) fn book_for_configuration(
                 found.map(|record| BookInForce {
                     revision_id: Some(record.revision_id),
                     rules_json: record.rules_json,
+                    source: if principal.is_empty() {
+                        RulesBookSource::Unknown
+                    } else if configuration.enabled() && principal != BASELINE_PRINCIPAL {
+                        RulesBookSource::Managed
+                    } else if p == BASELINE_PRINCIPAL {
+                        RulesBookSource::Baseline
+                    } else {
+                        RulesBookSource::Caller
+                    },
                 })
             })
             .map_err(|e| format!("revisions.get_active_for({p}): {e}"))
@@ -1243,6 +1255,7 @@ mod tests {
         let book = |json: &str| BookInForce {
             revision_id: Some("rev-1".into()),
             rules_json: json.into(),
+            source: RulesBookSource::Unknown,
         };
         assert_eq!(
             base_revision_of(Some(&book("not json at all"))),
@@ -2162,6 +2175,11 @@ mod tests {
                 .expect("read proposed configuration")
                 .expect("owner book in proposed configuration");
             assert_eq!(proposed.rules_json, owner_book);
+            assert_eq!(proposed.source, RulesBookSource::Managed);
+            let proposed_for_owner = book_for_configuration(&guard, OWNER, &managed)
+                .expect("read proposed configuration for owner")
+                .expect("managed owner book");
+            assert_eq!(proposed_for_owner.source, RulesBookSource::Managed);
             assert_eq!(repository.get().expect("unmodified configuration"), initial);
             assert!(repository
                 .compare_and_set(&initial, &managed, 1)

@@ -264,14 +264,18 @@ fn ctl_review_refuses_changed_or_unreadable_books_before_writing_anchor() {
         .execute("UPDATE revisions SET rules_json = '{broken'", [])
         .expect("corrupt");
     assert!(read_ctl_active_rules(&conn.lock().expect("database")).is_none());
-    assert!(anchor.re_record_ctl_checked(&conn, &reviewed).is_err());
+    assert!(anchor
+        .re_record_ctl_checked(&conn, &reviewed, || -> () {
+            panic!("stale review committed")
+        })
+        .is_err());
     assert!(store.0.lock().expect("store").is_empty());
     conn.lock()
         .expect("database")
         .execute("UPDATE revisions SET rules_json = ?1", [book])
         .expect("restore");
     anchor
-        .re_record_ctl_checked(&conn, &reviewed)
+        .re_record_ctl_checked(&conn, &reviewed, || ())
         .expect("unchanged review");
     assert_eq!(store.0.lock().expect("store").len(), 1);
 }

@@ -15,10 +15,19 @@ use rusqlite::Connection;
 
 use crate::managed_guard_scope::{compile_manifest, GuardDestination};
 
+mod runtime;
+pub use runtime::{ManagedExecutionBackend, ManagedTransitionRuntime};
+
 /// Service-owned policy operations. Implementations must verify the live
 /// platform state for the supplied snapshot, and must never release protection
 /// on error or when the Rust handle is dropped.
 pub trait ManagedTransitionPort {
+    /// Capture a versioned, platform-specific fingerprint of the guard's
+    /// execution context. It is correlation evidence, never release authority.
+    fn capture_guard_context(&mut self) -> Result<[u8; 32], String> {
+        Err("managed guard context is unavailable".into())
+    }
+
     /// Resolve the exact owner as an eligible OS user. A syntactically valid
     /// principal is insufficient. Unsupported platforms must refuse selection.
     fn verify_owner(&mut self, _owner: &UserPrincipal) -> Result<(), String> {
@@ -45,6 +54,15 @@ pub trait ManagedTransitionPort {
         attempt: &ManagedPolicyTransition,
         scope: &[GuardDestination],
     ) -> Result<(), String>;
+    /// Re-read the live guard immediately before changing routes or policy.
+    /// A successful earlier hold call cannot prove the guard still exists.
+    fn verify_hold(
+        &mut self,
+        _attempt: &ManagedPolicyTransition,
+        _scope: &[GuardDestination],
+    ) -> Result<(), String> {
+        Err("managed guard verification is unavailable".into())
+    }
     fn apply(
         &mut self,
         attempt: &ManagedPolicyTransition,
@@ -126,6 +144,46 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         Self { conn, port }
     }
 
+    fn capture_guard_context(&mut self) -> Result<[u8; 32], TransitionError> {
+        let context = self
+            .port
+            .capture_guard_context()
+            .map_err(platform_error("guard context"))?;
+        if context == [0; 32] {
+            return Err(TransitionError::Precondition(
+                "invalid zero guard context".into(),
+            ));
+        }
+        Ok(context)
+    }
+
+    fn verify_guard_context(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+    ) -> Result<(), TransitionError> {
+        let expected = *attempt
+            .require_guard_binding()
+            .and_then(|binding| binding.require_platform_context())
+            .map_err(journal_error)?;
+        if self.capture_guard_context()? != expected {
+            return Err(TransitionError::Precondition(
+                "managed guard platform context changed; recovery requires reconciliation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_live_hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), TransitionError> {
+        self.verify_guard_context(attempt)?;
+        self.port
+            .verify_hold(attempt, scope)
+            .map_err(platform_error("verify hold"))
+    }
+
     /// Keep the shared database lock only for journal operations. Platform
     /// callbacks may themselves read service state while applying a policy.
     fn with_journal<T>(
@@ -143,7 +201,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         attempt: &ManagedPolicyTransition,
         target: &ManagedPolicySnapshot,
     ) -> Result<(), TransitionError> {
-        attempt.require_guard_binding().map_err(journal_error)?;
+        self.verify_guard_context(attempt)?;
         self.port
             .verify(attempt, target)
             .map_err(platform_error("verify"))?;
@@ -164,6 +222,8 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             return Err(TransitionError::JournalChanged);
         }
         let authorization = ManagedReleaseAuthorization::reconciled(&current, target)?;
+        let scope = scope_for_attempt(&current)?;
+        self.verify_live_hold(&current, &scope)?;
         self.port
             .release(&authorization)
             .map_err(platform_error("release"))
@@ -242,9 +302,17 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
                 .verify_owner(owner)
                 .map_err(TransitionError::Precondition)?;
         }
+        let guard_context = self.capture_guard_context()?;
         let attempt = match self
             .with_journal(|journal| {
-                journal.prepare(administrator, expected, next, &manifest, now_ms)
+                journal.prepare_bound(
+                    administrator,
+                    expected,
+                    next,
+                    &manifest,
+                    guard_context,
+                    now_ms,
+                )
             })
             .map_err(journal_error)?
         {
@@ -253,22 +321,26 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             BeginManagedPolicyTransition::StalePolicy => return Ok(TransitionOutcome::StalePolicy),
             BeginManagedPolicyTransition::Unchanged => return Ok(TransitionOutcome::Unchanged),
         };
-        attempt.require_guard_binding().map_err(journal_error)?;
         let scope = scope_for_attempt(&attempt)?;
         self.port
             .validate_hold_scope(&scope)
             .map_err(TransitionError::Precondition)?;
+        self.verify_guard_context(&attempt)?;
         self.port
             .hold(&attempt, &scope)
             .map_err(platform_error("hold"))?;
         require_change(self.with_journal(|journal| journal.mark_guarded(attempt.id, now_ms)))?;
         require_change(self.with_journal(|journal| journal.begin_apply(attempt.id, now_ms)))?;
+        self.verify_live_hold(&attempt, &scope)?;
         self.port
             .apply(&attempt, &attempt.proposed)
             .map_err(platform_error("apply"))?;
         self.port
             .verify(&attempt, &attempt.proposed)
             .map_err(platform_error("verify"))?;
+        // Applying policy can disturb the platform guard. Never publish a
+        // transition whose hold disappeared during application or verification.
+        self.verify_live_hold(&attempt, &scope)?;
         if let Some(owner) = owner_to_verify {
             self.port
                 .verify_owner(owner)
@@ -301,6 +373,11 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
     /// Re-establish protection even when the journal says a guard was held.
     /// Failures leave the attempt pending and never implicitly release it.
     pub(crate) fn recover(&mut self, now_ms: i64) -> Result<TransitionOutcome, TransitionError> {
+        if now_ms < 0 {
+            return Err(TransitionError::Precondition(
+                "invalid transition time".into(),
+            ));
+        }
         let (attempt, target, restore) = match self
             .with_journal(|journal| journal.recovery_state())
             .map_err(journal_error)?
@@ -331,20 +408,23 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
                 "the transition has no pinned manifest; manual recovery is required".into(),
             ));
         }
-        attempt.require_guard_binding().map_err(journal_error)?;
         let scope = scope_for_attempt(&attempt)?;
         self.port
             .validate_hold_scope(&scope)
             .map_err(TransitionError::Precondition)?;
+        self.verify_guard_context(&attempt)?;
         self.port
             .hold(&attempt, &scope)
             .map_err(platform_error("hold"))?;
+        self.verify_live_hold(&attempt, &scope)?;
         self.port
             .apply(&attempt, &target)
             .map_err(platform_error("apply"))?;
         self.port
             .verify(&attempt, &target)
             .map_err(platform_error("verify"))?;
+        // Restoration is not complete while the live hold is missing.
+        self.verify_live_hold(&attempt, &scope)?;
         if restore && attempt.phase != ManagedPolicyTransitionPhase::Restored {
             require_change(self.with_journal(|journal| journal.mark_restored(attempt.id, now_ms)))?;
         }
@@ -430,6 +510,9 @@ mod tests {
         events: Vec<&'static str>,
         held: bool,
         fail_capture: bool,
+        fail_guard_context: bool,
+        guard_context_reads: usize,
+        drift_guard_context_at: Option<usize>,
         invalid_manifest: bool,
         unsupported_scope: bool,
         capture_host: bool,
@@ -439,9 +522,11 @@ mod tests {
         drift_on_second_capture: bool,
         capture_count: usize,
         fail_hold: bool,
+        lose_hold_after_install: bool,
         fail_release: bool,
         fail_verify: bool,
         fail_verify_at: Option<usize>,
+        lose_hold_after_verify_at: Option<usize>,
         verify_count: usize,
         applied: Vec<ManagedPolicySnapshot>,
         finish_during_final_verify: Option<std::sync::Arc<Mutex<Connection>>>,
@@ -449,6 +534,17 @@ mod tests {
     }
 
     impl ManagedTransitionPort for Port {
+        fn capture_guard_context(&mut self) -> Result<[u8; 32], String> {
+            self.guard_context_reads += 1;
+            if self.fail_guard_context {
+                Err("guard context unavailable".into())
+            } else if self.drift_guard_context_at == Some(self.guard_context_reads) {
+                Ok([8; 32])
+            } else {
+                Ok([7; 32])
+            }
+        }
+
         fn validate_hold_scope(&mut self, _: &[GuardDestination]) -> Result<(), String> {
             if self.unsupported_scope {
                 Err("platform cannot hold this scope".into())
@@ -540,8 +636,20 @@ mod tests {
             if self.fail_hold {
                 return Err("guard unavailable".into());
             }
-            self.held = true;
+            self.held = !self.lose_hold_after_install;
             Ok(())
+        }
+
+        fn verify_hold(
+            &mut self,
+            _: &ManagedPolicyTransition,
+            _: &[GuardDestination],
+        ) -> Result<(), String> {
+            if self.held {
+                Ok(())
+            } else {
+                Err("guard disappeared".into())
+            }
         }
 
         fn apply(
@@ -561,7 +669,7 @@ mod tests {
             attempt: &ManagedPolicyTransition,
             _: &ManagedPolicySnapshot,
         ) -> Result<(), String> {
-            assert!(self.held);
+            assert!(self.held || self.lose_hold_after_verify_at.is_some());
             assert!(attempt.manifest.is_some());
             self.events.push("verify");
             self.verify_count += 1;
@@ -577,6 +685,9 @@ mod tests {
             if self.fail_verify || self.fail_verify_at == Some(self.verify_count) {
                 Err("verification unavailable".into())
             } else {
+                if self.lose_hold_after_verify_at == Some(self.verify_count) {
+                    self.held = false;
+                }
                 Ok(())
             }
         }
@@ -620,6 +731,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_recovery_time_cannot_touch_the_platform_or_journal() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let next = policy();
+        let mut port = Port::default();
+        let manifest = port.capture_manifest(&before, &next).expect("manifest");
+        {
+            let db = crate::state_lock::lock_state(&conn);
+            assert!(matches!(
+                ManagedPolicyTransitionRepository::new(&db)
+                    .prepare_bound(
+                        &UserPrincipal::from_linux_uid(0),
+                        &before,
+                        &next,
+                        &manifest,
+                        [7; 32],
+                        10,
+                    )
+                    .expect("prepare"),
+                BeginManagedPolicyTransition::Prepared(_)
+            ));
+        }
+        let prior = ManagedPolicyTransitionRepository::new(&crate::state_lock::lock_state(&conn))
+            .recovery_state()
+            .expect("journal");
+        assert!(matches!(
+            ManagedTransitionCoordinator::new(&conn, &mut port).recover(-1),
+            Err(TransitionError::Precondition(_))
+        ));
+        assert!(port.events.is_empty());
+        assert!(port.applied.is_empty());
+        assert!(!port.held);
+        assert_eq!(
+            ManagedPolicyTransitionRepository::new(&crate::state_lock::lock_state(&conn))
+                .recovery_state()
+                .expect("journal"),
+            prior
+        );
+    }
+
+    #[test]
     fn unsupported_manifest_is_rejected_before_journaling_or_holding() {
         let conn = state();
         let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
@@ -645,6 +799,94 @@ mod tests {
                 .expect("journal"),
             ManagedPolicyRecoveryState::Stable(_)
         ));
+    }
+
+    #[test]
+    fn missing_guard_context_cannot_start_a_transition() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            fail_guard_context: true,
+            ..Port::default()
+        };
+        assert!(ManagedTransitionCoordinator::new(&conn, &mut port)
+            .change(&UserPrincipal::from_linux_uid(0), &before, &policy(), 10)
+            .is_err());
+        assert!(port.events.is_empty());
+        assert!(matches!(
+            ManagedPolicyTransitionRepository::new(&crate::state_lock::lock_state(&conn))
+                .recovery_state()
+                .expect("journal"),
+            ManagedPolicyRecoveryState::Stable(_)
+        ));
+    }
+
+    #[test]
+    fn a_guard_lost_after_installation_cannot_allow_policy_mutation() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            lose_hold_after_install: true,
+            ..Port::default()
+        };
+        let result = ManagedTransitionCoordinator::new(&conn, &mut port).change(
+            &UserPrincipal::from_linux_uid(0),
+            &before,
+            &policy(),
+            10,
+        );
+        assert!(result.is_err());
+        assert!(port.applied.is_empty());
+        assert!(!port.events.contains(&"release"));
+    }
+
+    #[test]
+    fn changed_guard_context_never_releases_the_hold() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            drift_guard_context_at: Some(4),
+            ..Port::default()
+        };
+        assert!(ManagedTransitionCoordinator::new(&conn, &mut port)
+            .change(&UserPrincipal::from_linux_uid(0), &before, &policy(), 10)
+            .is_err());
+        assert!(port.held);
+        assert!(!port.events.contains(&"release"));
+    }
+
+    #[test]
+    fn a_legacy_attempt_without_platform_context_cannot_recover_automatically() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let next = policy();
+        let mut port = Port::default();
+        let manifest = port.capture_manifest(&before, &next).expect("manifest");
+        {
+            let db = crate::state_lock::lock_state(&conn);
+            ManagedPolicyTransitionRepository::new(&db)
+                .prepare(
+                    &UserPrincipal::from_linux_uid(0),
+                    &before,
+                    &next,
+                    &manifest,
+                    10,
+                )
+                .expect("legacy attempt");
+        }
+        assert!(ManagedTransitionCoordinator::new(&conn, &mut port)
+            .recover(11)
+            .is_err());
+        assert!(port.events.is_empty());
+        assert!(!port.held);
     }
 
     #[test]
@@ -720,11 +962,12 @@ mod tests {
         {
             let db = crate::state_lock::lock_state(&conn);
             ManagedPolicyTransitionRepository::new(&db)
-                .prepare(
+                .prepare_bound(
                     &UserPrincipal::from_linux_uid(0),
                     &before,
                     &next,
                     &manifest,
+                    [7; 32],
                     10,
                 )
                 .expect("legacy attempt");
@@ -822,11 +1065,12 @@ mod tests {
                 .expect("manifest");
             let journal = ManagedPolicyTransitionRepository::new(&conn);
             let BeginManagedPolicyTransition::Prepared(attempt) = journal
-                .prepare(
+                .prepare_bound(
                     &UserPrincipal::from_linux_uid(0),
                     &previous,
                     &proposed,
                     &manifest,
+                    [7; 32],
                     10,
                 )
                 .expect("prepare")
@@ -1100,6 +1344,74 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_lost_during_application_cannot_publish_the_new_policy() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            lose_hold_after_verify_at: Some(1),
+            ..Port::default()
+        };
+        let result = ManagedTransitionCoordinator::new(&conn, &mut port).change(
+            &UserPrincipal::from_linux_uid(0),
+            &before,
+            &policy(),
+            10,
+        );
+        assert!(matches!(
+            result,
+            Err(TransitionError::Platform {
+                step: "verify hold",
+                ..
+            })
+        ));
+        assert_eq!(
+            ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+                .get()
+                .expect("current"),
+            before
+        );
+        assert!(!port.events.contains(&"release"));
+    }
+
+    #[test]
+    fn a_guard_lost_during_recovery_cannot_mark_restoration_complete() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            fail_hold: true,
+            ..Port::default()
+        };
+        let _ = ManagedTransitionCoordinator::new(&conn, &mut port).change(
+            &UserPrincipal::from_linux_uid(0),
+            &before,
+            &policy(),
+            10,
+        );
+        port.fail_hold = false;
+        port.lose_hold_after_verify_at = Some(1);
+        let result = ManagedTransitionCoordinator::new(&conn, &mut port).recover(20);
+        assert!(matches!(
+            result,
+            Err(TransitionError::Platform {
+                step: "verify hold",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ManagedPolicyTransitionRepository::new(&crate::state_lock::lock_state(&conn))
+                .recovery_state()
+                .expect("journal"),
+            ManagedPolicyRecoveryState::RestorePrevious(record)
+                if record.phase != ManagedPolicyTransitionPhase::Restored
+        ));
+        assert!(!port.events.contains(&"release"));
+    }
+
+    #[test]
     fn failed_verification_keeps_protection_and_recovery_restores_previous() {
         let conn = state();
         let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
@@ -1196,7 +1508,7 @@ mod tests {
         // Simulate a pending record created by a pre-manifest build.
         crate::state_lock::lock_state(&conn)
             .execute(
-                "UPDATE managed_policy_transition SET manifest = NULL, manifest_hash = NULL, guard_binding = NULL",
+                "UPDATE managed_policy_transition SET manifest = NULL, manifest_hash = NULL, guard_binding = NULL, guard_context = NULL",
                 [],
             )
             .expect("legacy journal");

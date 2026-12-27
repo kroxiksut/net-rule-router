@@ -1203,9 +1203,11 @@ fn ctl_ack_without_audit_writer_cannot_accept_rules() {
 /// subsequent confirmation of the same, still-current review can complete.
 #[test]
 fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
-    use nrr_diagnostics::audit::alert::{InMemorySecurityAlertsRepository, SecurityAlert};
-    use nrr_diagnostics::{AuditWriter, AuditWriterConfig};
+    use crate::production_security_alerts::ProductionSecurityAlertsRepository;
+    use nrr_diagnostics::audit::alert::SecurityAlert;
+    use nrr_diagnostics::{AuditReader, AuditWriter, AuditWriterConfig};
     use nrr_platform_api::key_store::{InMemKeyStore, KeyStore};
+    use nrr_shared::diagnostics_dto::DiagnosticsAudience;
     use sha2::{Digest, Sha256};
 
     let (unused_executor, conn) = build_test_executor();
@@ -1232,7 +1234,7 @@ fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
         .with_rules_anchor(anchor);
     let coordinator = Arc::new(coordinator);
     let review = coordinator.ctl_active_rules().expect("complete review");
-    let alerts = Arc::new(InMemorySecurityAlertsRepository::new());
+    let alerts = Arc::new(ProductionSecurityAlertsRepository::new(Arc::clone(&conn)));
     alerts
         .insert(&SecurityAlert {
             alert_id: "alt-rollback".into(),
@@ -1300,17 +1302,98 @@ fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
             [],
         )
         .expect("restore reviewed revision");
-    assert!(matches!(
-        executor(dir.path().join("audit")).execute(ack(), "S-1"),
-        MutationOutcome::Completed(_)
-    ));
+    conn.lock()
+        .expect("database")
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_ack_update BEFORE UPDATE OF state ON security_alerts \
+             WHEN NEW.state = 'acknowledged' BEGIN SELECT RAISE(ABORT, 'fixture failed'); END;",
+        )
+        .expect("inject alert storage failure");
+    let audit_dir = dir.path().join("audit");
+    let failed = executor(audit_dir.clone()).execute(ack(), "S-1");
+    assert!(matches!(failed, MutationOutcome::Failed(ref e) if e.code == "alerts-storage-failure"));
     assert_eq!(
         alerts
             .find_by_id("alt-rollback")
             .expect("read alert")
             .expect("alert")
             .state,
-        SecurityAlertState::Acknowledged,
+        SecurityAlertState::Active,
+    );
+    let audit_events = || {
+        AuditReader::new(&audit_dir).scan(
+            &nrr_diagnostics::audit::AuditQueryFilter::new(),
+            &DiagnosticsAudience::Machine,
+        )
+    };
+    assert!(audit_events()
+        .iter()
+        .all(|event| event.kind != "tamper_alert_acknowledged" || event.result != "success"));
+    conn.lock()
+        .expect("database")
+        .execute_batch("DROP TRIGGER fail_ack_update")
+        .expect("restore storage writes");
+    assert!(matches!(
+        executor(audit_dir.clone()).execute(ack(), "S-1"),
+        MutationOutcome::Completed(_)
+    ));
+    let completed = audit_events()
+        .into_iter()
+        .filter(|event| event.kind == "tamper_alert_acknowledged" && event.result == "success")
+        .count();
+    assert_eq!(completed, 1);
+    let mut second = alerts
+        .find_by_id("alt-rollback")
+        .expect("read alert")
+        .expect("alert");
+    assert_eq!(second.state, SecurityAlertState::Acknowledged);
+
+    second.alert_id = "alt-rollback-2".into();
+    second.state = SecurityAlertState::Active;
+    second.ack_event_seq = None;
+    second.ack_file = None;
+    alerts.insert(&second).expect("second active alert");
+    let exec = executor(audit_dir.clone());
+    let err = exec
+        .commit_reviewed_alert_ack(alerts.as_ref(), &second, &review, 5, |receipt| {
+            if receipt.is_some() {
+                Err(OperationError {
+                    args: Default::default(),
+                    code: "audit-write-failed".into(),
+                    message: "fixture completion audit failure".into(),
+                })
+            } else {
+                exec.record_reviewed_alert_ack(&second, "S-1", 5, None)
+            }
+        })
+        .expect_err("failed completion audit must report uncertainty");
+    assert_eq!(err.code, "confirmation-result-unknown");
+    drop(exec);
+
+    let committed = ProductionSecurityAlertsRepository::new(Arc::clone(&conn))
+        .find_by_id(&second.alert_id)
+        .expect("read committed alert")
+        .expect("committed alert");
+    assert_eq!(committed.state, SecurityAlertState::Acknowledged);
+    assert!(!alerts
+        .acknowledge_if_active(&second.alert_id, 999, "duplicate", 6)
+        .expect("compare-and-set"));
+    let unchanged = alerts
+        .find_by_id(&second.alert_id)
+        .expect("read alert")
+        .expect("alert");
+    assert_eq!(unchanged.ack_file, committed.ack_file);
+    assert_eq!(unchanged.ack_event_seq, committed.ack_event_seq);
+    let events = audit_events();
+    let prepared = events.last().expect("durable review receipt");
+    assert_eq!(prepared.kind, "tamper_alert_acknowledgement_prepared");
+    assert_eq!(Some(prepared.seq), committed.ack_event_seq);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "tamper_alert_acknowledged")
+            .count(),
+        1
     );
 }
 

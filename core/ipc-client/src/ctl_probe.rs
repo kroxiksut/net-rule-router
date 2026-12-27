@@ -79,11 +79,24 @@ fn negotiate_as(
     let request = build_contract_negotiate_as(CLIENT_PROTOCOL_VERSION, kind);
     write_frame(io, &request).map_err(|_| "ipc-handshake-write")?;
     let response: Value = read_frame(io).map_err(handshake_read_error)?;
-    if response.get("ok").and_then(Value::as_bool) == Some(false) {
-        return Err("ipc-handshake-rejected");
-    }
     if response.get("request-id").and_then(Value::as_str) != Some("handshake-1") {
         return Err("ipc-handshake-response");
+    }
+    match response.get("ok").and_then(Value::as_bool) {
+        Some(false) => {
+            let code = response
+                .pointer("/error/code")
+                .and_then(|value| serde_json::from_value::<IpcErrorCode>(value.clone()).ok());
+            return Err(match code {
+                Some(IpcErrorCode::Forbidden | IpcErrorCode::Unauthorized) => {
+                    "ipc-handshake-access-denied"
+                }
+                Some(IpcErrorCode::InvalidVersion) => "ipc-handshake-version",
+                _ => "ipc-handshake-rejected",
+            });
+        }
+        Some(true) => {}
+        None => return Err("ipc-handshake-response"),
     }
     match interpret_negotiate_response(&response) {
         NegotiateParse::Ok(info) if info.contract_revision == IPC_CONTRACT_REVISION => Ok(()),
@@ -370,6 +383,14 @@ fn security_ack_confirm(io: &mut (impl Read + Write), token: &str) -> Result<(),
     .map_err(|_| "confirmation-result-unknown")?;
     match status.state.as_str() {
         "completed" if status.error.is_none() => Ok(()),
+        "failed"
+            if status
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "confirmation-result-unknown") =>
+        {
+            Err("confirmation-result-unknown")
+        }
         "failed" => Err("operation-failed"),
         _ => Err("confirmation-result-unknown"),
     }
@@ -982,7 +1003,7 @@ mod tests {
         let mut reply = Vec::new();
         write_frame(
             &mut reply,
-            &serde_json::json!({"ok": false, "error": {"message": "private detail"}}),
+            &serde_json::json!({"request-id": "handshake-1", "ok": false, "error": {"message": "private detail"}}),
         )
         .expect("reply");
         io.incoming = Cursor::new(reply);
@@ -1012,6 +1033,44 @@ mod tests {
             handshake_read_error(WireError::Io(io::Error::from_raw_os_error(0))),
             "ipc-handshake-win32-zero"
         );
+    }
+
+    #[test]
+    fn handshake_classifies_only_matching_standard_rejections_without_wire_details() {
+        for (response, expected) in [
+            (
+                serde_json::json!({"request-id":"handshake-1","ok":false,"error":{"code":IpcErrorCode::Forbidden,"message":"private detail"}}),
+                "ipc-handshake-access-denied",
+            ),
+            (
+                serde_json::json!({"request-id":"handshake-1","ok":false,"error":{"code":IpcErrorCode::Unauthorized,"message":"private detail"}}),
+                "ipc-handshake-access-denied",
+            ),
+            (
+                serde_json::json!({"request-id":"handshake-1","ok":false,"error":{"code":IpcErrorCode::InvalidVersion,"message":"private detail"}}),
+                "ipc-handshake-version",
+            ),
+            (
+                serde_json::json!({"request-id":"handshake-1","ok":false,"error":{"code":"future_private_code","message":"private detail"}}),
+                "ipc-handshake-rejected",
+            ),
+            (
+                serde_json::json!({"request-id":"other","ok":false,"error":{"code":IpcErrorCode::Forbidden,"message":"private detail"}}),
+                "ipc-handshake-response",
+            ),
+            (
+                serde_json::json!({"request-id":"handshake-1","error":{"code":IpcErrorCode::Forbidden}}),
+                "ipc-handshake-response",
+            ),
+        ] {
+            let mut reply = Vec::new();
+            write_frame(&mut reply, &response).expect("reply");
+            let mut io = Exchange {
+                incoming: Cursor::new(reply),
+                outgoing: Vec::new(),
+            };
+            assert_eq!(negotiate_preview(&mut io), Err(expected));
+        }
     }
 
     #[test]
@@ -1146,6 +1205,29 @@ mod tests {
             "another-request",
             serde_json::json!({}),
         );
+        assert_eq!(
+            security_ack_confirm(&mut io, "token-1"),
+            Err("confirmation-result-unknown")
+        );
+    }
+
+    #[test]
+    fn security_ack_reports_unknown_when_state_committed_without_completion_audit() {
+        let mut io = exchange(
+            IPC_CONTRACT_REVISION,
+            "ctl-security-confirm-1",
+            serde_json::json!({"operation-id":"op-1"}),
+        );
+        write_frame(
+            io.incoming.get_mut(),
+            &serde_json::json!({
+                "request-id":"ctl-security-status-1", "ok":true,
+                "payload":{"state":"failed", "error":{
+                    "code":"confirmation-result-unknown", "message":"completion unavailable"
+                }}
+            }),
+        )
+        .expect("status frame");
         assert_eq!(
             security_ack_confirm(&mut io, "token-1"),
             Err("confirmation-result-unknown")

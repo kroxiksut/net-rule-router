@@ -1,0 +1,25 @@
+body.popup { width: 390px; }
+@media (min-width: 260px) and (max-width: 390px) {
+  body.popup { width: 100%; }
+}
+.popup .brand-row { padding: 9px 14px; }
+.popup h1 { margin: 0; font-size: 1.28rem; }
+#connection { font-size: .92rem; margin: 2px 0 0; }
+.popup .panel.summary-panel { padding: 0 13px; }
+.site-facts { margin: 0; }
+.site-facts > div {
+  display: grid;
+  grid-template-columns: 31% minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.site-facts > div + div { border-top: 1px solid var(--border); }
+.site-facts small { display: block; font-size: .9rem; color: var(--muted); }
+.site-facts [data-status="unavailable"],
+.site-facts [data-status="permission"],
+.site-facts [data-status="pending"] { color: var(--warning); }
+#assigned-channel { font-weight: 600; }
+#edit-language[aria-expanded="true"] { background: var(--base); color: var(--text); }
+#site-form { scroll-margin-top: 8px; }
+#popup-capabilities { margin-top: 12px; }

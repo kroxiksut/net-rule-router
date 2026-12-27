@@ -22,6 +22,11 @@ fn managed_requests_ui_requires_the_current_owner_and_confirmed_decision() {
 }
 
 #[test]
+fn managed_policy_changes_require_a_current_review() {
+    run_qml_test("tst_managed_policy_settings.qml");
+}
+
+#[test]
 fn overlap_rule_columns_have_neutral_labels_in_both_locales() {
     for (source, first, second) in [
         (

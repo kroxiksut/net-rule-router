@@ -140,6 +140,7 @@ pub use registry_wiring::{
 };
 
 mod apply;
+pub use apply::ManagedLocalTracking;
 mod builder;
 mod deny_only;
 mod findings;

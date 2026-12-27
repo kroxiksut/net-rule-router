@@ -16,6 +16,14 @@ struct ReconcileContext<'a> {
     audit_no_op: bool,
 }
 
+/// Process-local bookkeeping only. Neither list proves that a filter exists
+/// in the kernel, and an empty list after restart proves nothing about WFP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedLocalTracking {
+    pub acknowledged: Vec<String>,
+    pub uncertain: Vec<String>,
+}
+
 /// Compare the fields available in WFP readback. The app ID cannot be decoded
 /// to a path, so an app-scoped spec cannot establish address evidence here.
 fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool {
@@ -43,6 +51,49 @@ fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool
 }
 
 impl PerSidApplyOrchestrator {
+    /// Read local tracking while excluding this orchestrator's filter writes.
+    /// Fail on contention, poisoned state, or unadopted orphan IDs. A caller
+    /// still needs independently complete kernel inventory, including after
+    /// restart; this method cannot supply it.
+    pub fn managed_local_tracking(&self) -> Result<ManagedLocalTracking, String> {
+        let _filter_state = self
+            .filter_state_lock
+            .try_lock()
+            .map_err(|_| "managed filter tracking is busy or unavailable")?;
+        let orphans = self
+            .pending_orphans
+            .try_lock()
+            .map_err(|_| "managed orphan tracking is busy or unavailable")?;
+        if orphans.is_some() {
+            return Err("managed orphan tracking has not been reconciled".into());
+        }
+        let state = self
+            .state
+            .try_lock()
+            .map_err(|_| "managed filter tracking is busy or unavailable")?;
+        if state.len() > nrr_storage::managed_policy_transition::MAX_SUBJECTS {
+            return Err("managed filter tracking exceeds the subject limit".into());
+        }
+        let mut acknowledged = Vec::new();
+        let mut uncertain = Vec::new();
+        for (sid, entry) in state.iter() {
+            if sid.is_empty() || sid != &entry.sid {
+                return Err("managed filter tracking has an invalid subject key".into());
+            }
+            if entry.replay_required || !entry.uncertain.is_empty() {
+                uncertain.push(sid.clone());
+            } else if !entry.installed.is_empty() {
+                acknowledged.push(sid.clone());
+            }
+        }
+        acknowledged.sort();
+        uncertain.sort();
+        Ok(ManagedLocalTracking {
+            acknowledged,
+            uncertain,
+        })
+    }
+
     /// Snapshot of the SIDs currently holding filter sets. Sorted for
     /// deterministic test assertions.
     pub fn installed_sids(&self) -> Vec<String> {

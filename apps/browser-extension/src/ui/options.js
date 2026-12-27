@@ -1,26 +1,44 @@
-import { api, tr, localize, applyAppearance, request, reportError, setNotice, normalizedHost, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
-import { decideSiteRegion, rememberMismatch, savedMismatch } from '../site-region.js';
+import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
+import { decideSiteRegion, policyTimezone, rememberMismatch, savedMismatch } from '../site-region.js';
 import { languageName, setupLanguagePicker } from './language-picker.js';
 import { filterSites, siteRows } from './site-list.js';
-import { availableUserScripts } from '../site-timezone.js';
+import { timezoneScripts, usesPackagedTimezones, normalizeTimezone } from '../site-timezone.js';
+import { normalizeHost } from '../controller.js';
+import { siteSummary } from './site-summary.js';
+import { setupTimezonePicker, timezonePreview } from './timezone-picker.js';
 
 localize();
+document.getElementById('extension-version').textContent = api.runtime.getManifest().version;
 const globalForm = document.getElementById('global-form');
 const profileForm = document.getElementById('profile-form');
 const webRtcForm = document.getElementById('webrtc-form');
 const addProfile = document.getElementById('add-profile');
 const profileSearch = document.getElementById('profile-search');
 const profileFilter = document.getElementById('profile-filter');
-const timezoneForm = document.getElementById('site-timezone-form');
+const zoneInput = document.getElementById('site-timezone-value');
+const resetZone = document.getElementById('restore-site-timezone');
+const zoneClock = document.getElementById('timezone-clock');
+setupTimezonePicker(zoneInput, document.getElementById('timezone-choices'));
+zoneInput.placeholder = tr('mode_global_inherit');
 const copyTimezone = document.getElementById('copy-nrr-timezone');
 const timezoneStatus = document.getElementById('site-timezone-status');
-const timezonePanel = document.getElementById('site-timezone-panel');
 const timezonePermission = document.getElementById('site-timezone-permission');
 const timezonePermissionHelp = document.getElementById('site-timezone-permission-help');
 const timezonePermissionUrl = document.getElementById('timezone-permissions-url');
-const timezoneSupported = Boolean(api.runtime.getManifest?.().permissions?.includes('userScripts'));
+const packagedTimezones = usesPackagedTimezones(api);
+const timezoneSupported = packagedTimezones || Boolean(api.runtime.getManifest?.().permissions?.includes('userScripts'));
+const isYandex = /\bYaBrowser\//u.test(globalThis.navigator?.userAgent ?? '');
+if (isYandex && !packagedTimezones) {
+  document.getElementById('site-timezone-permission-instructions').textContent = tr('site_timezone_permission_help_yandex');
+}
 const regionalToggle = document.getElementById('regional-profile-toggle');
-timezonePanel.hidden = !timezoneSupported;
+const regionalZones = document.getElementById('regional-zone-consent');
+const siteExtended = document.getElementById('site-extended-timezone');
+const regionalExtended = document.getElementById('regional-extended-timezone');
+const saveCoverage = document.getElementById('regional-save-coverage');
+let coverageRevision;
+zoneInput.disabled = !timezoneSupported;
+if (!timezoneSupported) timezonePermission.textContent = tr('timezone_unavailable');
 let permissionCheck = 0;
 
 async function refreshTimezonePermission() {
@@ -28,7 +46,7 @@ async function refreshTimezonePermission() {
   const sequence = ++permissionCheck;
   let allowed = false;
   try {
-    const scripts = availableUserScripts(api);
+    const scripts = timezoneScripts(api);
     if (scripts) {
       await scripts.getScripts();
       allowed = true;
@@ -37,9 +55,15 @@ async function refreshTimezonePermission() {
     // The browser can revoke the permission while the options page is open.
   }
   if (sequence !== permissionCheck) return;
-  const statusKey = allowed ? 'site_timezone_permission_on' : 'site_timezone_permission_off';
+  const statusKey = packagedTimezones
+    ? allowed ? 'site_timezone_packaged' : 'error_timezone_packaged_unavailable'
+    : allowed ? 'site_timezone_permission_on' : isYandex
+      ? 'site_timezone_application_unavailable' : 'site_timezone_permission_off';
+  const nrrTimezoneApplication = document.getElementById('nrr-policy-timezone-application');
+  nrrTimezoneApplication.hidden = allowed;
+  nrrTimezoneApplication.textContent = allowed ? '' : tr(statusKey);
   timezonePermission.textContent = tr(statusKey);
-  timezonePermissionHelp.hidden = allowed;
+  timezonePermissionHelp.hidden = allowed || packagedTimezones;
   document.getElementById('timezone-capability').textContent = tr(statusKey);
   return allowed;
 }
@@ -47,7 +71,8 @@ async function refreshTimezonePermission() {
 document.getElementById('open-timezone-permissions').addEventListener('click', async () => {
   const isEdge = /\bEdg\//u.test(navigator.userAgent)
     || navigator.userAgentData?.brands?.some(entry => entry.brand === 'Microsoft Edge');
-  const url = `${isEdge ? 'edge' : 'chrome'}://extensions/?id=${api.runtime.id}`;
+  const scheme = isYandex ? 'browser' : isEdge ? 'edge' : 'chrome';
+  const url = `${scheme}://extensions/?id=${api.runtime.id}`;
   try {
     await api.tabs.create({ url });
   } catch {
@@ -71,66 +96,137 @@ const useLanguage = document.getElementById('nrr-use-language');
 const exitStatus = document.getElementById('nrr-site-exit-status');
 const rememberButton = document.getElementById('nrr-remember-mismatch');
 const regionComparison = document.getElementById('nrr-region-comparison');
-const manualTimezone = document.getElementById('nrr-manual-timezone');
 let currentPolicy = null;
 let lastNrrTimezone = null;
 let regionSequence = 0;
+let editorRevision;
+let latestReply = {};
+let localTimezones;
 
-function currentRegion(remembered) {
-  let host;
-  try { host = readProfile(profileForm).host; } catch { /* No site selected. */ }
-  const saved = snapshot?.profiles.find(item => item.host === host && !item.includeSubdomains);
-  const manual = manualTimezone?.value.trim();
-  const timezone = manual || (currentPolicy?.timezone.state === 'configured' ? currentPolicy.timezone.value : null);
-  return {
-    host, mode: manual ? 'manual' : 'follow', profile: currentPolicy,
-    choice: { timezone, language: saved?.language }, remembered,
-  };
+function updateClock() {
+  const value = zoneInput.value.trim();
+  const clock = timezonePreview(value, api.i18n.getUILanguage());
+  zoneClock.hidden = !clock;
+  zoneClock.textContent = clock;
+  resetZone.hidden = !value;
+  document.getElementById('site-extended-choice').hidden = !packagedTimezones || !value;
+  document.getElementById('site-extended-help').hidden = !packagedTimezones || !value;
+  if (!value) siteExtended.checked = false;
 }
 
+function editorHost() {
+  try { return normalizeHost(profileForm.elements.host.value.trim()); } catch { return null; }
+}
+
+function updateInheritance(host, summary) {
+  const language = document.getElementById('language-inheritance');
+  const zone = document.getElementById('timezone-inheritance');
+  const channel = document.getElementById('editor-channel');
+  language.hidden = zone.hidden = !host;
+  channel.hidden = !host || !currentPolicy;
+  if (!host) return;
+  const uncertain = summary.role === 'unknown' && snapshot.regionalEnabled;
+  channel.textContent = tr(summary.role === 'unknown' ? 'popup_summary_unknown' : `sites_${summary.role}`);
+  const inherited = summary.inherited;
+  const inheritedLanguage = inherited.value ? languageName(inherited.value) : tr('mode_system');
+  language.textContent = uncertain && !inherited.sourceHost ? tr('editor_assignment_pending')
+    : tr('editor_inherit_value', inheritedLanguage) + (inherited.sourceHost ? ' · ' + inherited.sourceHost : '');
+  zone.textContent = uncertain && !localTimezones?.siteOnly ? tr('editor_assignment_pending')
+    : tr('editor_inherit_value', summary.timezone.value || tr('mode_system'));
+}
+
+let activeConflict = null;
 async function renderRegion() {
-  if (!exitStatus || !rememberButton) return;
   const sequence = ++regionSequence;
-  const current = currentRegion();
-  const decision = decideSiteRegion({ ...current, remembered: await savedMismatch(api.storage.local, current.host) });
+  activeConflict = null;
+  if (profileForm.hidden || !snapshot) return;
+  updateClock();
+  const host = editorHost();
+  const manual = zoneInput.value.trim();
+  let context = latestReply;
+  if (host && snapshot.regionalEnabled && currentPolicy?.siteRules && !currentPolicy.siteRules.defaultRoute) {
+    // Read the cached decision only. A preview must not contact the service.
+    context = await request({ type: 'getState', hostname: host });
+    if (sequence !== regionSequence) return;
+  }
+  const state = { ...snapshot, profiles: snapshot.profiles.filter(item => item.host !== host) };
+  const summary = host && siteSummary(host, { ...context, state, localTimezones });
+  updateInheritance(host, summary);
+  const applicable = summary?.role === 'secondary' && snapshot.regionalEnabled && manual;
+  if (!applicable) {
+    regionComparison.hidden = rememberButton.hidden = true;
+    return;
+  }
+  const choice = readProfile(profileForm);
+  const selectedLanguage = {
+    manual: choice.language, system: null, route: summary.routeLanguage, inherit: summary.inherited.value,
+  }[choice.languageMode];
+  const input = {
+    host, mode: 'manual', profile: context.nrrSecondaryPolicy,
+    choice: { timezone: manual, language: selectedLanguage },
+  };
+  const decision = decideSiteRegion({ ...input, remembered: await savedMismatch(api.storage.local, host) });
   if (sequence !== regionSequence) return;
-  if (regionComparison) regionComparison.hidden = currentPolicy?.channel !== 'secondary';
-  const key = decision.status === 'conflict' ? 'nrr_site_exit_conflict'
-    : decision.status === 'acknowledged' ? 'nrr_site_exit_acknowledged'
-    : decision.status === 'ready' || decision.status === 'consistent' ? 'nrr_site_exit_observed'
-    : decision.status === 'invalid' ? 'nrr_site_exit_invalid'
-    : 'nrr_site_exit_unknown';
-  exitStatus.textContent = tr(key, decision.timezone);
-  rememberButton.hidden = !(decision.status === 'conflict' && decision.acknowledgement);
+  const conflict = decision.status === 'conflict';
+  if (conflict) activeConflict = input;
+  regionComparison.hidden = !conflict && decision.status !== 'acknowledged';
+  regionComparison.dataset.tone = conflict ? 'warning' : 'info';
+  rememberButton.hidden = !conflict;
+  exitStatus.textContent = tr(conflict ? 'nrr_site_exit_conflict' : 'nrr_site_exit_acknowledged', decision.timezone);
 }
 
-rememberButton?.addEventListener('click', async () => {
+rememberButton.addEventListener('click', async () => {
+  if (!activeConflict || busy) return;
   try {
-    await rememberMismatch(api.storage.local, currentRegion());
+    await rememberMismatch(api.storage.local, activeConflict);
     await renderRegion();
   } catch (error) {
     reportError(error);
   }
 });
-manualTimezone?.addEventListener('input', () => renderRegion().catch(reportError));
-profileForm.addEventListener('input', () => renderRegion().catch(reportError));
+function updateEditor() {
+  timezoneStatus.textContent = '';
+  renderRegion().catch(reportError);
+}
+profileForm.addEventListener('input', updateEditor);
+profileForm.addEventListener('change', updateEditor);
 
 function renderPolicy(reply) {
   if (!policyPanel || !useLanguage) return;
+  latestReply = reply;
   const policy = reply.nrrSecondaryPolicy;
+  document.getElementById('route-capability').textContent = tr(policy?.siteRules ? 'sites_assignments_read_only'
+    : policy ? 'sites_assignments_unavailable' : 'route_unavailable');
   const enabled = snapshot?.regionalEnabled === true;
   const canEnable = Boolean(policy?.siteRules);
   const needsConsent = enabled && canEnable && !policy.siteRules.defaultRoute && !snapshot.regionalHostConsent;
-  regionalToggle.textContent = tr(needsConsent ? 'regional_profile_confirm_sites'
+  const needsZoneConsent = packagedTimezones && enabled && !snapshot.regionalTimezoneConsent;
+  const retryRemoval = reply.regionalStatus === 'cleanup_pending';
+  if (coverageRevision !== snapshot?.revision) {
+    regionalExtended.checked = snapshot?.regionalExtendedTimezone === true;
+    coverageRevision = snapshot?.revision;
+  }
+  const canChoose = packagedTimezones && canEnable && !needsConsent && !retryRemoval;
+  document.getElementById('regional-extended-choice').hidden = !canChoose;
+  document.getElementById('regional-extended-help').hidden = !canChoose;
+  regionalZones.hidden = !needsZoneConsent || !canEnable || needsConsent;
+  regionalToggle.textContent = tr(retryRemoval ? 'regional_profile_retry_cleanup'
+    : needsConsent ? 'regional_profile_confirm_sites'
     : enabled ? 'regional_profile_disable' : 'regional_profile_enable');
   const regionalStatus = reply.regionalStatus ?? 'off';
+  const timezone = policyTimezone(policy);
   document.getElementById('regional-profile-status').textContent = tr(
     needsConsent ? 'regional_profile_confirm_sites_help'
+      : needsZoneConsent && canEnable ? 'regional_profile_timezone_confirmation'
+      : packagedTimezones && timezone && !canEnable && !retryRemoval ? 'regional_profile_missing_rules'
       : regionalStatus === 'off' && !canEnable
       ? 'regional_profile_unavailable' : `regional_profile_${regionalStatus}`);
   assignmentsCurrent = Boolean(policy?.siteRules);
   if (assignmentsCurrent) assignments = policy.siteRules;
-  if (reply.integration === 'disconnected') assignments = null;
+  if (reply.integration === 'disconnected') {
+    assignments = null;
+    lastNrrTimezone = null;
+  }
   currentPolicy = policy;
   updateRegionalToggle();
   const routeAvailable = policy?.language?.state === 'configured'
@@ -144,11 +240,10 @@ function renderPolicy(reply) {
   useLanguage.hidden = !nrrLanguage;
   document.getElementById('nrr-policy-language').textContent =
     nrrLanguage ? tr('nrr_policy_language', nrrLanguage) : tr('nrr_policy_language_unresolved');
-  const timezone = policy?.timezone.state === 'configured' ? policy.timezone.value : null;
   if (policy) lastNrrTimezone = timezone;
   document.getElementById('nrr-policy-timezone').textContent =
     timezone ? tr('nrr_policy_timezone_received', timezone) : '';
-  copyTimezone.hidden = !lastNrrTimezone;
+  copyTimezone.hidden = !lastNrrTimezone || !timezoneSupported;
   const timezoneSource = document.getElementById('site-timezone-nrr');
   timezoneSource.hidden = !lastNrrTimezone;
   timezoneSource.textContent = lastNrrTimezone
@@ -170,58 +265,18 @@ function renderPolicy(reply) {
 
 copyTimezone.addEventListener('click', () => {
   if (!lastNrrTimezone || busy) return;
-  const field = timezoneForm.elements.timezone;
-  field.value = lastNrrTimezone;
-  field.focus();
+  zoneInput.value = lastNrrTimezone;
+  zoneInput.focus();
+  updateEditor();
   timezoneStatus.textContent = tr('site_timezone_copied', lastNrrTimezone);
 });
 
-timezoneForm.addEventListener('input', () => { timezoneStatus.textContent = ''; });
-
-async function changeTimezone(mode) {
-  if (busy || !snapshot) return;
-  setBusy(true);
-  timezoneStatus.textContent = '';
-  try {
-    const host = normalizedHost(timezoneForm.elements.host.value);
-    const timezone = timezoneForm.elements.timezone.value.trim();
-    if (mode === 'manual') {
-      if (!timezone) throw new Error('invalid_timezone');
-      if (!availableUserScripts(api)) throw new Error('timezone_permission_required');
-      if (!await api.permissions.request({ origins: originsFor({ host, includeSubdomains: false }) })) {
-        throw new Error('permission_denied');
-      }
-    }
-    await request({ type: 'setSiteTimezone', mode, host, timezone, confirmed: true, baseRevision: snapshot.revision });
-    if (mode === 'inherit') timezoneForm.elements.timezone.value = '';
-    timezoneStatus.textContent = tr(mode === 'inherit' ? 'site_timezone_restored' : 'site_timezone_saved');
-  } catch (error) {
-    const key = `error_${String(error?.message ?? '').replace(/[^a-zA-Z0-9_]/g, '')}`;
-    timezoneStatus.textContent = api.i18n.getMessage(key) || tr('error_generic');
-  } finally {
-    setBusy(false);
-  }
-}
-
-timezoneForm.addEventListener('submit', event => { event.preventDefault(); void changeTimezone('manual'); });
-document.getElementById('restore-site-timezone').addEventListener('click', () => changeTimezone('inherit'));
-
-const editSiteTimezone = document.getElementById('edit-site-timezone');
-editSiteTimezone.hidden = !timezoneSupported;
-editSiteTimezone.addEventListener('click', () => {
-  try {
-    const host = normalizedHost(profileForm.elements.host.value);
-    if (timezoneForm.elements.host.value !== host) {
-      timezoneForm.elements.timezone.value = '';
-      timezoneStatus.textContent = '';
-    }
-    timezoneForm.elements.host.value = host;
-    timezonePanel.open = true;
-    timezoneForm.elements.timezone.focus();
-  } catch (error) {
-    reportError(error);
-    profileForm.elements.host.focus();
-  }
+resetZone.addEventListener('click', () => {
+  if (busy) return;
+  zoneInput.value = '';
+  updateEditor();
+  timezoneStatus.textContent = tr('editor_timezone_cleared');
+  zoneInput.focus();
 });
 
 useLanguage?.addEventListener('click', () => {
@@ -233,9 +288,10 @@ useLanguage?.addEventListener('click', () => {
     profileForm.elements.languageMode.value = 'manual';
     profileForm.elements.language.value = language;
     updateLanguageField(profileForm);
+    updateEditor();
     profileForm.elements[profileForm.elements.host.readOnly ? 'languageChoice' : 'host'].focus();
   };
-  if (location.hash === '#site-profiles') copyToEditor();
+  if (location.hash.split('?')[0] === '#site-profiles') copyToEditor();
   else {
     window.addEventListener('hashchange', () => requestAnimationFrame(copyToEditor), { once: true });
     location.hash = 'site-profiles';
@@ -243,7 +299,14 @@ useLanguage?.addEventListener('click', () => {
 });
 
 function updateRegionalToggle() {
-  regionalToggle.disabled = busy || !snapshot || (!snapshot.regionalEnabled && !currentPolicy?.siteRules);
+  const canEdit = !document.getElementById('regional-extended-choice').hidden;
+  regionalExtended.disabled = busy || !canEdit;
+  saveCoverage.hidden = !canEdit || !snapshot?.regionalEnabled || !snapshot.regionalTimezoneConsent
+    || regionalExtended.checked === Boolean(snapshot.regionalExtendedTimezone);
+  saveCoverage.disabled = busy || saveCoverage.hidden;
+  regionalZones.disabled = busy || !snapshot || !currentPolicy?.siteRules;
+  regionalToggle.disabled = busy || !snapshot || (!snapshot.regionalEnabled && !currentPolicy?.siteRules
+    && latestReply?.regionalStatus !== 'cleanup_pending');
 }
 
 function setBusy(value) {
@@ -256,11 +319,19 @@ function setBusy(value) {
 function renderProfiles() {
   const list = document.getElementById('profile-list');
   list.replaceChildren();
-  const rows = siteRows(snapshot.profiles, assignments);
+  // An interrupted reset has already removed the saved profile. Keep the
+  // cleanup action reachable without creating another stored exception.
+  const profiles = new Map(snapshot.profiles.map(profile => [profile.host, profile]));
+  for (const host of snapshot.pendingTimezones ?? []) {
+    if (!profiles.has(host)) profiles.set(host, { host, languageMode: 'inherit', includeSubdomains: false });
+  }
+  const rows = siteRows([...profiles.values()], assignments);
   const filter = profileFilter.value || 'all';
   const unavailable = !assignments && ['primary', 'secondary'].includes(filter);
   const matches = filterSites(rows, filter, profileSearch.value);
   const status = document.getElementById('site-assignments-status');
+  document.getElementById('regional-card').hidden = !profileForm.hidden || (!currentPolicy && !snapshot.regionalEnabled
+    && latestReply?.regionalStatus !== 'cleanup_pending');
   status.hidden = Boolean(assignments && assignmentsCurrent && !assignments.omitted);
   status.textContent = tr(!assignments ? 'sites_assignments_unavailable'
     : !assignmentsCurrent ? 'sites_assignments_stale' : 'sites_assignments_partial', String(assignments?.omitted ?? 0));
@@ -275,14 +346,26 @@ function renderProfiles() {
     const sources = document.createElement('span');
     sources.textContent = [
       ...channels.map(channel => tr(`sites_${channel}`)),
-      ...(profile ? [tr('site_local_override'), tr(profile.includeSubdomains ? 'list_subdomains' : 'list_exact')] : []),
+      ...(profile ? [tr('site_local_override')] : []),
     ].join(' · ');
     description.append(host, sources);
-    if (profile) {
+    if (profile && profile.languageMode !== 'inherit') {
       const mode = document.createElement('span');
       mode.textContent = profile.languageMode === 'manual' ? tr('list_manual', languageName(profile.language))
         : tr(`mode_${profile.languageMode}`);
+      mode.textContent += ' · ' + tr(profile.includeSubdomains ? 'list_subdomains' : 'list_exact');
       description.append(mode);
+    }
+    if (profile?.timezone) {
+      const zone = document.createElement('span');
+      const status = !localTimezones?.available ? 'popup_summary_unavailable'
+        : localTimezones.registeredHosts.includes(hostname) ? 'popup_summary_registered' : 'popup_summary_pending';
+      zone.textContent = [tr('timezone'), profile.timezone, tr('list_exact'), tr(status)].join(' · ');
+      description.append(zone);
+    } else if (snapshot.pendingTimezones?.includes(hostname)) {
+      const pending = document.createElement('span');
+      pending.textContent = tr('timezone_removal_pending');
+      description.append(pending);
     }
     const edit = document.createElement('button');
     edit.type = 'button';
@@ -299,7 +382,7 @@ function renderProfiles() {
     remove.textContent = tr('restore_inheritance');
     remove.setAttribute('aria-label', tr('inherit_host', hostname));
     remove.hidden = !profile;
-    remove.addEventListener('click', () => deleteProfile(hostname));
+    remove.addEventListener('click', () => deleteProfile(profile));
     item.append(description, edit, remove);
     list.append(item);
   }
@@ -308,19 +391,35 @@ function renderProfiles() {
 function openEditor(profile, trigger, hostname = profile?.host ?? '', lockHost = Boolean(hostname)) {
   if (busy || !snapshot || !profileForm.hidden) return;
   editorReturnFocus = trigger;
+  editorRevision = snapshot.revision;
+  addProfile.hidden = true;
+  document.getElementById('sites-card').hidden = true;
+  document.getElementById('regional-card').hidden = true;
+  zoneInput.value = profile?.timezone || '';
+  siteExtended.checked = profile?.extendedTimezone === true;
+  timezoneStatus.textContent = '';
   const host = profileForm.elements.host;
   host.readOnly = lockHost;
-  writeProfile(profileForm, profile ?? { host: hostname, languageMode: 'manual', language: '', includeSubdomains: false });
+  writeProfile(profileForm, profile ?? { host: hostname, languageMode: 'inherit', language: '', includeSubdomains: false });
   document.getElementById('site-editor-title').textContent = tr(profile ? 'edit_host' : 'add_site_profile', profile?.host);
   profileForm.hidden = false;
   addProfile.setAttribute('aria-expanded', 'true');
   renderRegion().catch(reportError);
+  profileForm.scrollIntoView({ block: 'nearest' });
   (lockHost ? profileForm.elements.languageMode : host).focus();
 }
 
 function closeEditor() {
+  regionSequence++;
   profileForm.hidden = true;
   profileForm.reset();
+  addProfile.hidden = false;
+  document.getElementById('sites-card').hidden = false;
+  document.getElementById('regional-card').hidden = !currentPolicy && !snapshot.regionalEnabled
+    && latestReply?.regionalStatus !== 'cleanup_pending';
+  if (globalThis.location?.hash?.startsWith('#site-profiles?')) {
+    globalThis.history?.replaceState(null, '', '#site-profiles');
+  }
   addProfile.setAttribute('aria-expanded', 'false');
   (editorReturnFocus?.isConnected ? editorReturnFocus : addProfile).focus();
   editorReturnFocus = null;
@@ -331,10 +430,25 @@ document.getElementById('cancel-profile').addEventListener('click', closeEditor)
 profileSearch.addEventListener('input', () => { if (snapshot) renderProfiles(); });
 profileFilter.addEventListener('change', () => { if (snapshot) renderProfiles(); });
 
+function updateWebRtcControls(reply) {
+  const { webRtc, pendingWebRtc } = reply.state;
+  const restoring = pendingWebRtc && !webRtc?.enabled;
+  webRtcForm.hidden = !reply.capabilities.webRtc;
+  document.getElementById('webrtc-restore').hidden = !(webRtc?.enabled || webRtc?.owned || restoring);
+  if (reply.capabilities.webRtc && restoring && !webRtc?.owned) {
+    const status = document.getElementById('webrtc-state');
+    status.textContent = tr('pending_changes');
+    status.dataset.tone = 'warning';
+  } else {
+    renderWebRtc(reply);
+  }
+}
+
 async function refresh() {
   const sequence = connectionRequest;
   const reply = await request({ type: 'getState' });
   snapshot = reply.state;
+  localTimezones = reply.localTimezones;
   if (sequence === connectionRequest) {
     renderConnection(reply);
     renderPolicy(reply);
@@ -344,16 +458,13 @@ async function refresh() {
   globalForm.elements.languageMode.querySelector('option[value="route"]').hidden = snapshot.global.languageMode !== 'route';
   globalForm.elements.language.value = snapshot.global.language || '';
   updateLanguageField(globalForm);
-  const webRtcSupported = reply.capabilities.webRtc;
-  renderWebRtc(reply);
-  webRtcForm.hidden = !webRtcSupported;
-  document.getElementById('webrtc-restore').hidden = !(snapshot.webRtc?.enabled || snapshot.webRtc?.owned);
+  updateWebRtcControls(reply);
   renderProfiles();
 }
 
-async function finishMutation(message, successKey) {
+async function finishMutation(message, successKey, revision = snapshot.revision) {
   try {
-    await request({ ...message, baseRevision: snapshot.revision, confirmed: true });
+    await request({ ...message, baseRevision: revision, confirmed: true });
   } catch (error) {
     await refresh().catch(() => {});
     throw error;
@@ -362,21 +473,36 @@ async function finishMutation(message, successKey) {
   setNotice(successKey, 'success');
 }
 
-regionalToggle.addEventListener('click', async () => {
-  if (!snapshot || busy || regionalToggle.disabled) return;
-  const enabled = !snapshot.regionalEnabled
-    || Boolean(currentPolicy?.siteRules && !currentPolicy.siteRules.defaultRoute && !snapshot.regionalHostConsent);
+async function setRegionalProfile(enabled, confirmTimezone = false) {
+  if (!snapshot || busy) return;
+  const extended = confirmTimezone && enabled && !regionalExtended.disabled ? regionalExtended.checked : undefined;
+  const revision = snapshot.revision;
   setBusy(true);
   try {
     if (enabled && !await api.permissions.request({ origins: ['*://*/*'] })) {
       throw new Error('permission_denied');
     }
-    await finishMutation({ type: 'setRegionalProfile', enabled }, 'saved_reload');
+    await finishMutation({ type: 'setRegionalProfile', enabled, ...(packagedTimezones && { confirmTimezone }),
+      ...(extended !== undefined && { extendedTimezone: extended }) }, 'saved_reload', revision);
   } catch (error) {
     reportError(error);
   } finally {
     setBusy(false);
   }
+}
+
+regionalExtended.addEventListener('change', updateRegionalToggle);
+saveCoverage.addEventListener('click', () => {
+  if (!saveCoverage.hidden && !saveCoverage.disabled) return setRegionalProfile(true, true);
+});
+regionalZones.addEventListener('click', () => {
+  if (!regionalZones.hidden && !regionalZones.disabled) return setRegionalProfile(true, true);
+});
+regionalToggle.addEventListener('click', () => {
+  if (!snapshot || regionalToggle.disabled) return;
+  const enabled = latestReply?.regionalStatus !== 'cleanup_pending' && (!snapshot.regionalEnabled
+    || Boolean(currentPolicy?.siteRules && !currentPolicy.siteRules.defaultRoute && !snapshot.regionalHostConsent));
+  return setRegionalProfile(enabled, enabled && !snapshot.regionalEnabled);
 });
 
 async function refreshConnection() {
@@ -419,20 +545,61 @@ document.getElementById('connect-nrr').addEventListener('click', async event => 
 
 document.getElementById('disconnect-nrr').addEventListener('click', async () => {
   connectionIntent += 1;
+  lastNrrTimezone = null;
   try {
     const reply = await request({ type: 'disconnectNrr', confirmed: true });
     if (reply.regionalState && snapshot) Object.assign(snapshot, reply.regionalState);
-    lastNrrTimezone = null;
     renderPolicy({});
     await refreshConnection();
   } catch (error) {
+    await refresh().catch(() => {});
     reportError(error);
   }
 });
 
+let registrationRequest = 0;
+async function refreshRegistrations() {
+  if (!snapshot || busy || document.hidden) return;
+  const sequence = ++registrationRequest;
+  const before = snapshot;
+  const reply = await request({ type: 'getState' });
+  if (sequence !== registrationRequest || before !== snapshot || busy) return;
+  // Never refill a draft or advance its base revision on a permission change.
+  localTimezones = reply.localTimezones;
+  updateWebRtcControls(reply);
+  if (reply.state.revision !== snapshot.revision) {
+    localTimezones = { ...localTimezones, registeredHosts: [] };
+    reportError('conflict');
+  } else {
+    snapshot.pending = reply.state.pending;
+    document.getElementById('pending').hidden = !snapshot.pending;
+  }
+  renderProfiles();
+}
+
+function permissionsChanged() {
+  void refreshTimezonePermission();
+  refreshRegistrations().catch(reportError);
+}
+api.permissions?.onAdded?.addListener(permissionsChanged);
+api.permissions?.onRemoved?.addListener(change => {
+  if (change?.permissions?.includes('nativeMessaging')) {
+    // Invalidate pending replies as well as the copy action, without resetting a draft.
+    connectionIntent += 1;
+    connectionRequest += 1;
+    if (snapshot) {
+      const cleared = { integration: 'disconnected', state: snapshot,
+        regionalStatus: snapshot.regionalEnabled ? 'waiting' : 'off' };
+      renderConnection(cleared);
+      renderPolicy(cleared);
+      renderProfiles();
+    }
+  }
+  permissionsChanged();
+});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
-    void refreshTimezonePermission();
+    permissionsChanged();
     if (snapshot) refreshConnection().catch(() => {});
   }
 });
@@ -455,7 +622,7 @@ globalForm.addEventListener('submit', async event => {
   setBusy(true);
   try {
     const global = { languageMode: globalForm.elements.languageMode.value, language: globalForm.elements.language.value.trim() };
-    if (global.languageMode === 'manual') {
+    if (['manual', 'route'].includes(global.languageMode)) {
       if (!await api.permissions.request({ origins: ['*://*/*'] })) throw new Error('permission_denied');
     }
     await finishMutation({ type: 'saveGlobal', global }, 'saved_reload');
@@ -468,18 +635,52 @@ globalForm.addEventListener('submit', async event => {
 
 profileForm.addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy || !snapshot) return;
+  if (busy || !snapshot || profileForm.hidden) return;
   setBusy(true);
   try {
+    if (editorRevision !== snapshot.revision) throw new Error('conflict');
     const profile = readProfile(profileForm);
-    if (!profileForm.elements.host.readOnly && snapshot.profiles.some(item => item.host === profile.host)) {
-      throw new Error('profile_exists');
-    }
-    if (profile.languageMode === 'manual') {
-      if (!await api.permissions.request({ origins: originsFor(profile) })) throw new Error('permission_denied');
-    }
+    profile.host = normalizeHost(profile.host);
+    const existing = snapshot.profiles.find(item => item.host === profile.host);
+    if (!profileForm.elements.host.readOnly && existing) throw new Error('profile_exists');
     const inherited = profile.languageMode === 'inherit';
-    await finishMutation(inherited ? { type: 'deleteProfile', host: profile.host } : { type: 'saveProfile', profile }, inherited ? 'inherited_reload' : 'saved_reload');
+    if (inherited) profile.includeSubdomains = false;
+    const value = zoneInput.value.trim();
+    const timezone = value ? normalizeTimezone(value) : null;
+    const reset = inherited && !timezone;
+    const pending = snapshot.pendingTimezones?.includes(profile.host);
+    if (reset && !existing && !pending) throw new Error('empty_profile');
+    if (reset && !globalThis.confirm(tr('editor_reset_confirm', profile.host))) return;
+
+    // Keep an unchanged zone independent of language edits, even after revocation.
+    const languageChanged = profile.languageMode !== (existing?.languageMode ?? 'inherit')
+      || (!inherited && (existing?.includeSubdomains !== profile.includeSubdomains
+        || (profile.languageMode === 'manual' && existing?.language !== profile.language)));
+    const retryZone = timezone && !languageChanged && !localTimezones?.registeredHosts.includes(profile.host);
+    const extended = Boolean(timezone && packagedTimezones && siteExtended.checked);
+    if (timezone !== (existing?.timezone ?? null) || retryZone || (pending && !timezone)
+        || extended !== Boolean(existing?.extendedTimezone)) {
+      profile.timezone = timezone;
+      if (extended) profile.extendedTimezone = true;
+    }
+    if (profile.timezone && (!timezoneSupported || !timezoneScripts(api))) {
+      if (packagedTimezones) throw new Error('timezone_packaged_unavailable');
+      if (isYandex) {
+        timezoneStatus.textContent = tr('site_timezone_application_unavailable');
+        return;
+      }
+      throw new Error('timezone_permission_required');
+    }
+    const languageGrant = ['manual', 'route'].includes(profile.languageMode)
+      && (languageChanged || !Object.hasOwn(profile, 'timezone'));
+    if (languageGrant || profile.timezone) {
+      // A subdomain grant for language already covers the exact host for the zone.
+      const origins = originsFor({ host: profile.host, includeSubdomains: languageGrant && profile.includeSubdomains });
+      if (!await api.permissions.request({ origins })) throw new Error('permission_denied');
+    }
+    const message = reset ? { type: existing?.timezone || pending ? 'deleteSiteOverrides' : 'deleteProfile', host: profile.host }
+      : { type: 'saveProfile', profile };
+    await finishMutation(message, reset ? 'editor_restored' : 'editor_saved', editorRevision);
     closeEditor();
   } catch (error) {
     reportError(error);
@@ -488,11 +689,12 @@ profileForm.addEventListener('submit', async event => {
   }
 });
 
-async function deleteProfile(host) {
-  if (busy || !snapshot || !globalThis.confirm(tr('inherit_confirm'))) return;
+async function deleteProfile(profile) {
+  if (busy || !snapshot || !profile || !globalThis.confirm(tr('editor_reset_confirm', profile.host))) return;
   setBusy(true);
   try {
-    await finishMutation({ type: 'deleteProfile', host }, 'inherited_reload');
+    const withZone = profile.timezone || snapshot.pendingTimezones?.includes(profile.host);
+    await finishMutation({ type: withZone ? 'deleteSiteOverrides' : 'deleteProfile', host: profile.host }, 'editor_restored');
   } catch (error) {
     reportError(error);
   } finally {
@@ -543,7 +745,19 @@ for (const id of ['theme', 'font']) {
 
 updateLanguageField(profileForm);
 void refreshTimezonePermission();
-refresh().catch(error => {
+refresh().then(() => {
+  const hash = globalThis.location?.hash ?? '';
+  if (!hash.startsWith('#site-profiles?')) return;
+  const raw = new URLSearchParams(hash.slice(hash.indexOf('?') + 1)).get('host');
+  if (!raw) return;
+  try {
+    const host = normalizeHost(raw);
+    openEditor(snapshot.profiles.find(item => item.host === host), addProfile, host, true);
+    if (timezoneSupported) zoneInput.focus();
+  } catch (error) {
+    reportError(error);
+  }
+}).catch(error => {
   reportError(error);
   setBusy(true);
 });

@@ -333,6 +333,12 @@ pub struct PolicyLocalNetworkSource {
 }
 
 impl PolicyLocalNetworkSource {
+    /// Read the planner's configured answers without changing them. The
+    /// caller must separately check the backing store for read failures.
+    pub(crate) fn managed_answers(&self, sid: &str) -> LocalNetworkPolicy {
+        (self.answers)(sid)
+    }
+
     pub fn new(
         routes: Arc<dyn RouteTablePort>,
         adapters: Arc<dyn AdapterEventSource>,

@@ -16,12 +16,6 @@ enum Access {
     Write,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Permit,
-    Block,
-}
-
 trait TransactionEngine {
     fn begin(&mut self, access: Access) -> Result<(), PlatformError>;
     fn commit(&mut self) -> Result<(), PlatformError>;
@@ -174,7 +168,7 @@ impl<'a> Layout<'a> {
         match self {
             Self::Legacy => SUBLAYER_KEY,
             Self::Bound(_) => v2::SUBLAYER,
-            Self::Batch { .. } => batch::SUBLAYER,
+            Self::Batch { .. } => super::bound_batch::SUBLAYER,
         }
     }
 

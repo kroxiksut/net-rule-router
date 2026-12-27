@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "nft_managed_policy_readback"
+path = "fuzz_targets/nft_managed_policy_readback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "managed_transition_manifest"
 path = "fuzz_targets/managed_transition_manifest.rs"
 test = false
@@ -402,6 +409,13 @@ bench = false
 [[bin]]
 name = "hosts_content"
 path = "fuzz_targets/hosts_content.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wintun_ingress"
+path = "fuzz_targets/wintun_ingress.rs"
 test = false
 doc = false
 bench = false

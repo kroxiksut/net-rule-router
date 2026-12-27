@@ -1,14 +1,43 @@
 {
+  "extension_version": { "message": "Extension version" },
+  "popup_summary_title": { "message": "Site summary" },
+  "popup_summary_edit_site": { "message": "Edit site" },
+  "popup_summary_permission": { "message": "Permission required" },
+  "popup_summary_assignment": { "message": "NRR rule" },
+  "popup_summary_unknown": { "message": "Assignment unknown" },
+  "popup_summary_edit_language": { "message": "Edit language" },
+  "popup_summary_edit_timezone": { "message": "Edit time zone" },
+  "popup_summary_reset": { "message": "Reset language" },
+  "popup_summary_preview": { "message": "Inherited language — $1 · $2. The time zone stays unchanged." },
+  "popup_summary_coverage": { "message": "Reload after changes. Language affects request headers. The time zone affects date and time formatting. The system clock stays unchanged." },
+  "popup_summary_unverified": { "message": "This summary shows settings. It cannot confirm the network path or what the page sees." },
+  "popup_summary_registered": { "message": "Script registered" },
+  "popup_summary_unavailable": { "message": "Time zone changes unavailable" },
+  "site_timezone_packaged": { "message": "A saved time zone overrides NRR for this site. Clear the field and save to inherit the active NRR profile or browser time. Reload the page after changes." },
+  "regional_profile_add_timezone": { "message": "Enable automatic time zone" },
+  "regional_profile_timezone_confirmation": { "message": "Your previous choice applies to language. Confirm to also use the NRR time zone on sites assigned to the additional connection." },
+  "regional_profile_missing_rules": { "message": "NRR sent a time zone without site rules. You can copy the time zone to a site manually." },
+  "regional_profile_cleanup_pending": { "message": "The browser has not confirmed removal of the shared rules. Retry, then reload the sites." },
+  "regional_profile_retry_cleanup": { "message": "Retry removing shared rules" },
+  "timezone_removal_pending": { "message": "Time zone removal is unconfirmed. Edit the site and save again with an empty time zone field." },
+  "error_timezone_packaged_unavailable": { "message": "This browser cannot apply a site time zone. Language can still be set separately." },
+  "error_timezone_registration_failed": { "message": "The browser did not confirm the time zone change. Check site access and save again." },
+  "error_timezone_file_unavailable": { "message": "This time zone is missing from the installed extension. Choose another city or update the extension." },
+  "popup_summary_pending": { "message": "Application pending" },
   "nrr_policy_timezone_received": { "message": "Time zone from NRR: $1." },
-  "site_timezone_title": { "message": "Time zone for one site" },
+  "site_timezone_title": { "message": "Time zone for this site only" },
   "site_timezone_permission_on": { "message": "User scripts available. Partial formatting coverage." },
   "site_timezone_permission_off": { "message": "User scripts unavailable. Changing the time zone requires browser permission." },
+  "site_timezone_application_unavailable": { "message": "Time zone application is unavailable here. The browser does not currently expose user scripts to this extension." },
+  "site_timezone_permission_help_yandex": { "message": "Open the extension details in Yandex Browser. If a user scripts setting is available, enable it and return here." },
   "site_timezone_permission_help": { "message": "Enable Allow User Scripts in this extension's details, then return here. If it is already enabled, reload this page." },
   "site_timezone_open_permissions": { "message": "Open extension permissions" },
   "site_timezone_permissions_link": { "message": "Copy this address into the browser's address bar" },
-  "site_timezone_help": { "message": "Changes default Intl date and time formatting in the main page for this exact host. Other sites, frames, workers, and local-time Date methods keep their own settings. Reload the page after applying or restoring." },
+  "site_timezone_help": { "message": "By default the time zone applies only to Intl formatting in the main page. Sites using explicit zones, local Date calculations or background workers may show a different time. Reload after changes." },
+  "timezone_extended": { "message": "Also format dates with Date and on embedded pages from this site" },
+  "timezone_extended_help": { "message": "Only pages with the same scheme, host and port are included. Explicit zones, time calculations and background workers stay unchanged." },
   "site_timezone_from_nrr": { "message": "Copy time zone from NRR" },
-  "site_timezone_input_help": { "message": "Enter a time zone such as Europe/Paris, or copy it from NRR." },
+  "site_timezone_input_help": { "message": "Choose a city or enter a zone such as Europe/Paris. Leave blank to inherit." },
   "site_timezone_copied": { "message": "Copied into the field: $1. Select Save and apply." },
   "site_timezone_last_received": { "message": "Last time zone received from NRR: $1. Check the local component again to refresh it." },
   "site_timezone_saved": { "message": "Time zone saved for this host. Reload the tab to apply it to Intl date and time formatting." },
@@ -50,7 +79,7 @@
   "global_primary_pending": { "message": "The main connection profile from NetRuleRouter is not yet available here. The default uses your browser settings." },
   "add_site_profile": { "message": "Add site" },
   "cancel_site_profile": { "message": "Cancel" },
-  "search_site_profiles": { "message": "Find a site" },
+  "search_site_profiles": { "message": "Find by site, language code or time zone" },
   "no_site_profile_matches": { "message": "No matching sites." },
   "error_profile_exists": { "message": "This site already has a profile. Choose Edit in the site list." },
   "nrr_policy_country_manual": { "message": "Country selected in NRR: $1. The extension cannot apply it, and the actual exit country is unverified." },
@@ -62,7 +91,7 @@
   "nrr_remember_mismatch": { "message": "Keep and remember" },
   "nrr_site_exit_unknown": { "message": "NRR has not verified the exit region for this site. Manual profiles remain available." },
   "nrr_secondary_policy": { "message": "Received from NRR · additional connection" },
-  "nrr_secondary_policy_help": { "message": "Save a change in the site profile to apply it to that site." },
+  "nrr_secondary_policy_help": { "message": "In Sites, enable the shared NRR profile when rules are available, or copy a setting to one site and save it." },
   "nrr_policy_language": { "message": "Language: $1" },
   "nrr_policy_language_unresolved": { "message": "NRR has no explicit language value to apply." },
   "nrr_policy_timezone_unavailable": { "message": "Time zone: $1. This extension cannot apply it." },
@@ -132,7 +161,7 @@
     "message": "Website language"
   },
   "mode_inherit": {
-    "message": "Restore inheritance (remove this profile)"
+    "message": "Inherit language"
   },
   "mode_global_inherit": {
     "message": "Inherited (no override)"
@@ -142,7 +171,7 @@
     "placeholders": { "host": { "content": "$1" }, "value": { "content": "$2" } }
   },
   "scope_inherited": {
-    "message": "Remove the saved profile for $VALUE$. The nearest broader site profile or global profile will apply.",
+    "message": "Use the inherited language for $VALUE$. The time zone is independent.",
     "placeholders": { "value": { "content": "$1" } }
   },
   "mode_system": {
@@ -152,10 +181,10 @@
     "message": "Choose language"
   },
   "mode_route": {
-    "message": "Follow route"
+    "message": "Language of the additional connection"
   },
   "mode_route_unavailable": {
-    "message": "Follow route — unavailable"
+    "message": "Additional connection unavailable"
   },
   "language_tag": {
     "message": "Language tag"
@@ -222,10 +251,10 @@
     "message": "Saved. Reload matching pages for new HTTP requests to use this choice."
   },
   "inherited_reload": {
-    "message": "The explicit profile was removed. The broader site profile or global profile now applies. Reload the page."
+    "message": "Language inheritance restored. Reload the page."
   },
   "inherit_confirm": {
-    "message": "Remove this explicit profile? The nearest broader site profile or global profile will apply to its scope."
+    "message": "Restore the inherited language for this site? Its time zone will stay the same."
   },
   "unsupported_page": {
     "message": "Open an HTTP or HTTPS website"
@@ -237,7 +266,7 @@
     "message": "Global browser profile"
   },
   "global_description": {
-    "message": "Used for websites without an explicit profile. Route-based NRR profiles will be available with the desktop connection."
+    "message": "Sets the default language for sites without a matching local or NRR language rule."
   },
   "scope_global": {
     "message": "Scope — all HTTP and HTTPS websites in this browser profile."
@@ -249,7 +278,7 @@
     "message": "Enter a hostname such as meet.example.com, without a URL path or port."
   },
   "system_override_help": {
-    "message": "Browser default stops language inheritance for this scope. Removing the profile restores inheritance."
+    "message": "Use the browser language to override other language rules. Inherit to follow them again."
   },
   "clear_form": {
     "message": "New profile"
@@ -419,6 +448,15 @@
   "error_too_many_profiles": {
     "message": "The profile limit has been reached. Remove an unused profile first."
   },
+  "editor_inherit_value": { "message": "Inherited value · $VALUE$", "placeholders": { "value": { "content": "$1" } } },
+  "editor_assignment_pending": { "message": "NRR has not confirmed the connection for this site." },
+  "editor_timezone_cleared": { "message": "The time zone will be inherited after saving." },
+  "editor_reset_timezone": { "message": "Inherit time zone" },
+  "site_language_subdomains": { "message": "Also use this language for subdomains" },
+  "editor_saved": { "message": "Site settings saved. Reload the page to use them." },
+  "editor_restored": { "message": "Site overrides removed. Reload the page to inherit settings." },
+  "editor_reset_confirm": { "message": "Remove local overrides for $VALUE$ and restore inheritance for language and time zone?", "placeholders": { "value": { "content": "$1" } } },
+  "error_empty_profile": { "message": "Choose a language setting or a time zone for this site." },
   "error_untrusted_sender": {
     "message": "The request did not come from this extension's settings."
   }

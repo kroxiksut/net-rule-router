@@ -4,6 +4,14 @@
 use super::*;
 
 impl SecondaryRouteCoordinator {
+    /// Read the route ledger for managed-policy capture without changing routes.
+    pub fn managed_route_ownership(
+        &self,
+        rows: &[RouteEntry],
+    ) -> Result<crate::route_reconciler::ManagedRouteOwnership, String> {
+        self.reconciler.managed_route_ownership(rows)
+    }
+
     /// The subnets that belong to the ADDITIONAL route itself — the tunnel's own
     /// interior.
     ///

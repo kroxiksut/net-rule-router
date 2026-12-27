@@ -348,7 +348,7 @@ impl RulesAnchor {
     /// Records the database as it is now, for every principal: what an
     /// administrator's acknowledgement accepts.
     pub fn re_record(&self, conn: &Mutex<Connection>) -> Result<(), String> {
-        self.re_record_inner(conn, None, None)
+        self.re_record_inner(conn, None, None, || ())
     }
 
     pub fn re_record_checked(
@@ -356,23 +356,25 @@ impl RulesAnchor {
         conn: &Mutex<Connection>,
         expected: &ActiveSet,
     ) -> Result<(), String> {
-        self.re_record_inner(conn, Some(expected), None)
+        self.re_record_inner(conn, Some(expected), None, || ())
     }
 
-    pub(crate) fn re_record_ctl_checked(
+    pub(crate) fn re_record_ctl_checked<T>(
         &self,
         conn: &Mutex<Connection>,
         expected: &nrr_shared::ipc_payloads::CtlActiveRules,
-    ) -> Result<(), String> {
-        self.re_record_inner(conn, None, Some(expected))
+        commit: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.re_record_inner(conn, None, Some(expected), commit)
     }
 
-    fn re_record_inner(
+    fn re_record_inner<T>(
         &self,
         conn: &Mutex<Connection>,
         expected: Option<&ActiveSet>,
         ctl_expected: Option<&nrr_shared::ipc_payloads::CtlActiveRules>,
-    ) -> Result<(), String> {
+        commit: impl FnOnce() -> T,
+    ) -> Result<T, String> {
         let mut state = self.lock();
         if state.every_in_flight > 0 || !state.in_flight.is_empty() {
             return Err("rules changes are in flight".into());
@@ -410,7 +412,8 @@ impl RulesAnchor {
         if result.is_err() {
             state.record = previous;
         }
-        result
+        // A rules change cannot acquire its anchor lease before commit returns.
+        result.map(|()| commit())
     }
 
     /// Principals whose active rules moved since the service last recorded

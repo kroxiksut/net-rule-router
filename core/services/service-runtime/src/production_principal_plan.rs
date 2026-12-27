@@ -146,6 +146,7 @@ pub struct SuppliedPlanInputs {
 
 /// Policy-specific inputs to the supplied calculation. An empty set or an
 /// absent optional source represents a captured absence, never an unknown read.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuppliedPlanFacts {
     pub principal: UserPrincipal,
     pub known_tunnel_servers: Vec<std::net::IpAddr>,
@@ -153,6 +154,177 @@ pub struct SuppliedPlanFacts {
     pub service_account_dns: Option<Vec<std::net::IpAddr>>,
     pub dns_via_secondary: Option<bool>,
     pub local_networks: Option<crate::route_coordinator::LocalNetworkPolicy>,
+}
+
+impl ProductionPrincipalPlanSource {
+    /// Read the planner's inputs without publishing a plan or updating its
+    /// caches. A caller must separately attest route ownership and the route
+    /// table owner's selection, and must not hold the state database mutex.
+    pub(crate) fn read_managed_phase_facts(
+        &self,
+        connection: &rusqlite::Connection,
+        principal: &UserPrincipal,
+        policy: &PerSidPolicySnapshot,
+        routes: &[nrr_platform_api::RouteEntry],
+        adapters: &[nrr_platform_api::adapters::AdapterInfo],
+        kernel_peers: &[std::net::IpAddr],
+    ) -> Result<SuppliedPlanFacts, String> {
+        use nrr_storage::vpn_bootstrap_endpoints::{
+            VpnBootstrapEndpointsRepository, MACHINE_SCOPE,
+        };
+        use std::collections::BTreeSet;
+        use std::net::IpAddr;
+
+        let sid = principal.as_stored();
+        if self.policy.load_for_sid(sid).as_ref() != Some(policy) {
+            return Err("live routing policy differs from the captured policy".into());
+        }
+        let dns_via_secondary = self
+            .dns_via_secondary
+            .as_ref()
+            .map(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if dns_via_secondary == Some(true) {
+            return Err("managed DNS through secondary requires independent phase evidence".into());
+        }
+        let service_account_dns = match self.service_accounts.as_ref() {
+            Some(read) => {
+                let addresses = read();
+                if addresses.is_empty()
+                    || addresses.len() > 4096
+                    || addresses
+                        .iter()
+                        .any(|ip| ip.is_unspecified() || ip.is_multicast())
+                {
+                    return Err("service-account DNS addresses are unavailable or invalid".into());
+                }
+                Some(addresses)
+            }
+            None => None,
+        };
+
+        // The ordinary gateway reader may populate its cache and hides store
+        // failures. Require an already loaded entry and compare it to a
+        // successful independent store read instead.
+        let gateways = crate::vpn_gateway_confirm::global_vpn_gateways()
+            .confirmed_snapshot_if_loaded(sid)
+            .ok_or("confirmed VPN gateway state has not been loaded")?;
+        let mut confirmed_vpn_gateways = gateways
+            .iter()
+            .map(|gateway| gateway.address.parse::<IpAddr>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid cached VPN gateway")?;
+        let stored_gateways = nrr_storage::VpnGatewayConfirmationsRepository::new(connection)
+            .load_for_sid(sid)
+            .map_err(|error| error.to_string())?;
+        let stored_set: BTreeSet<_> = stored_gateways.iter().map(|g| g.address).collect();
+        let cached_set: BTreeSet<_> = confirmed_vpn_gateways.iter().copied().collect();
+        if stored_set != cached_set || cached_set.len() != confirmed_vpn_gateways.len() {
+            return Err("cached and stored VPN gateway addresses differ".into());
+        }
+        confirmed_vpn_gateways.sort_unstable();
+
+        let repo = VpnBootstrapEndpointsRepository::new(connection);
+        let mut persisted = repo.load_ips(sid).map_err(|error| error.to_string())?;
+        if persisted.is_empty() && sid != MACHINE_SCOPE {
+            persisted = repo
+                .load_ips(MACHINE_SCOPE)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut known_tunnel_servers = Vec::new();
+        match self.tunnel_servers.as_ref() {
+            Some(sources) => {
+                let cached_peers = sources
+                    .pass_peers
+                    .lock()
+                    .map_err(|_| "tunnel peer cache is unavailable")?
+                    .clone()
+                    .ok_or("tunnel peer cache has not been observed")?;
+                let observed: BTreeSet<_> = kernel_peers.iter().copied().collect();
+                let cached: BTreeSet<_> = cached_peers.iter().copied().collect();
+                if observed != cached {
+                    return Err(
+                        "cached tunnel peers differ from the live kernel observation".into(),
+                    );
+                }
+                let mut held = sources.memory.snapshot_for(sid);
+                held.sort_unstable();
+                persisted.sort_unstable();
+                if held != persisted {
+                    return Err("remembered tunnel servers differ from storage".into());
+                }
+                let live = collect_exemptions(
+                    routes,
+                    adapters,
+                    policy.primary.as_ref().map(|b| b.display_name.as_str()),
+                    policy.secondary.as_ref().map(|b| b.display_name.as_str()),
+                )
+                .server_ips;
+                let live: Vec<_> = live
+                    .into_iter()
+                    .chain(cached_peers.iter().filter_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(*v4),
+                        IpAddr::V6(_) => None,
+                    }))
+                    .collect();
+                known_tunnel_servers.extend(cached_peers.iter().copied());
+                known_tunnel_servers.extend(
+                    sources
+                        .memory
+                        .snapshot_after_observing(sid, &live)
+                        .into_iter()
+                        .map(IpAddr::V4),
+                );
+            }
+            None if !kernel_peers.is_empty() || !persisted.is_empty() => {
+                return Err("tunnel server planning source is unavailable".into());
+            }
+            None => {}
+        }
+
+        // Read storage strictly before consulting the existing callback, whose
+        // normal fallback for a failed read is an empty policy.
+        let stored_local =
+            nrr_storage::local_network_rules::LocalNetworkRulesRepository::new(connection)
+                .list_for_sid(sid)
+                .map_err(|error| error.to_string())?;
+        let mut local = crate::route_coordinator::LocalNetworkPolicy::default();
+        for rule in stored_local {
+            if !rule.adapter.is_empty() {
+                local
+                    .adapter_answers
+                    .push((rule.adapter.clone(), rule.allow));
+            }
+            if let Some(network) = nrr_domain::ipv4_network::Ipv4Network::parse(&rule.cidr) {
+                if rule.allow {
+                    local.allowed.push(network);
+                } else {
+                    local.refused.push(network);
+                }
+            } else if let Some(block) =
+                nrr_shared::ip_block::IpBlock::parse(&rule.cidr).filter(|b| !b.is_ipv4())
+            {
+                local.answers_v6.push((block, rule.allow));
+            } else {
+                return Err("invalid stored local network".into());
+            }
+        }
+        let local_networks = match self.local_networks.as_ref() {
+            Some(source) if source.managed_answers(sid) == local => Some(local),
+            Some(_) => return Err("local network answers differ from storage".into()),
+            None if local != Default::default() => {
+                return Err("local network source is unavailable".into())
+            }
+            None => None,
+        };
+        Ok(SuppliedPlanFacts {
+            principal: principal.clone(),
+            known_tunnel_servers,
+            confirmed_vpn_gateways,
+            service_account_dns,
+            dns_via_secondary,
+            local_networks,
+        })
+    }
 }
 
 struct PlanSourceInputs {

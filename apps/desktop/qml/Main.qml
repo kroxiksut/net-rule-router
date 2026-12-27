@@ -6268,20 +6268,26 @@ ApplicationWindow {
         })
     }
 
-    function refreshManagedPolicyStatus() {
+    function refreshManagedPolicyStatus(completed) {
         var serial = reserveManagedPolicyStatusRead()
         var corr = rpcTransport.rpcManagedPolicyStatusGet()
         if (!corr) {
             managedPolicyStatusAvailable = false
+            if (typeof completed === "function") completed(false, null)
             return
         }
         rpcTransport.registerRpcCallback(corr, function(ok, payload, code, msg) {
-            if (serial !== window._managedPolicyStatusSerial) return
-            if (!ok || Pure.managedPolicyView(payload).mode === "unknown") {
-                window.managedPolicyStatusAvailable = false
+            if (serial !== window._managedPolicyStatusSerial) {
+                if (typeof completed === "function") completed(false, null)
                 return
             }
-            window.adoptManagedPolicyStatus(payload, serial)
+            if (!ok || Pure.managedPolicyView(payload).mode === "unknown") {
+                window.managedPolicyStatusAvailable = false
+                if (typeof completed === "function") completed(false, null)
+                return
+            }
+            var adopted = window.adoptManagedPolicyStatus(payload, serial)
+            if (typeof completed === "function") completed(adopted, adopted ? payload : null)
         })
     }
 

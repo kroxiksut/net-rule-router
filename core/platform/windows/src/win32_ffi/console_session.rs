@@ -8,6 +8,10 @@
 
 #![allow(unsafe_code)]
 
+pub mod managed_census;
+mod managed_principals;
+pub use managed_principals::ManagedWtsPrincipals;
+
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;

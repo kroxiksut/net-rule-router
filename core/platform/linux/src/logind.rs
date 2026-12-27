@@ -32,6 +32,9 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+mod managed_census;
+pub use managed_census::{managed_login_census, ManagedLogindPrincipals};
+
 /// A user with a live login, as logind sees them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUser {

@@ -1,0 +1,369 @@
+//! Execute only journal-pinned plans while the independently verified hold is live.
+
+use nrr_domain::managed_policy::{ManagedPolicyConfiguration, ManagedPolicySnapshot};
+use nrr_domain::user_principal::UserPrincipal;
+use nrr_platform_api::enforcement::EnforcementPlan;
+use nrr_storage::managed_policy_transition::{ManagedPolicyTransition, ManagedTransitionManifest};
+
+use super::{scope_for_attempt, ManagedReleaseAuthorization, ManagedTransitionPort};
+use crate::managed_guard_scope::GuardDestination;
+use crate::managed_policy_manifest;
+
+/// Platform operations required by a managed transition. Implementations must
+/// preserve policies outside the supplied subjects, verify live OS state, and
+/// leave the hold in place on every failure. An apply receipt is insufficient
+/// for `verify_plans`.
+pub trait ManagedExecutionBackend {
+    fn guard_context(&mut self) -> Result<[u8; 32], String>;
+    fn verify_owner(&mut self, owner: &UserPrincipal) -> Result<(), String>;
+    fn validate_scope(&mut self, scope: &[GuardDestination]) -> Result<(), String>;
+    fn hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), String>;
+    fn verify_hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), String>;
+    fn apply_plans(
+        &mut self,
+        target: &ManagedPolicySnapshot,
+        plans: &[EnforcementPlan],
+    ) -> Result<(), String>;
+    fn verify_plans(
+        &mut self,
+        target: &ManagedPolicySnapshot,
+        plans: &[EnforcementPlan],
+    ) -> Result<(), String>;
+    /// Recheck ownership and context at the native removal boundary. A
+    /// failed removal must leave protection in place or report the residue.
+    fn release(
+        &mut self,
+        authorization: &ManagedReleaseAuthorization<'_>,
+        scope: &[GuardDestination],
+    ) -> Result<(), String>;
+}
+
+/// Joins a read-only manifest capture with a platform execution backend.
+/// Construction alone does not install protection or enable the IPC operation.
+pub struct ManagedTransitionRuntime<C, B> {
+    capture: C,
+    backend: B,
+}
+
+impl<C, B> ManagedTransitionRuntime<C, B> {
+    pub fn new(capture: C, backend: B) -> Self {
+        Self { capture, backend }
+    }
+}
+
+fn pinned_plans(
+    manifest: &ManagedTransitionManifest,
+    previous: &ManagedPolicySnapshot,
+    proposed: &ManagedPolicySnapshot,
+    target: &ManagedPolicySnapshot,
+) -> Result<Vec<EnforcementPlan>, String> {
+    let use_proposed = if target == proposed {
+        true
+    } else if target == previous {
+        false
+    } else {
+        return Err("managed execution target is not pinned to the attempt".into());
+    };
+    Ok(managed_policy_manifest::decode(manifest)?
+        .into_iter()
+        .map(|pair| {
+            if use_proposed {
+                pair.proposed
+            } else {
+                pair.previous
+            }
+        })
+        .collect())
+}
+
+impl<C, B: ManagedExecutionBackend> ManagedTransitionRuntime<C, B> {
+    fn check_hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), String> {
+        if scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))? != scope {
+            return Err("managed execution scope differs from the pinned manifest".into());
+        }
+        let expected = *attempt
+            .require_guard_binding()
+            .and_then(|binding| binding.require_platform_context())
+            .map_err(|e| e.to_string())?;
+        if self.backend.guard_context()? != expected {
+            return Err("managed guard context changed".into());
+        }
+        self.backend.verify_hold(attempt, scope)
+    }
+
+    fn plans(
+        attempt: &ManagedPolicyTransition,
+        target: &ManagedPolicySnapshot,
+    ) -> Result<Vec<EnforcementPlan>, String> {
+        pinned_plans(
+            attempt
+                .manifest
+                .as_ref()
+                .ok_or("managed manifest is missing")?,
+            &attempt.previous,
+            &attempt.proposed,
+            target,
+        )
+    }
+}
+
+impl<C, B> ManagedTransitionPort for ManagedTransitionRuntime<C, B>
+where
+    C: FnMut(
+        &ManagedPolicySnapshot,
+        &ManagedPolicyConfiguration,
+    ) -> Result<ManagedTransitionManifest, String>,
+    B: ManagedExecutionBackend,
+{
+    fn capture_guard_context(&mut self) -> Result<[u8; 32], String> {
+        self.backend.guard_context()
+    }
+
+    fn verify_owner(&mut self, owner: &UserPrincipal) -> Result<(), String> {
+        self.backend.verify_owner(owner)
+    }
+
+    fn capture_manifest(
+        &mut self,
+        previous: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+    ) -> Result<ManagedTransitionManifest, String> {
+        (self.capture)(previous, next)
+    }
+
+    fn validate_hold_scope(&mut self, scope: &[GuardDestination]) -> Result<(), String> {
+        self.backend.validate_scope(scope)
+    }
+
+    fn hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), String> {
+        if scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))? != scope {
+            return Err("managed hold scope differs from the pinned manifest".into());
+        }
+        let expected = *attempt
+            .require_guard_binding()
+            .and_then(|binding| binding.require_platform_context())
+            .map_err(|e| e.to_string())?;
+        if self.backend.guard_context()? != expected {
+            return Err("managed guard context changed".into());
+        }
+        self.backend.hold(attempt, scope)?;
+        self.check_hold(attempt, scope)
+    }
+
+    fn verify_hold(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        scope: &[GuardDestination],
+    ) -> Result<(), String> {
+        self.check_hold(attempt, scope)
+    }
+
+    fn apply(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        target: &ManagedPolicySnapshot,
+    ) -> Result<(), String> {
+        let plans = Self::plans(attempt, target)?;
+        let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
+        self.check_hold(attempt, &scope)?;
+        self.backend.apply_plans(target, &plans)?;
+        self.check_hold(attempt, &scope)
+    }
+
+    fn verify(
+        &mut self,
+        attempt: &ManagedPolicyTransition,
+        target: &ManagedPolicySnapshot,
+    ) -> Result<(), String> {
+        let plans = Self::plans(attempt, target)?;
+        let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
+        self.check_hold(attempt, &scope)?;
+        self.backend.verify_plans(target, &plans)?;
+        self.check_hold(attempt, &scope)
+    }
+
+    fn release(&mut self, authorization: &ManagedReleaseAuthorization<'_>) -> Result<(), String> {
+        let attempt = authorization.attempt();
+        let target = authorization.target();
+        let plans = Self::plans(attempt, target)?;
+        let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
+        self.check_hold(attempt, &scope)?;
+        self.backend.verify_plans(target, &plans)?;
+        self.check_hold(attempt, &scope)?;
+        self.backend.release(authorization, &scope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nrr_domain::rules_file::HostPlatform;
+    use nrr_platform_api::enforcement::managed_plan;
+    use nrr_storage::managed_policy::ManagedPolicyRepository;
+    use nrr_storage::managed_policy_transition::{
+        BeginManagedPolicyTransition, ManagedPolicyTransitionRepository, ManagedTransitionSubject,
+    };
+    use nrr_storage::migration::SqliteMigrationRunner;
+    use nrr_storage::repository::MigrationRunner;
+
+    fn principal() -> UserPrincipal {
+        match HostPlatform::compiled() {
+            HostPlatform::Windows => {
+                UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("SID")
+            }
+            HostPlatform::Linux => UserPrincipal::from_linux_uid(1001),
+            HostPlatform::MacOS => UserPrincipal::from_macos_uid(1001),
+        }
+    }
+
+    fn attempt() -> ManagedPolicyTransition {
+        let principal = principal();
+        let plan = EnforcementPlan {
+            principal: principal.clone(),
+            flows: Vec::new(),
+            routes: Vec::new(),
+            policy_rules: Vec::new(),
+        };
+        let bytes = managed_plan::encode(&plan).expect("plan");
+        let manifest = ManagedTransitionManifest::new(
+            "neutral-enforcement-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: principal.clone(),
+                previous_plan: bytes.clone(),
+                proposed_plan: bytes,
+            }],
+        )
+        .expect("manifest");
+        let runner = SqliteMigrationRunner::for_state_db(
+            rusqlite::Connection::open_in_memory().expect("database"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = runner.into_connection();
+        let previous = ManagedPolicyRepository::new(&conn).get().expect("policy");
+        let next = ManagedPolicyConfiguration::new(true, Some(principal.clone())).expect("owner");
+        match ManagedPolicyTransitionRepository::new(&conn)
+            .prepare_bound(&principal, &previous, &next, &manifest, [7; 32], 10)
+            .expect("prepare")
+        {
+            BeginManagedPolicyTransition::Prepared(attempt) => *attempt,
+            other => panic!("unexpected preparation: {other:?}"),
+        }
+    }
+
+    #[derive(Default)]
+    struct Backend {
+        held: bool,
+        lose_on_verify: bool,
+        applied: usize,
+        released: usize,
+    }
+
+    impl ManagedExecutionBackend for Backend {
+        fn guard_context(&mut self) -> Result<[u8; 32], String> {
+            Ok([7; 32])
+        }
+        fn verify_owner(&mut self, _: &UserPrincipal) -> Result<(), String> {
+            Ok(())
+        }
+        fn validate_scope(&mut self, _: &[GuardDestination]) -> Result<(), String> {
+            Ok(())
+        }
+        fn hold(
+            &mut self,
+            _: &ManagedPolicyTransition,
+            _: &[GuardDestination],
+        ) -> Result<(), String> {
+            self.held = true;
+            Ok(())
+        }
+        fn verify_hold(
+            &mut self,
+            _: &ManagedPolicyTransition,
+            _: &[GuardDestination],
+        ) -> Result<(), String> {
+            if self.held {
+                Ok(())
+            } else {
+                Err("hold missing".into())
+            }
+        }
+        fn apply_plans(
+            &mut self,
+            _: &ManagedPolicySnapshot,
+            _: &[EnforcementPlan],
+        ) -> Result<(), String> {
+            self.applied += 1;
+            Ok(())
+        }
+        fn verify_plans(
+            &mut self,
+            _: &ManagedPolicySnapshot,
+            _: &[EnforcementPlan],
+        ) -> Result<(), String> {
+            if self.lose_on_verify {
+                self.held = false;
+            }
+            Ok(())
+        }
+        fn release(
+            &mut self,
+            _: &ManagedReleaseAuthorization<'_>,
+            _: &[GuardDestination],
+        ) -> Result<(), String> {
+            self.released += 1;
+            self.held = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn managed_runtime_refuses_unpinned_targets_and_missing_holds() {
+        let attempt = attempt();
+        let mut runtime = ManagedTransitionRuntime::new(
+            |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
+            Backend::default(),
+        );
+        let foreign = ManagedPolicySnapshot::new(ManagedPolicyConfiguration::default(), u64::MAX);
+        assert!(runtime.apply(&attempt, &foreign).is_err());
+        assert!(runtime.apply(&attempt, &attempt.proposed).is_err());
+        assert_eq!(runtime.backend.applied, 0);
+        runtime.hold(&attempt, &[]).expect("hold");
+        runtime.apply(&attempt, &attempt.proposed).expect("apply");
+        assert_eq!(runtime.backend.applied, 1);
+    }
+
+    #[test]
+    fn managed_runtime_never_releases_after_verification_loses_the_hold() {
+        let attempt = attempt();
+        let mut runtime = ManagedTransitionRuntime::new(
+            |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
+            Backend {
+                lose_on_verify: true,
+                ..Backend::default()
+            },
+        );
+        runtime.hold(&attempt, &[]).expect("hold");
+        let authorization = ManagedReleaseAuthorization {
+            attempt: &attempt,
+            target: &attempt.previous,
+        };
+        assert!(runtime.release(&authorization).is_err());
+        assert_eq!(runtime.backend.released, 0);
+    }
+}

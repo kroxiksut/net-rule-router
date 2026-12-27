@@ -32,6 +32,8 @@ all        scripts\reset-network.ps1
 all        scripts\service-status.ps1
 all        scripts\uninstall-service.ps1
 all        scripts\purge-data.ps1
+all        scripts\register-browser-native-host.ps1
+all        scripts\chromium-id.txt
 all        scripts\lib\service-paths.ps1
 all        README.txt
 all        README.ru.txt

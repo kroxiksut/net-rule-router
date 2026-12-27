@@ -1,8 +1,10 @@
 """Exercise nrr-ctl on an explicitly authorized, disposable test profile.
 
 Requires two confirmed, reconstructible bindings and a third usable adapter.
-The profile must already have a readable rulebook. An absent rulebook cannot
-be restored by deleting a temporary rule, so a fresh profile is refused.
+The profile must already have a committed caller-owned rulebook. An absent or
+inherited rulebook cannot be restored by deleting a temporary rule, so those
+profiles are refused. Run with exclusive access to the disposable profile;
+the rule revision alone does not distinguish equal content from different owners.
 Never changes protection settings. The journal permits guarded recovery after
 interruption. Run with --help for the required host and adapter safeguards.
 This tests control-plane operations; it does not prove packet enforcement.
@@ -10,12 +12,15 @@ This tests control-plane operations; it does not prove packet enforcement.
 Run only in an authorized isolated guest with a disposable user policy:
   python nrr-ctl-acceptance.py --ctl ABSOLUTE_CTL_PATH --hostname GUEST_NAME --adapter-id TEST_ID --journal HOME/unique-test.json --confirm-isolated-test
 
+Add --preflight instead of --journal to check readiness without changing policy.
+
 The journal must be a new .json directly in the current user's home. It contains
 adapter IDs, hostname, a synthetic domain and fingerprints, never tokens or
 rule contents. Retain it until restoration is verified. After interruption,
 repeat the command with --recover and the same arguments. Recovery refuses
-unexpected changes and may require manual review. Remove the journal only after
-the reported restoration has been checked.
+unexpected changes. A pending confirmation marker requires manual review
+because a lost reply does not establish whether the service is still writing.
+Retain the journal and any marker until restoration has been checked.
 """
 import argparse
 import hashlib
@@ -36,35 +41,45 @@ def check_authorization(approved, expected, actual):
 
 
 def check_bindings(snapshot, adapter):
-    saved = snapshot.get('saved_bindings', {})
-    if saved.get('status') != 'present':
+    if not isinstance(snapshot, dict) or not isinstance(adapter, str) or not adapter:
+        raise ValueError('connection snapshot unavailable')
+    saved = snapshot.get('saved_bindings')
+    if not isinstance(saved, dict) or saved.get('status') != 'present':
         raise ValueError('saved bindings unavailable')
-    rows = snapshot.get('connections', [])
+    rows = snapshot.get('connections')
+    if not isinstance(rows, list):
+        raise ValueError('connection list unavailable')
     by_id = {}
     for row in rows:
-        key = row.get('id', '').casefold()
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str):
+            raise ValueError('invalid adapter identity')
+        key = row['id'].casefold()
         if not key or key in by_id:
             raise ValueError('ambiguous adapter identity')
         by_id[key] = row
     ids = []
     for role in ('primary', 'secondary'):
-        binding = saved.get(role) or {}
-        stable = binding.get('stable-id', '')
+        binding = saved.get(role)
+        if not isinstance(binding, dict) or not isinstance(binding.get('stable-id'), str):
+            raise ValueError('binding cannot be restored exactly: ' + role)
+        stable = binding['stable-id']
         row = by_id.get(stable.casefold())
         # Assignment reconstructs only a confirmed binding with the current
         # adapter name and no historical IDs. Refuse all other metadata.
-        if (not stable or binding.get('user-confirmed') is not True
+        if (not row or stable != row.get('id') or binding.get('user-confirmed') is not True
                 or not binding.get('display-name')
-                or binding['display-name'] != (row or {}).get('assignment_name')
+                or binding['display-name'] != row.get('assignment_name')
                 or binding.get('known-stable-ids', [])
-                or not row or row.get('usable') is not True
+                or row.get('usable') is not True
                 or row.get('selected_role') != role
                 or row.get('selected_role_status') != 'assigned'):
             raise ValueError('binding cannot be restored exactly: ' + role)
         ids.append(stable)
     target = by_id.get(adapter.casefold())
     if (ids[0].casefold() == ids[1].casefold() or adapter.casefold() in
-            {i.casefold() for i in ids} or not target or target.get('usable') is not True
+            {i.casefold() for i in ids} or not target or adapter != target.get('id')
+            or target.get('usable') is not True
+            or not target.get('assignment_name')
             or target.get('selected_role_status') != 'unassigned'
             or target.get('selected_role') is not None):
         raise ValueError('test adapter must be a distinct usable unassigned adapter')
@@ -108,6 +123,12 @@ def digest_rules(rows):
     return hashlib.sha256(data.encode('ascii')).hexdigest()
 
 
+def require_caller_book(snapshot):
+    # Equal rule content does not restore inheritance after creating a user book.
+    if snapshot.get('book_source') != 'caller':
+        raise ValueError('caller-owned committed rulebook required')
+
+
 def fingerprint(snapshot):
     value = snapshot.get('saved_policy_fingerprint')
     if not isinstance(value, str) or len(value) != 64 or any(
@@ -116,9 +137,17 @@ def fingerprint(snapshot):
     return value
 
 
+class CtlError(ValueError):
+    def __init__(self, command, code, exit_code):
+        super().__init__(command + ' failed: ' + code)
+        self.code = code
+        self.exit_code = exit_code
+
+
 class Ctl:
     def __init__(self, executable):
         self.executable = str(executable)
+        self.journal = None
 
     def call(self, command, *args, token=None):
         argv = [self.executable, *args]
@@ -132,10 +161,16 @@ class Ctl:
         except (OSError, subprocess.TimeoutExpired, UnicodeError, json.JSONDecodeError) as exc:
             # Do not log stdout, stderr or a confirmation token.
             raise ValueError('nrr-ctl transport failed: ' + command) from exc
-        if (proc.returncode or reply.get('schema_version') != 1
-                or reply.get('command') != command or reply.get('ok') is not True):
-            code = (reply.get('error') or {}).get('code', 'invalid-response')
-            raise ValueError(command + ' failed: ' + str(code))
+        if (not isinstance(reply, dict) or type(reply.get('schema_version')) is not int
+                or reply['schema_version'] != 1 or reply.get('command') != command):
+            raise ValueError(command + ' failed: invalid-response')
+        if proc.returncode or reply.get('ok') is not True:
+            error = reply.get('error')
+            code = error.get('code') if isinstance(error, dict) else None
+            if (not proc.returncode or reply.get('ok') is not False
+                    or not isinstance(code, str) or not re.fullmatch(r'[a-z0-9-]{1,80}', code)):
+                raise ValueError(command + ' failed: invalid-response')
+            raise CtlError(command, code, proc.returncode)
         result = reply.get('result')
         if not isinstance(result, dict):
             raise ValueError(command + ' returned no result')
@@ -149,15 +184,26 @@ class Ctl:
         if (not isinstance(result.get('revision'), str) or not result['revision']
                 or result.get('unrecognized') != 0 or not isinstance(result.get('rules'), list)):
             raise ValueError('complete rules snapshot unavailable')
+        require_caller_book(result)
         return result
 
     def confirm(self, kind, preview):
         token = preview.get('confirmation-token')
         if not isinstance(token, str) or not token or len(token) > 128:
             raise ValueError('confirmation token unavailable')
-        result = self.call(kind + '.confirm', kind, 'confirm', token=token)
+        if self.journal is None:
+            raise ValueError('confirmation requires a recovery journal')
+        marker = pending_marker(self.journal)
+        write_journal(marker, {'command': kind + '.confirm'})
+        try:
+            result = self.call(kind + '.confirm', kind, 'confirm', token=token)
+        except CtlError as exc:
+            if exc.exit_code == 5 and exc.code in ('confirmation-rejected', 'operation-failed'):
+                marker.unlink()
+            raise
         if result.get('state') != 'completed':
             raise ValueError(kind + ' confirmation did not complete')
+        marker.unlink()
 
     def assign(self, adapter, expected_fingerprint, expected_current):
         preview = self.call('connections.preview', 'connections', 'preview', 'secondary', adapter)
@@ -198,6 +244,19 @@ def journal_path(path):
     if path.parent != home or path.parent.resolve(strict=True) != home or not path.name.endswith('.json'):
         raise ValueError('journal must be a .json file directly in the current user home')
     return path
+
+
+def pending_marker(path):
+    path = journal_path(path)
+    return path.with_name(path.name + '.pending.json')
+
+
+def check_no_pending_confirmation(path):
+    try:
+        pending_marker(path).lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError('confirmation may still be in progress; manual review required')
 
 
 def private_windows_file(path, read=False):
@@ -292,6 +351,7 @@ def read_journal(path):
 
 def recover_rules(ctl, journal):
     snapshot = ctl.rules()
+    require_caller_book(snapshot)
     domain = journal['domain']
     fixture = [r for r in snapshot['rules'] if r.get('match_value') == domain]
     other = [r for r in snapshot['rules'] if r.get('match_value') != domain]
@@ -313,10 +373,19 @@ def recover_connection(ctl, journal):
     snapshot = ctl.connections()
     saved = snapshot.get('saved_bindings') or {}
     primary = (saved.get('primary') or {}).get('stable-id')
-    secondary = (saved.get('secondary') or {}).get('stable-id')
+    binding = saved.get('secondary') or {}
+    secondary = binding.get('stable-id')
     if saved.get('status') != 'present' or primary != journal['primary']:
         raise ValueError('primary binding changed; manual review required')
     if secondary == journal['test_adapter']:
+        if (binding.get('user-confirmed') is not True or binding.get('known-stable-ids')
+                or binding.get('display-name') != journal.get('test_adapter_name')):
+            raise ValueError('test adapter binding changed; manual review required')
+        originals = [row for row in snapshot.get('connections', [])
+                     if row.get('id') == journal['secondary']]
+        if (len(originals) != 1 or originals[0].get('usable') is not True
+                or originals[0].get('assignment_name') != journal.get('secondary_name')):
+            raise ValueError('original adapter cannot be reconstructed; manual review required')
         ctl.assign(journal['secondary'], fingerprint(snapshot), journal['test_adapter'])
     elif secondary != journal['secondary']:
         raise ValueError('secondary binding changed; manual review required')
@@ -324,19 +393,26 @@ def recover_connection(ctl, journal):
         raise ValueError('full policy restoration not verified; manual review required')
 
 
-def recover(ctl, journal):
+def recover(ctl, journal, path=None):
     """Attempt both restorations independently, retaining the journal on failure."""
+    if path is not None:
+        check_no_pending_confirmation(path)
+        ctl.journal = path
     failures = []
     for action in (recover_rules, recover_connection):
+        if path is not None:
+            check_no_pending_confirmation(path)
         try:
             action(ctl, journal)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             failures.append(str(exc))
+    if path is not None:
+        check_no_pending_confirmation(path)
     if failures:
         raise ValueError('recovery requires review: ' + '; '.join(failures))
 
 
-def run_acceptance(ctl, adapter, journal_path, hostname):
+def preflight(ctl, adapter):
     check_dns(ctl.call('dns.check', 'dns', 'check'))
     snapshot = ctl.connections()
     primary, secondary = check_bindings(snapshot, adapter)
@@ -346,15 +422,25 @@ def run_acceptance(ctl, adapter, journal_path, hostname):
             or preview.get('first-policy') is not None):
         raise ValueError('connection policy changed during preflight')
     rules = ctl.rules()
+    require_caller_book(rules)
     if not re.fullmatch(r'[0-9a-f]{64}', rules['revision']):
         raise ValueError('full rulebook fingerprint unavailable')
+    return snapshot, primary, secondary, fp, rules
+
+
+def run_acceptance(ctl, adapter, journal_path, hostname):
+    snapshot, primary, secondary, fp, rules = preflight(ctl, adapter)
     domain = 'nrr-ctl-accept-' + secrets.token_hex(12) + '.invalid'
     if any(row.get('match_value') == domain for row in rules['rules']):
         raise ValueError('test domain already exists')
-    journal = dict(version=1, hostname=hostname, primary=primary, secondary=secondary,
+    by_id = {row['id']: row for row in snapshot['connections']}
+    journal = dict(version=3, hostname=hostname, primary=primary, secondary=secondary,
                    test_adapter=adapter, domain=domain, policy_fingerprint=fp,
+                   secondary_name=by_id[secondary]['assignment_name'],
+                   test_adapter_name=by_id[adapter]['assignment_name'],
                    rules_digest=digest_rules(rules['rules']), rules_fingerprint=rules['revision'])
     write_journal(journal_path, journal)
+    ctl.journal = journal_path
     try:
         ctl.assign(adapter, fp, secondary)
         changed = ctl.connections().get('saved_bindings') or {}
@@ -369,10 +455,9 @@ def run_acceptance(ctl, adapter, journal_path, hostname):
         after = ctl.rules()
         if not check_rule_baseline(rules['rules'], after['rules'], domain):
             raise ValueError('temporary rule not observed')
-        # Edit the temporary rule when supported by the installed CLI.
         exercise_rule_edit(ctl, after, domain, rules['rules'])
     finally:
-        recover(ctl, journal)
+        recover(ctl, journal, journal_path)
     return {'state': 'completed', 'restoration': 'full-policy-and-rulebook-fingerprints-verified',
             'enforcement': 'not-tested', 'journal': str(journal_path)}
 
@@ -401,39 +486,57 @@ def main():
     parser.add_argument('--ctl', required=True, type=pathlib.Path, help='absolute trusted nrr-ctl executable')
     parser.add_argument('--hostname', required=True, help='exact isolated guest hostname')
     parser.add_argument('--adapter-id', required=True, help='unassigned disposable test adapter ID')
-    parser.add_argument('--journal', required=True, type=pathlib.Path,
+    parser.add_argument('--journal', type=pathlib.Path,
                         help='new private journal path, retained for recovery')
     parser.add_argument('--confirm-isolated-test', action='store_true',
                         help='attest that this is a disposable isolated test profile')
-    parser.add_argument('--recover', action='store_true', help='recover from the specified journal')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--recover', action='store_true', help='recover from the specified journal')
+    mode.add_argument('--preflight', action='store_true',
+                      help='check readiness without changing policy or writing a journal')
     args = parser.parse_args()
+    if args.preflight and args.journal is not None:
+        parser.error('--preflight does not use a journal')
+    if not args.preflight and args.journal is None:
+        parser.error('--journal is required unless --preflight is used')
     try:
         host = socket.gethostname()
         check_authorization(args.confirm_isolated_test, args.hostname, host)
         if not args.ctl.is_absolute() or not args.ctl.is_file():
             raise ValueError('absolute trusted nrr-ctl executable required')
         ctl = Ctl(args.ctl)
-        if args.recover:
+        if args.preflight:
+            preflight(ctl, args.adapter_id)
+            result = {'state': 'preflight-ready', 'enforcement': 'not-tested'}
+        elif args.recover:
             journal = read_journal(args.journal)
-            if (journal.get('version') != 1 or journal.get('hostname', '').casefold() != host.casefold()
+            if isinstance(journal, dict) and journal.get('version') in (1, 2):
+                raise ValueError('journal lacks rulebook provenance tracking; manual review required')
+            if (not isinstance(journal, dict) or journal.get('version') != 3
+                    or not isinstance(journal.get('hostname'), str)
+                    or journal['hostname'].casefold() != host.casefold()
                     or journal.get('test_adapter') != args.adapter_id
                     or not isinstance(journal.get('domain'), str)
                     or not re.fullmatch(r'nrr-ctl-accept-[0-9a-f]{24}\.invalid', journal['domain'])
                     or any(not isinstance(journal.get(k), str) or not 1 <= len(journal[k]) <= 512
                            or any(ord(c) < 32 for c in journal[k])
                            for k in ('primary', 'secondary', 'test_adapter'))
+                    or any(not isinstance(journal.get(k), str) or not journal[k]
+                           for k in ('secondary_name', 'test_adapter_name'))
                     or any(not isinstance(journal.get(k), str) or not re.fullmatch(r'[0-9a-f]{64}', journal[k])
                            for k in ('policy_fingerprint', 'rules_digest', 'rules_fingerprint'))):
                 raise ValueError('journal does not match the authorized test')
-            recover(ctl, journal)
+            recover(ctl, journal, args.journal)
             result = {'state': 'restored', 'enforcement': 'not-tested'}
         else:
             result = run_acceptance(ctl, args.adapter_id, args.journal, host)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        print(json.dumps({'state': 'failed', 'reason': str(exc),
-                          'journal': str(args.journal)}, sort_keys=True), file=sys.stderr)
+        failure = {'state': 'failed', 'reason': str(exc)}
+        if args.journal is not None:
+            failure['journal'] = str(args.journal)
+        print(json.dumps(failure, sort_keys=True), file=sys.stderr)
         return 1
 
 

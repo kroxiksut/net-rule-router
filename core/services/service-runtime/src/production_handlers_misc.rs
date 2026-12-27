@@ -199,6 +199,7 @@ impl ProductionRulesSnapshotProvider {
             unrecognized: 0,
             main_route_pending: 0,
             base_revision,
+            book_source: None,
         };
         let Ok(conn) = self.conn.lock() else {
             return empty(None);
@@ -235,6 +236,7 @@ impl ProductionRulesSnapshotProvider {
                 unrecognized: 0,
                 main_route_pending: 0,
                 base_revision: None,
+                book_source: None,
             };
         };
 
@@ -276,6 +278,7 @@ impl ProductionRulesSnapshotProvider {
             unrecognized: u32::try_from(unrecognized).unwrap_or(u32::MAX),
             main_route_pending: 0,
             base_revision,
+            book_source: Some(book.source),
         }
     }
 }
@@ -2791,6 +2794,7 @@ mod rules_list_projection_tests {
         BookInForce {
             revision_id: Some("rev-1".into()),
             rules_json: rules_json.into(),
+            source: nrr_shared::ipc_payloads::RulesBookSource::Unknown,
         }
     }
 
@@ -2842,6 +2846,10 @@ mod rules_list_projection_tests {
 
         let inherited = provider.rules_snapshot_for(RulesRouteFilter::All, user);
         assert_eq!(inherited.rows.len(), 1, "read through to the baseline");
+        assert_eq!(
+            serde_json::to_value(&inherited).expect("serialize")["book-source"],
+            "baseline"
+        );
         let base = inherited.base_revision.clone().expect("a base to build on");
         assert!(!base.is_empty());
 
@@ -2857,7 +2865,29 @@ mod rules_list_projection_tests {
             "the revision being applied"
         );
         assert_ne!(mid.base_revision.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            serde_json::to_value(&mid).expect("serialize")["book-source"],
+            "applying"
+        );
         drop(overlay);
+
+        provider
+            .conn
+            .lock()
+            .expect("lock")
+            .execute(
+                "INSERT INTO revisions (principal, revision_id, content_hash, rules_json, status, \
+                 source, correlation_id, created_at, activated_at) \
+                 VALUES (?1, 'rev-own', 'h', ?2, 'active', 'gui-rules-edit', 'c', 1, 1)",
+                rusqlite::params![user, BOOK],
+            )
+            .expect("seed caller book with identical content");
+        let own = provider.rules_snapshot_for(RulesRouteFilter::All, user);
+        assert_eq!(own.base_revision.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            serde_json::to_value(&own).expect("serialize")["book-source"],
+            "caller"
+        );
 
         let empty = ProductionRulesSnapshotProvider::new(state_conn())
             .rules_snapshot_for(RulesRouteFilter::All, user);
@@ -2866,6 +2896,7 @@ mod rules_list_projection_tests {
             Some(""),
             "no rules is a base too"
         );
+        assert!(empty.book_source.is_none());
     }
 }
 

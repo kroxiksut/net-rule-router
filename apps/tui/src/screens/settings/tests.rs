@@ -56,18 +56,131 @@ fn managed_policy_settings_discards_stale_edits_and_rereads_after_a_refusal() {
     let row = locate(&app);
     answer(&mut app, &format!("i{row}"));
     answer(&mut app, "unix:uid:1001");
+    assert!(matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { .. }
+    ));
+    assert!(!app.settings.managed_policy_change_pending);
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("42", false),
+    );
+    answer(&mut app, "y");
     assert!(app.settings.managed_policy_change_pending);
-    fake.answer(IpcOperationName::ManagedPolicyStatusGet, status("43", true));
     drain(&mut app, &fake);
     assert_eq!(
         fake.sent(IpcOperationName::ManagedPolicyChange),
         [json!({"expected-revision":"42", "enabled":true, "selected-owner":"unix:uid:1001"})],
     );
-    assert!(crate::screens::managed_policy::view(&app).recovery_required);
     assert!(!app.settings.managed_policy_change_pending);
+    let recovery = serde_json::from_value(status("43", true)).expect("managed status");
+    crate::screens::managed_policy::adopt(&mut app, Some(recovery));
+    assert!(crate::screens::managed_policy::view(&app).recovery_required);
     assert!(!items::items(&app, Category::Routing)
         .iter()
         .any(|item| item.id == ItemId::ManagedPolicyOwner));
+}
+
+#[test]
+fn managed_policy_confirmation_cancels_and_rejects_a_changed_fresh_revision() {
+    let status = |revision: &str| {
+        json!({
+            "enabled": false, "revision": revision, "selected-owner": null,
+            "caller-is-owner": false, "configuration-supported": true,
+            "enforcement-confirmed": false, "recovery-required": false,
+        })
+    };
+    let fake = service();
+    fake.answer(IpcOperationName::ManagedPolicyStatusGet, status("41"));
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    let row = row_of(&app, Category::Routing, ItemId::ManagedPolicyOwner);
+    answer(&mut app, &format!("i{row}"));
+    answer(&mut app, "unix:uid:1001");
+    let screen = render(&app, 120, 35);
+    assert!(screen.contains("unix:uid:1001"), "{screen}");
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    answer(&mut app, "n");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+
+    answer(&mut app, &format!("i{row}"));
+    answer(&mut app, "unix:uid:1001");
+    fake.answer(IpcOperationName::ManagedPolicyStatusGet, status("42"));
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    assert_eq!(
+        said(&app),
+        texts_en().get(text::MANAGED_CHANGE_REVIEW_AGAIN)
+    );
+    assert!(!app.settings.managed_policy_change_pending);
+}
+
+#[test]
+fn managed_policy_disable_requires_confirmation_and_the_same_fresh_owner() {
+    let status = |owner: &str| {
+        json!({
+            "enabled": true, "revision": "41", "selected-owner": owner,
+            "caller-is-owner": true, "configuration-supported": true,
+            "enforcement-confirmed": true, "recovery-required": false,
+        })
+    };
+    let fake = service();
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1001"),
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    let row = row_of(&app, Category::Routing, ItemId::ManagedPolicyDisable);
+    answer(&mut app, &format!("i{row}"));
+    assert!(matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { enabled: false, .. }
+    ));
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    // A changed owner with the same revision is inconsistent and must fail closed.
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1002"),
+    );
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    assert!(!app.settings.managed_policy_change_pending);
+}
+
+#[test]
+fn managed_policy_enable_rejects_a_changed_previous_owner_at_the_same_revision() {
+    let status = |owner: &str| {
+        json!({
+            "enabled": true, "revision": "41", "selected-owner": owner,
+            "caller-is-owner": true, "configuration-supported": true,
+            "enforcement-confirmed": true, "recovery-required": false,
+        })
+    };
+    let fake = service();
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1001"),
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    let row = row_of(&app, Category::Routing, ItemId::ManagedPolicyOwner);
+    answer(&mut app, &format!("i{row}"));
+    answer(&mut app, "unix:uid:1002");
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1003"),
+    );
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    assert!(!app.settings.managed_policy_change_pending);
 }
 
 #[test]
@@ -164,6 +277,33 @@ fn ip_insight_unsupported_service_offers_no_consent_write() {
         .iter()
         .any(|item| item.label.resolve(&texts_en()) == "Allow IP2Location.io"));
     assert!(fake.sent(IpcOperationName::IpInsightConsentSet).is_empty());
+}
+
+#[test]
+fn older_disabled_extension_and_unreadable_version_stay_distinct() {
+    let mut app = on_settings();
+    app.settings.browser_inventory = Some(
+        serde_json::from_value(json!({
+            "profiles": [
+                {"browser": "chrome", "profile": "Default", "extension": "disabled",
+                 "extension_version": "0.1.0", "extension_version_status": "older"},
+                {"browser": "firefox", "profile": "Work", "extension": "enabled"}
+            ],
+            "incomplete": false
+        }))
+        .expect("old and current browser inventory formats"),
+    );
+    let labels: Vec<_> = items::items(&app, Category::BrowserExtension)
+        .iter()
+        .map(|item| item.label.resolve(&texts_en()))
+        .collect();
+    assert!(labels.iter().any(|label| label.contains("Listed inactive")));
+    assert!(labels
+        .iter()
+        .any(|label| label.contains("0.1.0") && label.contains("older")));
+    assert!(labels
+        .iter()
+        .any(|label| label == "Extension version unknown"));
 }
 
 #[test]

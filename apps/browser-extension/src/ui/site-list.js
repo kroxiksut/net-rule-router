@@ -1,3 +1,21 @@
+import { regionalSelectors } from '../regional-profile.js';
+
+// A mixed projection is incomplete even if an exact domain is present.
+export function assignedChannel(host, reply) {
+  const rules = reply.nrrSecondaryPolicy?.siteRules;
+  if (!rules || reply.integration !== 'host-responded-unverified'
+      || reply.nrrServiceStatus !== 'negotiated') return 'unknown';
+  if (rules.omitted || !['primary', 'secondary'].includes(rules.defaultRoute)) {
+    return ['primary', 'secondary'].includes(reply.siteDecision) ? reply.siteDecision : 'unknown';
+  }
+  let winner;
+  for (const rule of regionalSelectors(rules)) {
+    if (rule.host !== host && !(rule.kind === 'suffix' && host.endsWith(`.${rule.host}`))) continue;
+    if (!winner || winner.priority < rule.priority) winner = rule;
+  }
+  return winner?.role ?? rules.defaultRoute;
+}
+
 // Display only. The assigned channel never changes a browser rule here.
 export function siteRows(profiles, assignments) {
   const rows = new Map(profiles.map(profile => [
@@ -30,6 +48,7 @@ export function siteRows(profiles, assignments) {
 
 export function filterSites(rows, source, search) {
   const query = search.trim().toLowerCase();
-  return rows.filter(row => row.host.includes(query) && (source === 'all'
+  return rows.filter(row => (row.host.includes(query) || row.profile?.timezone?.toLowerCase().includes(query)
+    || (row.profile?.languageMode === 'manual' && row.profile.language.toLowerCase().includes(query))) && (source === 'all'
     || (source === 'local' ? row.profile !== null : row.channels.includes(source))));
 }
