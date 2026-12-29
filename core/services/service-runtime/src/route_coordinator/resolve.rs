@@ -15,7 +15,68 @@ pub(super) enum MachineMemo {
     Held(std::time::Instant, MachineReading),
 }
 
+fn observe_stable_managed_luid(
+    mut read: impl FnMut() -> Result<(u32, u64), String>,
+) -> Result<std::num::NonZeroU64, String> {
+    let first = read()?;
+    let luid = std::num::NonZeroU64::new(first.1).ok_or("managed secondary LUID is zero")?;
+    if first.0 == 0 || read()? != first {
+        return Err("managed secondary changed during observation".into());
+    }
+    Ok(luid)
+}
+
+fn managed_secondary_id_is_durable(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["win-adapter:", "win-mac:", "win-ifindex-mac:"]
+        .iter()
+        .any(|prefix| {
+            id.strip_prefix(prefix)
+                .is_some_and(|suffix| !suffix.is_empty())
+        })
+}
+
 impl SecondaryRouteCoordinator {
+    /// Observe the configured secondary for an unchanged managed policy.
+    /// This identifies an adapter, not the route or protection of any packet.
+    pub fn observe_managed_secondary_luid(
+        &self,
+        sid: &str,
+        previous: &PerSidPolicySnapshot,
+        proposed: &PerSidPolicySnapshot,
+    ) -> Result<std::num::NonZeroU64, String> {
+        if previous != proposed {
+            return Err("changed managed routing policy needs separate interface evidence".into());
+        }
+        let binding = previous
+            .secondary
+            .as_ref()
+            .ok_or("secondary is not bound")?;
+        if !managed_secondary_id_is_durable(&binding.stable_id) {
+            return Err("managed secondary lacks a durable Windows identity".into());
+        }
+        observe_stable_managed_luid(|| {
+            if self.route_source.load_for_sid(sid).as_ref() != Some(previous) {
+                return Err("live managed routing policy changed".into());
+            }
+            // Bypass the adapter cache. A reused index must not authorize a
+            // filter for a different interface after a reconnect.
+            let links = self.api.get_adapter_infos().map_err(|e| e.to_string())?;
+            let mut matching = links.iter().filter(|link| {
+                binding_resolver::durable_adapter_binding_matches(link, &binding.stable_id)
+            });
+            let link = matching.next().ok_or("managed secondary is unavailable")?;
+            if matching.next().is_some() || !link.oper_status.is_up() || link.index == 0 {
+                return Err("managed secondary identity is ambiguous or unavailable".into());
+            }
+            let luid = self
+                .api
+                .interface_luid_for_index(link.index)
+                .map_err(|e| e.to_string())?;
+            Ok((link.index, luid))
+        })
+    }
+
     /// Bind a DNS attempt to the currently resolved adapter. An index and
     /// address cached before a VPN reconnect can now belong to another link.
     pub fn resolve_secondary_dns_source(
@@ -531,5 +592,35 @@ impl SecondaryRouteCoordinator {
             "remembered the adapter's MAC as a second identity for this binding",
         );
         persist(sid, role, &anchor);
+    }
+}
+
+#[cfg(test)]
+mod managed_luid_tests {
+    use super::{managed_secondary_id_is_durable, observe_stable_managed_luid};
+
+    #[test]
+    fn an_index_or_friendly_name_alone_cannot_bind_a_managed_guard() {
+        assert!(!managed_secondary_id_is_durable("win-ifindex:7"));
+        assert!(!managed_secondary_id_is_durable("Example VPN"));
+        assert!(!managed_secondary_id_is_durable("win-adapter:"));
+        assert!(managed_secondary_id_is_durable("win-adapter:{abc}"));
+    }
+
+    #[test]
+    fn reconnect_or_index_reuse_during_observation_is_rejected() {
+        for second in [(7, 42), (8, 41), (7, 0)] {
+            let mut reads = [(7, 41), second].into_iter();
+            assert!(observe_stable_managed_luid(|| {
+                reads.next().ok_or_else(|| "unexpected read".into())
+            })
+            .is_err());
+        }
+        assert!(observe_stable_managed_luid(|| Ok((0, 41))).is_err());
+        assert!(observe_stable_managed_luid(|| Ok((7, 0))).is_err());
+        assert_eq!(
+            observe_stable_managed_luid(|| Ok((7, 41))).map(|v| v.get()),
+            Ok(41)
+        );
     }
 }

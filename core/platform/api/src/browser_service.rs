@@ -14,3 +14,8 @@ pub trait BrowserServiceProbe {
     /// Attempt the narrow service negotiation.
     fn negotiate(&self) -> BrowserServiceStatus;
 }
+
+pub trait BrowserDiagnosticsLauncher {
+    /// Ask the installed GUI to open Diagnostics without starting a site check.
+    fn open_diagnostics(&self) -> bool;
+}

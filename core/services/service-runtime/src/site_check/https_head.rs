@@ -165,6 +165,11 @@ impl HttpsHead for RustlsHttpsHead {
                     HeadFailure::Unavailable
                 }
             })?;
+        // A slow connect can consume the whole attempt. TLS setup itself can
+        // be expensive, so do not start it after the shared deadline.
+        if Instant::now() >= deadline {
+            return Err(HeadFailure::NoAnswer);
+        }
         let connection = rustls::ClientConnection::new(Arc::clone(&self.config), name)
             .map_err(|_| HeadFailure::Unavailable)?;
         let mut tls = rustls::StreamOwned::new(

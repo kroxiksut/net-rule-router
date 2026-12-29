@@ -177,11 +177,29 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         &mut self,
         attempt: &ManagedPolicyTransition,
         scope: &[GuardDestination],
+        expected_phase: nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase,
     ) -> Result<(), TransitionError> {
         self.verify_guard_context(attempt)?;
         self.port
             .verify_hold(attempt, scope)
-            .map_err(platform_error("verify hold"))
+            .map_err(platform_error("verify hold"))?;
+        // The platform read can take time or call back into service state.
+        // Re-read the journal afterwards, before trusting the hold for a write.
+        let current = match self
+            .with_journal(|journal| journal.recovery_state())
+            .map_err(journal_error)?
+        {
+            ManagedPolicyRecoveryState::ReconcileCommitted(record)
+            | ManagedPolicyRecoveryState::RestorePrevious(record) => record,
+            ManagedPolicyRecoveryState::Stable(_) => return Err(TransitionError::JournalChanged),
+        };
+        let mut identity = current.clone();
+        identity.phase = attempt.phase;
+        identity.updated_at_ms = attempt.updated_at_ms;
+        if current.phase != expected_phase || identity != *attempt {
+            return Err(TransitionError::JournalChanged);
+        }
+        Ok(())
     }
 
     /// Keep the shared database lock only for journal operations. Platform
@@ -223,7 +241,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         }
         let authorization = ManagedReleaseAuthorization::reconciled(&current, target)?;
         let scope = scope_for_attempt(&current)?;
-        self.verify_live_hold(&current, &scope)?;
+        self.verify_live_hold(&current, &scope, current.phase)?;
         self.port
             .release(&authorization)
             .map_err(platform_error("release"))
@@ -331,7 +349,11 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             .map_err(platform_error("hold"))?;
         require_change(self.with_journal(|journal| journal.mark_guarded(attempt.id, now_ms)))?;
         require_change(self.with_journal(|journal| journal.begin_apply(attempt.id, now_ms)))?;
-        self.verify_live_hold(&attempt, &scope)?;
+        self.verify_live_hold(
+            &attempt,
+            &scope,
+            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying,
+        )?;
         self.port
             .apply(&attempt, &attempt.proposed)
             .map_err(platform_error("apply"))?;
@@ -340,7 +362,11 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             .map_err(platform_error("verify"))?;
         // Applying policy can disturb the platform guard. Never publish a
         // transition whose hold disappeared during application or verification.
-        self.verify_live_hold(&attempt, &scope)?;
+        self.verify_live_hold(
+            &attempt,
+            &scope,
+            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying,
+        )?;
         if let Some(owner) = owner_to_verify {
             self.port
                 .verify_owner(owner)
@@ -416,7 +442,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         self.port
             .hold(&attempt, &scope)
             .map_err(platform_error("hold"))?;
-        self.verify_live_hold(&attempt, &scope)?;
+        self.verify_live_hold(&attempt, &scope, attempt.phase)?;
         self.port
             .apply(&attempt, &target)
             .map_err(platform_error("apply"))?;
@@ -424,7 +450,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             .verify(&attempt, &target)
             .map_err(platform_error("verify"))?;
         // Restoration is not complete while the live hold is missing.
-        self.verify_live_hold(&attempt, &scope)?;
+        self.verify_live_hold(&attempt, &scope, attempt.phase)?;
         if restore && attempt.phase != ManagedPolicyTransitionPhase::Restored {
             require_change(self.with_journal(|journal| journal.mark_restored(attempt.id, now_ms)))?;
         }
@@ -530,6 +556,7 @@ mod tests {
         verify_count: usize,
         applied: Vec<ManagedPolicySnapshot>,
         finish_during_final_verify: Option<std::sync::Arc<Mutex<Connection>>>,
+        retire_during_hold_read: Option<std::sync::Arc<Mutex<Connection>>>,
         books_at_release: Option<RememberedBooks>,
     }
 
@@ -645,6 +672,11 @@ mod tests {
             _: &ManagedPolicyTransition,
             _: &[GuardDestination],
         ) -> Result<(), String> {
+            if let Some(conn) = self.retire_during_hold_read.take() {
+                crate::state_lock::lock_state(&conn)
+                    .execute("DELETE FROM managed_policy_transition", [])
+                    .expect("simulate concurrent journal retirement");
+            }
             if self.held {
                 Ok(())
             } else {
@@ -841,6 +873,24 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(port.applied.is_empty());
+        assert!(!port.events.contains(&"release"));
+    }
+
+    #[test]
+    fn retired_journal_during_hold_read_cannot_allow_policy_mutation() {
+        let conn = std::sync::Arc::new(state());
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            retire_during_hold_read: Some(std::sync::Arc::clone(&conn)),
+            ..Port::default()
+        };
+        assert!(ManagedTransitionCoordinator::new(&conn, &mut port)
+            .change(&UserPrincipal::from_linux_uid(0), &before, &policy(), 10)
+            .is_err());
+        assert!(port.applied.is_empty(), "retired attempt must not apply");
+        assert!(port.held, "uncertain state must retain the hold");
         assert!(!port.events.contains(&"release"));
     }
 

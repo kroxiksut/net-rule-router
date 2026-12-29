@@ -1,0 +1,1 @@
+{"format":"nrr-site-exceptions","version":1,"profiles":[{"host":"example.test","includeSubdomains":true,"languageMode":"manual","language":"fr-CA"},{"host":"shop.example.test","includeSubdomains":false,"languageMode":"inherit","timezone":"Asia/Tokyo","extendedTimezone":true},{"host":"system.example.test","includeSubdomains":false,"languageMode":"system"}]}

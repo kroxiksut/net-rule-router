@@ -1,11 +1,12 @@
 //! Fixed synthetic Wintun fixtures only. No traversal of nested packets,
 //! fragments, IP options or extension headers.
 const SRC6: [u8; 16] = 0x2001_0db8_5252_0012_0000_0000_0000_0002u128.to_be_bytes();
-const DST6: [u8; 16] = 0x2001_0db8_5252_0002_0000_0000_0000_0055u128.to_be_bytes();
+pub(super) const DST6: [u8; 16] = 0x2001_0db8_5252_0002_0000_0000_0000_0055u128.to_be_bytes();
+pub(super) const ICE_PEER: [u8; 16] = 0x2001_0db8_5252_0002_0000_0000_0000_0053u128.to_be_bytes();
 
 /// Eight batches of eight markers. Each family has three UDP transaction
 /// IDs followed by one TCP SYN (identified by its dedicated source port).
-pub(super) fn slot(packet: &[u8], run: &[u8; 11]) -> Option<u8> {
+pub(super) fn slot(packet: &[u8], run: &[u8; 11], include_ice: bool) -> Option<u8> {
     if !(40..=100).contains(&packet.len()) {
         return None;
     }
@@ -19,7 +20,7 @@ pub(super) fn slot(packet: &[u8], run: &[u8; 11]) -> Option<u8> {
         }
         0x60 if usize::from(u16::from_be_bytes([packet[4], packet[5]])) == packet.len() - 40
             && packet[8..24] == SRC6
-            && packet[24..40] == DST6 =>
+            && (packet[24..40] == DST6 || (include_ice && packet[24..40] == ICE_PEER)) =>
         {
             (true, packet[6], &packet[40..])
         }
@@ -29,6 +30,10 @@ pub(super) fn slot(packet: &[u8], run: &[u8; 11]) -> Option<u8> {
         return None;
     }
     let port = u16::from_be_bytes([segment[0], segment[1]]);
+    // Reserve two UDP batches on the browser peer for the bracketing controls.
+    if ipv6 && packet[24..40] == ICE_PEER && !(protocol == 17 && matches!(port, 46246 | 46266)) {
+        return None;
+    }
     let offset = u8::try_from(port.checked_sub(46240)?).ok()?;
     if offset >= 32 || (offset & 2 != 0) != ipv6 {
         return None;

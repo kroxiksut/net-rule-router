@@ -100,7 +100,12 @@ impl<C, B: ManagedExecutionBackend> ManagedTransitionRuntime<C, B> {
         if self.backend.guard_context()? != expected {
             return Err("managed guard context changed".into());
         }
-        self.backend.verify_hold(attempt, scope)
+        self.backend.verify_hold(attempt, scope)?;
+        // The platform context can change while the native hold is read back.
+        if self.backend.guard_context()? != expected {
+            return Err("managed guard context changed during hold verification".into());
+        }
+        Ok(())
     }
 
     fn plans(
@@ -270,13 +275,19 @@ mod tests {
     struct Backend {
         held: bool,
         lose_on_verify: bool,
+        change_context_on_hold_verify: bool,
+        context_changed: bool,
         applied: usize,
         released: usize,
     }
 
     impl ManagedExecutionBackend for Backend {
         fn guard_context(&mut self) -> Result<[u8; 32], String> {
-            Ok([7; 32])
+            Ok(if self.context_changed {
+                [8; 32]
+            } else {
+                [7; 32]
+            })
         }
         fn verify_owner(&mut self, _: &UserPrincipal) -> Result<(), String> {
             Ok(())
@@ -297,6 +308,9 @@ mod tests {
             _: &ManagedPolicyTransition,
             _: &[GuardDestination],
         ) -> Result<(), String> {
+            if self.change_context_on_hold_verify {
+                self.context_changed = true;
+            }
             if self.held {
                 Ok(())
             } else {
@@ -365,5 +379,19 @@ mod tests {
         };
         assert!(runtime.release(&authorization).is_err());
         assert_eq!(runtime.backend.released, 0);
+    }
+
+    #[test]
+    fn managed_runtime_refuses_apply_when_context_changes_during_hold_readback() {
+        let attempt = attempt();
+        let mut runtime = ManagedTransitionRuntime::new(
+            |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
+            Backend::default(),
+        );
+        runtime.hold(&attempt, &[]).expect("hold");
+        runtime.backend.change_context_on_hold_verify = true;
+        assert!(runtime.apply(&attempt, &attempt.proposed).is_err());
+        assert_eq!(runtime.backend.applied, 0);
+        assert!(runtime.backend.held);
     }
 }

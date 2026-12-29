@@ -35,8 +35,37 @@
         <div><dt data-i18n="webrtc"></dt><dd id="webrtc-state"></dd></div>
       </dl>
     </section>
+    <div id="popup-missing-rules" class="notice popup-step" data-tone="warning" hidden>
+      <p data-i18n="regional_profile_missing_rules"></p>
+      <button id="popup-rules-connection" type="button" data-i18n="popup_open_connection"></button>
+    </div>
     <section id="site-panel" hidden>
-      <p class="help" data-i18n="popup_summary_coverage"></p>
+      <div id="popup-site-access" class="notice popup-step" data-tone="warning" hidden>
+        <p id="popup-site-access-text"></p>
+        <button id="popup-review-site" type="button" data-i18n="popup_summary_edit_site"></button>
+      </div>
+      <div id="popup-regional-access" class="notice popup-step" data-tone="warning" hidden>
+        <p id="popup-regional-access-text"></p>
+        <button id="popup-grant-regional" type="button" data-i18n="popup_grant_regional" hidden></button>
+        <button id="popup-review-regional" type="button" data-i18n="popup_open_regional" hidden></button>
+      </div>
+      <div id="popup-native-access" class="notice popup-step" data-tone="warning" hidden>
+        <p data-i18n="popup_native_access"></p>
+        <button id="popup-native-connection" type="button" data-i18n="popup_open_connection"></button>
+      </div>
+      <div id="popup-script-help" class="notice popup-step" data-tone="warning" hidden>
+        <p data-i18n="popup_script_access"></p>
+        <button id="popup-open-script-permissions" type="button" data-i18n="site_timezone_open_permissions"></button>
+        <input id="popup-permissions-url" type="text" readonly hidden data-i18n-label="site_timezone_permissions_link">
+      </div>
+      <div id="popup-webrtc-access" class="notice popup-step" data-tone="warning" hidden>
+        <p data-i18n="popup_webrtc_access"></p>
+        <button id="popup-open-webrtc" type="button" data-i18n="webrtc_title"></button>
+      </div>
+      <div class="popup-reload">
+        <p class="help" id="reload-hint" data-i18n="popup_summary_reload" hidden></p>
+        <button id="reload-tab" type="button" data-i18n="popup_reload_tab" hidden></button>
+      </div>
       <div class="actions">
         <button class="primary" type="button" id="edit-language" aria-controls="site-form" aria-expanded="false" data-i18n="popup_summary_edit_language"></button>
         <button id="edit-timezone" type="button" data-i18n="popup_summary_edit_timezone"></button>
@@ -70,6 +99,22 @@
         </div>
       </form>
     </section>
+    <div class="actions popup-diagnostics-actions">
+      <button id="diagnose-site" type="button" data-i18n="site_diag_action" hidden></button>
+      <button id="open-nrr-diagnostics" type="button" data-i18n="site_diag_open_nrr"></button>
+    </div>
+    <p id="nrr-diagnostics-status" class="notice popup-step" role="status" hidden></p>
+    <section id="site-diagnostics" class="panel" hidden>
+      <h2 data-i18n="site_diag_result"></h2>
+      <p id="site-diagnostics-status" class="help" role="status"></p>
+      <dl id="site-diagnostics-values" class="site-facts" hidden>
+        <div><dt data-i18n="site_diag_document_language"></dt><dd id="site-diagnostics-language"></dd></div>
+        <div><dt data-i18n="site_diag_document_timezone"></dt><dd id="site-diagnostics-timezone"></dd></div>
+        <div><dt data-i18n="site_diag_header"></dt><dd id="site-diagnostics-header"></dd></div>
+      </dl>
+      <p id="site-diagnostics-note" class="help" data-i18n="site_diag_scope" hidden></p>
+    </section>
+    <button class="popup-check-address" id="popup-check-address" type="button" data-i18n="address_check_title"></button>
     <details id="popup-capabilities">
       <summary data-i18n="capabilities"></summary>
       <p class="help" id="nrr-service-status"></p>

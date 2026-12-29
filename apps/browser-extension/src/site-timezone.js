@@ -210,6 +210,16 @@ async function checkPackageFile(api, path) {
 
 const checkTimezoneFile = (api, zone, extended) => checkPackageFile(api, timezoneFile(zone, extended));
 
+export async function inspectTimezoneImport(api, profiles) {
+  await findTimezoneScripts(api);
+  if (!usesPackagedTimezones(api)) return [];
+  const missing = await Promise.all(profiles.map(async ({ host, timezone, extendedTimezone }) => {
+    try { await checkTimezoneFile(api, timezone, extendedTimezone === true); return null; }
+    catch { return host; }
+  }));
+  return missing.filter(Boolean);
+}
+
 export async function checkSiteTimezonePermission(api, host, timezone, extended) {
   await findTimezoneScripts(api);
   if (!await sitePermission(api, host)) throw new Error('permission_required');

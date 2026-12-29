@@ -1,4 +1,4 @@
-//! Strict readback of an explicitly supplied set of static IPv4 ALE filters.
+//! Strict readback of an explicitly supplied set of static IPv4/IPv6 ALE filters.
 
 include!("managed_static_impl.rs");
 
@@ -120,6 +120,176 @@ mod tests {
         let spec = static_spec();
         assert!(!supported_set(&[]));
         assert!(!supported_set(&[spec.clone(), spec]));
+    }
+
+    #[test]
+    fn managed_static_packed_filters_require_every_distinct_address() {
+        let first = Ipv4Addr::new(192, 0, 2, 1);
+        let second = Ipv4Addr::new(192, 0, 2, 2);
+        let spec = WfpFilterSpec {
+            remote_ip: None,
+            remote_ip_set: vec![first, second],
+            ..static_spec()
+        };
+        assert!(supported(&spec));
+        let mut user_bytes = [1u8, 2, 3];
+        let mut user = FWP_BYTE_BLOB {
+            size: user_bytes.len() as u32,
+            data: user_bytes.as_mut_ptr(),
+        };
+        let mut conditions = [
+            condition_remote_ip_v4(second),
+            condition_user_id(&mut user),
+            condition_remote_ip_v4(first),
+        ];
+        let mut weight = spec.weight;
+        let value = FWP_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_VALUE0_0 {
+                uint64: &mut weight,
+            },
+        };
+        let row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(spec.id),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: NRR_SUBLAYER_GUID,
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                ..FWPM_ACTION0::default()
+            },
+            flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            weight: value,
+            effectiveWeight: value,
+            numFilterConditions: 3,
+            filterCondition: conditions.as_mut_ptr(),
+            ..FWPM_FILTER0::default()
+        };
+        // SAFETY: the row and all referenced buffers are live in this test.
+        assert!(unsafe { row_matches(&row, &spec, &user_bytes) });
+        conditions[2] = condition_remote_ip_v4(second);
+        let duplicate_row = FWPM_FILTER0 {
+            filterCondition: conditions.as_mut_ptr(),
+            ..row
+        };
+        // SAFETY: the row still points to the live conditions array.
+        assert!(!unsafe { row_matches(&duplicate_row, &spec, &user_bytes) });
+        let duplicate = WfpFilterSpec {
+            remote_ip_set: vec![first, first],
+            ..spec.clone()
+        };
+        assert!(!supported(&duplicate));
+        let mixed = WfpFilterSpec {
+            remote_ip: Some(first),
+            ..spec.clone()
+        };
+        assert!(!supported(&mixed));
+        let singleton = WfpFilterSpec {
+            remote_ip: None,
+            remote_ip_set: vec![first],
+            ..mixed
+        };
+        let mut native_projection = projected(&singleton);
+        native_projection.remote_ip = Some(first);
+        native_projection.remote_ip_set.clear();
+        assert!(complete_set_matches(&[singleton], &[native_projection]));
+
+        let mut mixed_row = projected(&spec);
+        mixed_row.remote_ip_set_v6 = vec!["2001:db8::3".parse().expect("IPv6")];
+        assert!(!complete_set_matches(&[spec.clone()], &[mixed_row]));
+    }
+
+    #[test]
+    fn managed_static_ipv6_hosts_require_exact_128_bit_conditions() {
+        let first = "2001:db8::1".parse::<Ipv6Addr>().expect("IPv6");
+        let second = "2001:db8::2".parse::<Ipv6Addr>().expect("IPv6");
+        let spec = WfpFilterSpec {
+            layer: WfpLayerKey::AleAuthConnectV6,
+            remote_ip: None,
+            remote_ip_set_v6: vec![first, second],
+            ..static_spec()
+        };
+        assert!(supported(&spec));
+        let mut user_bytes = [1u8, 2, 3];
+        let mut user = FWP_BYTE_BLOB {
+            size: user_bytes.len() as u32,
+            data: user_bytes.as_mut_ptr(),
+        };
+        let mut first_mask = FWP_V6_ADDR_AND_MASK {
+            addr: first.octets(),
+            prefixLength: 128,
+        };
+        let mut second_mask = FWP_V6_ADDR_AND_MASK {
+            addr: second.octets(),
+            prefixLength: 128,
+        };
+        let mut conditions = [
+            condition_remote_subnet_v6(&mut second_mask),
+            condition_user_id(&mut user),
+            condition_remote_subnet_v6(&mut first_mask),
+        ];
+        let mut weight = spec.weight;
+        let value = FWP_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_VALUE0_0 {
+                uint64: &mut weight,
+            },
+        };
+        let row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(spec.id),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            subLayerKey: NRR_SUBLAYER_GUID,
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                ..FWPM_ACTION0::default()
+            },
+            flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            weight: value,
+            effectiveWeight: value,
+            numFilterConditions: 3,
+            filterCondition: conditions.as_mut_ptr(),
+            ..FWPM_FILTER0::default()
+        };
+        // SAFETY: the row, masks and user descriptor remain live in this test.
+        assert!(unsafe { row_matches(&row, &spec, &user_bytes) });
+        first_mask.prefixLength = 64;
+        let mut bad_conditions = [
+            condition_remote_subnet_v6(&mut second_mask),
+            condition_user_id(&mut user),
+            condition_remote_subnet_v6(&mut first_mask),
+        ];
+        let bad_row = FWPM_FILTER0 {
+            filterCondition: bad_conditions.as_mut_ptr(),
+            ..row
+        };
+        // SAFETY: the row points to the live conditions and masks above.
+        assert!(!unsafe { row_matches(&bad_row, &spec, &user_bytes) });
+        let singleton = WfpFilterSpec {
+            remote_ip_set_v6: vec![first],
+            ..spec.clone()
+        };
+        let mut projection = projected(&singleton);
+        projection.remote_ip_set_v6.clear();
+        projection.remote_subnet_v6 = Some((first, 128));
+        assert!(complete_set_matches(&[singleton], &[projection]));
+        let mut mixed_projection = projected(&spec);
+        mixed_projection.remote_ip = Some(Ipv4Addr::new(192, 0, 2, 1));
+        assert!(!complete_set_matches(&[spec.clone()], &[mixed_projection]));
+        assert!(!supported(&WfpFilterSpec {
+            remote_ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            ..spec.clone()
+        }));
+        assert!(!supported(&WfpFilterSpec {
+            remote_ip_set_v6: vec![first, first],
+            ..spec.clone()
+        }));
+        assert!(!supported(&WfpFilterSpec {
+            layer: WfpLayerKey::OutboundIpPacketV6,
+            ..spec.clone()
+        }));
+        assert!(!supported(&WfpFilterSpec {
+            remote_subnet_v6: Some((first, 64)),
+            ..spec
+        }));
     }
 
     #[test]

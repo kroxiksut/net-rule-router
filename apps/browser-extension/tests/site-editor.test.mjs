@@ -79,6 +79,8 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   const registrations = { available: true, registeredHosts: [host] };
   const pageEvents = {};
   const grants = [];
+  let privacyAllowed = true;
+  let allSitesAllowed = false;
   const state = { revision: 3, pending: false, regionalEnabled: true,
     global: { languageMode: 'system', language: 'en' }, webRtc: { enabled: true, owned: true },
     profiles: [{ host, languageMode: 'inherit', includeSubdomains: false, timezone: 'Asia/Tokyo' }] };
@@ -93,9 +95,11 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     i18n: { getMessage: (key, value) => value ? key + ' ' + value : key, getUILanguage: () => 'en' },
     storage: { local: { get: async () => remembered, set: async value => Object.assign(remembered, value) } },
     permissions: {
+      contains: async scope => scope.permissions?.includes('privacy') ? privacyAllowed
+        : scope.origins?.includes('*://*/*') ? allSitesAllowed : true,
       request: async scope => { grants.push(scope); return true; },
-      onRemoved: { addListener(fn) { pageEvents.removed = fn; } },
-      onAdded: { addListener(fn) { pageEvents.added = fn; } },
+      onRemoved: { addListener(fn) { const previous = pageEvents.removed; pageEvents.removed = e => { previous?.(e); fn(e); }; } },
+      onAdded: { addListener(fn) { const previous = pageEvents.added; pageEvents.added = e => { previous?.(e); fn(e); }; } },
     },
     userScripts: { getScripts: async () => [] },
     runtime: { getManifest: () => ({ permissions: ['userScripts'] }), sendMessage: async message => {
@@ -133,6 +137,33 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   const description = () => row().children[0].children.map(item => item.textContent);
   const edit = () => row().children[1].events.click();
   const cancel = () => { if (!form.hidden) node('cancel-profile').events.click(); };
+  await t.test('an existing all-sites grant does not prompt again for a local exception', async () => {
+    allSitesAllowed = true;
+    pageEvents.added({ origins: ['*://*/*'] });
+    await new Promise(resolve => setImmediate(resolve));
+    grants.length = mutations.length = 0;
+    edit();
+    form.elements.languageMode.value = 'manual';
+    form.elements.language.value = 'ja';
+    node('site-timezone-value').value = 'Europe/Paris';
+    await form.events.submit({ preventDefault() {} });
+    assert.deepEqual(mutations.map(m => m.type), ['saveProfile']);
+    assert.deepEqual(grants, []);
+  });
+  cancel();
+  await t.test('a revoked all-sites grant needs a new exact permission from the save gesture', async () => {
+    allSitesAllowed = false;
+    pageEvents.removed({ origins: ['*://*/*'] });
+    grants.length = mutations.length = 0;
+    edit();
+    form.elements.languageMode.value = 'manual';
+    form.elements.language.value = 'ja';
+    const saving = form.events.submit({ preventDefault() {} });
+    const immediate = structuredClone(grants);
+    await saving;
+    assert.deepEqual(immediate, [{ origins: ['*://shop.example.org/*'] }]);
+  });
+  cancel();
   await t.test('changing from inherited to browser language invalidates a remembered zone mismatch', async () => {
     edit();
     await new Promise(resolve => setImmediate(resolve));
@@ -181,6 +212,24 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     assert.ok(description().some(line => line.includes('popup_summary_pending')));
   });
   cancel();
+  await t.test('revoking privacy retires the previous WebRTC success banner', async () => {
+    const form = node('webrtc-form');
+    form.elements.acknowledge.checked = true;
+    await form.events.submit({ preventDefault() {} });
+    const notice = node('notice');
+    assert.equal(notice.textContent, 'webrtc_saved');
+    assert.equal(notice.hidden, false);
+    state.webRtc = { enabled: true, owned: false };
+    privacyAllowed = false;
+    pageEvents.removed({ permissions: ['privacy'] });
+    await new Promise(resolve => setImmediate(resolve));
+    const stale = !notice.hidden && notice.textContent === 'webrtc_saved';
+    state.webRtc = { enabled: true, owned: true };
+    privacyAllowed = true;
+    pageEvents.added({ permissions: ['privacy'] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stale, false);
+  });
   await t.test('losing privacy updates WebRTC ownership without replacing a draft or requesting access', async () => {
     grants.length = 0;
     mutations.length = 0;
@@ -217,6 +266,145 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     assert.equal(restore.hidden, true);
     assert.deepEqual(grants, []);
     assert.equal(mutations.length, 1);
+  });
+  async function checkRemovalGrant(staleReads, revoke = false) {
+    grants.length = 0;
+    mutations.length = 0;
+    const allow = node('webrtc-allow-removal');
+    const notice = node('notice');
+    notice.hidden = true;
+    privacyAllowed = false;
+    state.webRtc = { enabled: false, owned: false };
+    state.pending = state.pendingWebRtc = true;
+    pageEvents.removed({ permissions: ['privacy'] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(allow.hidden, false);
+    assert.deepEqual(grants, []);
+    const { permissions, runtime } = globalThis.browser;
+    const request = permissions.request;
+    const send = runtime.sendMessage;
+    let reads = 0;
+    permissions.request = async scope => {
+      grants.push(scope);
+      privacyAllowed = true;
+      if (!staleReads && !revoke) state.pending = state.pendingWebRtc = false;
+      if (staleReads !== 2) pageEvents.added({ permissions: ['privacy'] });
+      return true;
+    };
+    runtime.sendMessage = async message => {
+      const result = await send(message);
+      if (message.type !== 'getState') return result;
+      // Runtime messages are snapshots. A later cleanup must not modify an earlier reply.
+      const response = structuredClone(result);
+      reads++;
+      if (staleReads === 2 && reads === 1) pageEvents.added({ permissions: ['privacy'] });
+      if (revoke && reads === 1) {
+        // A stale clean reply arrives after access was lost. The real removal is still pending.
+        response.state.pending = response.state.pendingWebRtc = false;
+        privacyAllowed = false;
+        pageEvents.removed({ permissions: ['privacy'] });
+      } else if (reads === staleReads) {
+        state.pending = state.pendingWebRtc = false;
+      }
+      return response;
+    };
+    try {
+      await allow.events.click();
+      if (revoke) assert.ok(notice.hidden || notice.textContent !== 'webrtc_restored');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(grants, [{ permissions: ['privacy'] }]);
+      assert.deepEqual(mutations, []);
+      if (revoke) {
+        assert.equal(privacyAllowed, false);
+        assert.ok(notice.hidden || notice.textContent !== 'webrtc_restored');
+        assert.equal(node('webrtc-state').textContent, 'webrtc_removal_pending');
+        assert.equal(allow.hidden, false);
+        return;
+      }
+      assert.equal(notice.hidden, false);
+      assert.equal(notice.textContent, 'webrtc_restored');
+      assert.equal(notice.dataset.tone, 'success');
+      assert.equal(allow.hidden, true);
+      assert.equal(node('webrtc-restore').hidden, true);
+      assert.equal(node('webrtc-state').textContent, 'webrtc_unchanged');
+    } finally {
+      permissions.request = request;
+      runtime.sendMessage = send;
+      privacyAllowed = true;
+      state.pending = state.pendingWebRtc = false;
+    }
+  }
+  await t.test('a pending WebRTC removal can request privacy without enabling the restriction', () => checkRemovalGrant(0));
+  await t.test('a stale pending reply after privacy grant cannot hide a confirmed removal', () => checkRemovalGrant(1));
+  await t.test('a late privacy event and two stale replies still report the confirmed removal', () => checkRemovalGrant(2));
+  await t.test('revocation during readback invalidates a stale WebRTC removal confirmation', () => checkRemovalGrant(0, true));
+  await t.test('release and revoke is explicit, and the permission can still be revoked after a separate restore', async () => {
+    const release = node('webrtc-release');
+    const notice = node('notice');
+    const runtime = browser.runtime;
+    const send = runtime.sendMessage;
+    const saved = structuredClone(state);
+    grants.length = mutations.length = 0;
+    state.webRtc = { enabled: true, owned: true };
+    privacyAllowed = true;
+    let failed = true;
+    runtime.sendMessage = async message => {
+      if (message.type !== 'releaseWebRtcAndRevoke') return send(message);
+      mutations.push(message);
+      state.webRtc = { enabled: false, owned: false };
+      state.pendingWebRtc = false;
+      state.revision++;
+      if (failed) return { ok: false, error: 'privacy_revoke_failed' };
+      privacyAllowed = false;
+      pageEvents.removed({ permissions: ['privacy'] });
+      return { ok: true };
+    };
+    try {
+      pageEvents.visibilitychange();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(release.hidden, false);
+      assert.equal(release.textContent, 'webrtc_release');
+      assert.deepEqual(mutations, []);
+      await release.events.click();
+      assert.deepEqual(mutations, [{ type: 'releaseWebRtcAndRevoke', confirmed: true, baseRevision: saved.revision }]);
+      assert.equal(notice.textContent, 'error_privacy_revoke_failed');
+      assert.equal(release.hidden, false);
+      assert.equal(release.textContent, 'webrtc_revoke_only');
+      failed = false;
+      await release.events.click();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(mutations[1].baseRevision, saved.revision + 1);
+      assert.equal(notice.textContent, 'webrtc_released');
+      assert.equal(release.hidden, true);
+      await release.events.click();
+      assert.equal(mutations.length, 2);
+      assert.deepEqual(grants, []);
+      privacyAllowed = true;
+      pageEvents.added({ permissions: ['privacy'] });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(notice.hidden || notice.textContent !== 'webrtc_released');
+    } finally {
+      Object.assign(state, saved);
+      runtime.sendMessage = send;
+      privacyAllowed = true;
+    }
+  });
+  await t.test('a browser permission prompt shows a waiting state and a refusal never writes WebRTC', async () => {
+    const saved = browser.permissions.request;
+    let answer;
+    browser.permissions.request = () => new Promise(resolve => { answer = resolve; });
+    mutations.length = 0;
+    const form = node('webrtc-form');
+    form.elements.acknowledge.checked = true;
+    const request = form.events.submit({ preventDefault() {} });
+    const during = node('webrtc-permission-wait').hidden;
+    answer(false);
+    await request;
+    browser.permissions.request = saved;
+    assert.equal(during, false);
+    assert.equal(node('webrtc-permission-wait').hidden, true);
+    assert.equal(node('notice').textContent, 'error_permission_denied');
+    assert.deepEqual(mutations, []);
   });
   await t.test('a failed zone removal stays visible and can be retried after the profile disappeared', async () => {
     globalThis.confirm = () => true;

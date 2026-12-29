@@ -72,7 +72,9 @@ for (const browser of ['chromium', 'firefox']) {
   for (const name of ['LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE.md']) await cp(join(root, name), join(output, name));
   await cp(join(source, 'ui'), join(output, 'ui'), { recursive: true });
   await cp(join(source, '_locales'), join(output, '_locales'), { recursive: true });
-  for (const name of ['background.js', 'controller.js', 'native-connection.js', 'regional-profile.js', 'regional-timezone.js', 'site-region.js', 'site-timezone.js']) await cp(join(source, name), join(output, name));
+  for (const name of await readdir(source, { withFileTypes: true })) {
+    if (name.isFile() && name.name.endsWith('.js')) await cp(join(source, name.name), join(output, name.name));
+  }
   await cp(join(root, 'policy/target/wasm32-unknown-unknown/release/nrr_browser_policy.wasm'), join(output, 'policy.wasm'));
   for (const size of [16, 24, 32, 48, 64, 128]) {
     const name = `icon-${size}.png`;

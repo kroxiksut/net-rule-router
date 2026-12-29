@@ -1,5 +1,32 @@
 import { assignedChannel } from './site-list.js';
 import { policyTimezone } from '../site-region.js';
+import { normalizeHost } from '../controller.js';
+
+export function previewHostname(value) {
+  const input = value.trim();
+  if (!input || input.length > 2048 || /[\s\\]/u.test(input)) throw new Error('invalid_host');
+  if (!/^https?:\/\//iu.test(input)) return normalizeHost(input);
+  const authority = input.slice(input.indexOf('://') + 3).split(/[/?#]/u)[0];
+  if (!authority || authority.includes('@')) throw new Error('invalid_host');
+  try {
+    return normalizeHost(new URL(input).hostname);
+  } catch {
+    throw new Error('invalid_host');
+  }
+}
+
+export function previewSite(host, reply) {
+  const current = siteSummary(host, reply);
+  const state = { ...reply.state, profiles: reply.state.profiles.filter(profile => profile.host !== host) };
+  const rules = reply.nrrSecondaryPolicy?.siteRules;
+  return {
+    current,
+    inherited: siteSummary(host, { ...reply, state }),
+    hasException: state.profiles.length !== reply.state.profiles.length,
+    needsDecision: current.role === 'unknown' && Boolean(rules)
+      && (rules.omitted > 0 || !rules.defaultRoute),
+  };
+}
 
 // Projection of saved choices and browser registrations, never a page observation.
 export function siteSummary(host, reply) {

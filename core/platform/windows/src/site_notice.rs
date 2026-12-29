@@ -80,15 +80,41 @@ fn pin_tray(tray: &Path) -> Result<PinnedTray, SiteNoticeRefused> {
     }
 }
 
-/// `tray`, held with its folders, when it is there and only trusted accounts
-/// could change it, put a file beside it or replace a folder above it.
 pub fn verified_tray(tray: &Path) -> Result<PinnedTray, SiteNoticeRefused> {
-    let pinned = pin_tray(tray)?;
+    verified_install_image(tray)
+}
+
+/// Hold an installed application image and its folders through launch.
+fn verified_install_image(path: &Path) -> Result<PinnedTray, SiteNoticeRefused> {
+    let pinned = pin_tray(path)?;
     match untrusted_writer_of(&pinned.held) {
         Ok(None) => Ok(pinned),
         Ok(Some(who)) => Err(SiteNoticeRefused::UntrustedLocation(who)),
         // A folder whose permissions cannot be read is not one we trust.
         Err(error) => Err(SiteNoticeRefused::UntrustedLocation(error)),
+    }
+}
+
+pub struct WindowsBrowserDiagnostics;
+
+impl nrr_platform_api::browser_service::BrowserDiagnosticsLauncher for WindowsBrowserDiagnostics {
+    fn open_diagnostics(&self) -> bool {
+        let Some(file) = std::env::current_exe().ok().and_then(|path| {
+            path.parent()
+                .map(|dir| dir.join(BinaryRole::Gui.windows_file_name()))
+        }) else {
+            return false;
+        };
+        let Ok(gui) = verified_install_image(&file) else {
+            return false;
+        };
+        std::process::Command::new(gui.path())
+            .arg("--section=diagnostics")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
     }
 }
 

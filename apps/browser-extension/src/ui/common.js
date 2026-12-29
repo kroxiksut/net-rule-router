@@ -1,3 +1,5 @@
+import { normalizeHost } from '../controller.js';
+
 export const api = globalThis.browser ?? globalThis.chrome;
 
 export function tr(key, substitutions) {
@@ -26,6 +28,7 @@ export function applyAppearance() {
 export function setNotice(key, tone = 'info') {
   const notice = document.getElementById('notice');
   notice.textContent = tr(key);
+  notice.dataset.key = key;
   notice.dataset.tone = tone;
   notice.hidden = false;
 }
@@ -35,6 +38,7 @@ export function reportError(error) {
   const translated = api.i18n.getMessage(`error_${String(code || '').replace(/[^a-zA-Z0-9_]/g, '')}`);
   const notice = document.getElementById('notice');
   notice.textContent = translated || tr('error_generic');
+  delete notice.dataset.key;
   notice.dataset.tone = 'error';
   notice.hidden = false;
 }
@@ -46,17 +50,54 @@ export async function request(message) {
 }
 
 export function normalizedHost(value) {
-  const text = value.trim();
-  if (!text || text.length > 253 || /[\s/@?#:*\\]/u.test(text)) {
-    throw new Error('invalid_host');
+  return normalizeHost(value.trim());
+}
+
+export async function openExtensionPermissions(fallback) {
+  const agent = globalThis.navigator?.userAgent ?? '';
+  const brands = globalThis.navigator?.userAgentData?.brands;
+  const scheme = /\bYaBrowser\//u.test(agent) ? 'browser'
+    : /\bEdg\//u.test(agent) || brands?.some(entry => entry.brand === 'Microsoft Edge') ? 'edge' : 'chrome';
+  const url = `${scheme}://extensions/?id=${api.runtime.id}`;
+  try {
+    await api.tabs.create({ url });
+    fallback.hidden = true;
+  } catch {
+    fallback.value = url;
+    fallback.hidden = false;
+    fallback.select();
   }
-  const hostname = new URL(`https://${text}/`).hostname.replace(/\.$/u, '');
-  if (!hostname || hostname.length > 253) throw new Error('invalid_host');
-  return hostname;
 }
 
 export function originsFor(profile) {
   return [`*://${profile.includeSubdomains ? '*.' : ''}${profile.host}/*`];
+}
+
+// Keep request() in the original click handler. This hint only skips a
+// redundant prompt. The controller checks the actual grant before writing.
+export function siteAccess() {
+  let all = false;
+  let sequence = 0;
+  async function refresh() {
+    const ticket = ++sequence;
+    try {
+      const current = await api.permissions?.contains?.({ origins: ['*://*/*'] });
+      if (ticket === sequence) all = current === true;
+    } catch {
+      if (ticket === sequence) all = false;
+    }
+  }
+  api.permissions?.onRemoved?.addListener(change => {
+    if (change.origins?.length) {
+      sequence++;
+      all = false;
+    }
+  });
+  api.permissions?.onAdded?.addListener(change => {
+    if (change.origins?.length) void refresh();
+  });
+  void refresh();
+  return origins => all || api.permissions.request({ origins });
 }
 
 export function readProfile(form) {
@@ -134,10 +175,13 @@ export function renderConnection(reply) {
 
 export function renderWebRtc(reply) {
   const state = reply.state.webRtc;
+  const restoring = reply.state.pendingWebRtc && !state?.enabled;
   const drift = state?.enabled && !state?.owned;
-  const active = state?.owned;
-  const key = !reply.capabilities.webRtc ? 'webrtc_unavailable' : drift ? 'webrtc_drift' : active ? 'webrtc_owned' : 'webrtc_unchanged';
+  const key = !reply.capabilities.webRtc ? 'webrtc_unavailable'
+    : restoring ? 'webrtc_removal_pending'
+    : drift ? 'webrtc_drift'
+    : state?.owned ? 'webrtc_owned' : 'webrtc_unchanged';
   const element = document.getElementById('webrtc-state');
   element.textContent = tr(key);
-  element.dataset.tone = drift ? 'warning' : 'info';
+  element.dataset.tone = restoring || drift ? 'warning' : 'info';
 }

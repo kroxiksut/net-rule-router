@@ -12,6 +12,25 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn opening_diagnostics_in_the_parser_has_no_default_launch_and_accepts_no_site_or_command() {
+    let input = frame(br#"{"type":"open-diagnostics","protocol":1,"requestId":"open-1"}"#);
+    let mut output = Vec::new();
+    assert!(serve(&mut Cursor::new(input), &mut output).is_ok());
+    let response: serde_json::Value = serde_json::from_slice(&output[4..]).expect("response");
+    assert_eq!(response["type"], "open-diagnostics");
+    assert_eq!(response["requestId"], "open-1");
+    assert_eq!(response["opened"], false);
+    for request in [
+        br#"{"type":"open-diagnostics","protocol":1,"requestId":"open-2","hostname":"example.test"}"#.as_slice(),
+        br#"{"type":"open-diagnostics","protocol":1,"requestId":"open-3","command":"example.test"}"#.as_slice(),
+    ] {
+        let mut output = Vec::new();
+        assert!(serve(&mut Cursor::new(frame(request)), &mut output).is_err());
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
 fn a_browser_handshake_reports_only_an_unverified_host_and_unknown_service() {
     let input = frame(br#"{"type":"hello","protocol":1,"requestId":"test-7"}"#);
     let mut output = Vec::new();

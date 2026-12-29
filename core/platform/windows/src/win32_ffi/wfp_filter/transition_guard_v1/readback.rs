@@ -104,6 +104,19 @@ fn read_transaction(
 ) -> Result<SnapshotReport, PlatformError> {
     wfp_transaction::transaction_begin_read_only(token)?;
     let mut transaction = ReadTransaction { token, armed: true };
+    let report = read_in_transaction(token, expected)?;
+    wfp_transaction::transaction_commit(token)?;
+    transaction.armed = false;
+    Ok(report)
+}
+
+/// Read under the caller's already-open transaction. Visible inventory
+/// remains diagnostic; deleting the sublayer is the final veto for hidden
+/// references in a write transaction.
+pub(super) fn read_in_transaction(
+    token: &WfpEngineToken,
+    expected: &BoundBatch,
+) -> Result<SnapshotReport, PlatformError> {
     let layer = lookup("FwpmSubLayerGetByKey0", FWP_E_SUBLAYER_NOT_FOUND, |out| {
         // SAFETY: token, key and output slot remain valid for the call.
         unsafe { FwpmSubLayerGetByKey0(token_to_handle(token), &SUBLAYER, out) }
@@ -146,8 +159,6 @@ fn read_transaction(
             read_acl(token, key, false, expected)
         },
     )?;
-    wfp_transaction::transaction_commit(token)?;
-    transaction.armed = false;
     Ok(report)
 }
 

@@ -33,6 +33,8 @@ mod console_ctrl;
 #[cfg(windows)]
 mod logon_scm;
 #[cfg(windows)]
+pub mod managed_batch_authority;
+#[cfg(windows)]
 mod power_scm;
 #[cfg(windows)]
 mod scm;

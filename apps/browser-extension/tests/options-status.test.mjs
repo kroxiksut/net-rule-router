@@ -134,8 +134,17 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     await timer();
     assert.equal(node('copy-nrr-timezone').hidden, true, 'a newer policy with no time zone supersedes the last value');
     assert.match(node('site-assignments-status').textContent, /^sites_assignments_stale/);
+    assert.equal(node('regional-profile-status').textContent, 'regional_profile_missing_rules',
+      'a connected service without assignments must not tell the user to connect again');
+    assert.equal(node('regional-profile-toggle').disabled, true, 'do not apply a profile to unknown sites');
+    integration.nrrSecondaryPolicy = { ...policy, siteRules: undefined };
+    await timer();
+    assert.equal(node('regional-profile-status').textContent, 'regional_profile_missing_rules');
+    assert.equal(node('copy-nrr-timezone').hidden, false, 'the manual editor still works with a partial response');
     integration = { ok: true, integration: 'host-responded-unverified', nrrSecondaryPolicy: policy };
     await timer();
+    assert.notEqual(node('regional-profile-status').textContent, 'regional_profile_missing_rules');
+    assert.equal(node('regional-profile-toggle').disabled, false);
     assert.equal(node('copy-nrr-timezone').hidden, false);
     removePermission({ permissions: ['nativeMessaging'] });
     assert.equal(node('copy-nrr-timezone').hidden, true, 'revocation discards the previously received time zone');

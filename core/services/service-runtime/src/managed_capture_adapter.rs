@@ -31,7 +31,9 @@ pub use live_census::{
     KernelSubjectInventory, ManagedKernelSubjectSource, ReconciledManagedCensus,
 };
 pub use local_tracking::reconcile_local_tracking;
-pub use phase_facts::{read_unchanged_phase_facts, UnchangedPhaseFacts};
+pub use phase_facts::{
+    observe_unchanged_secondary_interfaces, read_unchanged_phase_facts, UnchangedPhaseFacts,
+};
 pub use reconciliation::{reconcile, SubjectInventory};
 pub use route_checked::{RouteCheckedAttester, RouteCheckedEvidence};
 pub use subject_census::{AffectedPolicyCensus, ManagedSubjectCensus};
@@ -166,13 +168,21 @@ pub fn capture_manifest(
     if read_kernel_peers(ports.kernel_tunnels)? != kernel_peers {
         return Err("managed kernel tunnel peers changed during capture".into());
     }
-    if !same_database(&database, &request.read_db()?) {
-        return Err("managed database inputs changed during capture".into());
-    }
-    finish_capture(started, request.max_age, manifest, || {
-        attester.revalidate(&observations, &evidence)?;
-        affected.revalidate(census, request.expected, request.proposed)
-    })
+    finish_capture(
+        started,
+        request.max_age,
+        manifest,
+        || {
+            attester.revalidate(&observations, &evidence)?;
+            affected.revalidate(census, request.expected, request.proposed)
+        },
+        || {
+            if !same_database(&database, &request.read_db()?) {
+                return Err("managed database inputs changed during capture".into());
+            }
+            Ok(())
+        },
+    )
 }
 
 fn finish_capture<T>(
@@ -180,9 +190,11 @@ fn finish_capture<T>(
     max_age: Duration,
     candidate: T,
     revalidate_attestation: impl FnOnce() -> Result<(), String>,
+    revalidate_database: impl FnOnce() -> Result<(), String>,
 ) -> Result<T, String> {
     check_age(started, max_age)?;
     revalidate_attestation()?;
+    revalidate_database()?;
     check_age(started, max_age)?;
     Ok(candidate)
 }
@@ -330,12 +342,18 @@ mod tests {
         let max_age = Duration::from_secs(60);
         for error in ["route owner changed", "effective DNS path unavailable"] {
             assert_eq!(
-                finish_capture(started, max_age, "candidate", || Err(error.into())),
+                finish_capture(
+                    started,
+                    max_age,
+                    "candidate",
+                    || Err(error.into()),
+                    || Ok(())
+                ),
                 Err(error.into())
             );
         }
         assert_eq!(
-            finish_capture(started, max_age, "candidate", || Ok(())),
+            finish_capture(started, max_age, "candidate", || Ok(()), || Ok(())),
             Ok("candidate")
         );
     }
@@ -343,9 +361,34 @@ mod tests {
     #[test]
     fn managed_capture_refuses_an_expired_candidate_without_rechecking_opaque_facts() {
         let started = Instant::now() - Duration::from_secs(2);
-        assert!(finish_capture(started, Duration::from_secs(1), (), || {
-            panic!("expired candidate cannot be returned")
-        })
+        assert!(finish_capture(
+            started,
+            Duration::from_secs(1),
+            (),
+            || { panic!("expired candidate cannot be returned") },
+            || Ok(())
+        )
         .is_err());
+    }
+
+    #[test]
+    fn managed_capture_rejects_database_edits_during_final_attestation() {
+        let revision = std::cell::Cell::new(1);
+        let result = finish_capture(
+            Instant::now(),
+            Duration::from_secs(60),
+            "candidate",
+            || {
+                revision.set(2);
+                Ok(())
+            },
+            || {
+                if revision.get() != 1 {
+                    return Err("managed database inputs changed during capture".into());
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "a stale candidate must be discarded");
     }
 }

@@ -6,8 +6,10 @@ use nrr_platform_api::enforcement::UserPrincipal;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLAG_PERSISTENT;
 
 mod bound_batch;
+mod native_batch;
 mod readback;
 pub use bound_batch::{BoundBatch, BoundScope};
+pub use native_batch::{BoundBatchInstallAuthority, BoundBatchReleaseAuthority};
 pub use readback::SnapshotReport;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

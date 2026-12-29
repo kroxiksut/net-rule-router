@@ -8,6 +8,38 @@ use rusqlite::Connection;
 
 use super::Observations;
 use crate::production_principal_plan::{ProductionPrincipalPlanSource, SuppliedPlanFacts};
+use crate::route_coordinator::SecondaryRouteCoordinator;
+
+/// Observe the configured secondary for each unchanged routing policy. This
+/// does not establish a destination's effective route or WFP enforcement.
+pub fn observe_unchanged_secondary_interfaces(
+    observations: &Observations<'_>,
+    coordinator: &SecondaryRouteCoordinator,
+) -> Result<Vec<(UserPrincipal, std::num::NonZeroU64)>, String> {
+    observations
+        .database
+        .subjects
+        .iter()
+        .map(|subject| {
+            let previous = subject
+                .previous
+                .policy
+                .as_ref()
+                .ok_or("missing previous routing policy")?;
+            let proposed = subject
+                .proposed
+                .policy
+                .as_ref()
+                .ok_or("missing proposed routing policy")?;
+            let luid = coordinator.observe_managed_secondary_luid(
+                subject.principal.as_stored(),
+                previous,
+                proposed,
+            )?;
+            Ok((subject.principal.clone(), luid))
+        })
+        .collect()
+}
 
 /// One observation shared by both phases only after the routing policy was
 /// checked unchanged. This is planning input, not proof of installed filters.

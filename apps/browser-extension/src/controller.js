@@ -1,12 +1,16 @@
 import {
-  availableUserScripts, checkSiteTimezonePermission, normalizeTimezone, regionalTimezone,
+  availableUserScripts, checkSiteTimezonePermission, inspectTimezoneImport, normalizeTimezone, regionalTimezone,
   siteTimezoneEditor, siteTimezoneStatus, usesPackagedTimezones,
 } from './site-timezone.js';
 import { MAX_ZONE_AGE } from './regional-timezone.js';
 import { regionalPlan, regionalLanguageRules, REGIONAL_RULE_ID } from './regional-profile.js';
+import { exportSiteExceptions, MAX_SITE_PROFILES, parseSiteExceptions, previewSiteExceptions } from './profile-transfer.js';
+import { normalizeHost, normalizeLanguage as language } from './profile-values.js';
+
+export { normalizeHost } from './profile-values.js';
 
 const STATE_KEY = 'profilesV1';
-const MAX_PROFILES = 100;
+const MAX_PROFILES = MAX_SITE_PROFILES;
 const inheritedProfile = host => ({ host, includeSubdomains: false, languageMode: 'inherit', language: 'en' });
 const MODES = { inherit: 0, system: 1, manual: 2, route: 3 };
 const WEBRTC_POLICY = 'disable_non_proxied_udp';
@@ -14,33 +18,6 @@ const RESOURCE_TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'imag
 
 function fail(code) {
   throw new Error(code);
-}
-
-export function normalizeHost(value) {
-  if (typeof value !== 'string' || value.length > 253 || !value || /[\s/:?#@\\*]/u.test(value)) {
-    fail('invalid_host');
-  }
-  let host;
-  try {
-    host = new URL(`https://${value}`).hostname.replace(/\.$/u, '');
-  } catch {
-    fail('invalid_host');
-  }
-  if (!host || host.length > 253 || !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) {
-    fail('invalid_host');
-  }
-  return host;
-}
-
-function language(value) {
-  if (typeof value !== 'string' || value.length > 64 || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(value)) {
-    fail('invalid_language');
-  }
-  try {
-    return Intl.getCanonicalLocales(value)[0];
-  } catch {
-    return fail('invalid_language');
-  }
 }
 
 function settings(value, site = false) {
@@ -101,9 +78,9 @@ export function validateState(value) {
   };
 }
 
-function hostRegex(host, includeSubdomains) {
+export function hostRegex(host, includeSubdomains) {
   const escaped = host.replace(/\./gu, '\\.');
-  const prefix = includeSubdomains ? '(?:[a-z0-9-]+\\.)*' : '';
+  const prefix = includeSubdomains ? '(?:[a-z0-9_-]+\\.)*' : '';
   return `^https?://${prefix}${escaped}\\.?(?::[0-9]+)?/`;
 }
 
@@ -142,6 +119,7 @@ export function buildLanguageRules(state, resolveMode, routeLanguage = null) {
 
 export function createController(api, resolveMode, capabilities = { webRtc: true }, connection = null) {
   let queue = Promise.resolve();
+  let privacyGrant = 0;
   let connectionIntent = null;
   let regionalStatus = 'off';
   let regionalZoneUntil = 0;
@@ -396,7 +374,47 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     if (failure) throw failure;
   }
 
-  async function apply(state, scopes = { language: state.pendingLanguage, webRtc: state.pendingWebRtc }, requiredRoute) {
+  async function readWebRtc(setting) {
+    if (!setting) fail('unsupported');
+    const current = await setting.get({});
+    // Permission may have been revoked while the browser was processing the change.
+    if (!await api.permissions.contains({ permissions: ['privacy'] })) fail('permission_required');
+    if (!['not_controllable', 'controlled_by_other_extensions', 'controllable_by_this_extension',
+      'controlled_by_this_extension'].includes(current?.levelOfControl)
+        || typeof current.value !== 'string' || !current.value) fail('apply_failed');
+    return current;
+  }
+
+  function ownsRestriction(current) {
+    return current.levelOfControl === 'controlled_by_this_extension' && current.value === WEBRTC_POLICY;
+  }
+
+  async function applyWebRtc(state, allowSet) {
+    if (!capabilities.webRtc) fail('unsupported');
+    const setting = api.privacy?.network?.webRTCIPHandlingPolicy;
+    let current = await readWebRtc(setting);
+    if (state.webRtc.enabled) {
+      // On startup an interrupted write may already have succeeded. Never replay it.
+      if (allowSet) {
+        if (!['controllable_by_this_extension', 'controlled_by_this_extension'].includes(current.levelOfControl)) fail('conflict');
+        await setting.set({ value: WEBRTC_POLICY, scope: 'regular' });
+        current = await readWebRtc(setting);
+        if (!ownsRestriction(current)) fail('apply_failed');
+      }
+    } else if (current.levelOfControl !== 'controllable_by_this_extension') {
+      if (current.levelOfControl === 'controlled_by_this_extension' && !ownsRestriction(current)) fail('conflict');
+      // A higher-priority extension or policy can mask our regular value.
+      // Clear only our layer so it cannot resurface when that override goes away.
+      await setting.clear({ scope: 'regular' });
+      current = await readWebRtc(setting);
+      // Another controller can legitimately supply the same value after clear().
+      if (current.levelOfControl === 'controlled_by_this_extension') fail('apply_failed');
+    }
+    state.webRtc.owned = ownsRestriction(current);
+    state.pendingWebRtc = false;
+  }
+
+  async function apply(state, scopes, requiredRoute) {
     await ensurePermissions({ ...state, pendingLanguage: scopes.language, pendingWebRtc: scopes.webRtc });
     if (state.pendingLanguage && scopes.language) {
       await installLanguageRules(await languagePlan(state, requiredRoute));
@@ -404,29 +422,109 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       updatePending(state);
       await write(state);
     }
-    const setting = api.privacy?.network?.webRTCIPHandlingPolicy;
     if (state.pendingWebRtc && scopes.webRtc) {
-      if (!capabilities.webRtc) fail('unsupported');
-      if (!setting) fail('unsupported');
-      const current = await setting.get({});
-      if (state.webRtc.enabled) {
-        if (!['controllable_by_this_extension', 'controlled_by_this_extension'].includes(current.levelOfControl)) fail('conflict');
-        await setting.set({ value: WEBRTC_POLICY, scope: 'regular' });
-        const applied = await setting.get({});
-        if (applied.value !== WEBRTC_POLICY || applied.levelOfControl !== 'controlled_by_this_extension') fail('apply_failed');
-        state.webRtc.owned = true;
-      } else {
-        if (current.levelOfControl === 'controlled_by_this_extension' && current.value === WEBRTC_POLICY) {
-          await setting.clear({ scope: 'regular' });
-        }
-        state.webRtc.owned = false;
-      }
-      state.pendingWebRtc = false;
+      await applyWebRtc(state, scopes.allowWebRtcSet);
     }
     updatePending(state);
     await write(state);
   }
-  async function execute(message, sender) {
+  async function revokePrivacy(grant) {
+    // The setting and its permission are independent. Never replay a revoke
+    // during recovery or drop a newer grant while the original request waits.
+    const permission = { permissions: ['privacy'] };
+    // Saving a confirmed release can yield to another controller. A retry
+    // may only revoke access, never clear a setting written in the meantime.
+    const current = await readWebRtc(api.privacy?.network?.webRTCIPHandlingPolicy)
+      .catch(() => fail('privacy_revoke_failed'));
+    if (current.levelOfControl === 'controlled_by_this_extension') fail('conflict');
+    if (grant !== privacyGrant) fail('privacy_revoke_failed');
+    try {
+      await api.permissions.remove(permission);
+      if (await api.permissions.contains(permission) !== false || grant !== privacyGrant) fail('privacy_revoke_failed');
+    } catch {
+      fail('privacy_revoke_failed');
+    }
+  }
+
+  async function importPreview(text, state) {
+    const rows = previewSiteExceptions(parseSiteExceptions(text), state.profiles);
+    const timezoneChanged = row => row.before?.timezone !== row.after.timezone
+      || Boolean(row.before?.extendedTimezone) !== Boolean(row.after.extendedTimezone);
+    const zones = rows.filter(timezoneChanged);
+    if (zones.length) {
+      try {
+        const missing = new Set(await inspectTimezoneImport(api, zones.map(row => row.after).filter(profile => profile.timezone)));
+        for (const row of zones) {
+          if (missing.has(row.after.host) || (row.after.extendedTimezone && !packagedZones)) row.blocked = 'timezone';
+        }
+      } catch {
+        for (const row of zones) row.blocked = 'timezone';
+      }
+    }
+    await Promise.all(rows.filter(row => row.status !== 'same' && !row.blocked).map(async row => {
+      const { after } = row;
+      const language = ['manual', 'route'].includes(after.languageMode);
+      if (!language && (!timezoneChanged(row) || !after.timezone)) return;
+      const origin = originFor({ ...after, includeSubdomains: language && after.includeSubdomains });
+      if (!await api.permissions.contains({ origins: [origin] })) row.missingOrigin = origin;
+      if (after.languageMode === 'route' && !routeLanguage()) row.waitingForNrr = true;
+    }));
+    return rows;
+  }
+
+  async function importSites(message, state) {
+    const rows = await importPreview(message.text, state);
+    if (!Array.isArray(message.hosts) || message.hosts.length > MAX_PROFILES) fail('import_invalid');
+    const available = new Map(rows.filter(row => row.status !== 'same').map(row => [row.after.host, row]));
+    const selected = new Set(message.hosts);
+    if (!selected.size || selected.size !== message.hosts.length
+        || [...selected].some(host => typeof host !== 'string' || !available.has(host))) fail('import_invalid');
+    const timezoneHosts = [];
+    let updateLanguage = state.pendingLanguage;
+    for (const host of selected) {
+      const { before, after, blocked } = available.get(host);
+      if (blocked) fail('import_unavailable');
+      const profile = { ...settings(after, true), ...(after.timezone && { timezone: after.timezone }),
+        ...(after.extendedTimezone && { extendedTimezone: true }) };
+      if (['manual', 'route'].includes(after.languageMode)
+          && !await api.permissions.contains({ origins: [originFor(profile)] })) fail('permission_required');
+      if (before?.timezone !== after.timezone || Boolean(before?.extendedTimezone) !== Boolean(after.extendedTimezone)) {
+        if (after.timezone) await checkSiteTimezonePermission(api, host, after.timezone, after.extendedTimezone === true);
+        timezoneHosts.push(host);
+      }
+      updateLanguage ||= (before?.languageMode ?? 'inherit') !== after.languageMode
+        || Boolean(before?.includeSubdomains) !== after.includeSubdomains
+        || (after.languageMode === 'manual' && before?.language !== after.language);
+      storeSiteProfile(state, profile);
+    }
+    const pendingTimezones = [...new Set([...state.pendingTimezones, ...timezoneHosts])];
+    if (pendingTimezones.length > MAX_PROFILES || state.revision === Number.MAX_SAFE_INTEGER) fail('invalid_state');
+    state.pendingTimezones = pendingTimezones;
+    state.pendingLanguage = updateLanguage;
+    await ensurePermissions({ ...state, pendingWebRtc: false });
+    state.revision++;
+    updatePending(state);
+    await write(state);
+    let pending = false;
+    try {
+      try {
+        if (updateLanguage) await apply(state, { language: true, webRtc: false });
+      } finally {
+        try {
+          await applyTimezones(state, timezoneHosts);
+        } finally {
+          await applyRegional(state);
+        }
+      }
+    } catch {
+      // The full intended merge is already saved. Recovery must not
+      // replay file import or request permissions after this point.
+      pending = true;
+    }
+    return { ok: true, pending };
+  }
+
+  async function execute(message, sender, grant) {
     const trustedUrls = ['ui/popup.html', 'ui/options.html'].map(path => api.runtime.getURL(path));
     if (sender?.id !== api.runtime.id || sender.origin === 'null'
         || !trustedUrls.includes(sender.url?.split(/[?#]/u, 1)[0])) fail('untrusted_sender');
@@ -470,12 +568,14 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       return { ok: true, ...integrationStatus() };
     }
     const state = await read();
+    if (message.type === 'exportSiteExceptions') return { ok: true, text: exportSiteExceptions(state.profiles) };
+    if (message.type === 'previewSiteImport') {
+      return { ok: true, baseRevision: state.revision, rows: await importPreview(message.text, state) };
+    }
     if (message.type === 'getState') {
-      const setting = api.privacy?.network?.webRTCIPHandlingPolicy;
-      if (state.webRtc.owned) {
+      if (capabilities.webRtc && (state.webRtc.owned || state.webRtc.enabled || state.pendingWebRtc)) {
         try {
-          const current = setting && await setting.get({});
-          state.webRtc.owned = current?.value === WEBRTC_POLICY && current.levelOfControl === 'controlled_by_this_extension';
+          state.webRtc.owned = ownsRestriction(await readWebRtc(api.privacy?.network?.webRTCIPHandlingPolicy));
         } catch {
           state.webRtc.owned = false;
         }
@@ -491,6 +591,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     }
     if (message.confirmed !== true) fail('consent_required');
     if (message.baseRevision !== state.revision) fail('conflict');
+    if (message.type === 'applySiteImport') return importSites(message, state);
     if (message.type === 'setRegionalProfile') {
       if (typeof message.enabled !== 'boolean') fail('invalid_request');
       if (message.extendedTimezone !== undefined && typeof message.extendedTimezone !== 'boolean') fail('invalid_request');
@@ -589,11 +690,24 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         if (state.global.languageMode === 'route') requiredRoute = state.global;
         scopes.language = true;
         break;
+      case 'releaseWebRtcAndRevoke':
+        if (!capabilities.webRtc) fail('unsupported');
+        if (message.enabled !== undefined) fail('invalid_request');
+        if (!state.webRtc.enabled && !state.webRtc.owned && !state.pendingWebRtc) {
+          const granted = await api.permissions.contains({ permissions: ['privacy'] })
+            .catch(() => fail('privacy_revoke_failed'));
+          if (granted !== false) await revokePrivacy(grant);
+          return { ok: true };
+        }
+        state.webRtc.enabled = false;
+        scopes.webRtc = true;
+        break;
       case 'setWebRtc':
         if (!capabilities.webRtc) fail('unsupported');
         if (typeof message.enabled !== 'boolean') fail('invalid_request');
         state.webRtc.enabled = message.enabled;
         scopes.webRtc = true;
+        scopes.allowWebRtcSet = message.enabled;
         break;
       default:
         fail('invalid_request');
@@ -629,6 +743,9 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         'too_many_profiles'].includes(error?.message)) throw error;
       fail('apply_failed');
     }
+    // apply() has checked control and persisted the release. A failed
+    // permission change must not turn it back into a pending setting change.
+    if (message.type === 'releaseWebRtcAndRevoke') await revokePrivacy(grant);
     return { ok: true };
   }
   function serialize(work) {
@@ -718,13 +835,20 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     await refreshSites();
   };
   return {
-    handle: (message, sender) => ['getIntegration', 'beginConnectNrr', 'connectNrr', 'disconnectNrr'].includes(message?.type)
-      ? execute(message, sender) : serialize(() => execute(message, sender)),
+    handle(message, sender) {
+      const grant = privacyGrant;
+      return ['getIntegration', 'beginConnectNrr', 'connectNrr', 'disconnectNrr'].includes(message?.type)
+        ? execute(message, sender, grant) : serialize(() => execute(message, sender, grant));
+    },
     recover: () => serialize(async () => {
       const state = await read();
       if (state.regionalEnabled === false) regionalStatus = 'waiting';
       try {
-        if (state.pendingLanguage || state.pendingWebRtc) await apply(state);
+        try {
+          if (state.pendingWebRtc) await apply(state, { webRtc: true, language: false });
+        } finally {
+          if (state.pendingLanguage) await apply(state, { webRtc: false, language: true });
+        }
       } finally {
         try {
           await restoreTimezones(state);
@@ -737,9 +861,10 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     permissionsChanged(change, removed) {
       const sites = Boolean(change?.origins?.length);
       const native = change?.permissions?.includes('nativeMessaging');
-      const privacyRestored = !removed && capabilities.webRtc && change?.permissions?.includes('privacy');
-      if (!sites && !native && !privacyRestored) return;
-      if (removed) clearDecisions();
+      const privacy = capabilities.webRtc && change?.permissions?.includes('privacy');
+      if (!sites && !native && !privacy) return;
+      if (privacy && !removed) privacyGrant += 1;
+      if (removed && (sites || native)) clearDecisions();
       if (removed && native) {
         // Firefox may keep an established port open after permission removal.
         connectionIntent = null;
@@ -748,8 +873,13 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       return serialize(async () => {
         const state = await read();
         try {
+          if (privacy && removed && state.pendingWebRtc && state.webRtc.enabled) {
+            state.pendingWebRtc = false;
+            updatePending(state);
+            await write(state);
+          }
           // A grant can finish a requested removal, never enable WebRTC on its own.
-          if (privacyRestored && state.pendingWebRtc && !state.webRtc.enabled) {
+          if (privacy && !removed && state.pendingWebRtc && !state.webRtc.enabled) {
             await apply(state, { webRtc: true, language: false });
           }
         } finally {

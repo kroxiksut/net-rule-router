@@ -166,6 +166,51 @@
           <button type="button" id="regional-zone-consent" data-i18n="regional_profile_add_timezone" hidden></button>
           <button type="button" id="regional-profile-toggle" data-i18n="regional_profile_enable" disabled></button>
         </div>
+        <details class="panel site-list-panel address-check" id="address-check">
+          <summary data-i18n="address_check_title"></summary>
+          <p id="address-check-help" class="help" data-i18n="address_check_help"></p>
+          <form id="address-check-form">
+            <label for="address-check-input" data-i18n="address_check_input"></label>
+            <div class="address-controls">
+              <input id="address-check-input" type="text" required maxlength="2048" placeholder="example.com"
+                aria-describedby="address-check-help" spellcheck="false" autocapitalize="off" autocomplete="off">
+              <button type="submit" class="primary" data-i18n="address_check_title"></button>
+            </div>
+          </form>
+          <p id="address-check-status" class="scope" role="status" hidden></p>
+          <div id="address-check-result" hidden>
+            <p class="scope" id="address-check-host" aria-live="polite"></p>
+            <dl class="facts">
+              <div><dt data-i18n="popup_summary_assignment"></dt><dd id="address-check-channel"></dd></div>
+              <div><dt data-i18n="language_choice"></dt><dd id="address-check-language"></dd></div>
+              <div><dt data-i18n="timezone"></dt><dd id="address-check-timezone"></dd></div>
+            </dl>
+            <div id="address-inherited" hidden>
+              <h3 data-i18n="address_check_inherited"></h3>
+              <dl class="facts">
+                <div><dt data-i18n="language_choice"></dt><dd id="address-inherited-language"></dd></div>
+                <div><dt data-i18n="timezone"></dt><dd id="address-inherited-timezone"></dd></div>
+              </dl>
+            </div>
+            <button type="button" id="address-check-edit" data-i18n="popup_summary_edit_site"></button>
+          </div>
+        </details>
+        <details class="panel site-list-panel address-check" id="profile-transfer">
+          <summary data-i18n="transfer_title"></summary>
+          <p class="help" data-i18n="transfer_help"></p>
+          <button type="button" id="profile-export" data-i18n="transfer_export"></button>
+          <div class="transfer-input">
+            <label for="profile-import-file" data-i18n="transfer_file"></label>
+            <input id="profile-import-file" type="file" accept=".json,application/json">
+          </div>
+          <p id="profile-transfer-status" class="notice" role="status" hidden></p>
+          <p id="profile-import-summary" aria-live="polite"></p>
+          <ul id="profile-import-rows" class="transfer-rows"></ul>
+          <div id="profile-import-actions" class="actions" hidden>
+            <button type="button" class="primary" id="profile-import-apply" data-i18n="transfer_apply" disabled></button>
+            <button type="button" id="profile-import-cancel" data-i18n="cancel_site_profile"></button>
+          </div>
+        </details>
         <div class="panel site-list-panel" id="sites-card">
         <div class="site-toolbar">
           <label for="profile-search" data-i18n="search_site_profiles"></label>
@@ -188,12 +233,18 @@
     <div class="settings-grid settings-page" id="browser-controls" hidden>
       <section class="panel">
         <h2 data-i18n="webrtc_title"></h2>
-        <p id="webrtc-state"></p>
+        <p id="webrtc-state" role="status"></p>
         <p class="scope" data-i18n="webrtc_scope"></p>
         <p class="help" data-i18n="webrtc_consequence"></p>
         <form id="webrtc-form">
           <label class="check"><input name="acknowledge" type="checkbox"><span data-i18n="webrtc_acknowledge"></span></label>
-          <div class="actions"><button id="webrtc-enable" type="submit" data-i18n="webrtc_enable"></button><button id="webrtc-restore" type="button" data-i18n="webrtc_restore"></button></div>
+          <div class="actions">
+            <button id="webrtc-enable" type="submit" data-i18n="webrtc_enable"></button>
+            <button id="webrtc-restore" type="button" data-i18n="webrtc_restore" hidden></button>
+            <button id="webrtc-release" type="button" data-i18n="webrtc_release" hidden></button>
+            <button id="webrtc-allow-removal" type="button" data-i18n="webrtc_allow_removal" hidden></button>
+          </div>
+          <p id="webrtc-permission-wait" role="status" data-i18n="webrtc_permission_wait" hidden></p>
         </form>
       </section>
       <section class="panel">

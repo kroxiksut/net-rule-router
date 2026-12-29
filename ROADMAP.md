@@ -18,7 +18,7 @@ checked.
 
 We plan to begin preparing a shared foundation for external applications, VPN clients, browsers and network devices. 0.1.2-alpha is a target for starting this work, not a commitment to ship every API listed here: fixes, network recovery and higher-priority tasks may change the release scope and timing. This direction complements A0/A1 and R1; capabilities ship as they are verified.
 
-The first outcome is a map of existing interfaces, minimal contract proposals and validation with two different experimental integrations. We will investigate a versioned local Control API with permissions and events; a Plugin API with separate execution and failure recovery; and a network-device adapter contract with capability checks, previews and confirmed application. A mock adapter may be the first device milestone without supporting any particular firmware.
+The first outcome is a map of existing interfaces, minimal contract proposals and validation with two different experimental integrations. We will investigate a versioned local Control API with permissions and events; a Plugin API with separate execution and failure recovery; and a network-device adapter contract with capability checks, previews and confirmed application. A mock adapter may be the first device milestone without supporting any particular firmware. An additional diagnostic source may enter this experimental scope only as an optional integration through the shared contract; its failure must not change rules, routes or protection.
 
 The shared executor model should distinguish rules, egresses, enforcement locations, owners and verified results while reusing the existing policy engine and Windows/Linux implementations. Optional components must not disrupt the core service or weaken protection on failure. Final SDKs and compatibility boundaries follow practical experiments; completing every integration is not a release condition for 0.1.2-alpha.
 
@@ -235,7 +235,7 @@ In A1, design the model, validate platforms and implement verified combinations 
 
 | What | What it gives you | Priority |
 |---|---|---|
-| Actual network path explained | A connection shows its expected rule, applied interface, observed DNS and verified result. A NetRuleRouter block, another filter's block and a server that did not answer are separate states | high |
+| Actual network path explained | A connection shows its expected rule, applied interface, observed DNS and verified result. Local and external observations are distinct; source, time, scope and limitations are shown separately. A NetRuleRouter block, another filter's block and a server that did not answer are separate states | high |
 | A diagnostic archive with a verifiable picture | The archive connects interface state, rules, DNS, routes and recovery without hiding a broken user setup behind a generally healthy service status or exposing unnecessary names and addresses | high |
 | Native Windows notifications | Important route, protection and recovery changes use Windows 10 and 11 system notifications even when the main window is closed | high |
 | Additional languages | Once loading and completeness checks for external locale files are verified, Chinese and other translations can be added without a separate build | medium |
@@ -378,7 +378,7 @@ Planned as well; these move up as users ask for them.
 - **A new account starts clean** — an account created with the number of a deleted one gets none of its rules, history or confirmations.
 
 **Diagnostics and statistics**
-- **External IP change monitoring** — when you opt in, the app remembers the last observed address of an egress and reports a change or a failed check without claiming to pin the provider's address.
+- **External IP change monitoring** — when you opt in, the app remembers the last observed address for the relevant egress and IPv4/IPv6 family and reports a change or a failed check without claiming to pin the provider's address or determine physical geolocation.
 - **Route stability history** — a local, configurable and erasable history of failures, recoveries, egress changes and diagnostic checks helps identify recurring problems.
 - **Connection check** — one button shows whether the VPN connection loses large packets and what to change in the VPN client's settings.
 - **Told when a connection breaks without the app** — when connections to one server keep closing early and the app never held them back, the diagnostics say so.
@@ -397,7 +397,7 @@ Planned as well; these move up as users ask for them.
 ## Exploring
 
 - **Extensions through a shared API** — integrations and automation in different languages, Python among the first SDKs; permissions, isolation and optional HTML panels without a mandatory web engine in a normal installation.
-- **Configuration assistant and external monitoring** — extensions propose verifiable changes and explain events; sending configuration to external services needs consent, automatic actions need pre-approved conditions.
+- **Configuration assistant and external monitoring** — extensions propose verifiable changes and explain events; sending configuration to external services needs consent, automatic actions need pre-approved conditions. One limited external diagnostic pilot may be selected after its terms are checked; support for several external services is not promised.
 - **Port and protocol rules** — combinations of application, address, domain, destination port and protocol with clear precedence.
 - **Lightweight Linux and OpenWrt** — assess core portability, networking mechanisms, memory and agent size after higher-priority Linux work; see the shared section on the lightweight agent and OpenWrt below.
 - **Remote management** — protected access to one instance's web interface; managing multiple instances and organisational policies is a separate direction.

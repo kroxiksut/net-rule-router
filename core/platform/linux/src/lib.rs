@@ -16,6 +16,8 @@
 //! `#[cfg(target_os = "linux")]`.
 
 #[cfg(target_os = "linux")]
+pub mod browser_diagnostics;
+#[cfg(target_os = "linux")]
 pub mod browser_dns_settings;
 pub mod browser_extension_inventory;
 /// No installer here records an accepted agreement.

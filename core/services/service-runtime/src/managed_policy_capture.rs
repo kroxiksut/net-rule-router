@@ -40,6 +40,21 @@ pub struct ManagedPolicyDbCapture {
     pub books_stamp: u64,
 }
 
+const OVERLAYS_CHANGED: &str = "rule overlays changed during managed capture";
+const CAPTURE_ATTEMPTS: usize = 3;
+
+/// Retry only a complete read-only capture invalidated by an overlay change.
+/// Every attempt takes a new snapshot and checks the overlay stamp again.
+fn retry_changed_overlays<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 1..CAPTURE_ATTEMPTS {
+        match read() {
+            Err(error) if error == OVERLAYS_CHANGED => {}
+            result => return result,
+        }
+    }
+    read()
+}
+
 pub fn capture(
     conn: &Connection,
     expected: &ManagedPolicySnapshot,
@@ -47,14 +62,10 @@ pub fn capture(
     subjects: &[CaptureSubject],
     doh_lockdown_forced: bool,
 ) -> Result<ManagedPolicyDbCapture, String> {
-    capture_with_key(
-        conn,
-        expected,
-        next,
-        subjects,
-        doh_lockdown_forced,
-        crate::production_rules_provider::capture_signing_key()?,
-    )
+    let key = crate::production_rules_provider::capture_signing_key()?;
+    retry_changed_overlays(|| {
+        capture_with_key(conn, expected, next, subjects, doh_lockdown_forced, key)
+    })
 }
 
 pub(crate) fn belongs_to_current_platform(principal: &UserPrincipal) -> bool {
@@ -150,7 +161,7 @@ fn capture_with_key(
         });
     }
     if stamp != crate::production_rules_provider::books_stamp() {
-        return Err("rule overlays changed during managed capture".into());
+        return Err(OVERLAYS_CHANGED.into());
     }
     read.commit().map_err(|error| error.to_string())?;
     Ok(ManagedPolicyDbCapture {
@@ -163,6 +174,79 @@ fn capture_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Other tests mutate the process-wide overlay stamps. Run snapshot tests
+    // in a separate process so their inputs remain stable.
+    fn isolated_capture_test(test: &str) -> bool {
+        const CHILD: &str = "NRR_MANAGED_CAPTURE_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return true;
+        }
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start isolated capture test");
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("check isolated capture test") {
+                let output = child
+                    .wait_with_output()
+                    .expect("read isolated capture test");
+                assert!(
+                    status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains("test result: ok. 1 passed;"),
+                    "isolated capture test failed: {status}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return false;
+            }
+            if start.elapsed() >= Duration::from_secs(30) {
+                let _ = child.kill();
+                child.wait().expect("reap timed-out capture test");
+                panic!("isolated capture test timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn capture_retries_only_overlay_changes_and_remains_bounded() {
+        let mut attempts = 0;
+        let result = retry_changed_overlays(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(OVERLAYS_CHANGED.into())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result, Ok(7));
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let result = retry_changed_overlays::<()>(|| {
+            attempts += 1;
+            Err(OVERLAYS_CHANGED.into())
+        });
+        assert_eq!(result, Err(OVERLAYS_CHANGED.into()));
+        assert_eq!(attempts, CAPTURE_ATTEMPTS);
+
+        let mut attempts = 0;
+        let result = retry_changed_overlays::<()>(|| {
+            attempts += 1;
+            Err("invalid subject".into())
+        });
+        assert_eq!(result, Err("invalid subject".into()));
+        assert_eq!(attempts, 1);
+    }
     use nrr_storage::managed_policy::ManagedPolicyRepository;
     use nrr_storage::repository::MigrationRunner;
     use nrr_storage::SqliteMigrationRunner;
@@ -220,6 +304,9 @@ mod tests {
 
     #[test]
     fn managed_book_uses_subject_bindings_and_rejects_stale_or_duplicate_inputs() {
+        if !isolated_capture_test("managed_policy_capture::tests::managed_book_uses_subject_bindings_and_rejects_stale_or_duplicate_inputs") {
+            return;
+        }
         use nrr_storage::route_bindings::{
             BindingSource, RouteBindingRecord, RouteBindingsRepository, RoutePolicyRecord,
         };
@@ -304,6 +391,10 @@ mod tests {
 
     #[test]
     fn signed_subject_capture_returns_both_configurations_without_publishing() {
+        if !isolated_capture_test("managed_policy_capture::tests::signed_subject_capture_returns_both_configurations_without_publishing") {
+            return;
+        }
+
         let conn = Connection::open_in_memory().expect("state DB");
         let runner = SqliteMigrationRunner::for_state_db(conn);
         runner.run_pending_migrations().expect("migrate");

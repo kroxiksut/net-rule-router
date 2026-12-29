@@ -1,3 +1,5 @@
+import { validBrowserHost } from './regional-profile.js';
+
 const WINDOWS_CHROMIUM_HOST = 'netrulerouter.chromium.v1';
 const STANDARD_HOST = 'netrulerouter';
 const TIMEOUT_MS = 5000;
@@ -19,9 +21,7 @@ function readSiteRules(report) {
   }
   for (const role of ['primary', 'secondary']) {
     for (const entry of report[role]) {
-      if (!['exact', 'suffix'].includes(entry?.kind) || typeof entry.host !== 'string'
-          || entry.host.length > 253
-          || !entry.host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) return null;
+      if (!['exact', 'suffix'].includes(entry?.kind) || !validBrowserHost(entry.host)) return null;
       parsed[role].push({ kind: entry.kind, host: entry.host });
     }
   }
@@ -122,11 +122,15 @@ function readBrowserSettings(report) {
   return settings;
 }
 
-export function createNativeConnection(api, os) {
+export function nativeHostName(api, os) {
   // On Windows a legacy Chrome registration can shadow the Yandex entry.
   const chromium = api.runtime.getURL?.('')?.startsWith('chrome-extension:');
-  const host = !chromium ? STANDARD_HOST : os === 'win' ? WINDOWS_CHROMIUM_HOST
+  return !chromium ? STANDARD_HOST : os === 'win' ? WINDOWS_CHROMIUM_HOST
     : os ? STANDARD_HOST : null;
+}
+
+export function createNativeConnection(api, os) {
+  const host = nativeHostName(api, os);
   let state = 'disconnected';
   let capabilityStates = null;
   let browserSettings = null;

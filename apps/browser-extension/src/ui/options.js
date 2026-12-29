@@ -1,4 +1,4 @@
-import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, renderConnection, renderWebRtc } from './common.js';
+import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, siteAccess, renderConnection, renderWebRtc, openExtensionPermissions } from './common.js';
 import { decideSiteRegion, policyTimezone, rememberMismatch, savedMismatch } from '../site-region.js';
 import { languageName, setupLanguagePicker } from './language-picker.js';
 import { filterSites, siteRows } from './site-list.js';
@@ -6,12 +6,18 @@ import { timezoneScripts, usesPackagedTimezones, normalizeTimezone } from '../si
 import { normalizeHost } from '../controller.js';
 import { siteSummary } from './site-summary.js';
 import { setupTimezonePicker, timezonePreview } from './timezone-picker.js';
+import { setupAddressCheck } from './address-check.js';
+import { setupProfileTransfer } from './profile-transfer.js';
 
 localize();
+const requestSites = siteAccess();
 document.getElementById('extension-version').textContent = api.runtime.getManifest().version;
 const globalForm = document.getElementById('global-form');
 const profileForm = document.getElementById('profile-form');
 const webRtcForm = document.getElementById('webrtc-form');
+const allowRemoval = document.getElementById('webrtc-allow-removal');
+const releaseWebRtc = document.getElementById('webrtc-release');
+const privacyWait = document.getElementById('webrtc-permission-wait');
 const addProfile = document.getElementById('add-profile');
 const profileSearch = document.getElementById('profile-search');
 const profileFilter = document.getElementById('profile-filter');
@@ -68,19 +74,8 @@ async function refreshTimezonePermission() {
   return allowed;
 }
 
-document.getElementById('open-timezone-permissions').addEventListener('click', async () => {
-  const isEdge = /\bEdg\//u.test(navigator.userAgent)
-    || navigator.userAgentData?.brands?.some(entry => entry.brand === 'Microsoft Edge');
-  const scheme = isYandex ? 'browser' : isEdge ? 'edge' : 'chrome';
-  const url = `${scheme}://extensions/?id=${api.runtime.id}`;
-  try {
-    await api.tabs.create({ url });
-  } catch {
-    timezonePermissionUrl.hidden = false;
-    timezonePermissionUrl.value = url;
-    timezonePermissionUrl.select();
-  }
-});
+document.getElementById('open-timezone-permissions').addEventListener('click',
+  () => openExtensionPermissions(timezonePermissionUrl));
 let assignments = null;
 let assignmentsCurrent = false;
 let editorReturnFocus = null;
@@ -88,6 +83,8 @@ setupLanguagePicker(globalForm);
 setupLanguagePicker(profileForm);
 let snapshot;
 let busy = false;
+let privacyRefreshPending = false;
+let privacyRevocations = 0;
 let connectionIntent = 0;
 let connectionRequest = 0;
 let nrrLanguage = null;
@@ -218,7 +215,7 @@ function renderPolicy(reply) {
   document.getElementById('regional-profile-status').textContent = tr(
     needsConsent ? 'regional_profile_confirm_sites_help'
       : needsZoneConsent && canEnable ? 'regional_profile_timezone_confirmation'
-      : packagedTimezones && timezone && !canEnable && !retryRemoval ? 'regional_profile_missing_rules'
+      : policy && !canEnable && !retryRemoval && regionalStatus === 'off' ? 'regional_profile_missing_rules'
       : regionalStatus === 'off' && !canEnable
       ? 'regional_profile_unavailable' : `regional_profile_${regionalStatus}`);
   assignmentsCurrent = Boolean(policy?.siteRules);
@@ -314,6 +311,10 @@ function setBusy(value) {
   document.querySelector('main').setAttribute('aria-busy', String(value));
   for (const button of document.querySelectorAll('form button, #profile-list button, #add-profile')) button.disabled = value;
   updateRegionalToggle();
+  if (!busy && privacyRefreshPending) {
+    privacyRefreshPending = false;
+    refreshRegistrations().catch(reportError);
+  }
 }
 
 function renderProfiles() {
@@ -430,23 +431,38 @@ document.getElementById('cancel-profile').addEventListener('click', closeEditor)
 profileSearch.addEventListener('input', () => { if (snapshot) renderProfiles(); });
 profileFilter.addEventListener('change', () => { if (snapshot) renderProfiles(); });
 
+async function readSettings() {
+  const reply = await request({ type: 'getState' });
+  if (reply.capabilities.webRtc && api.permissions?.contains) {
+    try {
+      reply.hasPrivacy = await api.permissions.contains({ permissions: ['privacy'] });
+    } catch {
+      // Other settings stay usable if the browser cannot report this permission.
+      reply.hasPrivacy = undefined;
+    }
+  }
+  return reply;
+}
+
 function updateWebRtcControls(reply) {
   const { webRtc, pendingWebRtc } = reply.state;
   const restoring = pendingWebRtc && !webRtc?.enabled;
   webRtcForm.hidden = !reply.capabilities.webRtc;
-  document.getElementById('webrtc-restore').hidden = !(webRtc?.enabled || webRtc?.owned || restoring);
-  if (reply.capabilities.webRtc && restoring && !webRtc?.owned) {
-    const status = document.getElementById('webrtc-state');
-    status.textContent = tr('pending_changes');
-    status.dataset.tone = 'warning';
-  } else {
-    renderWebRtc(reply);
-  }
+  const canRestore = webRtc?.enabled || webRtc?.owned || restoring;
+  allowRemoval.hidden = !restoring || reply.hasPrivacy === true;
+  document.getElementById('webrtc-restore').hidden = !allowRemoval.hidden || !canRestore;
+  releaseWebRtc.hidden = reply.hasPrivacy !== true;
+  releaseWebRtc.textContent = tr(canRestore ? 'webrtc_release' : 'webrtc_revoke_only');
+  const notice = document.getElementById('notice');
+  if ((notice.dataset.key === 'webrtc_saved' && !webRtc?.owned)
+      || (notice.dataset.key === 'webrtc_released' && reply.hasPrivacy !== false)
+      || (notice.dataset.key === 'webrtc_removal_pending' && !restoring)) notice.hidden = true;
+  renderWebRtc(reply);
 }
 
 async function refresh() {
   const sequence = connectionRequest;
-  const reply = await request({ type: 'getState' });
+  const reply = await readSettings();
   snapshot = reply.state;
   localTimezones = reply.localTimezones;
   if (sequence === connectionRequest) {
@@ -479,7 +495,7 @@ async function setRegionalProfile(enabled, confirmTimezone = false) {
   const revision = snapshot.revision;
   setBusy(true);
   try {
-    if (enabled && !await api.permissions.request({ origins: ['*://*/*'] })) {
+    if (enabled && !await requestSites(['*://*/*'])) {
       throw new Error('permission_denied');
     }
     await finishMutation({ type: 'setRegionalProfile', enabled, ...(packagedTimezones && { confirmTimezone }),
@@ -562,7 +578,7 @@ async function refreshRegistrations() {
   if (!snapshot || busy || document.hidden) return;
   const sequence = ++registrationRequest;
   const before = snapshot;
-  const reply = await request({ type: 'getState' });
+  const reply = await readSettings();
   if (sequence !== registrationRequest || before !== snapshot || busy) return;
   // Never refill a draft or advance its base revision on a permission change.
   localTimezones = reply.localTimezones;
@@ -577,12 +593,18 @@ async function refreshRegistrations() {
   renderProfiles();
 }
 
-function permissionsChanged() {
+function permissionsChanged(change) {
+  if (busy && change?.permissions?.includes('privacy')) privacyRefreshPending = true;
   void refreshTimezonePermission();
   refreshRegistrations().catch(reportError);
 }
 api.permissions?.onAdded?.addListener(permissionsChanged);
 api.permissions?.onRemoved?.addListener(change => {
+  if (change?.permissions?.includes('privacy')) {
+    privacyRevocations++;
+    const notice = document.getElementById('notice');
+    if (notice.dataset.key === 'webrtc_saved') notice.hidden = true;
+  }
   if (change?.permissions?.includes('nativeMessaging')) {
     // Invalidate pending replies as well as the copy action, without resetting a draft.
     connectionIntent += 1;
@@ -595,7 +617,7 @@ api.permissions?.onRemoved?.addListener(change => {
       renderProfiles();
     }
   }
-  permissionsChanged();
+  permissionsChanged(change);
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
@@ -623,7 +645,7 @@ globalForm.addEventListener('submit', async event => {
   try {
     const global = { languageMode: globalForm.elements.languageMode.value, language: globalForm.elements.language.value.trim() };
     if (['manual', 'route'].includes(global.languageMode)) {
-      if (!await api.permissions.request({ origins: ['*://*/*'] })) throw new Error('permission_denied');
+      if (!await requestSites(['*://*/*'])) throw new Error('permission_denied');
     }
     await finishMutation({ type: 'saveGlobal', global }, 'saved_reload');
   } catch (error) {
@@ -676,7 +698,7 @@ profileForm.addEventListener('submit', async event => {
     if (languageGrant || profile.timezone) {
       // A subdomain grant for language already covers the exact host for the zone.
       const origins = originsFor({ host: profile.host, includeSubdomains: languageGrant && profile.includeSubdomains });
-      if (!await api.permissions.request({ origins })) throw new Error('permission_denied');
+      if (!await requestSites(origins)) throw new Error('permission_denied');
     }
     const message = reset ? { type: existing?.timezone || pending ? 'deleteSiteOverrides' : 'deleteProfile', host: profile.host }
       : { type: 'saveProfile', profile };
@@ -702,6 +724,15 @@ async function deleteProfile(profile) {
   }
 }
 
+async function requestPrivacy() {
+  privacyWait.hidden = false;
+  try {
+    if (!await api.permissions.request({ permissions: ['privacy'] })) throw new Error('permission_denied');
+  } finally {
+    privacyWait.hidden = true;
+  }
+}
+
 webRtcForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (busy || !snapshot) return;
@@ -712,7 +743,7 @@ webRtcForm.addEventListener('submit', async event => {
   }
   setBusy(true);
   try {
-    if (!await api.permissions.request({ permissions: ['privacy'] })) throw new Error('permission_denied');
+    await requestPrivacy();
     await finishMutation({ type: 'setWebRtc', enabled: true }, 'webrtc_saved');
     webRtcForm.elements.acknowledge.checked = false;
   } catch (error) {
@@ -722,17 +753,59 @@ webRtcForm.addEventListener('submit', async event => {
   }
 });
 
-document.getElementById('webrtc-restore').addEventListener('click', async () => {
-  if (busy || !snapshot) return;
+async function removalConfirmed(revision, revocations) {
+  // The permission promise can resolve before the background onAdded handler
+  // finishes the saved removal. Retry reads only, never the grant or the write.
+  for (const delay of [0, 50, 150, 300, 500]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (privacyRevocations !== revocations) return false;
+    const { state } = await request({ type: 'getState' });
+    if (state.revision !== revision || snapshot.revision !== revision || state.webRtc.enabled) {
+      throw new Error('conflict');
+    }
+    if (!await api.permissions.contains({ permissions: ['privacy'] }) || privacyRevocations !== revocations) return false;
+    if (!state.pendingWebRtc) return !state.webRtc.owned;
+  }
+  return false;
+}
+
+allowRemoval.addEventListener('click', async () => {
+  if (busy || !snapshot || allowRemoval.hidden) return;
+  const revision = snapshot.revision;
+  const revocations = privacyRevocations;
   setBusy(true);
   try {
-    await finishMutation({ type: 'setWebRtc', enabled: false }, 'webrtc_restored');
+    await requestPrivacy();
+    if (await removalConfirmed(revision, revocations)) {
+      setNotice('webrtc_restored', 'success');
+    } else {
+      setNotice('webrtc_removal_pending', 'warning');
+    }
   } catch (error) {
     reportError(error);
   } finally {
+    privacyRefreshPending = true;
     setBusy(false);
   }
 });
+
+async function restoreWebRtc(revoke) {
+  if (busy || !snapshot || (revoke && releaseWebRtc.hidden)) return;
+  setBusy(true);
+  try {
+    if (revoke) await finishMutation({ type: 'releaseWebRtcAndRevoke' }, 'webrtc_released');
+    else await finishMutation({ type: 'setWebRtc', enabled: false }, 'webrtc_restored');
+    webRtcForm.elements.acknowledge.checked = false;
+  } catch (error) {
+    if (error?.message === 'apply_failed') setNotice('webrtc_removal_pending', 'warning');
+    else reportError(error);
+  } finally {
+    setBusy(false);
+  }
+}
+
+document.getElementById('webrtc-restore').addEventListener('click', () => restoreWebRtc(false));
+releaseWebRtc.addEventListener('click', () => restoreWebRtc(true));
 
 for (const id of ['theme', 'font']) {
   const select = document.getElementById(id);
@@ -744,11 +817,21 @@ for (const id of ['theme', 'font']) {
 }
 
 updateLanguageField(profileForm);
+const addressCheck = setupAddressCheck(host => {
+  if (!snapshot || busy) return;
+  openEditor(snapshot.profiles.find(item => item.host === host), document.getElementById('address-check-edit'), host, true);
+});
 void refreshTimezonePermission();
+setupProfileTransfer(refresh);
 refresh().then(() => {
   const hash = globalThis.location?.hash ?? '';
   if (!hash.startsWith('#site-profiles?')) return;
-  const raw = new URLSearchParams(hash.slice(hash.indexOf('?') + 1)).get('host');
+  const params = new URLSearchParams(hash.slice(hash.indexOf('?') + 1));
+  if (params.get('check') === '1') {
+    addressCheck.open(params.get('address') ?? '');
+    return;
+  }
+  const raw = params.get('host');
   if (!raw) return;
   try {
     const host = normalizeHost(raw);

@@ -10,6 +10,58 @@ fn unconfirmed(detail: &str) -> PlatformError {
     }
 }
 
+// WFP projects a one-member address set as a single address. Normalize both
+// representations while rejecting duplicates and oversized condition lists.
+fn static_v4_addresses(single: Option<Ipv4Addr>, set: &[Ipv4Addr]) -> Option<Vec<Ipv4Addr>> {
+    if single.is_some() && !set.is_empty() {
+        return None;
+    }
+    let count = usize::from(single.is_some()) + set.len();
+    if !(1..=nrr_platform_api::wfp_slotting::SET_MAX_CONDITIONS).contains(&count) {
+        return None;
+    }
+    let mut addresses: Vec<_> = single.into_iter().chain(set.iter().copied()).collect();
+    addresses.sort_unstable();
+    if addresses.windows(2).any(|pair| pair[0] == pair[1])
+        || addresses
+            .iter()
+            .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+    {
+        return None;
+    }
+    Some(addresses)
+}
+
+// WFP projects one IPv6 host (/128) as a subnet record on read-back. Accept
+// that projection and the packed host-set form, while keeping real prefixes
+// outside this narrow verifier.
+fn static_v6_addresses(
+    single: Option<(Ipv6Addr, u8)>,
+    set: &[Ipv6Addr],
+) -> Option<Vec<Ipv6Addr>> {
+    if single.is_some_and(|(_, prefix)| prefix != 128) || (single.is_some() && !set.is_empty()) {
+        return None;
+    }
+    let count = usize::from(single.is_some()) + set.len();
+    if !(1..=nrr_platform_api::wfp_slotting::SET_MAX_CONDITIONS).contains(&count) {
+        return None;
+    }
+    let mut addresses: Vec<_> = single
+        .into_iter()
+        .map(|(address, _)| address)
+        .chain(set.iter().copied())
+        .collect();
+    addresses.sort_unstable();
+    if addresses.windows(2).any(|pair| pair[0] == pair[1])
+        || addresses
+            .iter()
+            .any(|ip| ip.is_unspecified() || ip.is_multicast())
+    {
+        return None;
+    }
+    Some(addresses)
+}
+
 fn supported(spec: &WfpFilterSpec) -> bool {
     let Some(sid) = spec.user_sid.as_deref() else {
         return false;
@@ -29,16 +81,23 @@ fn supported(spec: &WfpFilterSpec) -> bool {
                 && part.parse::<u32>().is_ok()
         });
     valid_sid
-        && spec.layer == WfpLayerKey::AleAuthConnectV4
-        && spec
-            .remote_ip
-            .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
-        && spec.remote_ip_set.is_empty()
-        && spec.remote_ip_set_v6.is_empty()
+        && match spec.layer {
+            WfpLayerKey::AleAuthConnectV4 => {
+                static_v4_addresses(spec.remote_ip, &spec.remote_ip_set).is_some()
+                    && spec.remote_ip_set_v6.is_empty()
+                    && spec.remote_subnet_v6.is_none()
+            }
+            WfpLayerKey::AleAuthConnectV6 => {
+                spec.remote_ip.is_none()
+                    && spec.remote_ip_set.is_empty()
+                    && static_v6_addresses(spec.remote_subnet_v6, &spec.remote_ip_set_v6)
+                        .is_some()
+            }
+            _ => false,
+        }
         && spec.remote_port.is_none()
         && spec.app_pattern.is_none()
         && spec.remote_subnet.is_none()
-        && spec.remote_subnet_v6.is_none()
         && spec.remote_subnet_set.is_empty()
         && spec.ip_protocol.is_none()
         && spec.local_interface_luid != Some(0)
@@ -72,16 +131,30 @@ fn complete_set_matches(specs: &[WfpFilterSpec], rows: &[WfpFilterRecord]) -> bo
             && row.address_projection_complete
             && row.layer == spec.layer
             && row.action == spec.action
-            && row.remote_ip == spec.remote_ip
-            && row.remote_ip_set == spec.remote_ip_set
-            && row.remote_ip_set_v6 == spec.remote_ip_set_v6
+            && match spec.layer {
+                WfpLayerKey::AleAuthConnectV4 => {
+                    row.remote_ip_set_v6.is_empty()
+                        && row.remote_subnet_v6.is_none()
+                        && static_v4_addresses(row.remote_ip, &row.remote_ip_set)
+                            == static_v4_addresses(spec.remote_ip, &spec.remote_ip_set)
+                }
+                WfpLayerKey::AleAuthConnectV6 => {
+                    row.remote_ip.is_none()
+                        && row.remote_ip_set.is_empty()
+                        && static_v6_addresses(row.remote_subnet_v6, &row.remote_ip_set_v6)
+                            == static_v6_addresses(
+                                spec.remote_subnet_v6,
+                                &spec.remote_ip_set_v6,
+                            )
+                }
+                _ => false,
+            }
             && row.remote_port == spec.remote_port
             && row.weight == spec.weight
             && row.user_sid == spec.user_sid
             && row.app_pattern == spec.app_pattern
             && row.local_interface_luid == spec.local_interface_luid
             && row.remote_subnet == spec.remote_subnet
-            && row.remote_subnet_v6 == spec.remote_subnet_v6
             && row.remote_subnet_set == spec.remote_subnet_set
             && row.ip_protocol == spec.ip_protocol
     })
@@ -196,17 +269,43 @@ fn verify_rows(token: &WfpEngineToken, specs: &[WfpFilterSpec]) -> Result<(), Pl
 
 /// The row and all nested values must remain live for this comparison.
 unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> bool {
+    let (addresses_v4, addresses_v6, address_count) = match spec.layer {
+        WfpLayerKey::AleAuthConnectV4 => {
+            if !spec.remote_ip_set_v6.is_empty() || spec.remote_subnet_v6.is_some() {
+                return false;
+            }
+            let Some(addresses) = static_v4_addresses(spec.remote_ip, &spec.remote_ip_set) else {
+                return false;
+            };
+            let count = addresses.len();
+            (Some(addresses), None, count)
+        }
+        WfpLayerKey::AleAuthConnectV6 => {
+            if spec.remote_ip.is_some() || !spec.remote_ip_set.is_empty() {
+                return false;
+            }
+            let Some(addresses) =
+                static_v6_addresses(spec.remote_subnet_v6, &spec.remote_ip_set_v6)
+            else {
+                return false;
+            };
+            let count = addresses.len();
+            (None, Some(addresses), count)
+        }
+        _ => return false,
+    };
     let (action, flags) = match spec.action {
         WfpAction::Permit => (FWP_ACTION_PERMIT, FWPM_FILTER_FLAGS(0)),
         WfpAction::Block => (FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT),
     };
-    let count = if spec.local_interface_luid.is_some() {
-        3
-    } else {
-        2
-    };
+    let count = address_count + 1 + usize::from(spec.local_interface_luid.is_some());
     if row.filterKey != filter_id_to_guid(spec.id)
-        || row.layerKey != FWPM_LAYER_ALE_AUTH_CONNECT_V4
+        || row.layerKey
+            != match spec.layer {
+                WfpLayerKey::AleAuthConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                WfpLayerKey::AleAuthConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                _ => return false,
+            }
         || row.subLayerKey != NRR_SUBLAYER_GUID
         || row.action.r#type != action
         || row.flags != flags
@@ -214,7 +313,7 @@ unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> 
         || row.providerData.size != 0
         || read_weight(&row.weight) != Some(spec.weight)
         || read_weight(&row.effectiveWeight) != Some(spec.weight)
-        || row.numFilterConditions != count
+        || row.numFilterConditions as usize != count
         || row.filterCondition.is_null()
     {
         return false;
@@ -224,8 +323,9 @@ unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> 
         return false;
     }
     // SAFETY: the live WFP row has exactly count conditions.
-    let conditions = unsafe { std::slice::from_raw_parts(row.filterCondition, count as usize) };
-    let mut address_seen = false;
+    let conditions = unsafe { std::slice::from_raw_parts(row.filterCondition, count) };
+    let mut addresses_seen_v4 = HashSet::with_capacity(address_count);
+    let mut addresses_seen_v6 = HashSet::with_capacity(address_count);
     let mut user_seen = false;
     let mut interface_seen = false;
     for condition in conditions {
@@ -234,15 +334,37 @@ unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> 
         }
         if condition.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS
             && condition.conditionValue.r#type == FWP_UINT32
-            && !address_seen
+            && addresses_v4.is_some()
         {
             // SAFETY: FWP_UINT32 selects the inline address.
-            if spec.remote_ip.map(u32::from)
-                != Some(unsafe { condition.conditionValue.Anonymous.uint32 })
+            let address = Ipv4Addr::from(unsafe { condition.conditionValue.Anonymous.uint32 });
+            if !addresses_v4
+                .as_ref()
+                .is_some_and(|expected| expected.contains(&address))
+                || !addresses_seen_v4.insert(address)
             {
                 return false;
             }
-            address_seen = true;
+        } else if condition.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS
+            && condition.conditionValue.r#type == FWP_V6_ADDR_MASK
+            && addresses_v6.is_some()
+        {
+            // SAFETY: the checked WFP type selects the live IPv6 mask pointer.
+            let mask = unsafe { condition.conditionValue.Anonymous.v6AddrMask };
+            // SAFETY: the pointer was returned by the live WFP row and is
+            // checked before reading its bounded prefix field.
+            if mask.is_null() || unsafe { (*mask).prefixLength } != 128 {
+                return false;
+            }
+            // SAFETY: the pointer was checked above and remains live with row.
+            let address = Ipv6Addr::from(unsafe { (*mask).addr });
+            if !addresses_v6
+                .as_ref()
+                .is_some_and(|expected| expected.contains(&address))
+                || !addresses_seen_v6.insert(address)
+            {
+                return false;
+            }
         } else if condition.fieldKey == FWPM_CONDITION_ALE_USER_ID
             && condition.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE
             && !user_seen
@@ -266,5 +388,12 @@ unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> 
             return false;
         }
     }
-    address_seen && user_seen && interface_seen == spec.local_interface_luid.is_some()
+    (addresses_v4
+        .as_ref()
+        .is_some_and(|expected| addresses_seen_v4.len() == expected.len())
+        || addresses_v6
+            .as_ref()
+            .is_some_and(|expected| addresses_seen_v6.len() == expected.len()))
+        && user_seen
+        && interface_seen == spec.local_interface_luid.is_some()
 }

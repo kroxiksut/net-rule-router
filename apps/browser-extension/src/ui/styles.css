@@ -101,6 +101,17 @@ dd { margin: 0; }
 .site-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 15rem); gap: 6px 12px; align-items: center; }
 .site-toolbar label[for="profile-search"] { grid-row: 1; grid-column: 1; }
 .site-toolbar label[for="profile-filter"] { grid-row: 1; grid-column: 2; }
+.address-check { overflow-wrap: anywhere; scroll-margin-top: 12px; }
+.address-check > summary { color: var(--text); font-weight: 650; }
+.address-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 4px; }
+.address-controls input { flex: 1 1 15rem; min-width: 0; width: auto; }
+.transfer-input { display: grid; gap: 5px; margin-block: 14px; }
+.transfer-input input { max-width: 100%; }
+.transfer-rows { padding: 0; list-style: none; }
+.transfer-rows:empty, #profile-import-summary:empty { display: none; }
+.transfer-rows li { padding: 10px 0; border-top: 1px solid var(--border); }
+.transfer-rows p { margin: 4px 0; }
+.transfer-kind { margin-inline-start: 10px; color: var(--muted); }
 .empty-state { margin: 16px 0 0; padding: 22px 16px; border-radius: 8px; text-align: center; background: var(--base); color: var(--muted); }
 .options .profile-list li > div > strong { font-size: 1rem; }
 .options .profile-list li button { flex-shrink: 0; }

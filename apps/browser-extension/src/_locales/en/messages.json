@@ -1,6 +1,79 @@
 {
+  "site_diag_action": {"message":"Check this page"},
+  "site_diag_open_nrr": {"message":"Open NRR diagnostics"},
+  "site_diag_result": {"message":"Page check"},
+  "site_diag_reading": {"message":"Reading the current page…"},
+  "site_diag_document_language": {"message":"Language reported by page"},
+  "site_diag_document_timezone": {"message":"Time zone reported by page"},
+  "site_diag_header": {"message":"Accept-Language"},
+  "site_diag_header_registered": {"message":"Browser rule registered for $LANGUAGE$. Delivery to the server is unverified.","placeholders":{"language":{"content":"$1"}}},
+  "site_diag_header_unconfirmed": {"message":"No matching header rule confirmed. The header received by the server is unknown."},
+  "site_diag_scope": {"message":"Read from JavaScript in the main document when you clicked. Frames and workers may differ. Use NRR to check the network connection."},
+  "site_diag_unknown": {"message":"Could not read"},
+  "site_diag_zone_matches": {"message":"The document reports the configured time zone $ZONE$.","placeholders":{"zone":{"content":"$1"}}},
+  "site_diag_zone_differs": {"message":"The document reports a different time zone from the configured $ZONE$. If you just changed the setting, reload the tab and check again.","placeholders":{"zone":{"content":"$1"}}},
+  "site_diag_changed": {"message":"The page changed. Reopen the popup on the page you want to check."},
+  "site_diag_unavailable": {"message":"Could not read this page. Open a regular website and check that the extension has access to it."},
+  "site_diag_nrr_started": {"message":"Asked NRR to open Diagnostics. Choose Check a site there to run a network check."},
+  "site_diag_nrr_manual": {"message":"Open NetRuleRouter and choose Diagnostics → Check a site. To open it from here, connect the local component in extension settings and check that both components are up to date."},
+  "transfer_title": {"message":"Import and export site exceptions"},
+  "transfer_help": {"message":"The JSON file contains site names and local preferences. Review it before sharing. Browser defaults, NRR settings and permissions stay with this browser."},
+  "transfer_export": {"message":"Export local exceptions"},
+  "transfer_file": {"message":"Choose a JSON file to preview"},
+  "transfer_no_local": {"message":"No local exception"},
+  "transfer_language_value": {"message":"Language · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_timezone_value": {"message":"Time zone · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_new": {"message":"New"},
+  "transfer_conflict": {"message":"Conflict"},
+  "transfer_same": {"message":"Unchanged"},
+  "transfer_before": {"message":"Saved · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_after": {"message":"From file · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_add": {"message":"Add this exception"},
+  "transfer_replace": {"message":"Replace this exception"},
+  "transfer_apply": {"message":"Apply selected exceptions"},
+  "transfer_count_new": {"message":"New · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_count_conflict": {"message":"Conflicts · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_count_same": {"message":"Unchanged · $V$","placeholders":{"v":{"content":"$1"}}},
+  "transfer_timezone_unavailable": {"message":"This time-zone change is unavailable in this browser."},
+  "transfer_wait_nrr": {"message":"This language choice takes effect once NRR supplies the additional connection profile."},
+  "transfer_requires_access": {"message":"Applying this exception needs access to the site."},
+  "transfer_saved": {"message":"Selected exceptions saved. Reload the affected tabs."},
+  "transfer_saved_waiting": {"message":"Selected exceptions saved. The browser has yet to confirm every change. Review the site status before reloading."},
+  "transfer_preview_outdated": {"message":"The saved settings changed. Choose the file again to review updated conflicts."},
+  "transfer_permissions_changed": {"message":"Site permissions changed. Choose the file again to refresh the preview."},
+  "transfer_export_failed": {"message":"Could not export the local exceptions."},
+  "error_import_invalid": {"message":"The file does not contain valid NRR site exceptions. Check its fields and make sure each site occurs once."},
+  "error_import_version": {"message":"This version of the exceptions file is unsupported."},
+  "error_import_size": {"message":"The file is larger than 64 KiB."},
+  "error_import_unavailable": {"message":"A selected change is unavailable in this browser. Review the updated preview."},
+  "popup_open_connection": {"message":"Open NRR connection settings"},
+  "popup_open_regional": {"message":"Open profile settings"},
+  "popup_site_access_exact": {"message":"Allow access to $HOST$. Open the site editor, select Save and apply, then confirm the browser prompt.","placeholders":{"host":{"content":"$1"}}},
+  "popup_site_access_suffix": {"message":"Allow access to $HOST$ and its subdomains. Open that site's editor, select Save and apply, then confirm the browser prompt.","placeholders":{"host":{"content":"$1"}}},
+  "popup_regional_access": {"message":"The active NRR profile needs access to all HTTP(S) sites. Select Allow access to all sites and confirm the browser prompt."},
+  "popup_grant_regional": {"message":"Allow access to all sites"},
+  "popup_global_access": {"message":"The default language needs access to all HTTP(S) sites. Open Browser defaults and select Save and apply, then confirm the browser prompt."},
+  "popup_native_access": {"message":"To use NRR settings, open the connection settings, select Check local component and allow the connection."},
+  "popup_script_access": {"message":"To apply the time zone, open the extension details and enable Allow User Scripts. Then open this popup again."},
+  "popup_webrtc_access": {"message":"Finishing WebRTC removal needs access to privacy settings. Open the WebRTC settings and select Allow access to remove the setting."},
+  "popup_reload_tab": {"message":"Reload tab"},
+  "popup_reload_page_changed": {"message":"This tab has changed. Open the extension again on the page you want to reload."},
+  "address_check_title": {"message":"Check an address"},
+  "address_check_input": {"message":"Website or URL"},
+  "address_check_help": {"message":"Preview the saved settings for a site without opening it. The check uses local settings and any NRR decisions already available to the extension."},
+  "address_check_invalid": {"message":"Enter a domain or a full HTTP(S) address without credentials."},
+  "address_check_failed": {"message":"Could not read the settings. Try again."},
+  "address_check_inherited": {"message":"After removing this site's exception"},
+  "address_check_needs_nrr": {"message":"These mixed rules require a decision from NRR for this site. Only settings known so far are shown. The check leaves the site unopened."},
+  "address_check_missing_rules": {"message":"NRR returned a profile without the site lists. The preview uses local settings and browser defaults."},
   "extension_version": { "message": "Extension version" },
   "popup_summary_title": { "message": "Site summary" },
+  "popup_summary_inherited": { "message": "Inherited from $1" },
+  "popup_summary_regional": { "message": "NRR · Additional connection profile" },
+  "popup_summary_headers": { "message": "Request header rule set" },
+  "popup_summary_partial": { "message": "Partial coverage" },
+  "popup_summary_unconfirmed": { "message": "Rule not confirmed" },
+  "popup_summary_reload": { "message": "Reload this tab after changing the language or time zone." },
   "popup_summary_edit_site": { "message": "Edit site" },
   "popup_summary_permission": { "message": "Permission required" },
   "popup_summary_assignment": { "message": "NRR rule" },
@@ -16,7 +89,7 @@
   "site_timezone_packaged": { "message": "A saved time zone overrides NRR for this site. Clear the field and save to inherit the active NRR profile or browser time. Reload the page after changes." },
   "regional_profile_add_timezone": { "message": "Enable automatic time zone" },
   "regional_profile_timezone_confirmation": { "message": "Your previous choice applies to language. Confirm to also use the NRR time zone on sites assigned to the additional connection." },
-  "regional_profile_missing_rules": { "message": "NRR sent a time zone without site rules. You can copy the time zone to a site manually." },
+  "regional_profile_missing_rules": { "message": "Profile received, but the site lists for both connections are unavailable. The shared profile is inactive. Check the versions of the NRR service and the local component. You can still configure sites manually." },
   "regional_profile_cleanup_pending": { "message": "The browser has not confirmed removal of the shared rules. Retry, then reload the sites." },
   "regional_profile_retry_cleanup": { "message": "Retry removing shared rules" },
   "timezone_removal_pending": { "message": "Time zone removal is unconfirmed. Edit the site and save again with an empty time zone field." },
@@ -340,8 +413,16 @@
   "webrtc_enable": {
     "message": "Restrict non-proxied UDP"
   },
+  "webrtc_release": { "message": "Release setting and revoke access" },
+  "webrtc_revoke_only": { "message": "Revoke access to privacy settings" },
+  "webrtc_permission_wait": { "message": "Waiting for the browser. If a prompt for access to privacy settings appears, allow or deny it." },
+  "webrtc_released": { "message": "The extension no longer controls the WebRTC setting. Access to privacy settings has been revoked." },
+  "error_privacy_revoke_failed": { "message": "The WebRTC setting was released. The browser did not confirm revocation of access to privacy settings. Check permissions and try revoking access again." },
   "webrtc_restore": {
     "message": "Release this extension's setting"
+  },
+  "webrtc_allow_removal": {
+    "message": "Allow access to finish removing the setting"
   },
   "webrtc_unavailable": {
     "message": "WebRTC control is unavailable for this browser in this version."
@@ -353,7 +434,10 @@
     "message": "Browser confirmed the WebRTC setting; network behavior and route are not verified. Check any ongoing calls."
   },
   "webrtc_restored": {
-    "message": "The extension released its WebRTC setting."
+    "message": "The browser confirmed that this extension no longer controls the WebRTC setting."
+  },
+  "webrtc_removal_pending": {
+    "message": "The browser has not confirmed that this extension released its WebRTC setting. Check the extension’s privacy permission and try again."
   },
   "capabilities": {
     "message": "Available scope"
@@ -398,7 +482,7 @@
     "message": "The result could not be confirmed. Reload this view and review the current settings before trying again."
   },
   "webrtc_drift": {
-    "message": "Restriction requested, but the browser is not applying it. Check permissions and other extensions before applying again."
+    "message": "The browser has not confirmed that this extension controls the WebRTC setting. Check permissions and other extensions."
   },
   "error_unavailable": {
     "message": "The extension background is unavailable. Reopen this window."

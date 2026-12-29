@@ -199,6 +199,23 @@ test('an absent regional observation does not hide a configured language and tim
   assert.equal(report?.timezone.value, 'America/Toronto');
 });
 
+test('an underscore in one NRR rule must not discard other browser assignments', () => {
+  const siteRules = {
+    revision: null, primary: [{ kind: 'exact', host: 'docs.example' }],
+    secondary: [{ kind: 'suffix', host: '_project.test_.corp_1.example' }], omitted: 0,
+  };
+  const report = {
+    version: 1, channel: 'secondary', language: { state: 'unknown' }, timezone: { state: 'unknown' },
+    site_rules: siteRules,
+  };
+  assert.deepEqual(readSecondaryPolicy(report).siteRules, siteRules);
+  for (const host of ['_a.example.', '_a..example', '-_a.example', 'a_-.example', '_A.example',
+    '_a/path.example', '_a:8443', '_'.repeat(64) + '.example', ('_'.repeat(63) + '.').repeat(3) + '_'.repeat(62)]) {
+    siteRules.secondary[0].host = host;
+    assert.equal(readSecondaryPolicy(report).siteRules, undefined, host);
+  }
+});
+
 test('the browser accepts bounded rule summaries for both connections without exposing other fields', () => {
   const report = {
     version: 1, channel: 'secondary',

@@ -2,6 +2,24 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
+test('popup and options keep an unconfirmed WebRTC removal visible even without read access', async t => {
+  const originalBrowser = globalThis.browser;
+  const originalDocument = globalThis.document;
+  t.after(() => {
+    globalThis.browser = originalBrowser;
+    globalThis.document = originalDocument;
+  });
+  const status = { dataset: {} };
+  globalThis.browser = { i18n: { getMessage: key => key } };
+  globalThis.document = { getElementById: () => status };
+  const { renderWebRtc } = await import('../src/ui/common.js?unconfirmed');
+  for (const owned of [false, true]) {
+    renderWebRtc({ state: { webRtc: { enabled: false, owned }, pendingWebRtc: true }, capabilities: { webRtc: true } });
+    assert.equal(status.textContent, 'webrtc_removal_pending');
+    assert.equal(status.dataset.tone, 'warning');
+  }
+});
+
 test('browser setting readback never claims that WebRTC traffic was verified', async () => {
   const expectations = {
     en: { setting: /(?:browser.{0,45}setting|setting.{0,45}browser)/iu, unverified: /not (?:been )?verified/iu, overclaim: /non.proxied UDP (?:is )?restricted/iu },

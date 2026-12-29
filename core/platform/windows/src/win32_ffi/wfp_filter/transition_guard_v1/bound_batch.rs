@@ -56,29 +56,61 @@ impl BoundPair {
 }
 
 impl BoundBatch {
+    /// Validate the shape supported by this native batch before a journal is
+    /// prepared. This does not resolve interfaces or authorize installation.
+    pub fn validate_scope<'a>(
+        scopes: impl IntoIterator<Item = (&'a str, IpAddr)>,
+    ) -> Result<(), PlatformError> {
+        let scopes: Vec<_> = scopes.into_iter().take(MAX_PAIRS + 1).collect();
+        if !(1..=MAX_PAIRS).contains(&scopes.len()) {
+            return Err(unconfirmed("unsupported native guard scope count"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (sid, destination) in scopes {
+            if !ordinary_sid_shape(sid) || !unicast(destination) {
+                return Err(unconfirmed(
+                    "unsupported native guard principal or destination",
+                ));
+            }
+            if !seen.insert((sid, destination)) {
+                return Err(unconfirmed(
+                    "duplicate principal and destination in guard batch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare the full native binding, including SID descriptors and approved
+    /// interfaces. Matching a nonce or the reserved keys alone is insufficient.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.marker == other.marker
+            && self.pairs.len() == other.pairs.len()
+            && self.pairs.iter().zip(&other.pairs).all(|(a, b)| {
+                a.marker == b.marker
+                    && a.expected.base == b.expected.base
+                    && a.expected.descriptor == b.expected.descriptor
+                    && a.expected.destination == b.expected.destination
+                    && a.expected.approved_luid == b.expected.approved_luid
+            })
+    }
+
     pub fn new(
         attempt: u64,
         binding_version: u8,
         nonce: [u8; 32],
         mut scopes: Vec<BoundScope<'_>>,
     ) -> Result<Self, PlatformError> {
+        Self::validate_scope(scopes.iter().map(|scope| (scope.sid, scope.destination)))?;
         if attempt == 0
             || attempt > u64::MAX >> SLOT_BITS
-            || !(1..=MAX_PAIRS).contains(&scopes.len())
             || binding_version != 1
             || nonce == [0; 32]
         {
             return Err(unconfirmed("unsupported batch binding or scope count"));
         }
         scopes.sort_unstable_by_key(|scope| (scope.sid, scope.destination));
-        if scopes
-            .windows(2)
-            .any(|pair| pair[0].sid == pair[1].sid && pair[0].destination == pair[1].destination)
-        {
-            return Err(unconfirmed(
-                "duplicate principal and destination in guard batch",
-            ));
-        }
         let base = NAMESPACE | (u128::from(attempt) << SLOT_BITS);
         let mut marker = [0; 52];
         marker[0] = 2;
@@ -151,5 +183,24 @@ impl BoundBatch {
         &self,
     ) -> Result<super::readback::SnapshotReport, PlatformError> {
         super::readback::read_bound_native_report(self)
+    }
+}
+
+#[cfg(test)]
+mod scope_validation_tests {
+    use super::*;
+
+    #[test]
+    fn native_scope_rejects_empty_excessive_duplicate_and_special_destinations() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let address = |last| IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last));
+        assert!(BoundBatch::validate_scope(std::iter::empty()).is_err());
+        assert!(BoundBatch::validate_scope((1..=16).map(|n| (sid, address(n)))).is_ok());
+        assert!(BoundBatch::validate_scope((1..=17).map(|n| (sid, address(n)))).is_err());
+        assert!(BoundBatch::validate_scope([(sid, address(1)), (sid, address(1))]).is_err());
+        assert!(BoundBatch::validate_scope([("S-1-5-18", address(1))]).is_err());
+        assert!(
+            BoundBatch::validate_scope([(sid, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]).is_err()
+        );
     }
 }

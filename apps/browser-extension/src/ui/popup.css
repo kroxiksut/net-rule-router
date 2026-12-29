@@ -23,3 +23,14 @@ body.popup { width: 390px; }
 #edit-language[aria-expanded="true"] { background: var(--base); color: var(--text); }
 #site-form { scroll-margin-top: 8px; }
 #popup-capabilities { margin-top: 12px; }
+.site-facts [data-status="unconfirmed"] { color: var(--warning); }
+.site-facts small:empty { display: none; }
+.popup #site-panel > .actions > button { flex: 1 1 auto; }
+.popup-step { display: grid; justify-items: start; gap: 8px; overflow-wrap: anywhere; }
+.popup-step p, .popup-reload p { margin: 0; }
+.popup-step input { width: 100%; }
+.popup-reload:has(button:not([hidden])) { display: grid; justify-items: start; gap: 8px; margin-bottom: 10px; }
+.popup-check-address { margin-top: 12px; }
+.popup-diagnostics-actions { margin-top: 12px; }
+#site-diagnostics h2 { font-size: 1rem; margin: 0; }
+#site-diagnostics-status:empty { display: none; }

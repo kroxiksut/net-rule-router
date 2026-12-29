@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux"))]
+use nrr_platform_api::browser_service::BrowserDiagnosticsLauncher;
 #[cfg(not(windows))]
 use nrr_platform_api::browser_service::BrowserServiceProbe;
 use nrr_platform_api::browser_service::BrowserServiceStatus;
@@ -204,7 +206,7 @@ fn serve_with_probe(
     output: &mut impl Write,
     mut probe: impl FnMut() -> BrowserServiceStatus,
 ) -> io::Result<()> {
-    serve_with_policy(input, output, &mut probe, |_| None)
+    serve_with_policy(input, output, &mut probe, |_| None, || false)
 }
 
 fn serve_with_policy(
@@ -212,6 +214,7 @@ fn serve_with_policy(
     output: &mut impl Write,
     mut probe: impl FnMut() -> BrowserServiceStatus,
     mut policy: impl FnMut(Option<&str>) -> Option<nrr_shared::ipc_payloads::BrowserPolicyGetResponse>,
+    mut open_diagnostics: impl FnMut() -> bool,
 ) -> io::Result<()> {
     // Request IDs identify one response within this connection only. They are
     // untrusted correlation tokens, not proof of the caller's identity.
@@ -233,7 +236,11 @@ fn serve_with_policy(
         let request: Request = serde_json::from_slice(&payload).map_err(|_| invalid())?;
         if !matches!(
             request.kind.as_str(),
-            "hello" | "service-negotiate" | "capabilities-get" | "secondary-policy-get"
+            "hello"
+                | "service-negotiate"
+                | "capabilities-get"
+                | "secondary-policy-get"
+                | "open-diagnostics"
         ) || request.protocol != 1
             || request.request_id.is_empty()
             || request.request_id.len() > 64
@@ -253,7 +260,12 @@ fn serve_with_policy(
         if !seen_request_ids.insert(request.request_id.clone()) {
             return Err(invalid());
         }
-        let response = if request.kind == "capabilities-get" {
+        let response = if request.kind == "open-diagnostics" {
+            serde_json::to_vec(&serde_json::json!({
+                "type": "open-diagnostics", "protocol": 1, "requestId": request.request_id,
+                "opened": open_diagnostics(),
+            }))
+        } else if request.kind == "capabilities-get" {
             serde_json::to_vec(&CapabilitiesResponse {
                 kind: "capabilities",
                 protocol: 1,
@@ -338,6 +350,15 @@ fn with_deadline(
     }
 }
 
+fn launch_diagnostics() -> bool {
+    #[cfg(windows)]
+    return nrr_platform_windows::site_notice::WindowsBrowserDiagnostics.open_diagnostics();
+    #[cfg(target_os = "linux")]
+    return nrr_platform_linux::browser_diagnostics::LinuxBrowserDiagnostics.open_diagnostics();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    false
+}
+
 pub fn run_stdio() -> io::Result<()> {
     with_deadline(
         || {
@@ -376,6 +397,7 @@ pub fn run_stdio() -> io::Result<()> {
                 &mut io::stdout().lock(),
                 probe,
                 read_policy,
+                launch_diagnostics,
             )
         },
         Duration::from_secs(60),

@@ -2,6 +2,13 @@
 // Mixed policies enter as exact hosts decided by the service.
 export const REGIONAL_RULE_ID = 20000;
 
+// Keep the canonical wire spelling in sync with valid_browser_hostname in
+// shared/contracts. NRR accepts underscores in internal DNS labels.
+export function validBrowserHost(host) {
+  return typeof host === 'string' && host.length > 0 && host.length <= 253
+    && host.split('.').every(label => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/u.test(label));
+}
+
 export function regionalSelectors(assignments) {
   const selectors = new Map();
   for (const role of ['primary', 'secondary']) {

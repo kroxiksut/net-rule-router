@@ -303,6 +303,24 @@ test('host normalization rejects URL syntax and non-host input', () => {
   }
 });
 
+test('the local editor can save and reopen an underscore host accepted by NRR', async () => {
+  const { readProfile, originsFor } = await import('../src/ui/common.js');
+  const h = harness();
+  const elements = {
+    host: { value: ' _CoRP.test_.Example. ' }, languageMode: { value: 'manual' },
+    language: { value: 'fr' }, includeSubdomains: { checked: false },
+  };
+  const profile = readProfile({ elements });
+  assert.deepEqual(originsFor(profile), ['*://_corp.test_.example/*']);
+  await h.controller.handle({ ...saveProfile(), profile }, h.sender);
+  assert.deepEqual((await h.restart().handle(getState, h.sender)).state.profiles, [profile]);
+  for (const host of ['_corp..example', '-_corp.example', '_corp-.example', '_'.repeat(64) + '.example']) {
+    elements.host.value = host;
+    assert.throws(() => readProfile({ elements }), /invalid_host/);
+    assert.throws(() => normalizeHost(host), /invalid_host/);
+  }
+});
+
 test('manual language rules are scoped to the configured hostname', () => {
   const state = emptyState();
   state.global = { languageMode: 'system', language: 'en' };
@@ -310,7 +328,12 @@ test('manual language rules are scoped to the configured hostname', () => {
 
   const rules = buildLanguageRules(state, resolveMode);
   assert.equal(rules.length, 1);
-  assert.match(rules[0].condition.regexFilter, /\(\?:\[a-z0-9-\]\+\\\.\)\*example\\\.com/);
+  const match = new RegExp(rules[0].condition.regexFilter);
+  assert.match('https://example.com/', match);
+  assert.match('https://a-b.example.com/', match);
+  assert.match('https://_corp.test_.example.com:8443/path', match);
+  assert.doesNotMatch('https://_corp.notexample.com/', match);
+  assert.doesNotMatch('https://_corp.example.com.other/', match);
   assert.equal(rules[0].action.requestHeaders[0].value, 'fr');
 });
 
@@ -408,6 +431,341 @@ test('releasing WebRTC never clears a value changed by another controller', asyn
   assert.equal(h.readStored().webRtc.owned, false);
 });
 
+const restricted = { value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_this_extension' };
+const released = { value: 'default', levelOfControl: 'controllable_by_this_extension' };
+const restoreWebRtc = { type: 'setWebRtc', baseRevision: 0, confirmed: true, enabled: false };
+const releaseAndRevoke = { type: 'releaseWebRtcAndRevoke', baseRevision: 0, confirmed: true };
+
+function webRtcHarness(setting, contains = async () => true, extra = {}) {
+  const state = { ...emptyState(), webRtc: { owned: true, enabled: true }, ...extra };
+  return harness(state, { permissions: { contains }, privacy: { network: { webRTCIPHandlingPolicy: setting } } });
+}
+
+function revokeHarness(current = restricted) {
+  const browser = { current, allowed: true, clears: 0, removals: [] };
+  const state = { ...emptyState(), webRtc: { owned: true, enabled: true } };
+  const h = harness(state, {
+    privacy: { network: { webRTCIPHandlingPolicy: {
+      get: async () => browser.current,
+      clear: async args => {
+        browser.clears++;
+        assert.deepEqual(args, { scope: 'regular' });
+        if (browser.current.levelOfControl === 'controlled_by_this_extension') browser.current = released;
+        await browser.afterClear?.();
+      },
+    } } },
+    permissions: {
+      contains: async () => browser.allowed,
+      remove: async request => {
+        browser.removals.push({ request, before: h.readStored(), current: browser.current });
+        if (browser.onRemove) return browser.onRemove();
+        browser.allowed = false;
+        return true;
+      },
+    },
+  });
+  const run = (baseRevision = 0) => h.controller.handle({ ...releaseAndRevoke, baseRevision }, h.sender);
+  return { ...h, browser, run };
+}
+
+test('release and revoke checks the owner again if control changes while persisting release', async () => {
+  let observed = restricted;
+  let stored = { ...emptyState(), webRtc: { owned: true, enabled: true } };
+  let removes = 0;
+  const h = harness(undefined, {
+    privacy: { network: { webRTCIPHandlingPolicy: {
+      get: async () => observed,
+      clear: async () => { observed = released; },
+    } } },
+    permissions: { contains: async () => !removes, remove: async () => { removes++; return true; } },
+    storage: { local: {
+      get: async () => ({ profilesV1: structuredClone(stored) }),
+      set: async ({ profilesV1 }) => {
+        stored = structuredClone(profilesV1);
+        if (!stored.pendingWebRtc) observed = { ...restricted, value: 'default_public_interface_only' };
+      },
+    } },
+  });
+  await assert.rejects(h.controller.handle(releaseAndRevoke, h.sender), /conflict/);
+  assert.equal(removes, 0);
+  assert.equal(observed.value, 'default_public_interface_only');
+});
+
+test('release and revoke retry cannot clear a new restriction after the original was removed', async () => {
+  const { browser, run, readStored } = revokeHarness();
+  browser.onRemove = () => { throw new Error('denied'); };
+  await assert.rejects(run(), /privacy_revoke_failed/);
+  browser.current = restricted;
+  browser.onRemove = null;
+  await assert.rejects(run(readStored().revision), /conflict/);
+  assert.equal(browser.clears, 1);
+  assert.equal(browser.removals.length, 1);
+  assert.equal(browser.allowed, true);
+  assert.equal(readStored().pendingWebRtc, false);
+});
+
+test('release and revoke persists confirmed WebRTC removal before dropping only privacy', async () => {
+  const { controller, sender, browser, run, readStored } = revokeHarness();
+  await assert.rejects(controller.handle({ ...releaseAndRevoke, confirmed: false }, sender), /consent_required/);
+  await assert.rejects(run(1), /conflict/);
+  assert.equal(browser.clears, 0);
+  assert.deepEqual(await run(), { ok: true });
+  assert.equal(browser.allowed, false);
+  assert.equal(browser.removals.length, 1);
+  const [{ request, before, current }] = browser.removals;
+  assert.deepEqual(request, { permissions: ['privacy'] });
+  assert.deepEqual(current, released);
+  assert.deepEqual(before.webRtc, { enabled: false, owned: false });
+  assert.equal(before.pendingWebRtc, false);
+  assert.deepEqual(await run(readStored().revision), { ok: true });
+  assert.equal(browser.clears, 1);
+  assert.equal(browser.removals.length, 1);
+});
+
+test('a higher-priority setting cannot resurrect our WebRTC restriction after release', async t => {
+  for (const owner of ['controlled_by_other_extensions', 'not_controllable']) {
+    for (const command of [restoreWebRtc, releaseAndRevoke]) {
+      await t.test(owner + ' ' + command.type, async () => {
+        const external = { levelOfControl: owner, value: 'default_public_interface_only' };
+        let visible = external;
+        let ours = restricted;
+        let granted = true;
+        const setting = {
+          get: async () => visible ?? ours ?? released,
+          clear: async ({ scope }) => {
+            assert.equal(scope, 'regular');
+            ours = null;
+          },
+        };
+        const h = harness({ ...emptyState(), webRtc: { owned: true, enabled: true } }, {
+          privacy: { network: { webRTCIPHandlingPolicy: setting } },
+          permissions: { contains: async () => granted, remove: async () => {
+            assert.equal(ours, null, 'permission lost before removing the hidden setting');
+            granted = false;
+            return true;
+          } },
+        });
+        assert.deepEqual(await h.controller.handle(command, h.sender), { ok: true });
+        assert.deepEqual(await setting.get(), external);
+        assert.equal(granted, command === restoreWebRtc);
+        visible = null;
+        assert.deepEqual(await setting.get(), released);
+        assert.equal(h.readStored().pendingWebRtc, false);
+      });
+    }
+  }
+});
+
+test('a blocked clear behind another extension retains the permission and the removal request', async () => {
+  const { browser, run, readStored } = revokeHarness({ ...restricted, levelOfControl: 'controlled_by_other_extensions' });
+  browser.afterClear = () => { throw new Error('blocked'); };
+  await assert.rejects(run(), /apply_failed/);
+  assert.equal(browser.allowed, true);
+  assert.equal(readStored().pendingWebRtc, true);
+  assert.equal(browser.removals.length, 0);
+});
+
+test('release and revoke leaves policy, another extension and changed user defaults intact', async t => {
+  for (const observed of [
+    { ...restricted, levelOfControl: 'not_controllable' },
+    { ...restricted, levelOfControl: 'controlled_by_other_extensions' },
+    { ...released, value: 'default_public_interface_only' },
+  ]) {
+    await t.test(observed.levelOfControl, async () => {
+      const { browser, run } = revokeHarness(observed);
+      assert.deepEqual(await run(), { ok: true });
+      assert.equal(browser.clears, observed.levelOfControl === 'controllable_by_this_extension' ? 0 : 1);
+      assert.equal(browser.allowed, false);
+      assert.deepEqual(browser.current, observed);
+    });
+  }
+});
+
+test('release and revoke keeps privacy when WebRTC ownership or permission is uncertain', async t => {
+  for (const [label, change] of [
+    ['clear did not take effect', browser => { browser.current = restricted; }],
+    ['owner unknown', browser => { browser.current = { value: 'default' }; }],
+    ['permission lost during clear', browser => { browser.allowed = false; }],
+  ]) {
+    await t.test(label, async () => {
+      const { browser, run, readStored, restart } = revokeHarness();
+      browser.afterClear = () => change(browser);
+      await assert.rejects(run(), /apply_failed/);
+      assert.equal(readStored().pendingWebRtc, true);
+      assert.equal(browser.removals.length, 0);
+      browser.allowed = true;
+      browser.current = released;
+      await restart().recover();
+      assert.equal(readStored().pendingWebRtc, false);
+      assert.equal(browser.removals.length, 0);
+    });
+  }
+});
+
+test('release and revoke verifies privacy independently and retries without another clear', async t => {
+  for (const [label, result] of [
+    ['remove resolved true but permission remained', () => true],
+    ['browser denied removal', () => false],
+    ['browser rejected removal', () => { throw new Error('denied'); }],
+  ]) {
+    await t.test(label, async () => {
+      const { browser, run, readStored } = revokeHarness();
+      browser.onRemove = result;
+      await assert.rejects(run(), /privacy_revoke_failed/);
+      assert.equal(browser.allowed, true);
+      assert.equal(readStored().pendingWebRtc, false);
+      assert.deepEqual(readStored().webRtc, { enabled: false, owned: false });
+      browser.onRemove = null;
+      assert.deepEqual(await run(readStored().revision), { ok: true });
+      assert.equal(browser.clears, 1);
+      assert.equal(browser.allowed, false);
+    });
+  }
+});
+
+test('release and revoke never drops a new grant that replaced the original during clear', async () => {
+  const { browser, controller, run } = revokeHarness();
+  const events = [];
+  browser.afterClear = () => {
+    for (const removed of [true, false]) {
+      events.push(controller.permissionsChanged({ permissions: ['privacy'] }, removed));
+    }
+  };
+  await assert.rejects(run(), /privacy_revoke_failed/);
+  await Promise.all(events);
+  assert.equal(browser.removals.length, 0);
+  assert.equal(browser.allowed, true);
+});
+
+test('a fulfilled WebRTC clear that leaves control behind stays pending across restart', async () => {
+  let observed = restricted;
+  const clears = [];
+  const h = webRtcHarness({
+    get: async () => observed,
+    clear: async args => { clears.push(args); },
+  });
+  await assert.rejects(h.controller.handle(restoreWebRtc, h.sender), /apply_failed/);
+  assert.deepEqual(h.readStored().webRtc, { enabled: false, owned: true });
+  assert.equal(h.readStored().pending, true);
+  await assert.rejects(h.restart().recover());
+  assert.equal(h.readStored().pendingWebRtc, true);
+  assert.deepEqual(clears, [{ scope: 'regular' }, { scope: 'regular' }]);
+
+  // The value can stay the same when another extension takes control.
+  observed = { ...restricted, levelOfControl: 'controlled_by_other_extensions' };
+  await h.restart().recover();
+  assert.deepEqual(clears, Array(3).fill({ scope: 'regular' }));
+  assert.deepEqual(observed, { ...restricted, levelOfControl: 'controlled_by_other_extensions' });
+  assert.deepEqual(h.readStored().webRtc, { enabled: false, owned: false });
+  assert.equal(h.readStored().pendingWebRtc, false);
+  assert.equal(h.readStored().pending, false);
+});
+
+test('a missing or inconclusive WebRTC readback cannot finish a removal', async t => {
+  for (const [label, result] of [
+    ['read rejected', new Error('privacy unavailable')],
+    ['owner missing', { value: 'default' }],
+    ['value missing', { levelOfControl: 'controllable_by_this_extension' }],
+    ['unknown owner', { value: 'default', levelOfControl: 'unknown' }],
+    ['still controlled', { ...restricted, value: 'default_public_interface_only' }],
+  ]) {
+    await t.test(label, async () => {
+      let cleared = false;
+      const h = webRtcHarness({
+        get: async () => {
+          if (!cleared) return restricted;
+          if (result instanceof Error) throw result;
+          return result;
+        },
+        clear: async () => { cleared = true; },
+      });
+      await assert.rejects(h.controller.handle(restoreWebRtc, h.sender), /apply_failed/);
+      assert.equal(cleared, true);
+      assert.equal(h.readStored().pendingWebRtc, true);
+      assert.equal(h.readStored().webRtc.owned, true);
+    });
+  }
+});
+
+test('revocation during clear invalidates even a cached successful WebRTC readback', async () => {
+  let allowed = true;
+  let clears = 0;
+  const h = webRtcHarness({
+    get: async () => clears ? released : restricted,
+    clear: async () => { clears++; allowed = false; },
+  }, async () => allowed);
+  await assert.rejects(h.controller.handle(restoreWebRtc, h.sender), /apply_failed/);
+  assert.equal(h.readStored().pendingWebRtc, true);
+  allowed = true;
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, false);
+  assert.equal(clears, 1);
+  assert.equal(h.readStored().pendingWebRtc, false);
+});
+
+test('revoked privacy invalidates a stale owned read and cannot re-enable WebRTC after restart', async () => {
+  let allowed = true;
+  let sets = 0;
+  const h = webRtcHarness({
+    get: async () => restricted,
+    set: async () => { sets++; allowed = false; },
+  }, async () => allowed, { webRtc: { enabled: false, owned: false } });
+  await assert.rejects(h.controller.handle({ ...restoreWebRtc, enabled: true }, h.sender), /apply_failed/);
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, true);
+  assert.equal((await h.controller.handle(getState, h.sender)).state.webRtc.owned, false);
+  allowed = true;
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, false);
+  await h.restart().recover();
+  assert.equal(sets, 1);
+});
+
+test('revoking privacy cancels a failed enable before another grant or startup can replay it', async () => {
+  let allowed = true;
+  let sets = 0;
+  const h = webRtcHarness({
+    get: async () => sets ? restricted : released,
+    set: async () => { sets++; throw new Error('interrupted'); },
+  }, async () => allowed, { webRtc: { enabled: false, owned: false } });
+  await assert.rejects(h.controller.handle({ ...restoreWebRtc, enabled: true }, h.sender), /apply_failed/);
+  allowed = false;
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, true);
+  allowed = true;
+  await h.controller.permissionsChanged({ permissions: ['privacy'] }, false);
+  await h.restart().recover();
+  assert.equal(sets, 1);
+  assert.equal(h.readStored().pendingWebRtc, false);
+});
+
+test('a pending WebRTC removal recovers even when a language retry lacks host access', async () => {
+  let clears = 0;
+  const h = webRtcHarness({
+    get: async () => clears ? released : restricted,
+    clear: async () => { clears++; },
+  }, async ({ origins }) => !origins, {
+    webRtc: { enabled: false, owned: true }, pendingWebRtc: true, pending: true,
+    global: { languageMode: 'manual', language: 'ja' }, pendingLanguage: true,
+  });
+  await assert.rejects(h.restart().recover(), /permission_required/);
+  assert.equal(clears, 1);
+  assert.equal(h.readStored().pendingWebRtc, false);
+  assert.equal(h.readStored().pendingLanguage, true);
+});
+
+test('a WebRTC restart without a permission event reconciles an interrupted enable without writing', async () => {
+  for (const observed of [released, restricted]) {
+    let sets = 0;
+    const h = webRtcHarness({
+      get: async () => observed,
+      set: async () => { sets++; },
+    }, async () => true, {
+      webRtc: { enabled: true, owned: false }, pending: true, pendingWebRtc: true,
+    });
+    await h.restart().recover();
+    assert.equal(sets, 0);
+    assert.equal(h.readStored().webRtc.owned, observed === restricted);
+    assert.equal(h.readStored().pendingWebRtc, false);
+  }
+});
+
 test('a failed pending recovery leaves read-only settings access usable', async () => {
   const state = emptyState();
   state.pending = true;
@@ -431,7 +789,7 @@ test('restoring WebRTC works while revoked host access blocks a separate languag
   const h = harness(state, {
     permissions: { contains: async ({ origins }) => !origins },
     privacy: { network: { webRTCIPHandlingPolicy: {
-      get: async () => ({ value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_this_extension' }),
+      get: async () => writes.length ? released : restricted,
       set: async value => writes.push(['set', value]),
       clear: async value => writes.push(['clear', value]),
     } } },
@@ -648,7 +1006,7 @@ test('returning privacy retries only a requested WebRTC cleanup when host permis
   const h = harness(state, {
     permissions: { contains: async ({ origins }) => !origins },
     privacy: { network: { webRTCIPHandlingPolicy: {
-      get: async () => ({ value: 'disable_non_proxied_udp', levelOfControl: 'controlled_by_this_extension' }),
+      get: async () => clears ? released : restricted,
       clear: async () => { clears++; },
       set: async () => assert.fail('granting privacy must not enable a setting'),
     } } },
