@@ -32,17 +32,9 @@ test('Yandex reports the received time zone separately from its unavailable appl
   });
   const originalSetInterval = globalThis.setInterval;
   globalThis.setInterval = () => 1;
-  const opened = [];
-  let rejectOpen = false;
-  let fallbackSelected = false;
-  node('timezone-permissions-url').select = () => { fallbackSelected = true; };
   globalThis.browser = {
     i18n: { getMessage: (key, value) => value ? `${key}: ${value}` : key, getUILanguage: () => 'en' },
-    tabs: { create: async ({ url }) => {
-      if (rejectOpen) throw new Error('browser denied internal navigation');
-      opened.push(url);
-    } },
-    runtime: { id: 'pijehckagpjeemkbbmkcejkbkadecoid', getManifest: () => ({ permissions: ['userScripts'] }),
+    runtime: { id: 'pijehckagpjeemkbbmkcejkbkadecoid', getManifest: () => ({ permissions: ['scripting'] }),
       sendMessage: async () => ({ ok: true, integration: 'host-responded-unverified',
         nrrSecondaryPolicy: { language: { state: 'unknown' }, timezone: { state: 'configured', value: 'America/Toronto' } },
         state: { revision: 0, pending: false, global: { languageMode: 'system', language: 'en' },
@@ -52,17 +44,12 @@ test('Yandex reports the received time zone separately from its unavailable appl
   try {
     await import('../src/ui/options.js');
     await new Promise(resolve => setImmediate(resolve));
-    await listeners.get('open-timezone-permissions:click')();
     assert.deepEqual({
       received: node('nrr-policy-timezone').textContent,
       application: node('timezone-capability').textContent,
-      help: node('site-timezone-permission-instructions').textContent,
-      opened,
     }, {
       received: 'nrr_policy_timezone_received: America/Toronto',
-      application: 'site_timezone_application_unavailable',
-      help: 'site_timezone_permission_help_yandex',
-      opened: ['browser://extensions/?id=pijehckagpjeemkbbmkcejkbkadecoid'],
+      application: 'error_timezone_packaged_unavailable',
     });
 
     listeners.get('add-profile:click')();
@@ -70,13 +57,7 @@ test('Yandex reports the received time zone separately from its unavailable appl
     node('site-timezone-value').value = 'America/Toronto';
     await listeners.get('profile-form:submit')({ preventDefault() {} });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(node('site-timezone-status').textContent, 'site_timezone_application_unavailable');
-
-    rejectOpen = true;
-    await listeners.get('open-timezone-permissions:click')();
-    assert.equal(node('timezone-permissions-url').hidden, false);
-    assert.equal(node('timezone-permissions-url').value, opened[0]);
-    assert.equal(fallbackSelected, true);
+    assert.equal(node('notice').textContent, 'error_timezone_packaged_unavailable');
   } finally {
     globalThis.setInterval = originalSetInterval;
     if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor);

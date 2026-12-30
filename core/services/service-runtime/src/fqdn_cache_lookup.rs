@@ -524,28 +524,52 @@ pub(crate) fn confirmed_since(resolved_at: Option<SystemTime>, cutoff: Option<Sy
     }
 }
 
+impl SqliteFqdnCacheLookup {
+    fn read_principal_snapshot(
+        &self,
+        principal: &str,
+        managed: bool,
+    ) -> Result<Arc<FqdnCacheSnapshot>, String> {
+        if !self.scoped_principal_cache || principal.is_empty() {
+            return Err("scoped DNS capture is unavailable".into());
+        }
+        const MAX_PRINCIPAL_SNAPSHOT_ROWS: usize = 100_000;
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| "DNS cache lock poisoned".to_owned())?;
+        // The scoped view cannot represent the machine-wide shared-IP census.
+        if managed
+            && cache
+                .shared_ip_census_has_entries()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("scoped DNS capture cannot represent the shared-IP census".into());
+        }
+        let rows = cache
+            .snapshot_resolutions_for(principal, MAX_PRINCIPAL_SNAPSHOT_ROWS)
+            .map_err(|error| error.to_string())?;
+        drop(cache);
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut snapshot = FqdnCacheSnapshot::empty();
+        for (host, addr, resolved_at, source) in rows {
+            if confirmed_since(Some(resolved_at), cutoff) && usable_cached_address(addr, &source) {
+                snapshot.by_hostname.entry(host).or_default().push(addr);
+            }
+        }
+        snapshot.hostnames_by_recency = snapshot.by_hostname.keys().cloned().collect();
+        snapshot.hostnames_by_recency.sort_unstable();
+        snapshot.managed_principal = managed.then(|| principal.to_owned());
+        Ok(Arc::new(snapshot))
+    }
+}
+
 impl FqdnCacheLookup for SqliteFqdnCacheLookup {
     fn snapshot_for_managed_capture(
         &self,
         principal: &str,
     ) -> Result<Arc<FqdnCacheSnapshot>, String> {
-        if !self.scoped_principal_cache || principal.is_empty() {
-            return Err("scoped DNS capture is unavailable".into());
-        }
-        // The live scoped view does not carry the machine-wide shared-IP
-        // census. It affects both routing and guard exemptions. An empty
-        // census must be established explicitly before using that view.
-        if self
-            .cache
-            .lock()
-            .map_err(|_| "DNS cache lock poisoned".to_owned())?
-            .shared_ip_census_has_entries()
-            .map_err(|error| error.to_string())?
-        {
-            return Err("scoped DNS capture cannot represent the shared-IP census".into());
-        }
-        self.snapshot_for_principal(principal)?
-            .ok_or_else(|| "scoped DNS capture is unavailable".into())
+        self.read_principal_snapshot(principal, true)
     }
 
     fn snapshot_for_principal_addresses(
@@ -568,25 +592,7 @@ impl FqdnCacheLookup for SqliteFqdnCacheLookup {
         if !self.scoped_principal_cache {
             return Ok(self.snapshot_for_compute());
         }
-        // Never substitute the legacy shared cache when scoped reads fail.
-        // An oversized or unavailable snapshot is cold rather than partial.
-        const MAX_PRINCIPAL_SNAPSHOT_ROWS: usize = 100_000;
-        let rows = self
-            .cache
-            .lock()
-            .map_err(|_| "DNS cache lock poisoned".to_owned())?
-            .snapshot_resolutions_for(principal, MAX_PRINCIPAL_SNAPSHOT_ROWS)
-            .map_err(|error| error.to_string())?;
-        let cutoff = self.cutoff(SystemTime::now());
-        let mut snapshot = FqdnCacheSnapshot::empty();
-        for (host, addr, resolved_at, source) in rows {
-            if confirmed_since(Some(resolved_at), cutoff) && usable_cached_address(addr, &source) {
-                snapshot.by_hostname.entry(host).or_default().push(addr);
-            }
-        }
-        snapshot.hostnames_by_recency = snapshot.by_hostname.keys().cloned().collect();
-        snapshot.hostnames_by_recency.sort_unstable();
-        Ok(Some(Arc::new(snapshot)))
+        self.read_principal_snapshot(principal, false).map(Some)
     }
 
     fn snapshot_for_compute(&self) -> Option<Arc<FqdnCacheSnapshot>> {
@@ -743,6 +749,9 @@ fn census_or_empty(
 /// The snapshot is also more correct than what it replaces: a compute now sees
 /// ONE state of the cache instead of a slightly different one per lookup.
 pub struct FqdnCacheSnapshot {
+    /// Only a complete managed read can establish this binding. An address
+    /// subset or an ordinary lookup cannot stand in for the full input.
+    managed_principal: Option<String>,
     /// `canonical hostname → addresses`, filtered by the confirmation window
     /// and kept in the `resolved_at DESC` order the per-hostname query returns,
     /// so filter ids derive identically. Keyed by the string as STORED and
@@ -805,6 +814,10 @@ fn reversed_labels(host: &str) -> String {
 }
 
 impl FqdnCacheSnapshot {
+    pub(crate) fn is_managed_capture_for(&self, principal: &str) -> bool {
+        self.managed_principal.as_deref() == Some(principal)
+    }
+
     pub(crate) fn capture_address_count(&self) -> usize {
         self.by_hostname
             .values()
@@ -813,7 +826,8 @@ impl FqdnCacheSnapshot {
 
     /// Compare the answers used by a planner, excluding the lazily built index.
     pub(crate) fn same_capture_inputs(&self, other: &Self) -> bool {
-        self.by_hostname == other.by_hostname
+        self.managed_principal == other.managed_principal
+            && self.by_hostname == other.by_hostname
             && self.hostnames_by_recency == other.hostnames_by_recency
             && self.direct_host_counts == other.direct_host_counts
             && self.shared_direct == other.shared_direct
@@ -870,6 +884,7 @@ impl FqdnCacheSnapshot {
         drop(guard);
 
         Self {
+            managed_principal: None,
             by_hostname,
             hostnames_by_recency,
             suffix_index: OnceLock::new(),
@@ -915,6 +930,7 @@ impl FqdnCacheSnapshot {
             .filter(|host| by_hostname.contains_key(host))
             .collect();
         Self {
+            managed_principal: None,
             by_hostname,
             hostnames_by_recency,
             suffix_index: OnceLock::new(),
@@ -926,6 +942,7 @@ impl FqdnCacheSnapshot {
 
     pub(crate) fn empty() -> Self {
         Self {
+            managed_principal: None,
             by_hostname: HashMap::new(),
             hostnames_by_recency: Vec::new(),
             suffix_index: OnceLock::new(),
@@ -969,6 +986,7 @@ impl FqdnCacheSnapshot {
             .collect();
         let kept = |ip: &Ipv4Addr| wanted.contains(&IpAddr::V4(*ip));
         Self {
+            managed_principal: None,
             by_hostname,
             hostnames_by_recency,
             suffix_index: OnceLock::new(),
@@ -1097,6 +1115,27 @@ mod suffix_index_tests {
             assert_eq!(index.under(suffix), scanned, "{suffix}");
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn empty_managed_snapshot(principal: &str) -> Arc<FqdnCacheSnapshot> {
+    use nrr_storage::migration::SqliteMigrationRunner;
+    use nrr_storage::repository::MigrationRunner;
+    use nrr_storage::store::SqliteCacheStore;
+
+    let runner = SqliteMigrationRunner::for_cache_db(
+        rusqlite::Connection::open_in_memory().expect("fixture cache"),
+    );
+    runner.run_pending_migrations().expect("fixture migration");
+    let thresholds = FreshnessThresholds::default_production();
+    let cache = Arc::new(Mutex::new(SqliteCacheStore::new(
+        runner.into_connection(),
+        thresholds.clone(),
+    )));
+    SqliteFqdnCacheLookup::new(cache, thresholds)
+        .with_principal_cache()
+        .snapshot_for_managed_capture(principal)
+        .expect("scoped DNS")
 }
 
 #[cfg(test)]

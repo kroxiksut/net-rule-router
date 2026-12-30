@@ -1399,6 +1399,24 @@ fn filters_observing_ipv6(
     observations: Arc<crate::app_observation_lookup::AppObservationStore>,
     ipv6: crate::enforcement_planner::Ipv6Guard,
 ) -> Vec<WfpFilterSpec> {
+    filters_with_links(
+        snap,
+        Some(resolution),
+        book,
+        observations,
+        ipv6,
+        Default::default(),
+    )
+}
+
+fn filters_with_links(
+    snap: PerSidPolicySnapshot,
+    resolution: Option<KillSwitchResolution>,
+    book: CanonicalRuleBook,
+    observations: Arc<crate::app_observation_lookup::AppObservationStore>,
+    ipv6: crate::enforcement_planner::Ipv6Guard,
+    outage: crate::killswitch_codegen::FailClosedExemptions,
+) -> Vec<WfpFilterSpec> {
     let api = Arc::new(MockWindowsApi::new());
     let session = Arc::new(WfpSession::open(Arc::clone(&api) as Arc<dyn WindowsApiPort>).unwrap());
     let source = Arc::new(ScriptedSource::default());
@@ -1418,7 +1436,8 @@ fn filters_observing_ipv6(
     .with_app_resolver(Arc::new(resolver))
     .with_app_observations(observations)
     .with_ipv6_guard_resolver(Arc::new(move |_, _| ipv6))
-    .with_kill_switch_resolver(Arc::new(move |_, _| Some(resolution.clone())));
+    .with_fail_closed_exemptions_resolver(Arc::new(move |_, _| outage.clone()))
+    .with_kill_switch_resolver(Arc::new(move |_, _| resolution.clone()));
     rules.set(ActiveRulesSnapshot { rule_book: book });
     source.set("S-1-5-21-A", snap);
     match orch
@@ -1448,12 +1467,22 @@ fn program_may_connect(
     ip: Ipv4Addr,
     egress: u64,
 ) -> bool {
+    program_may_send(filters, program, ip, egress, 6)
+}
+
+fn program_may_send(
+    filters: &[WfpFilterSpec],
+    program: &str,
+    ip: Ipv4Addr,
+    egress: u64,
+    protocol: u8,
+) -> bool {
     filters
         .iter()
         .filter(|f| f.layer == WfpLayerKey::AleAuthConnectV4)
         .filter(|f| f.app_pattern.as_deref().is_none_or(|a| a == program))
         .filter(|f| f.local_interface_luid.is_none_or(|l| l == egress))
-        .filter(|f| f.remote_port.is_none() && f.ip_protocol.is_none_or(|p| p == 6))
+        .filter(|f| f.remote_port.is_none() && f.ip_protocol.is_none_or(|p| p == protocol))
         .filter(|f| {
             let names_one = f.remote_ip.is_some() || !f.remote_ip_set.is_empty();
             let in_set = f.remote_subnet_set.is_empty()
@@ -1473,6 +1502,44 @@ fn program_may_connect(
 }
 
 const OTHER_PINNED_APP: &str = r"C:\Apps\mail.exe";
+
+fn assert_cold_bootstrap_is_not_an_app_permission(snap: PerSidPolicySnapshot) {
+    let host = Ipv4Addr::new(203, 0, 113, 213);
+    let mut book = rules_with_one_app("tg.exe").rule_book;
+    std::mem::swap(&mut book.primary, &mut book.secondary);
+    let filters = filters_with_links(
+        snap,
+        None,
+        book,
+        Arc::new(crate::app_observation_lookup::AppObservationStore::new()),
+        crate::enforcement_planner::Ipv6Guard::Off,
+        crate::killswitch_codegen::FailClosedExemptions {
+            bootstrap_server_ips: vec![host],
+            local_subnets: vec![(Ipv4Addr::new(192, 168, 1, 0), 24)],
+            ..Default::default()
+        },
+    );
+    for protocol in [17, 6] {
+        let allowed = |app, ip| program_may_send(&filters, app, ip, PRIMARY_LUID, protocol);
+        assert!(allowed(r"C:\Apps\vpn.exe", host), "reconnect must survive");
+        assert!(allowed(PINNED_APP, Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(!allowed(PINNED_APP, Ipv4Addr::new(203, 0, 113, 50)));
+        assert!(
+            !allowed(PINNED_APP, host),
+            "remembered server opened protocol {protocol} to a pinned app"
+        );
+    }
+}
+
+#[test]
+fn cold_bootstrap_does_not_open_a_pinned_app_on_primary() {
+    assert_cold_bootstrap_is_not_an_app_permission(snap_block("Wi-Fi", "TAP"));
+}
+
+#[test]
+fn cold_bootstrap_does_not_open_a_pinned_app_under_block_all() {
+    assert_cold_bootstrap_is_not_an_app_permission(snap_block_mode_b("Wi-Fi", "TAP"));
+}
 
 // Smart protection permits fallback only for the app that lost its shared destination.
 #[test]

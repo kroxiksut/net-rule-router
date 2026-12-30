@@ -426,7 +426,7 @@ pub enum Mode {
     /// The exact managed-policy proposal shown to the user.
     ConfirmingManagedPolicy {
         enabled: bool,
-        owner: String,
+        owner: Option<String>,
         review: ManagedPolicyReview,
     },
     /// A pick that would hold traffic (a leak-protection level, or a default
@@ -441,10 +441,12 @@ pub enum Mode {
 /// The service state shown when the administrator began editing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedPolicyReview {
+    action: ItemId,
     revision: String,
     generation: u64,
     enabled: bool,
     owner: Option<String>,
+    owner_candidate: Option<String>,
 }
 
 impl ManagedPolicyReview {
@@ -452,6 +454,8 @@ impl ManagedPolicyReview {
         self.revision == status.revision
             && self.enabled == status.enabled
             && self.owner == status.selected_owner
+            && (self.action != ItemId::ManagedPolicySelectCurrentAccount
+                || self.owner_candidate == status.owner_candidate)
     }
 }
 
@@ -963,20 +967,30 @@ fn detail_lines(app: &AppState, item: &Item, focused: bool, texts: &Texts) -> Ve
             }
             lines
         }
-        (Mode::ConfirmingManagedPolicy { enabled, owner, .. }, _) => {
-            let mut lines = if *enabled {
-                vec![indent(texts.fill(
-                    text::MANAGED_CONFIRM_ENABLE,
-                    &[("owner", owner.clone())],
-                ))]
-            } else {
-                vec![
+        (
+            Mode::ConfirmingManagedPolicy {
+                enabled,
+                owner,
+                review,
+            },
+            _,
+        ) => {
+            let mut lines = match (*enabled, review.enabled, owner) {
+                (true, _, Some(owner)) => vec![indent(
+                    texts.fill(text::MANAGED_CONFIRM_ENABLE, &[("owner", owner.clone())]),
+                )],
+                (false, true, Some(owner)) => vec![
                     indent(texts.get(text::MANAGED_CONFIRM_DISABLE)),
                     indent(texts.fill(
                         crate::screens::managed_policy::OWNER,
                         &[("owner", owner.clone())],
                     )),
-                ]
+                ],
+                (false, false, Some(owner)) => vec![indent(texts.fill(
+                    text::MANAGED_CONFIRM_SAVE_OWNER,
+                    &[("owner", owner.clone())],
+                ))],
+                _ => vec![indent(texts.get(text::MANAGED_CONFIRM_CLEAR_OWNER))],
             };
             lines.push(indent(texts.get(text::CONFIRM)));
             lines
@@ -1188,10 +1202,17 @@ fn search_data_loading(app: &AppState, category: Category) -> bool {
 pub(crate) fn apply_search_focus(app: &mut AppState) {
     if let Some((category, ref target)) = app.settings.search_item_pending {
         if app.screen == crate::screens::ScreenId::Settings && app.settings.open == Some(category) {
+            let mut target = target.as_str();
+            if target == "managed-policy-owner" {
+                let policy = crate::screens::managed_policy::view(app);
+                if policy.owner_selection_supported && !policy.configuration_supported {
+                    target = "managed-policy-select-owner";
+                }
+            }
             if let Some(index) = items::items(app, category)
                 .into_iter()
                 .filter(Item::selectable)
-                .position(|item| item.id.search_id().as_deref() == Some(target.as_str()))
+                .position(|item| item.id.search_id().as_deref() == Some(target))
             {
                 app.settings.cursor = index;
                 app.settings.search_item_pending = None;
@@ -1251,21 +1272,31 @@ fn enter(app: &mut AppState) {
 }
 
 fn begin(app: &mut AppState, item: &Item) {
-    app.settings.managed_policy_edit_revision = matches!(
-        item.id,
-        ItemId::ManagedPolicyOwner | ItemId::ManagedPolicyDisable
-    )
-    .then(|| {
-        crate::screens::managed_policy::current_status(app).map(|status| ManagedPolicyReview {
-            revision: status.revision.clone(),
-            generation: app.dns_connection_generation,
-            enabled: status.enabled,
-            owner: status.selected_owner.clone(),
+    app.settings.managed_policy_edit_revision = item
+        .id
+        .is_managed_policy_change()
+        .then(|| {
+            crate::screens::managed_policy::current_status(app).map(|status| ManagedPolicyReview {
+                action: item.id,
+                revision: status.revision.clone(),
+                generation: app.dns_connection_generation,
+                enabled: status.enabled,
+                owner: status.selected_owner.clone(),
+                owner_candidate: status.owner_candidate.clone(),
+            })
         })
-    })
-    .flatten();
-    if item.id == ItemId::ManagedPolicyDisable {
+        .flatten();
+    if matches!(
+        item.id,
+        ItemId::ManagedPolicyDisable | ItemId::ManagedPolicyClearOwner
+    ) {
         prepare_managed_policy(app, false, "");
+        return;
+    }
+    if item.id == ItemId::ManagedPolicySelectCurrentAccount {
+        if let Some(candidate) = crate::screens::managed_policy::view(app).owner_candidate {
+            prepare_managed_policy(app, false, &candidate);
+        }
         return;
     }
     let mode = match &item.kind {
@@ -1319,10 +1350,25 @@ fn commit(app: &mut AppState, typed: &str) {
 }
 
 fn commit_editing(app: &mut AppState, typed: &str) {
-    if app.settings.managed_policy_edit_revision.is_some()
-        || focused_item(app).is_some_and(|item| item.id == ItemId::ManagedPolicyOwner)
-    {
-        prepare_managed_policy(app, true, typed.trim());
+    let edit = app
+        .settings
+        .managed_policy_edit_revision
+        .as_ref()
+        .map(|review| review.action)
+        .or_else(|| {
+            focused_item(app)
+                .map(|item| item.id)
+                .filter(|id| id.is_managed_policy_change())
+        });
+    if let Some(action) = edit {
+        let owner = typed.trim();
+        if owner.is_empty() {
+            app.settings.managed_policy_edit_revision = None;
+            app.settings
+                .refuse(Words::Key(text::MANAGED_CHANGE_REVIEW_AGAIN));
+            return;
+        }
+        prepare_managed_policy(app, action == ItemId::ManagedPolicyOwner, owner);
     } else {
         commit(app, typed);
     }
@@ -1651,10 +1697,7 @@ fn on_line(app: &mut AppState, line: &str) -> bool {
         begin(app, &item);
         return true;
     }
-    if matches!(
-        item.id,
-        ItemId::ManagedPolicyOwner | ItemId::ManagedPolicyDisable
-    ) {
+    if item.id.is_managed_policy_change() {
         // Keep the explicit edit or confirmation even in plain-terminal mode.
         begin(app, &item);
         return true;
@@ -2289,7 +2332,7 @@ fn activate(app: &mut AppState, item: &Item, input: Input) {
         (ItemId::RulesPause, Input::Toggle) => {
             Some(jobs::set_rules_paused(!toggled, app.settings.pause_term))
         }
-        (ItemId::ManagedPolicyDisable, Input::Run) => {
+        (ItemId::ManagedPolicyDisable | ItemId::ManagedPolicyClearOwner, Input::Run) => {
             prepare_managed_policy(app, false, "");
             None
         }
@@ -2560,7 +2603,7 @@ fn prepare_managed_policy(app: &mut AppState, enabled: bool, owner: &str) {
             enabled,
             owner,
         )?;
-        Some((request.selected_owner?, review))
+        Some((request.selected_owner, review))
     });
     let Some((owner, review)) = proposal else {
         app.settings
@@ -2577,7 +2620,7 @@ fn prepare_managed_policy(app: &mut AppState, enabled: bool, owner: &str) {
 fn confirm_managed_policy(
     app: &mut AppState,
     enabled: bool,
-    owner: String,
+    owner: Option<String>,
     review: ManagedPolicyReview,
 ) {
     if app.settings.managed_policy_change_pending {
@@ -2590,9 +2633,9 @@ fn confirm_managed_policy(
                     status,
                     &review.revision,
                     enabled,
-                    &owner,
+                    owner.as_deref().unwrap_or(""),
                 )
-                .is_none()
+                .is_none_or(|request| request.selected_owner != owner)
         })
     {
         app.settings
@@ -2608,7 +2651,7 @@ fn apply_reviewed_managed_policy(
     app: &mut AppState,
     status: Option<nrr_shared::ipc_payloads::ManagedPolicyStatusResponse>,
     enabled: bool,
-    owner: String,
+    owner: Option<String>,
     review: ManagedPolicyReview,
 ) {
     app.settings.managed_policy_change_pending = false;
@@ -2627,10 +2670,10 @@ fn apply_reviewed_managed_policy(
                 status,
                 &review.revision,
                 enabled,
-                &owner,
+                owner.as_deref().unwrap_or(""),
             )
         })
-        .filter(|request| enabled || request.selected_owner.as_deref() == Some(owner.as_str()));
+        .filter(|request| request.selected_owner == owner);
     let Some(request) = request else {
         app.settings
             .refuse(Words::Key(text::MANAGED_CHANGE_REVIEW_AGAIN));

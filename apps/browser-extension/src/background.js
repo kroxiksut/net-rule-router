@@ -25,6 +25,10 @@ const controller = (async () => {
   return result;
 })();
 
+// Chromium clears legacy user script registrations on update. Starting the
+// controller restores saved site zones through scripting and waits for NRR.
+api.runtime.onInstalled.addListener(() => { void controller.catch(() => {}); });
+
 api.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'regional-profile') {
     void controller.then(value => value.refreshRegionalConnection()).catch(() => {});

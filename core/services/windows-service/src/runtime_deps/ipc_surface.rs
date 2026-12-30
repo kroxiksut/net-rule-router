@@ -577,6 +577,10 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
         .with_state_schema_version(state_schema_version)
         .with_browser_policy_state(Arc::clone(conn))
         .with_managed_policy_requests(Arc::clone(conn))
+        .with_managed_owner_selection(
+            activation_coordinator.clone(),
+            Arc::new(nrr_platform_windows::managed_owner::WindowsManagedOwnerVerifier),
+        )
         // Hand a finished archive to the user who asked for it. The service
         // tree is closed to ordinary accounts, so without this the export is a
         // file its requester cannot open.

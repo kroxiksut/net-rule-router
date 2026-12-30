@@ -26,6 +26,30 @@ test('diagnosis reads only the top document in the page world on explicit invoca
   assert.equal(h.calls[0].world, 'MAIN');
 });
 
+test('page check detects a summer-only difference between Date formatting and the reported zone', async () => {
+  const h = browser();
+  const read = async dateTimes => {
+    h.api.scripting.executeScript = async () => [{ frameId: 0, result: {
+      ...values, timezone: 'America/Toronto', dateTimes,
+    } }];
+    return (await inspectOpenSite(h.api, tab)).dateFormatting;
+  };
+  assert.equal(await read(['07:15', '07:15']), 'differs');
+  assert.equal(await read(['07:15', '08:15']), 'matches');
+  for (const bad of [null, ['07:15'], ['07:15', '25:15'], ['07:15', '08:15', '11:00'], ['07:15', {}]]) {
+    assert.equal(await read(bad), 'unknown');
+  }
+});
+
+test('the actual top-page probe reads localized Date times without changing Date or the page', async () => {
+  const h = browser();
+  const original = Date.prototype.toLocaleTimeString;
+  h.api.scripting.executeScript = async ({ func }) => [{ frameId: 0, result: func() }];
+  const result = await inspectOpenSite(h.api, tab);
+  assert.equal(result.dateFormatting, 'matches');
+  assert.equal(Date.prototype.toLocaleTimeString, original);
+});
+
 test('a different active document is rejected before and after the read', async () => {
   const h = browser();
   h.navigate();

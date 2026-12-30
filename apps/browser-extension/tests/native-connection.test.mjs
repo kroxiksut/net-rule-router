@@ -76,6 +76,34 @@ function completeServiceCheck(h, service = 'unknown') {
   h.listeners.message({ ...h.sent, product: 'NetRuleRouter', service });
 }
 
+test('a concurrent check waits for the current host and service negotiation', async () => {
+  const h = harness();
+  const initial = h.connection.connect();
+  const concurrent = h.connection.connect();
+  completeHello(h);
+  h.listeners.message(capabilityReply(h));
+  completeServiceCheck(h, 'negotiated');
+
+  assert.equal(await initial, 'host-responded-unverified');
+  assert.equal(await concurrent, 'host-responded-unverified');
+  assert.equal(h.connection.serviceCheck().status, 'negotiated');
+  assert.equal(h.calls, 1);
+});
+
+test('disconnect settles every concurrent check and discards the old negotiation', async () => {
+  const h = harness();
+  const initial = h.connection.connect();
+  completeHello(h);
+  const concurrent = h.connection.connect();
+  const stale = capabilityReply(h, 'applied');
+  h.connection.disconnect();
+  h.listeners.message(stale);
+
+  assert.deepEqual(await Promise.all([initial, concurrent]), ['disconnected', 'disconnected']);
+  assert.equal(h.connection.capabilityStates(), null);
+  assert.equal(h.calls, 1);
+});
+
 test('Windows Chromium cannot select a legacy Chrome host that shadows the Yandex registration', async () => {
   for (const [scheme, os, expected] of [
     ['chrome-extension:', 'win', 'netrulerouter.chromium.v1'],

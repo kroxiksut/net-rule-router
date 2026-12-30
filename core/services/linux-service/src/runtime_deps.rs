@@ -327,7 +327,7 @@ pub(crate) fn build_runtime_deps(
                 fake_ip_secondary_ready: None,
                 // The additional link's rule hosts are asked through the
                 // tunnel, so the provider cannot shape their answers.
-                egress: Some(nrr_service_runtime::dns_stack::stored_binding_egress_policy(
+                egress: Some(nrr_service_runtime::dns_stack::stored_binding_egress_policy_with_activation(
                     Arc::clone(conn),
                     Arc::clone(&routing_principal),
                     served_principals.clone(),
@@ -342,6 +342,7 @@ pub(crate) fn build_runtime_deps(
                             Arc::new(nrr_platform_linux::LinuxApi),
                         ),
                     ),
+                    ipc.activation_coordinator.as_deref(),
                 )),
                 auto_rules: auto_rules.clone(),
                 // And that user has bound a connection: before that the
@@ -1232,11 +1233,61 @@ fn require_supported_managed_policy(conn: &rusqlite::Connection) -> Result<(), S
         Ok(ManagedPolicyRecoveryState::Stable(_)) => {
             Err("enabled managed policy requires verified Linux startup recovery".into())
         }
-        Ok(_) => Err("pending managed policy transition requires verified Linux recovery".into()),
+        Ok(
+            ManagedPolicyRecoveryState::RestorePrevious(attempt)
+            | ManagedPolicyRecoveryState::ReconcileCommitted(attempt),
+        ) => {
+            let observation = match observe_pending_managed_nft(&attempt) {
+                Ok(()) => "expected nftables policy and hold observed".into(),
+                Err(error) => format!("nftables policy or hold could not be verified: {error}"),
+            };
+            Err(format!(
+                "pending managed policy transition requires verified Linux recovery ({observation})"
+            ))
+        }
         Err(error) => Err(format!(
             "cannot verify managed policy startup state: {error}"
         )),
     }
+}
+
+fn observe_pending_managed_nft(
+    attempt: &nrr_storage::managed_policy_transition::ManagedPolicyTransition,
+) -> Result<(), String> {
+    use nrr_platform_linux::nft_apply::{NftCliEnforcement, NftManagedHoldBinding};
+    use nrr_platform_linux::nft_managed_hold::NftManagedHoldPlan;
+    use nrr_service_runtime::{managed_guard_scope, managed_policy_manifest};
+    use nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase;
+
+    let guard = attempt
+        .require_guard_binding()
+        .map_err(|error| error.to_string())?;
+    let expected_context = guard
+        .require_platform_context()
+        .map_err(|error| error.to_string())?;
+    let binding = NftManagedHoldBinding::capture().map_err(|error| error.to_string())?;
+    if binding.journal_fingerprint() != *expected_context {
+        return Err("managed hold boot or network namespace changed".into());
+    }
+    let manifest = attempt
+        .manifest
+        .as_ref()
+        .ok_or("managed transition manifest is missing")?;
+    let scopes: Vec<_> = managed_guard_scope::compile_manifest(manifest)?
+        .into_iter()
+        .map(|pair| (pair.principal, pair.destination))
+        .collect();
+    let hold = NftManagedHoldPlan::new(*guard.nonce(), &scopes)?;
+    let plans: Vec<_> = managed_policy_manifest::decode(manifest)?
+        .into_iter()
+        .map(|pair| match attempt.phase {
+            ManagedPolicyTransitionPhase::Committed => pair.proposed,
+            _ => pair.previous,
+        })
+        .collect();
+    NftCliEnforcement::new()
+        .inspect_managed_plans_while_held(&plans, &hold, &binding)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

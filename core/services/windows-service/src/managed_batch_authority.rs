@@ -5,7 +5,8 @@
 use std::sync::Mutex;
 
 use nrr_platform_windows::win32_ffi::wfp_filter::transition_guard_v1::{
-    BoundBatch, BoundBatchInstallAuthority, BoundBatchReleaseAuthority, BoundScope,
+    BoundBatch, BoundBatchInstallAuthority, BoundBatchPolicyAuthority, BoundBatchReleaseAuthority,
+    BoundScope,
 };
 use nrr_platform_windows::PlatformError;
 use nrr_service_runtime::managed_guard_scope::{compile_manifest, GuardDestination};
@@ -15,6 +16,10 @@ use nrr_storage::managed_policy_transition::{
     ManagedPolicyTransitionRepository,
 };
 use rusqlite::Connection;
+
+mod static_policy;
+pub(crate) use static_policy::{startup_stable_static_filters, startup_static_filters};
+pub use static_policy::{StaticPolicyExecution, StaticPolicyObservations};
 
 fn refused(detail: impl Into<String>) -> PlatformError {
     PlatformError::Transient {
@@ -207,6 +212,16 @@ where
         let batch = self.expected_batch()?;
         self.verify_hold_configuration(&batch)
     }
+
+    fn verify_static_configuration(
+        &mut self,
+        batch: &BoundBatch,
+        target: &[nrr_platform_api::types::WfpFilterSpec],
+    ) -> Result<(), PlatformError> {
+        self.check(batch)?;
+        batch.verify_native_static_policy(target)?;
+        self.check(batch)
+    }
 }
 
 impl<C, L> BoundBatchInstallAuthority for BatchEvidence<'_, C, L>
@@ -219,8 +234,19 @@ where
     }
 }
 
+impl<C, L> BoundBatchPolicyAuthority for BatchEvidence<'_, C, L>
+where
+    C: FnMut() -> Result<[u8; 32], String>,
+    L: FnMut(&GuardDestination) -> Result<(u64, u64), String>,
+{
+    fn verify_policy_change(&mut self, batch: &BoundBatch) -> Result<(), PlatformError> {
+        self.check(batch)
+    }
+}
+
 /// Replacement verification must inspect the live policy and ownership and
-/// remain valid through commit under the caller's transition lock.
+/// remain valid through commit under the caller's transition lock. The callback
+/// must not enter WFP because it runs in the native write transaction.
 pub struct ReleaseAuthority<'a, C, L, R> {
     evidence: BatchEvidence<'a, C, L>,
     authorization: &'a ManagedReleaseAuthorization<'a>,
@@ -247,6 +273,26 @@ where
     L: FnMut(&GuardDestination) -> Result<(u64, u64), String>,
     R: FnMut(&ManagedReleaseAuthorization<'_>) -> Result<(), String>,
 {
+    fn pinned_replacement(
+        &mut self,
+        batch: &BoundBatch,
+    ) -> Result<Vec<nrr_platform_api::types::WfpFilterSpec>, PlatformError> {
+        let attempt = self.authorization.attempt();
+        if attempt != self.evidence.attempt {
+            return Err(refused("release authorization belongs to another attempt"));
+        }
+        let target = match attempt.phase {
+            ManagedPolicyTransitionPhase::Committed => &attempt.proposed,
+            ManagedPolicyTransitionPhase::Restored => &attempt.previous,
+            _ => return Err(refused("release attempt is not reconciled")),
+        };
+        if self.authorization.target() != target {
+            return Err(refused("release target differs from the durable policy"));
+        }
+        self.evidence.check(batch)?;
+        startup_static_filters(attempt).map_err(refused)
+    }
+
     fn verify_release(&mut self, batch: &BoundBatch) -> Result<(), PlatformError> {
         if self.authorization.attempt() != self.evidence.attempt {
             return Err(refused("release authorization belongs to another attempt"));

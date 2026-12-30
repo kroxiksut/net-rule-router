@@ -40,6 +40,12 @@ pub(crate) const BASE_SECONDARY: u64 = 0x0010_0000;
 /// not.
 pub(crate) const CATCHALL_BLOCK_WEIGHT: u64 = 0x0018_0000;
 
+/// One shared permit slot in the catch-all band. While the tunnel is
+/// unresolved, a remembered endpoint may lift the blanket for reconnect,
+/// but must lose to every explicit per-app cut.
+pub(crate) const RECONNECT_HOST_WEIGHT: u64 = CATCHALL_BLOCK_WEIGHT + 1;
+const _: () = assert!(RECONNECT_HOST_WEIGHT < APP_KILLSWITCH_BLOCK_BASE);
+
 /// Per-app kill-switch / fail-closed Block filters. Same reasoning as
 /// [`CATCHALL_BLOCK_WEIGHT`]: above every secondary-band permit (including the
 /// app's own), below the primary band, so an address the main link names keeps

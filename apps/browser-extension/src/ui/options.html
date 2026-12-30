@@ -29,6 +29,7 @@
       <h2 data-i18n="connection_title"></h2>
       <p id="connection-detail" role="status" aria-live="polite"></p>
       <p id="nrr-connection-failure" class="help" role="status" aria-live="polite" hidden></p>
+      <button id="restart-extension" type="button" data-i18n="connection_restart" hidden></button>
       <p role="status" aria-live="polite"><span id="nrr-service-status"></span> <span id="nrr-service-checked-at"></span></p>
       <div id="nrr-capabilities" hidden>
         <p data-i18n="nrr_capabilities_title"></p>
@@ -133,13 +134,6 @@
               <p id="site-timezone-status" class="muted" role="status"></p>
               <p id="timezone-inheritance" class="scope" hidden></p>
               <p id="site-timezone-permission" role="status" aria-live="polite"></p>
-              <div id="site-timezone-permission-help" hidden>
-                <p id="site-timezone-permission-instructions" class="help" data-i18n="site_timezone_permission_help"></p>
-                <div class="actions">
-                  <button type="button" id="open-timezone-permissions" data-i18n="site_timezone_open_permissions"></button>
-                </div>
-                <input id="timezone-permissions-url" type="text" readonly hidden data-i18n-label="site_timezone_permissions_link">
-              </div>
             </div>
           </div>
           <div id="nrr-region-comparison" class="notice" data-tone="warning" hidden>
@@ -237,6 +231,13 @@
         <p class="scope" data-i18n="webrtc_scope"></p>
         <p class="help" data-i18n="webrtc_consequence"></p>
         <form id="webrtc-form">
+          <label for="webrtc-mode" data-i18n="webrtc_mode"></label>
+          <select id="webrtc-mode" aria-describedby="webrtc-mode-help">
+            <option value="normal" data-i18n="webrtc_normal"></option>
+            <option value="public" data-i18n="webrtc_public"></option>
+            <option value="strict" data-i18n="webrtc_strict"></option>
+          </select>
+          <p class="help" id="webrtc-mode-help" data-i18n="webrtc_mode_help"></p>
           <label class="check"><input name="acknowledge" type="checkbox"><span data-i18n="webrtc_acknowledge"></span></label>
           <div class="actions">
             <button id="webrtc-enable" type="submit" data-i18n="webrtc_enable"></button>

@@ -12,7 +12,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 
-mod inventory;
+pub(in crate::win32_ffi::wfp_filter) mod inventory;
 
 /// Observations visible to the caller, not proof of complete WFP inventory or
 /// packet classification. An unreadable object is reported as an error.

@@ -37,6 +37,37 @@ test('loss of evidence preserves manual operation but forbids automatic region s
   assert.equal(decideSiteRegion({ ...input, mode: 'manual', profile: null }).status, 'manual-unverified');
 });
 
+test('a change in current observed country requires new confirmation even within one exit generation', () => {
+  const regionalSnapshot = { state: 'current', country: 'CY', generation: 'a'.repeat(64),
+    observedAt: 100, ip: '192.0.2.1', timezone: 'Asia/Nicosia' };
+  const current = { ...input, mode: 'manual', profile: { ...profile, regionalSnapshot } };
+  const remembered = decideSiteRegion(current).acknowledgement;
+  const compare = changes => decideSiteRegion({ ...current, remembered,
+    profile: { ...profile, regionalSnapshot: { ...regionalSnapshot, ...changes } } }).status;
+  assert.equal(compare({ observedAt: 200 }), 'acknowledged');
+  assert.equal(compare({ ip: '192.0.2.2' }), 'acknowledged');
+  assert.equal(compare({ country: 'GR' }), 'conflict');
+});
+
+test('changing the source of the same timezone requires new confirmation', () => {
+  const regionalSnapshot = { state: 'current', country: 'CY', generation: 'a'.repeat(64), timezone: 'Asia/Nicosia' };
+  const configured = { ...profile, regionalSnapshot };
+  const followRoute = { ...configured, timezone: { state: 'follow-route' } };
+  const current = { ...input, mode: 'manual', profile: configured };
+  const remembered = decideSiteRegion(current).acknowledgement;
+  assert.equal(decideSiteRegion({ ...current, remembered, profile: followRoute }).status, 'conflict');
+  const observed = decideSiteRegion({ ...current, profile: followRoute }).acknowledgement;
+  assert.equal(decideSiteRegion({ ...current, remembered: observed }).status, 'conflict');
+});
+
+test('changes to an already stale country do not affect a configured-zone confirmation', () => {
+  const regionalSnapshot = { state: 'stale', country: 'CY', generation: 'a'.repeat(64), timezone: 'Asia/Nicosia' };
+  const current = { ...input, mode: 'manual', profile: { ...profile, regionalSnapshot } };
+  const remembered = decideSiteRegion(current).acknowledgement;
+  const changed = { ...profile, regionalSnapshot: { ...regionalSnapshot, country: 'GR' } };
+  assert.equal(decideSiteRegion({ ...current, remembered, profile: changed }).status, 'acknowledged');
+});
+
 test('only an explicit manual conflict can be remembered through storage', async () => {
   const data = {};
   const storage = { get: async () => ({ ...data }), set: async value => Object.assign(data, value) };

@@ -6292,7 +6292,8 @@ ApplicationWindow {
     }
 
     function changeManagedPolicy(revision, enabled, owner) {
-        if (managedPolicyChangePending || !managedPolicyView.configurationSupported) return
+        if (managedPolicyChangePending || (!managedPolicyView.configurationSupported
+                && !managedPolicyView.ownerSelectionSupported)) return
         var request = Pure.managedPolicyChange(managedPolicyStatus, revision, enabled, owner)
         if (!request) {
             statusLine = tr("managed-policy.change.review-again", "Refresh the policy status and check the owner identifier before trying again.")

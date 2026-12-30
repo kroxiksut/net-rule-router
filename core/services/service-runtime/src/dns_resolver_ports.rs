@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,8 +32,9 @@ use crate::dns_resolver::{
     FactSink, ReconcileOutcome, ResolveError, ResolvedAddresses, RuleHostOracle, SyncReconciler,
     UpstreamResolver,
 };
+use crate::managed_policy_transition::{ManagedDnsAuthority, ManagedDnsBinding, ManagedDnsScope};
 use crate::net_filter::is_non_routable;
-use crate::per_sid_orchestrator::{RulesProvider, RulesRead};
+use crate::per_sid_orchestrator::{BookSource, RulesProvider, RulesRead};
 use crate::recent_rule_addresses::RecentRuleAddressIndex;
 use crate::secondary_address_owners::SecondaryAddressOwners;
 use crate::supervised_runtime::RouteRecomputeHook;
@@ -113,10 +114,16 @@ pub fn principals_of_routing_user(
 /// so the host's owners are the users whose rules name it. Only secondary rules
 /// are enforced destinations, so a primary-only match is NOT a rule host.
 pub struct ActiveRuleHostOracle {
+    managed_dns: Option<ManagedRuleScope>,
     books: RememberedBooks,
     principals: ResolverPrincipalsFn,
     served_list_available: bool,
     paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
+}
+
+enum ManagedRuleScope {
+    Authority(ManagedDnsAuthority),
+    Oracle(Arc<dyn RuleHostOracle>),
 }
 
 /// Each user's rule book as last read: a DNS answer or a relayed flow must not
@@ -302,6 +309,7 @@ impl ActiveRuleHostOracle {
         active_sid: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Self {
         Self {
+            managed_dns: None,
             books: RememberedBooks::new(rules_provider),
             principals: principals_of_routing_user(active_sid),
             served_list_available: false,
@@ -339,6 +347,18 @@ impl ActiveRuleHostOracle {
     pub fn with_served(mut self, served: ResolverPrincipalsFn) -> Self {
         self.principals = served;
         self.served_list_available = true;
+        self
+    }
+
+    pub(crate) fn with_managed_dns(mut self, authority: ManagedDnsAuthority) -> Self {
+        self.managed_dns = Some(ManagedRuleScope::Authority(authority));
+        self
+    }
+
+    /// Use the egress oracle's publication and served-user scope for the local
+    /// enforcement and leak-guard views as well as for the listener itself.
+    pub(crate) fn with_managed_scope_from(mut self, oracle: Arc<dyn RuleHostOracle>) -> Self {
+        self.managed_dns = Some(ManagedRuleScope::Oracle(oracle));
         self
     }
 
@@ -402,6 +422,48 @@ impl ActiveRuleHostOracle {
 }
 
 impl RuleHostOracle for ActiveRuleHostOracle {
+    fn managed_dns_scope(&self) -> ManagedDnsScope {
+        let authority = match &self.managed_dns {
+            None => return ManagedDnsScope::Independent,
+            Some(ManagedRuleScope::Oracle(oracle)) => return oracle.managed_dns_scope(),
+            Some(ManagedRuleScope::Authority(authority)) => authority,
+        };
+        let mut scope = authority.scope(|| {
+            if !self.served_list_available {
+                return None;
+            }
+            // A send or a reply cannot use the memo taken at query entry.
+            let users = (self.principals)();
+            if self
+                .paused
+                .as_ref()
+                .is_some_and(|p| users.iter().any(|sid| p.contains(sid)))
+            {
+                return None;
+            }
+            Some(users)
+        });
+        if let ManagedDnsScope::Shared(grant) = &mut scope {
+            grant.books_stamp = (self.books.books_stamp)();
+        }
+        scope
+    }
+
+    fn managed_requires_secondary(
+        &self,
+        binding: &ManagedDnsBinding,
+        hostname: &str,
+    ) -> Option<bool> {
+        let (first, rest) = binding.users.split_first()?;
+        let required = self.books.book_of(first)?.names(hostname);
+        for sid in rest {
+            if self.books.book_of(sid)?.names(hostname) != required {
+                return None;
+            }
+        }
+        (binding.books_stamp == (self.books.books_stamp)()).then_some(required)
+    }
+
     fn sole_served_principal(&self) -> Option<String> {
         if !self.served_list_available {
             return None;
@@ -428,6 +490,18 @@ impl RuleHostOracle for ActiveRuleHostOracle {
     }
 
     fn is_rule_host(&self, hostname: &str) -> bool {
+        // A false answer allows the listener to forward the raw question
+        // without ever asking the egress policy. Only unanimous, readable
+        // books can authorize that path during managed operation.
+        match self.managed_dns_scope() {
+            ManagedDnsScope::Independent => {}
+            ManagedDnsScope::Unavailable => return true,
+            ManagedDnsScope::Shared(binding) => {
+                return self
+                    .managed_requires_secondary(&binding, hostname)
+                    .unwrap_or(true);
+            }
+        }
         self.any_routing(|routing| {
             for sid in routing {
                 if self.names(sid, hostname) {
@@ -483,19 +557,36 @@ impl HostOwnersLeakGuard {
 
 impl crate::dns_resolver::LeakGuardPosture for HostOwnersLeakGuard {
     fn blocking(&self) -> bool {
-        with_principals(&self.principals, |principals| {
-            principals.iter().any(|sid| (self.armed_for)(sid))
-        })
+        match self.oracle.managed_dns_scope() {
+            ManagedDnsScope::Independent => with_principals(&self.principals, |principals| {
+                principals.iter().any(|sid| (self.armed_for)(sid))
+            }),
+            ManagedDnsScope::Unavailable => true,
+            ManagedDnsScope::Shared(binding) => {
+                binding.users.iter().any(|sid| (self.armed_for)(sid))
+            }
+        }
     }
 
     fn blocking_for_host(&self, hostname: &str) -> bool {
-        // The latch read first: a disarmed machine costs no book match.
-        self.blocking()
-            && self
-                .oracle
-                .owners_of(hostname)
-                .iter()
-                .any(|sid| (self.armed_for)(sid))
+        match self.oracle.managed_dns_scope() {
+            ManagedDnsScope::Unavailable => true,
+            ManagedDnsScope::Shared(binding) => {
+                match self.oracle.managed_requires_secondary(&binding, hostname) {
+                    None => true,
+                    Some(false) => false,
+                    Some(true) => binding.users.iter().any(|sid| (self.armed_for)(sid)),
+                }
+            }
+            ManagedDnsScope::Independent => {
+                self.blocking()
+                    && self
+                        .oracle
+                        .owners_of(hostname)
+                        .iter()
+                        .any(|sid| (self.armed_for)(sid))
+            }
+        }
     }
 }
 
@@ -694,6 +785,7 @@ pub(crate) fn next_query_id() -> u16 {
 struct BoundDnsEgress {
     egress: crate::dns_egress::DnsEgress,
     owner: Option<String>,
+    managed: Option<crate::managed_policy_transition::ManagedDnsBinding>,
 }
 
 impl std::ops::Deref for BoundDnsEgress {
@@ -705,12 +797,48 @@ impl std::ops::Deref for BoundDnsEgress {
 }
 
 impl DirectUdpUpstreamResolver {
+    /// Retry a lost datagram, never change the effective user set, book
+    /// generation or channel in the middle of a managed lookup. Resolver
+    /// rotation within the same channel is still allowed.
+    fn remember_attempt(
+        previous: &mut Option<BoundDnsEgress>,
+        next: BoundDnsEgress,
+    ) -> Result<&BoundDnsEgress, ResolveError> {
+        if let Some(first) = previous.as_ref() {
+            let current = match (&first.managed, &next.managed) {
+                (Some(a), Some(b)) => {
+                    a.matches(b)
+                        && first.via_secondary == next.via_secondary
+                        && first.bind == next.bind
+                        && first.interface_index == next.interface_index
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !current {
+                return Err(ResolveError::Unavailable(SECONDARY_BINDING_CHANGED.into()));
+            }
+        }
+        Ok(previous.insert(next))
+    }
+
     fn check_binding(&self, egress: &BoundDnsEgress) -> Result<(), ResolveError> {
-        if !egress.via_secondary
-            || self.egress.as_ref().is_some_and(|policy| {
-                policy.bound_binding_is_current(egress, egress.owner.as_deref())
-            })
-        {
+        let valid = match &egress.managed {
+            Some(grant) => {
+                egress.owner.is_none()
+                    && self
+                        .egress
+                        .as_ref()
+                        .is_some_and(|policy| policy.managed_binding_is_current(egress, grant))
+            }
+            None => {
+                !egress.via_secondary
+                    || self.egress.as_ref().is_some_and(|policy| {
+                        policy.bound_binding_is_current(egress, egress.owner.as_deref())
+                    })
+            }
+        };
+        if valid {
             Ok(())
         } else {
             Err(ResolveError::Unavailable(SECONDARY_BINDING_CHANGED.into()))
@@ -761,16 +889,21 @@ impl DirectUdpUpstreamResolver {
             .egress
             .as_ref()
             .map(|policy| policy.decide_bound(hostname, attempt));
-        let (decision, owner) = match decision {
-            Some(bound) => (bound.decision, bound.owner),
-            None => (NamedDnsEgress::CallerUpstream, None),
+        let (decision, owner, managed) = match decision {
+            Some(bound) => (bound.decision, bound.owner, bound.managed),
+            None => (NamedDnsEgress::CallerUpstream, None, None),
         };
         match decision {
             NamedDnsEgress::CallerUpstream => Some(BoundDnsEgress {
                 egress: crate::dns_egress::DnsEgress::primary(self.primary_server()),
                 owner: None,
+                managed,
             }),
-            NamedDnsEgress::Secondary(egress) => Some(BoundDnsEgress { egress, owner }),
+            NamedDnsEgress::Secondary(egress) => Some(BoundDnsEgress {
+                egress,
+                owner,
+                managed,
+            }),
             NamedDnsEgress::SecondaryUnavailable => None,
         }
     }
@@ -1040,8 +1173,11 @@ impl DirectUdpUpstreamResolver {
                     .map_err(|e| unavailable("connect", e))?;
                 std::net::TcpStream::from(socket)
             }
-            None => std::net::TcpStream::connect_timeout(&egress.server, connect_window()?)
-                .map_err(|e| unavailable("connect", e))?,
+            None => {
+                self.check_binding(egress)?;
+                std::net::TcpStream::connect_timeout(&egress.server, connect_window()?)
+                    .map_err(|e| unavailable("connect", e))?
+            }
         };
         nrr_platform_api::own_traffic::mark_own_socket(&stream);
         self.check_binding(egress)?;
@@ -1180,13 +1316,19 @@ impl DirectUdpUpstreamResolver {
             return Err(ResolveError::NoRecords);
         };
         let mut last = ResolveError::Unavailable("no attempts".into());
+        let mut previous = None;
         for attempt in 0..self.attempts {
             let Some(egress) = self.select_egress(None, attempt) else {
                 return Err(ResolveError::Unavailable(
                     "secondary DNS unavailable".into(),
                 ));
             };
-            match self.attempt_ptr(&query, id, ip, &egress) {
+            let egress = Self::remember_attempt(&mut previous, egress)?;
+            let result = self.attempt_ptr(&query, id, ip, egress);
+            if egress.managed.is_some() {
+                self.check_binding(egress)?;
+            }
+            match result {
                 Ok(names) => return Ok(names),
                 Err(ResolveError::NoRecords) => return Err(ResolveError::NoRecords),
                 Err(ResolveError::Unavailable(reason)) if reason == SECONDARY_BINDING_CHANGED => {
@@ -1260,6 +1402,7 @@ impl DirectUdpUpstreamResolver {
         };
         let mut last = ResolveError::Unavailable("no attempts".into());
         let started = std::time::Instant::now();
+        let mut previous = None;
         for attempt in 0..self.attempts {
             // The retry exists to survive one lost datagram, not to spend a
             // budget the caller has already promised to its own client.
@@ -1276,11 +1419,18 @@ impl DirectUdpUpstreamResolver {
                     "secondary interface unavailable for this name".into(),
                 ));
             };
+            let egress = Self::remember_attempt(&mut previous, egress)?;
             if tunnel_only && !egress.via_secondary {
                 last = ResolveError::Unavailable("tunnel not available for the query".into());
                 continue;
             }
-            match self.attempt(&query, id, hostname, qtype, &egress, window) {
+            let result = self.attempt(&query, id, hostname, qtype, egress, window);
+            // Do not publish a late answer from a retired policy or count a
+            // membership change as a failure of the common tunnel.
+            if egress.managed.is_some() {
+                self.check_binding(egress)?;
+            }
+            match result {
                 Ok(resolved) => {
                     tracing::debug!(
                         target: "nrr::dns-resolver",
@@ -1293,7 +1443,7 @@ impl DirectUdpUpstreamResolver {
                         family = family.as_str(),
                         "direct upstream address query answered",
                     );
-                    self.note_attempt(&egress, true, epoch);
+                    self.note_attempt(egress, true, epoch);
                     return Ok(resolved);
                 }
                 Err(ResolveError::NoRecords) => {
@@ -1307,7 +1457,7 @@ impl DirectUdpUpstreamResolver {
                         family = family.as_str(),
                         "direct upstream address query returned no records",
                     );
-                    self.note_attempt(&egress, true, epoch);
+                    self.note_attempt(egress, true, epoch);
                     return Err(ResolveError::NoRecords);
                 }
                 Err(ResolveError::Unavailable(reason)) if reason == SECONDARY_BINDING_CHANGED => {
@@ -1318,7 +1468,7 @@ impl DirectUdpUpstreamResolver {
                     return Err(ResolveError::Unavailable(reason));
                 }
                 Err(e) => {
-                    self.note_attempt(&egress, false, epoch);
+                    self.note_attempt(egress, false, epoch);
                     tracing::debug!(
                         target: "nrr::dns-resolver",
                         host = %hostname,
@@ -2697,6 +2847,34 @@ impl ActiveSidEnforcedAddresses {
         self.owners = Some(oracle);
         self
     }
+
+    /// Match the sampled filters against each subject's current stable book.
+    /// The caller supplies the interface from the live route check.
+    pub(crate) fn managed_paths_match(
+        &self,
+        binding: &ManagedDnsBinding,
+        addresses: &[IpAddr],
+        link: NonZeroU64,
+    ) -> bool {
+        let Some(oracle) = &self.owners else {
+            return false;
+        };
+        let mut subjects = Vec::with_capacity(binding.users.len());
+        for sid in &binding.users {
+            let RulesRead::Rules(current) =
+                oracle.books.rules_provider.rules_read_with_source_for(sid)
+            else {
+                return false;
+            };
+            if !matches!(&current.source, BookSource::Stored { owner, .. } if owner == binding.owner())
+            {
+                return false;
+            }
+            subjects.push((sid.clone(), current.source));
+        }
+        self.register
+            .managed_paths_match(&subjects, addresses, link)
+    }
 }
 
 impl crate::dns_resolver::EnforcedAddressView for ActiveSidEnforcedAddresses {
@@ -2709,11 +2887,21 @@ impl crate::dns_resolver::EnforcedAddressView for ActiveSidEnforcedAddresses {
         hostname: &str,
         answered: &[std::net::Ipv4Addr],
     ) -> Vec<std::net::Ipv4Addr> {
-        let owners = self
-            .owners
-            .as_ref()
-            .map(|oracle| oracle.owners_of(hostname))
-            .unwrap_or_default();
+        let owners = match self.owners.as_ref() {
+            Some(oracle) => match oracle.managed_dns_scope() {
+                ManagedDnsScope::Shared(grant) => {
+                    // This is a reconcile hint. Releasing a managed answer
+                    // still requires the live route and all filter conditions.
+                    if oracle.managed_requires_secondary(&grant, hostname) != Some(true) {
+                        return answered.to_vec();
+                    }
+                    grant.users
+                }
+                ManagedDnsScope::Unavailable => return answered.to_vec(),
+                ManagedDnsScope::Independent => oracle.owners_of(hostname),
+            },
+            None => Vec::new(),
+        };
         // Resolve the routing user once and retain immutable readback sets for
         // the whole answer. A concurrent publish or sign-in must not make two
         // different users appear to cover one answer together.
@@ -2795,6 +2983,7 @@ impl FcrdnsUpstreamResolver {
                 let pinned = PinnedEgress {
                     egress,
                     owner: bound.owner,
+                    managed: bound.managed,
                     policy: Arc::clone(policy),
                 };
                 let mut resolver = DirectUdpUpstreamResolver::new(egress.server, self.timeout, 2)
@@ -2813,6 +3002,7 @@ impl FcrdnsUpstreamResolver {
 struct PinnedEgress {
     egress: crate::dns_egress::DnsEgress,
     owner: Option<String>,
+    managed: Option<crate::managed_policy_transition::ManagedDnsBinding>,
     policy: Arc<dyn crate::dns_egress::DnsEgressPolicy>,
 }
 
@@ -2829,7 +3019,21 @@ impl crate::dns_egress::DnsEgressPolicy for PinnedEgress {
         crate::dns_egress::BoundDnsDecision {
             decision: crate::dns_egress::NamedDnsEgress::Secondary(self.egress),
             owner: self.owner.clone(),
+            managed: self.managed.clone(),
         }
+    }
+
+    fn managed_binding_is_current(
+        &self,
+        egress: &crate::dns_egress::DnsEgress,
+        grant: &crate::managed_policy_transition::ManagedDnsBinding,
+    ) -> bool {
+        *egress == self.egress
+            && self
+                .managed
+                .as_ref()
+                .is_some_and(|pinned| pinned.matches(grant))
+            && self.policy.managed_binding_is_current(egress, grant)
     }
 
     fn bound_binding_is_current(

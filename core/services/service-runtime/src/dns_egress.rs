@@ -44,6 +44,7 @@
 //! `route_codegen::dns_via_secondary_routes` and reconciled together with the
 //! rule routes. This module owns only the socket-side decision.
 
+use crate::managed_policy_transition::{ManagedDnsBinding, ManagedDnsScope};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -175,12 +176,26 @@ pub enum NamedDnsEgress {
 pub struct BoundDnsDecision {
     pub decision: NamedDnsEgress,
     pub owner: Option<String>,
+    pub managed: Option<ManagedDnsBinding>,
 }
 
 /// Live decision source, consulted per query so a tunnel that comes up or
 /// drops mid-session is picked up on the next name — a snapshot taken at
 /// resolver-build time would go stale exactly when it matters.
 pub trait DnsEgressPolicy: Send + Sync {
+    /// The system listener must classify a name with the same live policy
+    /// that will authorize its upstream socket. A scoped resolver need not
+    /// supply an oracle for machine-wide traffic.
+    fn listener_oracle(&self) -> Option<Arc<dyn crate::dns_resolver::RuleHostOracle>> {
+        None
+    }
+
+    /// Re-read the shared adapter without rotating DNS servers or treating a
+    /// routing principal as the original owner of a system request.
+    fn managed_source(&self, _grant: &ManagedDnsBinding) -> Option<SecondarySource> {
+        None
+    }
+
     /// Where the next query should go, or `None` to keep the caller's own
     /// upstream unbound (feature off, the secondary is unusable right now, or
     /// this attempt is the reserved primary-fallback retry).
@@ -195,6 +210,7 @@ pub trait DnsEgressPolicy: Send + Sync {
 
     fn decide_bound(&self, hostname: Option<&str>, attempt: u32) -> BoundDnsDecision {
         BoundDnsDecision {
+            managed: None,
             decision: match hostname {
                 Some(hostname) => self.decide_for(hostname, attempt),
                 None => self.decide_unnamed(attempt),
@@ -237,6 +253,10 @@ pub trait DnsEgressPolicy: Send + Sync {
         self.binding_is_current(egress)
     }
 
+    fn managed_binding_is_current(&self, _egress: &DnsEgress, _grant: &ManagedDnsBinding) -> bool {
+        false
+    }
+
     /// Report how an attempt this policy chose actually went.
     ///
     /// Without it the policy is blind: it keeps sending the first attempt of
@@ -277,6 +297,11 @@ impl SecondarySource {
 /// non-Windows composition roots can supply their own resolver.
 pub trait SecondarySourceAddr: Send + Sync {
     fn current(&self) -> Option<SecondarySource>;
+
+    /// A machine default or active user's source cannot vouch for other users.
+    fn common_source(&self, _grant: &ManagedDnsBinding) -> Option<SecondarySource> {
+        None
+    }
 
     fn current_for(&self, _sid: &str) -> Option<SecondarySource> {
         self.current()
@@ -337,10 +362,12 @@ impl DnsEgressPolicy for ScopedSecondaryEgress {
     fn decide_bound(&self, _hostname: Option<&str>, _attempt: u32) -> BoundDnsDecision {
         match self.current() {
             Some(egress) => BoundDnsDecision {
+                managed: None,
                 decision: NamedDnsEgress::Secondary(egress),
                 owner: Some(self.sid.clone()),
             },
             None => BoundDnsDecision {
+                managed: None,
                 decision: NamedDnsEgress::SecondaryUnavailable,
                 owner: None,
             },
@@ -370,6 +397,17 @@ impl PrincipalSecondarySource {
 }
 
 impl SecondarySourceAddr for PrincipalSecondarySource {
+    fn common_source(&self, grant: &ManagedDnsBinding) -> Option<SecondarySource> {
+        let (first, rest) = grant.users.split_first()?;
+        let source = (self.resolve)(first)?;
+        if source.address.is_unspecified() {
+            return None;
+        }
+        rest.iter()
+            .all(|sid| (self.resolve)(sid) == Some(source))
+            .then_some(source)
+    }
+
     fn current(&self) -> Option<SecondarySource> {
         (self.resolve)(&(self.active)()?)
     }
@@ -514,20 +552,49 @@ impl SecondaryPreferredEgress {
         let unbound = |decision| BoundDnsDecision {
             decision,
             owner: None,
+            managed: None,
         };
         let setting_on = self.enabled.load(Ordering::Relaxed) && !self.servers.is_empty();
-        let rule_host = hostname.is_some_and(|name| self.requires_secondary(name));
-        // Nothing would ride the tunnel, so neither the latch nor the link is read.
-        if !setting_on && !rule_host {
-            return unbound(NamedDnsEgress::CallerUpstream);
-        }
         // A system DNS request does not identify its original user. Never
         // borrow the active user's source when more than one user is served.
-        let Some(owner) = self
+        let managed = match self
             .rule_hosts
             .as_ref()
-            .and_then(|oracle| oracle.sole_served_principal())
-        else {
+            .map(|oracle| oracle.managed_dns_scope())
+        {
+            Some(ManagedDnsScope::Unavailable) => {
+                self.report_secondary_unavailable("managed_policy_unavailable");
+                return unbound(NamedDnsEgress::SecondaryUnavailable);
+            }
+            Some(ManagedDnsScope::Shared(grant)) => Some(grant),
+            _ => None,
+        };
+        let rule_host = match (hostname, &self.rule_hosts, &managed) {
+            (Some(name), Some(oracle), Some(grant)) => {
+                let Some(required) = oracle.managed_requires_secondary(grant, name) else {
+                    self.report_secondary_unavailable("managed_rule_unavailable");
+                    return unbound(NamedDnsEgress::SecondaryUnavailable);
+                };
+                required
+            }
+            (Some(name), Some(oracle), None) => oracle.is_rule_host(name),
+            _ => false,
+        };
+        if !setting_on && !rule_host {
+            return BoundDnsDecision {
+                decision: NamedDnsEgress::CallerUpstream,
+                owner: None,
+                managed,
+            };
+        }
+        let owner = if managed.is_none() {
+            self.rule_hosts
+                .as_ref()
+                .and_then(|oracle| oracle.sole_served_principal())
+        } else {
+            None
+        };
+        if owner.is_none() && managed.is_none() {
             let count = self
                 .rule_hosts
                 .as_ref()
@@ -544,9 +611,19 @@ impl SecondaryPreferredEgress {
         let cooling = self.skipping_tunnel();
         let src = if cooling {
             None
+        } else if let Some(grant) = &managed {
+            self.source.common_source(grant)
         } else {
-            self.source.current_for(&owner)
+            owner.as_deref().and_then(|id| self.source.current_for(id))
         };
+        if managed.is_some() && src.is_none() {
+            self.report_secondary_unavailable(if cooling {
+                "cooldown"
+            } else {
+                "managed_source_unavailable"
+            });
+            return unbound(NamedDnsEgress::SecondaryUnavailable);
+        }
         let server = match query_egress(rule_host, setting_on, src.is_some()) {
             QueryEgress::CallerUpstream => return unbound(NamedDnsEgress::CallerUpstream),
             QueryEgress::SecondaryUnavailable => {
@@ -573,12 +650,37 @@ impl SecondaryPreferredEgress {
                 interface_index: Some(source.interface_index),
                 via_secondary: true,
             }),
-            owner: Some(owner),
+            owner,
+            managed,
         }
     }
 }
 
 impl DnsEgressPolicy for SecondaryPreferredEgress {
+    fn listener_oracle(&self) -> Option<Arc<dyn crate::dns_resolver::RuleHostOracle>> {
+        self.rule_hosts.clone()
+    }
+
+    fn managed_source(&self, grant: &ManagedDnsBinding) -> Option<SecondarySource> {
+        self.source.common_source(grant)
+    }
+
+    fn managed_binding_is_current(&self, egress: &DnsEgress, grant: &ManagedDnsBinding) -> bool {
+        let Some(oracle) = &self.rule_hosts else {
+            return false;
+        };
+        let current = || matches!(oracle.managed_dns_scope(), ManagedDnsScope::Shared(live) if live.matches(grant));
+        if !egress.via_secondary {
+            return current() && !self.enabled.load(Ordering::Relaxed);
+        }
+        current()
+            && self.source.common_source(grant).is_some_and(|s| {
+                egress.bind == Some(IpAddr::V4(s.address))
+                    && egress.interface_index == Some(s.interface_index)
+            })
+            && current()
+    }
+
     fn decide_bound(&self, hostname: Option<&str>, _attempt: u32) -> BoundDnsDecision {
         self.route_bound(hostname)
     }
@@ -592,6 +694,7 @@ impl DnsEgressPolicy for SecondaryPreferredEgress {
         };
         self.rule_hosts
             .as_ref()
+            .filter(|oracle| matches!(oracle.managed_dns_scope(), ManagedDnsScope::Independent))
             .and_then(|oracle| oracle.sole_served_principal())
             .is_some_and(|current| current.eq_ignore_ascii_case(owner))
             && self.source.current_for(owner).is_some_and(|source| {
@@ -618,7 +721,13 @@ impl DnsEgressPolicy for SecondaryPreferredEgress {
     fn requires_secondary(&self, hostname: &str) -> bool {
         self.rule_hosts
             .as_ref()
-            .is_some_and(|oracle| oracle.is_rule_host(hostname))
+            .is_some_and(|oracle| match oracle.managed_dns_scope() {
+                ManagedDnsScope::Independent => oracle.is_rule_host(hostname),
+                ManagedDnsScope::Unavailable => true,
+                ManagedDnsScope::Shared(grant) => oracle
+                    .managed_requires_secondary(&grant, hostname)
+                    .unwrap_or(true),
+            })
     }
 
     fn note_outcome(&self, via_secondary: bool, ok: bool) {

@@ -11,6 +11,13 @@ use super::*;
 /// implementations without changing this entrypoint's signature.
 pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc<IpcHandlerDeps>) {
     attach_own_resolver_offers(&deps);
+    let managed_access = match deps.managed_policy_change.as_ref() {
+        Some(provider) if provider.supports_transition() => {
+            managed_policy_requests::Access::Transition
+        }
+        Some(_) => managed_policy_requests::Access::Selection,
+        None => managed_policy_requests::Access::ReadOnly,
+    };
     let consent = ip_insight_consent::ConsentHandler {
         db: deps.browser_policy.clone(),
         verifier: deps.ip_insight_consent_verifier.clone(),
@@ -26,7 +33,7 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
                 op,
                 managed_policy_requests::Status(
                     deps.managed_policy_requests.clone(),
-                    deps.managed_policy_change.is_some(),
+                    managed_access,
                 ),
             ),
             IpcOperationName::ManagedPolicyChange => registry.register_checked(
@@ -35,10 +42,7 @@ pub fn register_production_handlers(registry: &mut IpcHandlerRegistry, deps: Arc
             ),
             IpcOperationName::ManagedPolicyRequestsList => registry.register(
                 op,
-                managed_policy_requests::List(
-                    deps.managed_policy_requests.clone(),
-                    deps.managed_policy_change.is_some(),
-                ),
+                managed_policy_requests::List(deps.managed_policy_requests.clone(), managed_access),
             ),
             IpcOperationName::ManagedPolicyRequestsSubmit => registry.register_checked(
                 op,

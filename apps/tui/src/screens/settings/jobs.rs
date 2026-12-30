@@ -109,7 +109,7 @@ pub fn load_policy() -> Job {
 
 pub(super) fn review_managed_policy(
     enabled: bool,
-    owner: String,
+    owner: Option<String>,
     review: super::ManagedPolicyReview,
 ) -> Job {
     job(move |client| {

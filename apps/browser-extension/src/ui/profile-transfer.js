@@ -26,7 +26,7 @@ function element(tag, text, className = '') {
 function errorKey(error) {
   const known = ['import_size', 'import_version', 'import_invalid', 'import_unavailable',
     'permission_required', 'permission_denied', 'storage_failed', 'too_many_profiles',
-    'timezone_file_unavailable', 'timezone_permission_required', 'timezone_packaged_unavailable'];
+    'timezone_file_unavailable', 'timezone_packaged_unavailable'];
   return known.includes(error?.message) ? `error_${error.message}` : 'error_generic';
 }
 

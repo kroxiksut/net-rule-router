@@ -145,6 +145,44 @@ fn the_mac_anchor_is_persisted_once_per_binding() {
 }
 
 #[test]
+fn returning_to_a_previous_binding_relearns_its_mac_after_the_saved_anchor_was_seen() {
+    use crate::per_sid_orchestrator::PerSidBinding;
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&captured);
+    let coord = coordinator(Arc::new(MockWindowsApi::new()), Arc::new(FakeRules::new()))
+        .with_binding_anchor_persist(Arc::new(move |_, _, anchor| {
+            cap.lock().unwrap().push(anchor.to_owned());
+        }));
+    let a = adapter("a", 7, true, true, Some([10, 0, 0, 1]));
+    let b = adapter("b", 8, true, true, Some([10, 0, 0, 1]));
+    let binding = |id: &str, known_stable_ids: Vec<String>| PerSidBinding {
+        stable_id: format!("win-adapter:{id}"),
+        display_name: String::new(),
+        user_confirmed: true,
+        known_stable_ids,
+    };
+    let anchor_a = mac_anchor_id(&a).expect("physical adapter A has an anchor");
+    let anchor_b = mac_anchor_id(&b).expect("physical adapter B has an anchor");
+    for (id, info, anchor) in [
+        ("a", &a, &anchor_a),
+        ("b", &b, &anchor_b),
+        ("a", &a, &anchor_a),
+    ] {
+        let pending = binding(id, Vec::new());
+        coord.remember_mac_anchor("S-RETURN", "secondary", &pending, info);
+        coord.remember_mac_anchor("S-RETURN", "secondary", &pending, info);
+        let saved = binding(id, vec![anchor.clone()]);
+        coord.remember_mac_anchor("S-RETURN", "secondary", &saved, info);
+        coord.remember_mac_anchor("S-RETURN", "secondary", &saved, info);
+    }
+    assert_eq!(
+        *captured.lock().unwrap(),
+        vec![anchor_a.clone(), anchor_b, anchor_a]
+    );
+}
+
+#[test]
 fn two_live_adapters_answering_to_the_saved_name_ask_the_user_instead_of_guessing() {
     use crate::ipc_handlers::event_bus::EventBus;
     use nrr_shared::ipc_payloads::StatusUpdateEvent;

@@ -1189,6 +1189,7 @@ const V4_LOCAL_NETWORK_CONTROL: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 0);
 // Everything the cut must not take with it lives in
 // `killswitch_codegen::exemptions`.
 mod exemptions;
+pub(crate) use exemptions::prioritize_app_cut;
 
 use exemptions::{
     base_ale_exemptions, base_packet_exemptions, exempt_dns_over_primary, exempt_egress,

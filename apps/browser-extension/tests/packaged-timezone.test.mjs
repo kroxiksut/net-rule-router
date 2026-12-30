@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { access } from 'node:fs/promises';
-import { siteTimezone, siteTimezoneStatus } from '../src/site-timezone.js';
+import { access, readFile } from 'node:fs/promises';
+import { siteTimezone, siteTimezoneEditor, siteTimezoneStatus } from '../src/site-timezone.js';
 import { siteSummary } from '../src/ui/site-summary.js';
 
 const host = 'calendar.example';
@@ -77,6 +77,21 @@ test('a browser ignoring MAIN cannot claim success or leave a useless script', a
   assert.deepEqual([...entries.keys()], ['another-feature']);
 });
 
+test('changing a site scope or zone keeps the packaged script persistent', async () => {
+  const { api, registration, entries } = browser();
+  api.scripting.updateContentScripts = async ([script]) => {
+    entries.set(script.id, { ...script, persistAcrossSessions: script.persistAcrossSessions ?? false });
+  };
+  const edit = await siteTimezoneEditor(api);
+  await edit(host, timezone);
+  await edit(host, timezone, true);
+  assert.equal(registration().allFrames, true);
+  assert.equal(registration().persistAcrossSessions, true);
+  await edit(host, 'Asia/Tokyo', true);
+  assert.deepEqual(registration().js, ['extended/timezones/Asia--Tokyo.js']);
+  assert.equal(registration().persistAcrossSessions, true);
+});
+
 test('revoking site access does not leave an active registration behind', async () => {
   const { api, entries } = browser();
   await siteTimezone(api, host, timezone);
@@ -106,17 +121,34 @@ test('a failed access check cannot promise inheritance from an unsupported regio
   assert.equal(summary.timezone.status, 'unavailable');
 });
 
-test('the shared Chromium package supports Yandex while preserving the Chrome and Edge switch', async t => {
+test('both manifests use scripting without declaring userScripts', async () => {
+  for (const browser of ['chromium', 'firefox']) {
+    const manifest = JSON.parse(await readFile(new URL(`../manifests/${browser}.json`, import.meta.url), 'utf8'));
+    assert.ok(manifest.permissions.includes('scripting'));
+    assert.ok(![...manifest.permissions, ...manifest.optional_permissions].includes('userScripts'), browser);
+  }
+});
+
+test('every browser applies the same packaged extended scope with user scripts turned off', async t => {
   const { api, registration } = browser();
-  api.runtime.getManifest = () => ({ permissions: ['scripting', 'userScripts'] });
-  Object.defineProperty(api, 'userScripts', { get() { throw new Error('user declined'); } });
+  let userScriptsReads = 0;
+  // When the old manifest is installed Chrome hides this API until opt-in.
+  const manifest = JSON.parse(await readFile(new URL('../manifests/chromium.json', import.meta.url), 'utf8'));
+  api.runtime.getManifest = () => manifest;
+  Object.defineProperty(api, 'userScripts', { get() {
+    userScriptsReads++;
+    throw new Error('user declined');
+  } });
   let agent = 'Chrome/150';
   t.mock.getter(globalThis, 'navigator', () => ({ userAgent: agent }));
-  for (agent of ['Chrome/150', 'Chrome/150 Edg/150']) {
-    await assert.rejects(siteTimezone(api, host, timezone), /timezone_permission_required/u);
+  for (agent of ['Chrome/150', 'Chrome/150 Edg/150', 'Chrome/150 YaBrowser/26.11', 'Firefox/150']) {
+    const edit = await siteTimezoneEditor(api);
+    await edit(host, timezone, true);
+    assert.equal(registration().world, 'MAIN');
+    assert.equal(registration().allFrames, true);
+    assert.deepEqual(registration().js, ['extended/timezones/America--Toronto.js']);
+    await edit(host, null);
     assert.equal(registration(), undefined);
   }
-  agent = 'Chrome/150 YaBrowser/26.11';
-  await siteTimezone(api, host, timezone);
-  assert.equal(registration().world, 'MAIN');
+  assert.equal(userScriptsReads, 0);
 });

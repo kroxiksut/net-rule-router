@@ -313,6 +313,7 @@ mod driver_siblings;
 mod first_contact_and_probe;
 mod foreign_tunnels;
 mod guest_networks;
+mod managed_dns;
 mod multi_user;
 mod offers_and_paused;
 mod primary_way_out;

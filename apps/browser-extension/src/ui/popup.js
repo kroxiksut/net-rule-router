@@ -1,7 +1,6 @@
-import { api, tr, localize, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, siteAccess, setBusy, renderConnection, renderWebRtc, openExtensionPermissions } from './common.js';
+import { api, tr, localize, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, siteAccess, setBusy, renderConnection, renderWebRtc } from './common.js';
 import { languageName, setupLanguagePicker } from './language-picker.js';
 import { siteSummary } from './site-summary.js';
-import { usesPackagedTimezones } from '../site-timezone.js';
 import { hostRegex } from '../controller.js';
 import { inspectOpenSite, openNrrDiagnostics } from './site-diagnostics.js';
 
@@ -115,8 +114,6 @@ function showNextSteps(reply, summary, missing) {
   byId('popup-review-regional').hidden = regional;
   byId('popup-grant-regional').hidden = !regional;
   byId('popup-native-access').hidden = !missing.native;
-  byId('popup-script-help').hidden = !(summary.timezone.value && !reply.localTimezones?.available
-    && !usesPackagedTimezones(api) && api.runtime.getManifest().permissions?.includes('userScripts'));
   byId('popup-webrtc-access').hidden = !(reply.state.pendingWebRtc && !reply.state.webRtc?.enabled && missing.privacy);
 }
 
@@ -125,6 +122,21 @@ function showReload(summary) {
   const saved = ['saved_reload', 'inherited_reload'].includes(byId('notice').dataset.key) && !byId('notice').hidden;
   byId('reload-hint').hidden = saved || !available;
   byId('reload-tab').hidden = !Number.isInteger(currentTab?.id) || !(reloadRequired || available);
+}
+
+function updateDiagnosticSummary(summary, state) {
+  const previous = diagnosticSummary;
+  // The same IANA zone can be registered for Intl alone or for Date and frames too.
+  const { source, sourceHost } = summary.timezone;
+  const extended = source === 'regional' ? state.regionalExtendedTimezone === true
+    : source === 'site' && state.profiles.find(profile => profile.host === sourceHost)?.extendedTimezone === true;
+  diagnosticSummary = { ...summary, extended };
+  if (!previous || byId('site-diagnostics').hidden) return;
+  const changed = ['language', 'timezone'].some(name =>
+    previous[name].value !== summary[name].value || previous[name].status !== summary[name].status);
+  if (!changed && previous.extended === extended) return;
+  // Retire the reading, including any result still in flight. Only the user can request another.
+  invalidateDiagnostics('site_diag_profile_changed');
 }
 
 function showField(name, field) {
@@ -159,7 +171,7 @@ async function refresh(reset = true) {
   renderWebRtc(reply);
   showNextSteps(reply, summary, missing);
   if (!currentHost) return;
-  diagnosticSummary = summary;
+  updateDiagnosticSummary(summary, reply.state);
   document.getElementById('assigned-channel').textContent = tr(summary.role === 'unknown'
     ? 'popup_summary_unknown' : `sites_${summary.role}`);
   showField('language', summary.language);
@@ -215,7 +227,6 @@ byId('popup-grant-regional').addEventListener('click', async () => {
 byId('popup-rules-connection').addEventListener('click', () => openOptions('connection-settings'));
 byId('popup-native-connection').addEventListener('click', () => openOptions('connection-settings'));
 byId('popup-open-webrtc').addEventListener('click', () => openOptions('browser-controls'));
-byId('popup-open-script-permissions').addEventListener('click', () => openExtensionPermissions(byId('popup-permissions-url')));
 byId('reload-tab').addEventListener('click', async () => {
   try {
     const [active] = await api.tabs.query({ active: true, currentWindow: true });
@@ -232,9 +243,13 @@ byId('reload-tab').addEventListener('click', async () => {
   }
 });
 
-function invalidateDiagnostics() {
+function invalidateDiagnostics(reason) {
   diagnosticRead++;
-  byId('site-diagnostics').hidden = true;
+  byId('site-diagnostics').hidden = !reason;
+  if (reason) {
+    byId('site-diagnostics-values').hidden = byId('site-diagnostics-note').hidden = true;
+    byId('site-diagnostics-status').textContent = tr(reason);
+  }
   byId('diagnose-site').disabled = false;
 }
 
@@ -255,6 +270,8 @@ byId('diagnose-site').addEventListener('click', async () => {
     const languages = [...new Set([observed.language, ...observed.languages].filter(Boolean))];
     byId('site-diagnostics-language').textContent = languages.join(', ') || tr('site_diag_unknown');
     byId('site-diagnostics-timezone').textContent = observed.timezone || tr('site_diag_unknown');
+    byId('site-diagnostics-date').textContent = tr(observed.dateFormatting === 'matches'
+      ? 'site_diag_date_matches' : observed.dateFormatting === 'differs' ? 'site_diag_date_differs' : 'site_diag_unknown');
     const header = diagnosticSummary?.language.status === 'headers';
     const configured = diagnosticSummary?.language.value;
     byId('site-diagnostics-header').textContent = tr(header ? 'site_diag_header_registered'
@@ -348,9 +365,6 @@ async function initialize() {
   }
   currentHost = url.hostname.replace(/\.$/u, '');
   document.getElementById('current-host').textContent = currentHost;
-  if (!usesPackagedTimezones(api) && !api.runtime.getManifest().permissions.includes('userScripts')) {
-    document.getElementById('edit-timezone').textContent = tr('popup_summary_edit_site');
-  }
   await refresh();
   sitePanel.hidden = false;
   byId('diagnose-site').hidden = !Number.isInteger(tab.id);

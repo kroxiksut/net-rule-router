@@ -26,9 +26,10 @@ export function decideSiteRegion({ host, mode, choice = {}, profile, remembered 
   if (choice.timezone && !chosenZone) return { status: 'invalid' };
   if (!baseline) return { status: mode === 'manual' ? 'manual-unverified' : 'timezone-unknown' };
   if (chosenZone && chosenZone !== baseline) {
+    const observed = profile.regionalSnapshot?.state === 'current' ? profile.regionalSnapshot : null;
     const acknowledgement = JSON.stringify([host, profile.channel, baseline, chosenZone,
       country, profile.language?.value ?? null, choice.language ?? null,
-      profile.regionalSnapshot?.state === 'current' ? profile.regionalSnapshot.generation : null]);
+      observed?.generation ?? null, profile.timezone.state, observed?.country ?? null]);
     return { status: mode === 'manual' && remembered === acknowledgement ? 'acknowledged' : 'conflict',
       timezone: baseline, acknowledgement: mode === 'manual' ? acknowledgement : null };
   }

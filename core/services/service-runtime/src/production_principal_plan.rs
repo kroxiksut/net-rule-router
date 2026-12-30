@@ -743,6 +743,9 @@ impl ProductionPrincipalPlanSource {
     ) -> Option<(EnforcementPlan, PlanCoverage)> {
         let book = &inputs.rules.rule_book;
         if inputs.facts.principal != *principal
+            || !inputs
+                .dns_snapshot
+                .is_managed_capture_for(principal.as_stored())
             || book
                 .primary
                 .rules()
@@ -3538,29 +3541,28 @@ mod tests {
         assert!(!planning_without_publication());
     }
 
-    fn supplied_inputs(policy: Policy, machine: MachineReading) -> SuppliedPlanInputs {
-        use crate::fqdn_cache_lookup::FqdnCacheSnapshot;
-        use nrr_storage::migration::SqliteMigrationRunner;
-        use nrr_storage::repository::MigrationRunner;
-        use nrr_storage::store::SqliteCacheStore;
+    #[test]
+    fn supplied_plan_rejects_another_users_dns_even_when_both_caches_are_cold() {
+        let planner = source(Arc::new(NoRules), Arc::new(NoPolicy));
+        let mut inputs = supplied_inputs(Policy::armed(), MachineReading::empty());
+        inputs.dns_snapshot = crate::fqdn_cache_lookup::empty_managed_snapshot(
+            UserPrincipal::from_linux_uid(1002).as_stored(),
+        );
+        assert!(planner
+            .plan_with_supplied_inputs(&user(), availability(false), inputs)
+            .is_none());
+    }
 
+    fn supplied_inputs(policy: Policy, machine: MachineReading) -> SuppliedPlanInputs {
         let subject = user();
         let policy = policy
             .load_for_sid(subject.as_stored())
             .expect("fixture policy");
-        let runner = SqliteMigrationRunner::for_cache_db(
-            rusqlite::Connection::open_in_memory().expect("fixture cache"),
-        );
-        runner.run_pending_migrations().expect("fixture migration");
-        let cache = Mutex::new(SqliteCacheStore::new(
-            runner.into_connection(),
-            nrr_domain::decision_lookup::FreshnessThresholds::default_production(),
-        ));
         SuppliedPlanInputs {
             policy,
             rules: OneSecondaryRule.active_rules().expect("fixture book"),
             rules_are_baseline: true,
-            dns_snapshot: Arc::new(FqdnCacheSnapshot::take(&cache, None)),
+            dns_snapshot: crate::fqdn_cache_lookup::empty_managed_snapshot(subject.as_stored()),
             machine,
             route_table_owner: Some(subject.clone()),
             facts: SuppliedPlanFacts {

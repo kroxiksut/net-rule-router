@@ -1,4 +1,4 @@
-import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, siteAccess, renderConnection, renderWebRtc, openExtensionPermissions } from './common.js';
+import { api, tr, localize, applyAppearance, request, reportError, setNotice, readProfile, writeProfile, updateLanguageField, originsFor, siteAccess, renderConnection, renderWebRtc } from './common.js';
 import { decideSiteRegion, policyTimezone, rememberMismatch, savedMismatch } from '../site-region.js';
 import { languageName, setupLanguagePicker } from './language-picker.js';
 import { filterSites, siteRows } from './site-list.js';
@@ -15,6 +15,7 @@ document.getElementById('extension-version').textContent = api.runtime.getManife
 const globalForm = document.getElementById('global-form');
 const profileForm = document.getElementById('profile-form');
 const webRtcForm = document.getElementById('webrtc-form');
+const webRtcMode = document.getElementById('webrtc-mode');
 const allowRemoval = document.getElementById('webrtc-allow-removal');
 const releaseWebRtc = document.getElementById('webrtc-release');
 const privacyWait = document.getElementById('webrtc-permission-wait');
@@ -29,14 +30,7 @@ zoneInput.placeholder = tr('mode_global_inherit');
 const copyTimezone = document.getElementById('copy-nrr-timezone');
 const timezoneStatus = document.getElementById('site-timezone-status');
 const timezonePermission = document.getElementById('site-timezone-permission');
-const timezonePermissionHelp = document.getElementById('site-timezone-permission-help');
-const timezonePermissionUrl = document.getElementById('timezone-permissions-url');
-const packagedTimezones = usesPackagedTimezones(api);
-const timezoneSupported = packagedTimezones || Boolean(api.runtime.getManifest?.().permissions?.includes('userScripts'));
-const isYandex = /\bYaBrowser\//u.test(globalThis.navigator?.userAgent ?? '');
-if (isYandex && !packagedTimezones) {
-  document.getElementById('site-timezone-permission-instructions').textContent = tr('site_timezone_permission_help_yandex');
-}
+const timezoneSupported = usesPackagedTimezones(api);
 const regionalToggle = document.getElementById('regional-profile-toggle');
 const regionalZones = document.getElementById('regional-zone-consent');
 const siteExtended = document.getElementById('site-extended-timezone');
@@ -61,21 +55,15 @@ async function refreshTimezonePermission() {
     // The browser can revoke the permission while the options page is open.
   }
   if (sequence !== permissionCheck) return;
-  const statusKey = packagedTimezones
-    ? allowed ? 'site_timezone_packaged' : 'error_timezone_packaged_unavailable'
-    : allowed ? 'site_timezone_permission_on' : isYandex
-      ? 'site_timezone_application_unavailable' : 'site_timezone_permission_off';
+  const statusKey = allowed ? 'site_timezone_packaged' : 'error_timezone_packaged_unavailable';
   const nrrTimezoneApplication = document.getElementById('nrr-policy-timezone-application');
   nrrTimezoneApplication.hidden = allowed;
   nrrTimezoneApplication.textContent = allowed ? '' : tr(statusKey);
   timezonePermission.textContent = tr(statusKey);
-  timezonePermissionHelp.hidden = allowed || packagedTimezones;
   document.getElementById('timezone-capability').textContent = tr(statusKey);
   return allowed;
 }
 
-document.getElementById('open-timezone-permissions').addEventListener('click',
-  () => openExtensionPermissions(timezonePermissionUrl));
 let assignments = null;
 let assignmentsCurrent = false;
 let editorReturnFocus = null;
@@ -106,8 +94,8 @@ function updateClock() {
   zoneClock.hidden = !clock;
   zoneClock.textContent = clock;
   resetZone.hidden = !value;
-  document.getElementById('site-extended-choice').hidden = !packagedTimezones || !value;
-  document.getElementById('site-extended-help').hidden = !packagedTimezones || !value;
+  document.getElementById('site-extended-choice').hidden = !timezoneSupported || !value;
+  document.getElementById('site-extended-help').hidden = !timezoneSupported || !value;
   if (!value) siteExtended.checked = false;
 }
 
@@ -197,13 +185,13 @@ function renderPolicy(reply) {
   const enabled = snapshot?.regionalEnabled === true;
   const canEnable = Boolean(policy?.siteRules);
   const needsConsent = enabled && canEnable && !policy.siteRules.defaultRoute && !snapshot.regionalHostConsent;
-  const needsZoneConsent = packagedTimezones && enabled && !snapshot.regionalTimezoneConsent;
+  const needsZoneConsent = timezoneSupported && enabled && !snapshot.regionalTimezoneConsent;
   const retryRemoval = reply.regionalStatus === 'cleanup_pending';
   if (coverageRevision !== snapshot?.revision) {
     regionalExtended.checked = snapshot?.regionalExtendedTimezone === true;
     coverageRevision = snapshot?.revision;
   }
-  const canChoose = packagedTimezones && canEnable && !needsConsent && !retryRemoval;
+  const canChoose = timezoneSupported && canEnable && !needsConsent && !retryRemoval;
   document.getElementById('regional-extended-choice').hidden = !canChoose;
   document.getElementById('regional-extended-help').hidden = !canChoose;
   regionalZones.hidden = !needsZoneConsent || !canEnable || needsConsent;
@@ -308,6 +296,7 @@ function updateRegionalToggle() {
 
 function setBusy(value) {
   busy = value;
+  webRtcMode.disabled = value;
   document.querySelector('main').setAttribute('aria-busy', String(value));
   for (const button of document.querySelectorAll('form button, #profile-list button, #add-profile')) button.disabled = value;
   updateRegionalToggle();
@@ -444,8 +433,24 @@ async function readSettings() {
   return reply;
 }
 
+let watchedWebRtc;
+function webRtcControlChanged() {
+  const notice = document.getElementById('notice');
+  if (notice.dataset.key === 'webrtc_saved') notice.hidden = true;
+  if (busy) privacyRefreshPending = true;
+  else refreshRegistrations().catch(reportError);
+}
+
 function updateWebRtcControls(reply) {
   const { webRtc, pendingWebRtc } = reply.state;
+  // The optional API can appear after granting privacy with this page still open.
+  const events = reply.capabilities.webRtc && reply.hasPrivacy
+    ? api.privacy?.network?.webRTCIPHandlingPolicy?.onChange : undefined;
+  if (events !== watchedWebRtc) {
+    watchedWebRtc?.removeListener?.(webRtcControlChanged);
+    events?.addListener(webRtcControlChanged);
+    watchedWebRtc = events;
+  }
   const restoring = pendingWebRtc && !webRtc?.enabled;
   webRtcForm.hidden = !reply.capabilities.webRtc;
   const canRestore = webRtc?.enabled || webRtc?.owned || restoring;
@@ -474,6 +479,8 @@ async function refresh() {
   globalForm.elements.languageMode.querySelector('option[value="route"]').hidden = snapshot.global.languageMode !== 'route';
   globalForm.elements.language.value = snapshot.global.language || '';
   updateLanguageField(globalForm);
+  webRtcMode.value = snapshot.webRtc?.enabled ? snapshot.webRtc.mode ?? 'strict' : 'normal';
+  webRtcForm.elements.acknowledge.checked = false;
   updateWebRtcControls(reply);
   renderProfiles();
 }
@@ -486,6 +493,12 @@ async function finishMutation(message, successKey, revision = snapshot.revision)
     throw error;
   }
   await refresh();
+  if (message.type === 'setWebRtc' && message.enabled
+      && (!snapshot.webRtc?.owned || !snapshot.webRtc.enabled || snapshot.pendingWebRtc
+        || (snapshot.webRtc.mode ?? 'strict') !== message.mode)) {
+    setNotice('webrtc_drift', 'warning');
+    return;
+  }
   setNotice(successKey, 'success');
 }
 
@@ -498,7 +511,7 @@ async function setRegionalProfile(enabled, confirmTimezone = false) {
     if (enabled && !await requestSites(['*://*/*'])) {
       throw new Error('permission_denied');
     }
-    await finishMutation({ type: 'setRegionalProfile', enabled, ...(packagedTimezones && { confirmTimezone }),
+    await finishMutation({ type: 'setRegionalProfile', enabled, ...(timezoneSupported && { confirmTimezone }),
       ...(extended !== undefined && { extendedTimezone: extended }) }, 'saved_reload', revision);
   } catch (error) {
     reportError(error);
@@ -542,7 +555,18 @@ document.getElementById('connect-nrr').addEventListener('click', async event => 
   try {
     const reservation = request({ type: 'beginConnectNrr', confirmed: true })
       .then(reply => ({ intent: reply.intent }), error => ({ error }));
-    if (!await api.permissions.request({ permissions: ['nativeMessaging'] })) throw new Error('permission_denied');
+    const granted = await api.permissions.request({ permissions: ['nativeMessaging'] });
+    if (intent !== connectionIntent) return;
+    if (!granted) {
+      await refreshConnection().catch(() => {});
+      if (intent === connectionIntent) setNotice('error_permission_denied', 'error');
+      return;
+    }
+    const notice = document.getElementById('notice');
+    if (notice.dataset.key === 'error_permission_denied') {
+      delete notice.dataset.key;
+      notice.hidden = true;
+    }
     const reserved = await reservation;
     if (reserved.error) throw reserved.error;
     if (intent !== connectionIntent) return;
@@ -557,6 +581,12 @@ document.getElementById('connect-nrr').addEventListener('click', async event => 
   } finally {
     button.disabled = false;
   }
+});
+
+document.getElementById('restart-extension').addEventListener('click', event => {
+  if (event.currentTarget.hidden || !globalThis.confirm(tr('connection_restart_confirm'))) return;
+  try { api.runtime.reload(); }
+  catch (error) { reportError(error); }
 });
 
 document.getElementById('disconnect-nrr').addEventListener('click', async () => {
@@ -679,19 +709,14 @@ profileForm.addEventListener('submit', async event => {
       || (!inherited && (existing?.includeSubdomains !== profile.includeSubdomains
         || (profile.languageMode === 'manual' && existing?.language !== profile.language)));
     const retryZone = timezone && !languageChanged && !localTimezones?.registeredHosts.includes(profile.host);
-    const extended = Boolean(timezone && packagedTimezones && siteExtended.checked);
+    const extended = Boolean(timezone && timezoneSupported && siteExtended.checked);
     if (timezone !== (existing?.timezone ?? null) || retryZone || (pending && !timezone)
         || extended !== Boolean(existing?.extendedTimezone)) {
       profile.timezone = timezone;
       if (extended) profile.extendedTimezone = true;
     }
     if (profile.timezone && (!timezoneSupported || !timezoneScripts(api))) {
-      if (packagedTimezones) throw new Error('timezone_packaged_unavailable');
-      if (isYandex) {
-        timezoneStatus.textContent = tr('site_timezone_application_unavailable');
-        return;
-      }
-      throw new Error('timezone_permission_required');
+      throw new Error('timezone_packaged_unavailable');
     }
     const languageGrant = ['manual', 'route'].includes(profile.languageMode)
       && (languageChanged || !Object.hasOwn(profile, 'timezone'));
@@ -733,9 +758,22 @@ async function requestPrivacy() {
   }
 }
 
+webRtcMode.addEventListener('change', () => {
+  webRtcForm.elements.acknowledge.checked = false;
+  if (document.getElementById('notice').dataset.key === 'webrtc_saved') {
+    document.getElementById('notice').hidden = true;
+  }
+});
+
 webRtcForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (busy || !snapshot) return;
+  const mode = webRtcMode.value;
+  if (mode === 'normal') {
+    if (snapshot.webRtc?.enabled || snapshot.webRtc?.owned || snapshot.pendingWebRtc) await restoreWebRtc(false);
+    else setNotice('webrtc_unchanged', 'info');
+    return;
+  }
   if (!webRtcForm.elements.acknowledge.checked) {
     setNotice('webrtc_confirm_required', 'warning');
     webRtcForm.elements.acknowledge.focus();
@@ -744,7 +782,7 @@ webRtcForm.addEventListener('submit', async event => {
   setBusy(true);
   try {
     await requestPrivacy();
-    await finishMutation({ type: 'setWebRtc', enabled: true }, 'webrtc_saved');
+    await finishMutation({ type: 'setWebRtc', enabled: true, mode }, 'webrtc_saved');
     webRtcForm.elements.acknowledge.checked = false;
   } catch (error) {
     reportError(error);

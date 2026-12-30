@@ -252,7 +252,7 @@ pub struct SecondaryRouteCoordinator {
     /// the last-known set keeps the server exemption alive so the tunnel can
     /// reconnect through the kill-switch instead of deadlocking. Refreshed
     /// whenever the live route table yields a non-empty set.
-    server_ip_cache: Mutex<HashMap<u32, Vec<Ipv4Addr>>>,
+    server_ip_cache: Mutex<HashMap<u32, crate::route_reconciler::BootstrapObservation>>,
     /// Last-known connected subnets of the main link, per its interface index.
     /// Enumerating the route table can fail, and an EMPTY answer is not the
     /// same fact as "this machine has no LAN": armed on an empty set, the
@@ -426,6 +426,7 @@ pub struct SecondaryRouteCoordinator {
 
 mod apply;
 mod liveness;
+mod managed_dns;
 mod merge;
 mod network_facts;
 mod networks;

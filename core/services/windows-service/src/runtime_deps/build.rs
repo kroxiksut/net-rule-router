@@ -2,27 +2,139 @@
 //! function that calls every other submodule in this tree.
 
 use super::*;
+use nrr_platform_windows::win32_ffi::wfp_filter::StartupBootGuardReadback;
 
 /// The exit code of a process the hang watchdog ended. Any non-zero exit
 /// without a `Stopped` report is a crash to SCM, which runs its recovery.
 const HUNG_SERVICE_EXIT_CODE: i32 = 3;
 
 fn check_managed_policy_startup(conn: Option<&Connection>) -> Result<(), String> {
+    check_managed_policy_startup_with_readback(
+        conn,
+        read_managed_startup_filters,
+        super::managed_readback::check,
+    )
+}
+
+pub(crate) fn read_managed_startup_filters(
+    filters: Vec<nrr_platform_api::types::WfpFilterSpec>,
+) -> Result<StartupBootGuardReadback, String> {
+    // A BFE RPC can block even before the native enumeration deadline.
+    // Only a read may outlive this startup budget.
+    super::boot_budgets::with_budget(
+        "managed startup WFP readback",
+        std::time::Duration::from_secs(10),
+        move || {
+            nrr_platform_windows::win32_ffi::wfp_filter::verify_managed_static_filter_set_at_startup(
+                &filters,
+            )
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn check_managed_policy_startup_with_readback(
+    conn: Option<&Connection>,
+    mut readback: impl FnMut(
+        Vec<nrr_platform_api::types::WfpFilterSpec>,
+    ) -> Result<StartupBootGuardReadback, String>,
+    check_paths: impl FnOnce(
+        &Connection,
+        &nrr_storage::managed_policy_transition::ManagedTransitionManifest,
+        bool,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     use nrr_storage::managed_policy_transition::{
         ManagedPolicyRecoveryState, ManagedPolicyTransitionRepository,
     };
 
     let conn = conn.ok_or("managed policy state database is unavailable")?;
-    match ManagedPolicyTransitionRepository::new(conn).recovery_state() {
-        Ok(ManagedPolicyRecoveryState::Stable(snapshot)) if !snapshot.enabled() => Ok(()),
-        Ok(ManagedPolicyRecoveryState::Stable(_)) => {
-            Err("enabled managed policy requires verified Windows startup recovery".into())
+    let journal = ManagedPolicyTransitionRepository::new(conn);
+    let recovery_state = || {
+        journal
+            .recovery_state()
+            .map_err(|error| format!("cannot verify managed policy startup state: {error}"))
+    };
+    let state = recovery_state()?;
+    let (reason, retained, filters) = match &state {
+        ManagedPolicyRecoveryState::Stable(snapshot) if !snapshot.enabled() => return Ok(()),
+        ManagedPolicyRecoveryState::Stable(snapshot) => {
+            let manifest = journal
+                .stable_manifest(snapshot)
+                .map_err(|error| {
+                    format!("cannot verify the retained managed policy manifest: {error}")
+                })?
+                .ok_or("stable managed policy has no retained manifest")?;
+            let filters = crate::managed_batch_authority::startup_stable_static_filters(&manifest);
+            (
+                "enabled managed policy requires verified Windows startup recovery",
+                Some((snapshot, manifest)),
+                filters,
+            )
         }
-        Ok(_) => Err("pending managed policy transition requires verified Windows recovery".into()),
-        Err(error) => Err(format!(
-            "cannot verify managed policy startup state: {error}"
-        )),
-    }
+        ManagedPolicyRecoveryState::RestorePrevious(attempt)
+        | ManagedPolicyRecoveryState::ReconcileCommitted(attempt) => (
+            "pending managed policy transition requires verified Windows recovery",
+            None,
+            crate::managed_batch_authority::startup_static_filters(attempt),
+        ),
+    };
+    // Never combine rows observed before an external operation with a new
+    // journal. Each read is independent and neither changes the filters.
+    let unchanged = || -> Result<(), String> {
+        if recovery_state()? != state {
+            return Err("managed policy journal changed during startup readback".into());
+        }
+        if let Some((snapshot, expected)) = &retained {
+            let current = journal.stable_manifest(snapshot).map_err(|error| {
+                format!("cannot recheck the retained managed policy manifest: {error}")
+            })?;
+            if current.as_ref() != Some(expected) {
+                return Err(
+                    "retained managed policy manifest changed during startup readback".into(),
+                );
+            }
+        }
+        Ok(())
+    };
+    let observed = filters.and_then(|filters| {
+        let before = readback(filters.clone())?;
+        unchanged()?;
+        let (manifest, proposed) = match &state {
+            ManagedPolicyRecoveryState::Stable(_) => (
+                &retained.as_ref().ok_or("missing retained Windows plan")?.1,
+                true,
+            ),
+            ManagedPolicyRecoveryState::RestorePrevious(attempt) => (
+                attempt
+                    .manifest
+                    .as_ref()
+                    .ok_or("missing previous Windows plan")?,
+                false,
+            ),
+            ManagedPolicyRecoveryState::ReconcileCommitted(attempt) => (
+                attempt
+                    .manifest
+                    .as_ref()
+                    .ok_or("missing committed Windows plan")?,
+                true,
+            ),
+        };
+        let paths = check_paths(conn, manifest, proposed);
+        unchanged()?;
+        if readback(filters)? != before {
+            return Err("Windows boot guard changed during session and route readback".into());
+        }
+        paths?;
+        Ok(before)
+    });
+    unchanged()?;
+    let detail = match observed {
+        Ok(StartupBootGuardReadback::Absent) => "expected visible WFP static policy observed with no legacy boot guard. Restart protection is unconfirmed".into(),
+        Ok(StartupBootGuardReadback::Complete) => "expected visible WFP static policy and exact legacy boot guard observed around session and machine route checks. Per-user packet enforcement and restart protection are unconfirmed".into(),
+        Err(error) => format!("Windows managed protection could not be verified: {error}"),
+    };
+    Err(format!("{reason} ({detail})"))
 }
 
 /// Build the production dependency bundle that `run_supervised_runtime`
@@ -567,11 +679,12 @@ pub(crate) fn build_supervised_runtime_deps(
                     coord,
                     Arc::clone(&refresh_active_sid),
                     settings_conn.as_ref().map(|conn| {
-                        nrr_service_runtime::dns_stack::egress_rule_hosts(
+                        nrr_service_runtime::dns_stack::egress_rule_hosts_with_activation(
                             Arc::clone(conn),
                             Arc::clone(&refresh_active_sid),
                             Some(Arc::clone(&refresh_served)),
                             pause_coordinator.as_ref().map(|c| c.paused_view()),
+                            activation_coordinator.as_deref(),
                         )
                     }),
                 )
@@ -1499,11 +1612,12 @@ pub(crate) fn build_supervised_runtime_deps(
                 coord,
                 Arc::clone(sid),
                 settings_conn.as_ref().map(|conn| {
-                    nrr_service_runtime::dns_stack::egress_rule_hosts(
+                    nrr_service_runtime::dns_stack::egress_rule_hosts_with_activation(
                         Arc::clone(conn),
                         Arc::clone(sid),
                         Some(Arc::clone(&served_principals)),
                         pause_coordinator.as_ref().map(|c| c.paused_view()),
+                        activation_coordinator.as_deref(),
                     )
                 }),
             )),
@@ -1788,11 +1902,12 @@ pub(crate) fn build_supervised_runtime_deps(
             coord,
             Arc::clone(sid),
             settings_conn.as_ref().map(|conn| {
-                nrr_service_runtime::dns_stack::egress_rule_hosts(
+                nrr_service_runtime::dns_stack::egress_rule_hosts_with_activation(
                     Arc::clone(conn),
                     Arc::clone(sid),
                     Some(Arc::clone(&served_principals)),
                     pause_coordinator.as_ref().map(|c| c.paused_view()),
+                    activation_coordinator.as_deref(),
                 )
             }),
         )),
@@ -1874,7 +1989,7 @@ pub(crate) fn build_supervised_runtime_deps(
         pause_coordinator.as_ref().map(|c| c.paused_view()),
         Some(Arc::downgrade(&block_notice_center.dns_compatibility())),
     ) {
-        dns_resolver_controller.set_factory(factory);
+        dns_resolver_controller.set_factory_with_upstream_retry(factory);
         dns_resolver_controller.set_sign_in_probe(resolver_may_arm);
         // A binding is not a sign-in event: the watchdog tick asks again
         // while the arm waits, and only then.
@@ -2163,6 +2278,15 @@ mod managed_policy_startup_tests {
         repository::MigrationRunner,
     };
 
+    fn check_managed_policy_startup_with_readback(
+        conn: Option<&Connection>,
+        readback: impl FnMut(
+            Vec<nrr_platform_api::types::WfpFilterSpec>,
+        ) -> Result<StartupBootGuardReadback, String>,
+    ) -> Result<(), String> {
+        super::check_managed_policy_startup_with_readback(conn, readback, |_, _, _| Ok(()))
+    }
+
     fn migrated() -> Connection {
         let runner = SqliteMigrationRunner::for_state_db(Connection::open_in_memory().expect("db"));
         runner.run_pending_migrations().expect("migrate");
@@ -2184,7 +2308,14 @@ mod managed_policy_startup_tests {
         assert!(repo
             .compare_and_set(&initial, &enabled().1, 1)
             .expect("enable"));
-        assert!(check_managed_policy_startup(Some(&conn)).is_err());
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |_| {
+            panic!("a stable pointer alone cannot supply an expected WFP set")
+        })
+        .expect_err("startup must refuse enabled state without a retained manifest");
+        assert!(
+            error.contains("stable managed policy has no retained manifest"),
+            "{error}"
+        );
         assert!(repo.get().expect("persisted policy").enabled());
     }
 
@@ -2206,17 +2337,146 @@ mod managed_policy_startup_tests {
         .expect("manifest");
         assert!(matches!(
             journal
-                .prepare(&owner, &initial, &config, &manifest, 1)
+                .prepare_bound(&owner, &initial, &config, &manifest, [7; 32], 1)
                 .expect("prepare"),
             BeginManagedPolicyTransition::Prepared(_)
         ));
         let pending = journal.recovery_state().expect("pending transition");
-        assert!(check_managed_policy_startup(Some(&conn)).is_err());
+        let error = check_managed_policy_startup(Some(&conn))
+            .expect_err("startup must refuse the unverifiable WFP recovery target");
+        assert!(
+            error.contains("unsupported managed manifest format"),
+            "{error}"
+        );
         assert_eq!(repo.get().expect("persisted policy"), initial);
         assert_eq!(
             journal.recovery_state().expect("persisted transition"),
             pending
         );
+    }
+
+    #[test]
+    fn managed_policy_startup_reads_durable_target_and_refuses_even_on_a_match() {
+        use nrr_platform_api::enforcement::{
+            managed_plan, AppScope, Coverage, DstMatch, EgressConstraint, EnforcementPlan,
+            FlowMatch, FlowRule, Precedence, PrecedenceClass, PrincipalScope, Verdict,
+        };
+
+        let conn = migrated();
+        let repo = ManagedPolicyRepository::new(&conn);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let initial = repo.get().expect("initial policy");
+        let (owner, config) = enabled();
+        let previous = EnforcementPlan {
+            principal: owner.clone(),
+            flows: Vec::new(),
+            routes: Vec::new(),
+            policy_rules: Vec::new(),
+        };
+        let mut proposed = previous.clone();
+        proposed.flows.push(FlowRule {
+            verdict: Verdict::Block,
+            precedence: Precedence {
+                class: PrecedenceClass::HardBlock,
+                ordinal: 1,
+            },
+            flow: FlowMatch {
+                dst: DstMatch::HostV4([192, 0, 2, 55].into()),
+                dst_port: None,
+                protocol: None,
+            },
+            principal: PrincipalScope::User(owner.clone()),
+            app: AppScope::Any,
+            egress: EgressConstraint::Any,
+            coverage: Coverage::ConnectOnly,
+            observed_by_program: false,
+        });
+        let manifest = ManagedTransitionManifest::new(
+            "neutral-enforcement-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: owner.clone(),
+                previous_plan: managed_plan::encode(&previous).expect("previous plan"),
+                proposed_plan: managed_plan::encode(&proposed).expect("proposed plan"),
+            }],
+        )
+        .expect("manifest");
+        let BeginManagedPolicyTransition::Prepared(attempt) = journal
+            .prepare_bound(&owner, &initial, &config, &manifest, [7; 32], 1)
+            .expect("prepare")
+        else {
+            panic!("missing prepared attempt")
+        };
+        assert!(journal.mark_guarded(attempt.id, 2).expect("guarded"));
+        assert!(journal.begin_apply(attempt.id, 3).expect("applying"));
+        assert!(journal.mark_verified(attempt.id, 4).expect("verified"));
+
+        let uncommitted = journal.recovery_state().expect("uncommitted");
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |filters| {
+            assert!(filters.is_empty(), "the previous policy is still durable");
+            Ok(StartupBootGuardReadback::Absent)
+        })
+        .expect_err("matching WFP rows cannot authorize startup");
+        assert!(error.contains("expected visible WFP static policy observed"));
+        assert_eq!(journal.recovery_state().expect("unchanged"), uncommitted);
+
+        assert!(journal.commit(attempt.id, 5).expect("commit"));
+        let committed = journal.recovery_state().expect("committed");
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |filters| {
+            assert_eq!(filters.len(), 1, "the proposed policy is now durable");
+            assert_eq!(filters[0].user_sid.as_deref(), Some(owner.as_stored()));
+            Ok(StartupBootGuardReadback::Absent)
+        })
+        .expect_err("matching WFP rows cannot authorize startup");
+        assert!(error.contains("expected visible WFP static policy observed"));
+        assert_eq!(journal.recovery_state().expect("unchanged"), committed);
+
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |_| {
+            assert!(journal.finish(attempt.id).expect("external reconciliation"));
+            Ok(StartupBootGuardReadback::Absent)
+        })
+        .expect_err("stale readback cannot authorize startup");
+        assert!(error.contains("journal changed during startup readback"));
+
+        let stable = repo.get().expect("stable enabled policy");
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |filters| {
+            assert_eq!(filters.len(), 1, "the committed plan must survive finish");
+            assert_eq!(filters[0].user_sid.as_deref(), Some(owner.as_stored()));
+            Ok(StartupBootGuardReadback::Complete)
+        })
+        .expect_err("a retained plan and matching WFP rows cannot authorize startup");
+        assert!(error.contains("exact legacy boot guard observed"));
+        assert_eq!(repo.get().expect("unchanged policy"), stable);
+
+        let reads = std::cell::Cell::new(0);
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |_| {
+            reads.set(reads.get() + 1);
+            Ok(if reads.get() == 1 {
+                StartupBootGuardReadback::Complete
+            } else {
+                StartupBootGuardReadback::Absent
+            })
+        })
+        .expect_err("a disappearing boot guard cannot authorize startup");
+        assert!(error.contains("boot guard changed"), "{error}");
+        assert_eq!(
+            journal.recovery_state().expect("still stable"),
+            nrr_storage::managed_policy_transition::ManagedPolicyRecoveryState::Stable(
+                stable.clone()
+            )
+        );
+
+        let error = check_managed_policy_startup_with_readback(Some(&conn), |_| {
+            let disabled = ManagedPolicyConfiguration::default();
+            assert!(matches!(
+                journal
+                    .prepare_bound(&owner, &stable, &disabled, &manifest, [7; 32], 6)
+                    .expect("concurrent transition"),
+                BeginManagedPolicyTransition::Prepared(_)
+            ));
+            Ok(StartupBootGuardReadback::Complete)
+        })
+        .expect_err("a transition that starts during stable readback invalidates the snapshot");
+        assert!(error.contains("journal changed during startup readback"));
     }
 
     #[test]

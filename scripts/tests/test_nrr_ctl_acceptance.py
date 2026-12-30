@@ -1,5 +1,6 @@
 """Failure cases for the isolated nrr-ctl acceptance runner."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -14,12 +15,89 @@ spec = importlib.util.spec_from_file_location('nrr_ctl_acceptance', PATH)
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
+EMPTY_REVISION = hashlib.sha256(b'{"schema-version":1,"primary":[],"secondary":[]}').hexdigest()
+
 
 class AcceptanceGuards(unittest.TestCase):
+    def test_accepts_only_the_mac_anchor_reconstructed_from_the_exact_id(self):
+        snapshot = fixture()
+        snapshot['source'] = 'windows-live'
+        stable = '00:11:22:33:44:aa'
+        snapshot['connections'][1]['id'] = stable
+        binding = snapshot['saved_bindings']['secondary']
+        binding['stable-id'] = stable
+        binding['known-stable-ids'] = ['win-mac:00-11-22-33-44-AA']
+        self.assertEqual(runner.check_bindings(snapshot, 'third'), ('first', stable))
+        for aliases in (['win-mac:00-11-22-33-44-AB'],
+                        ['win-mac:00-11-22-33-44-aa'],
+                        ['win-mac:00-11-22-33-44-AA', 'old-id'],
+                        ['win-mac:00-11-22-33-44-AA'] * 2):
+            with self.subTest(aliases=aliases):
+                binding['known-stable-ids'] = aliases
+                with self.assertRaises(ValueError):
+                    runner.check_bindings(snapshot, 'third')
+        binding['known-stable-ids'] = ['win-mac:00-11-22-33-44-AA']
+        snapshot['source'] = 'linux-live'
+        with self.assertRaises(ValueError):
+            runner.check_bindings(snapshot, 'third')
+
+    def test_mac_anchor_does_not_allow_a_different_display_name(self):
+        snapshot = fixture()
+        stable = '00:11:22:33:44:aa'
+        snapshot['connections'][1]['id'] = stable
+        binding = snapshot['saved_bindings']['secondary']
+        binding.update({'stable-id': stable, 'known-stable-ids': ['win-mac:00-11-22-33-44-AA'],
+                        'display-name': 'different name'})
+        with self.assertRaises(ValueError):
+            runner.check_bindings(snapshot, 'third')
+
+    def test_recovery_waits_only_for_the_exact_restored_fingerprint(self):
+        stable = '00:11:22:33:44:aa'
+        current = dict(fixture(), source='windows-live', saved_policy_fingerprint='b' * 64)
+        current['connections'][1]['id'] = stable
+        current['saved_bindings']['secondary'].update({'stable-id': 'third', 'display-name': 'third'})
+        pending = dict(fixture(), source='windows-live', saved_policy_fingerprint='c' * 64)
+        pending['connections'][1]['id'] = stable
+        pending['saved_bindings']['secondary'].update({'stable-id': stable})
+        restored = dict(fixture(), source='windows-live', saved_policy_fingerprint='a' * 64)
+        restored['connections'][1]['id'] = stable
+        restored['saved_bindings']['secondary'].update({
+            'stable-id': stable, 'known-stable-ids': ['win-mac:00-11-22-33-44-AA']})
+        ctl = mock.Mock()
+        ctl.connections.side_effect = [current, pending, restored]
+        with mock.patch.object(runner.time, 'sleep') as sleep:
+            runner.recover_connection(ctl, {
+                'primary': 'first', 'secondary': stable, 'test_adapter': 'third',
+                'secondary_name': 'second', 'test_adapter_name': 'third',
+                'policy_fingerprint': 'a' * 64})
+        ctl.assign.assert_called_once_with(stable, 'b' * 64, 'third')
+        sleep.assert_called_once()
+
+    def test_empty_book_normalized_on_delete_is_refused_before_assignment(self):
+        ctl = mock.Mock()
+        ctl.connections.return_value = dict(fixture(), saved_policy_fingerprint='a' * 64)
+        replies = {
+            'dns.check': {'status': 'complete', 'readiness': {
+                'listener': 'ready', 'redirect': 'ready', 'upstream': 'ready',
+                'system-path': 'reachable'}},
+            'connections.preview': {'policy-fingerprint': 'a' * 64, 'current-adapter-id': 'second'},
+        }
+        ctl.call.side_effect = lambda command, *args: replies[command]
+        for raw in (b'{"schema-version":6,"primary":[],"secondary":[]}',
+                    b'{"schema-version":1, "primary":[],"secondary":[]}'):
+            with self.subTest(raw=raw), mock.patch.object(runner, 'write_journal') as journal:
+                ctl.rules.return_value = {'revision': hashlib.sha256(raw).hexdigest(),
+                                          'rules': [], 'unrecognized': 0, 'book_source': 'caller'}
+                with self.assertRaisesRegex(ValueError, 'empty rulebook'):
+                    runner.preflight(ctl, 'third')
+                journal.assert_not_called()
+                ctl.assign.assert_not_called()
+                ctl.rule.assert_not_called()
+
     def test_preflight_checks_readiness_without_journal_or_mutations(self):
         ctl = mock.Mock()
         ctl.connections.return_value = dict(fixture(), saved_policy_fingerprint='a' * 64)
-        ctl.rules.return_value = {'revision': 'b' * 64, 'rules': [], 'unrecognized': 0,
+        ctl.rules.return_value = {'revision': EMPTY_REVISION, 'rules': [], 'unrecognized': 0,
                                   'book_source': 'caller'}
 
         def observe(command, *args):
@@ -198,9 +276,27 @@ class AcceptanceGuards(unittest.TestCase):
             runner.check_rule_baseline([], [extra, extra], 'nrr-ctl-test.invalid')
 
     def test_requires_completed_dns_observation(self):
-        for result in [{}, {'status': 'pending'}, {'status': 'complete', 'readiness': None}]:
+        for result in [{}, {'status': 'pending'}, {'status': 'complete', 'readiness': None},
+                       {'status': 'complete', 'readiness': ['ready']}]:
             with self.assertRaises(ValueError):
                 runner.check_dns(result)
+
+    def test_bad_connection_metadata_during_recovery_requires_review_without_assignment(self):
+        journal = dict(primary='first', secondary='second', test_adapter='third',
+                       secondary_name='second', test_adapter_name='third',
+                       policy_fingerprint='a' * 64)
+        for field in ('saved_bindings', 'primary', 'secondary', 'connections'):
+            with self.subTest(field=field):
+                snapshot = dict(fixture(), saved_policy_fingerprint='b' * 64)
+                saved = snapshot['saved_bindings']
+                saved['secondary'].update({'stable-id': 'third', 'display-name': 'third'})
+                target = saved if field in ('primary', 'secondary') else snapshot
+                target[field] = [None]
+                ctl = mock.Mock()
+                ctl.connections.return_value = snapshot
+                with self.assertRaises(ValueError):
+                    runner.recover_connection(ctl, journal)
+                ctl.assign.assert_not_called()
 
     def test_requires_full_policy_fingerprint(self):
         for value in [None, '', 'not-a-fingerprint', 'g' * 64]:
@@ -232,16 +328,14 @@ class AcceptanceGuards(unittest.TestCase):
                 return {'rules': [], 'revision': 'b' * 64, 'book_source': 'caller'}
 
             def connections(self):
-                return {'saved_bindings': {'status': 'present',
-                        'primary': {'stable-id': 'first'},
-                        'secondary': {'stable-id': 'second'}},
-                        'saved_policy_fingerprint': 'b' * 64}
+                return dict(fixture(), saved_policy_fingerprint='b' * 64)
 
-        with self.assertRaisesRegex(ValueError, 'full rulebook.*full policy'):
+        with (mock.patch.object(runner.time, 'monotonic', side_effect=[0, 9]),
+              self.assertRaisesRegex(ValueError, 'full rulebook.*full policy')):
             runner.recover(Fake(), {'domain': 'nrr-ctl-accept-test.invalid',
                 'rules_digest': runner.digest_rules([]), 'rules_fingerprint': 'a' * 64,
                 'policy_fingerprint': 'a' * 64, 'primary': 'first', 'secondary': 'second',
-                'test_adapter': 'third'})
+                'secondary_name': 'second', 'test_adapter': 'third'})
 
     def test_recovery_restores_connection_even_if_rules_drifted(self):
         class Fake:
@@ -290,6 +384,38 @@ class AcceptanceGuards(unittest.TestCase):
             })
         ctl.assign.assert_not_called()
 
+    def test_invalid_rule_rows_do_not_skip_independent_binding_restore(self):
+        baseline = dict(fixture(), saved_policy_fingerprint='a' * 64)
+        changed = dict(fixture(), saved_policy_fingerprint='b' * 64)
+        changed['saved_bindings']['secondary'].update({
+            'stable-id': 'third', 'display-name': 'third',
+        })
+        journal = dict(primary='first', secondary='second', test_adapter='third',
+                       secondary_name='second', test_adapter_name='third',
+                       policy_fingerprint='a' * 64, domain='test.invalid',
+                       rules_digest=runner.digest_rules([]), rules_fingerprint='c' * 64)
+        for rows in ([None], ['broken'], [{'id': ''}], [{'id': 'R1'}, {'id': 'R1'}]):
+            with self.subTest(rows=rows):
+                ctl = runner.Ctl('test-ctl')
+                ctl.call = mock.Mock(return_value=dict(book_source='caller', rules=rows,
+                                                       revision='c' * 64, unrecognized=0))
+                ctl.connections = mock.Mock(side_effect=[changed, baseline])
+                ctl.assign = mock.Mock()
+                ctl.rule = mock.Mock()
+                with self.assertRaises(ValueError):
+                    runner.recover(ctl, journal)
+                ctl.assign.assert_called_once_with('second', 'b' * 64, 'third')
+                ctl.rule.assert_not_called()
+
+    def test_incomplete_rule_rows_rejected_before_assignment(self):
+        ctl = runner.Ctl('test-ctl')
+        for rows in ([None], [{}], [{'id': ''}], [{'id': 'R1'}, {'id': 'R1'}]):
+            with self.subTest(rows=rows):
+                ctl.call = mock.Mock(return_value=dict(book_source='caller', rules=rows,
+                                                       revision='c' * 64, unrecognized=0))
+                with self.assertRaises(ValueError):
+                    ctl.rules()
+
     def test_malformed_rule_response_does_not_skip_connection_recovery(self):
         ctl = runner.Ctl('test-ctl')
         connections = subprocess.CompletedProcess([], 0, stdout=json.dumps({
@@ -326,7 +452,7 @@ class AcceptanceGuards(unittest.TestCase):
                 if command == 'connections.list':
                     return dict(fixture(), saved_policy_fingerprint='a' * 64)
                 if command == 'rules.list':
-                    return {'revision': 'b' * 64, 'rules': [], 'unrecognized': 0,
+                    return {'revision': EMPTY_REVISION, 'rules': [], 'unrecognized': 0,
                             'book_source': 'caller'}
                 if command == 'connections.preview':
                     return {'policy-fingerprint': 'a' * 64, 'current-adapter-id': 'second'}

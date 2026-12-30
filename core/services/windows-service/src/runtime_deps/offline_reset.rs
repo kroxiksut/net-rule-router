@@ -394,6 +394,52 @@ pub(crate) enum SweepOutcome {
 /// opposite things of the person running it, and only the sweep knows which
 /// happened.
 pub(crate) fn sweep_orphaned_machine_state() -> SweepOutcome {
+    sweep_orphaned_machine_state_with_lease(None)
+}
+
+/// Keeps the independent-policy check serialized with managed policy writers
+/// until the last cleanup operation stops accessing the machine.
+pub(crate) struct IndependentCleanupLease {
+    state: Mutex<Connection>,
+}
+
+impl IndependentCleanupLease {
+    pub(crate) fn acquire(mut state: Connection) -> Result<Self, String> {
+        use nrr_storage::managed_policy_transition::ManagedPolicyTransitionRepository;
+        use rusqlite::{DropBehavior, TransactionBehavior};
+
+        let mut reservation = state
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot reserve the managed policy state: {error}"))?;
+        if !ManagedPolicyTransitionRepository::independent_for_cleanup(&reservation)
+            .map_err(|error| format!("cannot verify independent policy for cleanup: {error}"))?
+        {
+            return Err("managed policy or its transition requires recovery".into());
+        }
+        // The connection stays reserved when it moves into the lease. No
+        // cleanup operation uses it for queries or updates.
+        reservation.set_drop_behavior(DropBehavior::Ignore);
+        drop(reservation);
+        Ok(Self {
+            state: Mutex::new(state),
+        })
+    }
+}
+
+impl Drop for IndependentCleanupLease {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        // Closing the connection still rolls back if this call fails.
+        let _ = state.execute_batch("ROLLBACK");
+    }
+}
+
+pub(crate) fn sweep_orphaned_machine_state_with_lease(
+    lease: Option<Arc<IndependentCleanupLease>>,
+) -> SweepOutcome {
     let api: Arc<dyn WindowsApiPort> = Arc::new(ProductionWindowsApi);
     let wfp_api = Arc::clone(&api);
     sweep_in_order(&SweepSteps {
@@ -409,7 +455,11 @@ pub(crate) fn sweep_orphaned_machine_state() -> SweepOutcome {
         // transaction, as the orchestrator's `cleanup_wfp` does.
         wfp: &|| {
             let api = Arc::clone(&wfp_api);
+            let lease = lease.clone();
             with_budget("WFP filter sweep", WFP_SWEEP_BUDGET, move || {
+                // A late worker must keep the original reservation even
+                // after the SCM thread stops waiting for its result.
+                let _lease = lease;
                 WfpSession::open(api).and_then(|session| session.cleanup_all())
             })
         },

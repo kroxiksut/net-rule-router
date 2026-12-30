@@ -4,6 +4,7 @@ function readDocument() {
   let language;
   let languages;
   let timezone;
+  let dateTimes = null;
   // These values come from the page's world. Keep the payload small and
   // tolerate individual properties that a page has made unavailable.
   try { language = navigator.language; } catch { /* Unavailable. */ }
@@ -15,11 +16,41 @@ function readDocument() {
     }
   } catch { /* Unavailable. */ }
   try { timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { /* Unavailable. */ }
+  try {
+    // Compare the same two instants in the extension world. Never trust a
+    // formatter from the page to report its own expected output.
+    const times = [];
+    for (const month of [0, 6]) {
+      const time = new Date(Date.UTC(2026, month, 15, 12, 15)).toLocaleTimeString('en-GB', {
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      });
+      if (typeof time !== 'string' || time.length !== 5) break;
+      times.push(time);
+    }
+    if (times.length === 2) dateTimes = times;
+  } catch { /* Keep the independent Intl and language readings. */ }
   return {
+    dateTimes,
     language: typeof language === 'string' && language.length <= 64 ? language : null,
     languages,
     timezone: typeof timezone === 'string' && timezone.length <= 127 ? timezone : null,
   };
+}
+
+function compareDateFormatting(times, timeZone) {
+  if (!timeZone || !Array.isArray(times) || times.length !== 2) return 'unknown';
+  try {
+    const format = new Intl.DateTimeFormat('en-GB', {
+      timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    });
+    let differs = false;
+    for (const [index, month] of [0, 6].entries()) {
+      const time = times[index];
+      if (typeof time !== 'string' || time.length !== 5 || !/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(time)) return 'unknown';
+      if (time !== format.format(Date.UTC(2026, month, 15, 12, 15))) differs = true;
+    }
+    return differs ? 'differs' : 'matches';
+  } catch { return 'unknown'; }
 }
 
 function allowedText(value, max) {
@@ -52,7 +83,9 @@ export async function inspectOpenSite(api, target) {
     .map(item => allowedText(item, 64)).filter(Boolean) : [];
   const timezone = allowedText(value.timezone, 127);
   if (!language && !languages.length && !timezone) throw new Error('site_diag_unavailable');
-  return { language, languages, timezone };
+  const result = { language, languages, timezone };
+  if (Object.hasOwn(value, 'dateTimes')) result.dateFormatting = compareDateFormatting(value.dateTimes, timezone);
+  return result;
 }
 
 export async function openNrrDiagnostics(api) {

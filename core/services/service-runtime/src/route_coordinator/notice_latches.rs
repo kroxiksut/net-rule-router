@@ -47,13 +47,22 @@ impl SecondaryRouteCoordinator {
     }
 
     /// Returns `true` the first time this `(sid, role, anchor)` is offered for
-    /// persistence, `false` while it repeats — the reconcile re-derives the same
-    /// anchor every cycle, and the reloaded binding only shows it a cycle later.
+    /// persistence, `false` until the saved binding is observed. Reconcile
+    /// re-derives the same anchor while the binding reload catches up.
     pub(super) fn note_anchor_once(&self, sid: &str, role: &str, anchor: &str) -> bool {
         self.anchor_persisted
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(format!("{sid}|{role}|{anchor}"))
+    }
+
+    /// The persisted binding has caught up. A later assignment may need the
+    /// same anchor again, so re-arm this entry after observing it in storage.
+    pub(super) fn clear_anchor_persisted(&self, sid: &str, role: &str, anchor: &str) {
+        self.anchor_persisted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&format!("{sid}|{role}|{anchor}"));
     }
 
     /// Returns `true` the first time the "bound adapter NOT FOUND" state is seen

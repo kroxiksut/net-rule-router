@@ -1,5 +1,5 @@
 import {
-  availableUserScripts, checkSiteTimezonePermission, inspectTimezoneImport, normalizeTimezone, regionalTimezone,
+  checkSiteTimezonePermission, inspectTimezoneImport, normalizeTimezone, regionalTimezone,
   siteTimezoneEditor, siteTimezoneStatus, usesPackagedTimezones,
 } from './site-timezone.js';
 import { MAX_ZONE_AGE } from './regional-timezone.js';
@@ -13,7 +13,10 @@ const STATE_KEY = 'profilesV1';
 const MAX_PROFILES = MAX_SITE_PROFILES;
 const inheritedProfile = host => ({ host, includeSubdomains: false, languageMode: 'inherit', language: 'en' });
 const MODES = { inherit: 0, system: 1, manual: 2, route: 3 };
-const WEBRTC_POLICY = 'disable_non_proxied_udp';
+const WEBRTC_POLICIES = new Map([
+  ['public', 'default_public_interface_only'],
+  ['strict', 'disable_non_proxied_udp'],
+]);
 const RESOURCE_TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'media', 'websocket', 'other'];
 
 function fail(code) {
@@ -47,6 +50,7 @@ export function validateState(value) {
       || !Array.isArray(value.profiles) || value.profiles.length > MAX_PROFILES
       || typeof value.pending !== 'boolean' || typeof value.webRtc?.owned !== 'boolean'
       || typeof value.webRtc?.enabled !== 'boolean'
+      || (value.webRtc.mode !== undefined && !WEBRTC_POLICIES.has(value.webRtc.mode))
       || (value.regionalEnabled !== undefined && typeof value.regionalEnabled !== 'boolean')
       || (value.regionalHostConsent !== undefined && typeof value.regionalHostConsent !== 'boolean')
       || (value.regionalTimezoneConsent !== undefined && typeof value.regionalTimezoneConsent !== 'boolean')
@@ -67,7 +71,9 @@ export function validateState(value) {
       || new Set(profiles.map(profile => profile.host)).size !== profiles.length) fail('storage_corrupt');
   return {
     schemaVersion: 1, revision: value.revision, global: settings(value.global), profiles,
-    webRtc: { owned: value.webRtc.owned, enabled: value.webRtc.enabled }, pending: value.pending,
+    webRtc: { owned: value.webRtc.owned, enabled: value.webRtc.enabled,
+      ...(value.webRtc.mode !== undefined && { mode: value.webRtc.mode }) },
+    pending: value.pending,
     pendingLanguage: value.pendingLanguage ?? value.pending,
     pendingWebRtc: value.pendingWebRtc ?? false, pendingTimezones,
     ...(value.regionalEnabled === undefined ? {} : { regionalEnabled: value.regionalEnabled }),
@@ -273,7 +279,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     const service = connection?.serviceCheck?.();
     const checkedAt = service?.checkedAt;
     let until = service?.status === 'negotiated' && Number.isFinite(checkedAt) && checkedAt <= Date.now()
-      ? checkedAt + MAX_ZONE_AGE : packagedZones ? 0 : Date.now() + MAX_ZONE_AGE;
+      ? checkedAt + MAX_ZONE_AGE : 0;
     const hostPolicy = state.regionalEnabled && state.regionalHostConsent && !state.pendingLanguage && !plan
       && policy?.siteRules && typeof connection.sitePolicy === 'function';
     const mixed = hostPolicy && await hasRegionalAccess();
@@ -310,8 +316,8 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
           languageApplied = addRules.some(rule => rule.action.requestHeaders?.[0]?.value === plan?.language);
         }
       } finally {
-        const zonePlan = plan && (!packagedZones || state.regionalTimezoneConsent) && until > Date.now()
-          ? { ...plan, until, extendedTimezone: packagedZones && state.regionalExtendedTimezone === true,
+        const zonePlan = plan && state.regionalTimezoneConsent && until > Date.now()
+          ? { ...plan, until, extendedTimezone: state.regionalExtendedTimezone === true,
             exceptions: state.profiles.filter(profile => profile.timezone).map(profile => profile.host) }
           : null;
         try {
@@ -350,7 +356,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     try {
       edit = await siteTimezoneEditor(api);
     } catch (error) {
-      if (recovering && ['timezone_permission_required', 'timezone_packaged_unavailable'].includes(error?.message)) return;
+      if (recovering && error?.message === 'timezone_packaged_unavailable') return;
       throw error;
     }
     const profiles = new Map(state.profiles.map(profile => [profile.host, profile]));
@@ -385,8 +391,10 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     return current;
   }
 
-  function ownsRestriction(current) {
-    return current.levelOfControl === 'controlled_by_this_extension' && current.value === WEBRTC_POLICY;
+  function ownsRestriction(current, preference) {
+    // Profiles created before mode selection only ever requested strict.
+    return current.levelOfControl === 'controlled_by_this_extension'
+      && current.value === WEBRTC_POLICIES.get(preference.mode ?? 'strict');
   }
 
   async function applyWebRtc(state, allowSet) {
@@ -397,12 +405,13 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       // On startup an interrupted write may already have succeeded. Never replay it.
       if (allowSet) {
         if (!['controllable_by_this_extension', 'controlled_by_this_extension'].includes(current.levelOfControl)) fail('conflict');
-        await setting.set({ value: WEBRTC_POLICY, scope: 'regular' });
+        await setting.set({ value: WEBRTC_POLICIES.get(state.webRtc.mode ?? 'strict'), scope: 'regular' });
         current = await readWebRtc(setting);
-        if (!ownsRestriction(current)) fail('apply_failed');
+        if (!ownsRestriction(current, state.webRtc)) fail('apply_failed');
       }
     } else if (current.levelOfControl !== 'controllable_by_this_extension') {
-      if (current.levelOfControl === 'controlled_by_this_extension' && !ownsRestriction(current)) fail('conflict');
+      if (current.levelOfControl === 'controlled_by_this_extension'
+          && ![...WEBRTC_POLICIES.values()].includes(current.value)) fail('conflict');
       // A higher-priority extension or policy can mask our regular value.
       // Clear only our layer so it cannot resurface when that override goes away.
       await setting.clear({ scope: 'regular' });
@@ -410,7 +419,8 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       // Another controller can legitimately supply the same value after clear().
       if (current.levelOfControl === 'controlled_by_this_extension') fail('apply_failed');
     }
-    state.webRtc.owned = ownsRestriction(current);
+    state.webRtc.owned = ownsRestriction(current, state.webRtc);
+    if (!state.webRtc.enabled) delete state.webRtc.mode;
     state.pendingWebRtc = false;
   }
 
@@ -549,7 +559,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         const regionalState = await serialize(async () => {
           const current = await read();
           if (!current.regionalEnabled) {
-            await syncRouteLanguage(current);
+            await applyRegional(current);
             return null;
           }
           current.regionalEnabled = false;
@@ -575,7 +585,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
     if (message.type === 'getState') {
       if (capabilities.webRtc && (state.webRtc.owned || state.webRtc.enabled || state.pendingWebRtc)) {
         try {
-          state.webRtc.owned = ownsRestriction(await readWebRtc(api.privacy?.network?.webRTCIPHandlingPolicy));
+          state.webRtc.owned = ownsRestriction(await readWebRtc(api.privacy?.network?.webRTCIPHandlingPolicy), state.webRtc);
         } catch {
           state.webRtc.owned = false;
         }
@@ -645,8 +655,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         if (extended) profile.extendedTimezone = true;
         await checkSiteTimezonePermission(api, profile.host, profile.timezone, extended);
       }
-      if (value !== null || explicit || current?.timezone || state.pendingTimezones.includes(profile.host)
-          || availableUserScripts(api)) timezoneHost = profile.host;
+      if (value !== null || explicit || current?.timezone || state.pendingTimezones.includes(profile.host)) timezoneHost = profile.host;
     }
     switch (message.type) {
       case 'saveProfile': {
@@ -692,7 +701,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
         break;
       case 'releaseWebRtcAndRevoke':
         if (!capabilities.webRtc) fail('unsupported');
-        if (message.enabled !== undefined) fail('invalid_request');
+        if (message.enabled !== undefined || message.mode !== undefined) fail('invalid_request');
         if (!state.webRtc.enabled && !state.webRtc.owned && !state.pendingWebRtc) {
           const granted = await api.permissions.contains({ permissions: ['privacy'] })
             .catch(() => fail('privacy_revoke_failed'));
@@ -705,6 +714,8 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       case 'setWebRtc':
         if (!capabilities.webRtc) fail('unsupported');
         if (typeof message.enabled !== 'boolean') fail('invalid_request');
+        if (message.mode !== undefined && (!message.enabled || !WEBRTC_POLICIES.has(message.mode))) fail('invalid_request');
+        if (message.enabled) state.webRtc.mode = message.mode ?? 'strict';
         state.webRtc.enabled = message.enabled;
         scopes.webRtc = true;
         scopes.allowWebRtcSet = message.enabled;
@@ -739,7 +750,7 @@ export function createController(api, resolveMode, capabilities = { webRtc: true
       }
     } catch (error) {
       if ((requiredRoute || timezoneHost) && ['permission_required', 'route_unavailable',
-        'timezone_permission_required', 'timezone_registration_failed', 'timezone_packaged_unavailable', 'timezone_file_unavailable',
+        'timezone_registration_failed', 'timezone_packaged_unavailable', 'timezone_file_unavailable',
         'too_many_profiles'].includes(error?.message)) throw error;
       fail('apply_failed');
     }

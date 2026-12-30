@@ -111,6 +111,20 @@ pub fn egress_rule_hosts(
     served: Option<crate::dns_resolver_ports::ResolverPrincipalsFn>,
     paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
 ) -> Arc<dyn crate::dns_resolver::RuleHostOracle> {
+    egress_rule_hosts_with_activation(settings_conn, active_sid, served, paused, None)
+}
+
+/// The service's system resolver can use one applied policy for all of
+/// its subjects. A worker without the corresponding activation authority
+/// keeps the independent-user rules.
+pub fn egress_rule_hosts_with_activation(
+    settings_conn: Arc<Mutex<Connection>>,
+    active_sid: crate::supervised_runtime::ActiveRoutingSidFn,
+    served: Option<crate::dns_resolver_ports::ResolverPrincipalsFn>,
+    paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
+    activation: Option<&crate::activation_coordinator::ActivationCoordinator>,
+) -> Arc<dyn crate::dns_resolver::RuleHostOracle> {
+    let authority = activation.and_then(|c| c.managed_dns_for(&settings_conn));
     let mut oracle = crate::dns_resolver_ports::ActiveRuleHostOracle::new(
         Arc::new(ProductionRulesProvider::new(settings_conn)),
         active_sid,
@@ -120,6 +134,9 @@ pub fn egress_rule_hosts(
     }
     if let Some(paused) = paused {
         oracle = oracle.with_paused(paused);
+    }
+    if let Some(authority) = authority {
+        oracle = oracle.with_managed_dns(authority);
     }
     Arc::new(oracle)
 }
@@ -133,7 +150,32 @@ pub fn stored_binding_egress_policy(
     paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
     links: Arc<dyn crate::production_auto_rule_probe::EgressSources>,
 ) -> Arc<dyn crate::dns_egress::DnsEgressPolicy> {
-    let rule_hosts = egress_rule_hosts(settings_conn, Arc::clone(&active_sid), served, paused);
+    stored_binding_egress_policy_with_activation(
+        settings_conn,
+        active_sid,
+        served,
+        paused,
+        links,
+        None,
+    )
+}
+
+/// Wire the activation authority only for the corresponding service database.
+pub fn stored_binding_egress_policy_with_activation(
+    settings_conn: Arc<Mutex<Connection>>,
+    active_sid: crate::supervised_runtime::ActiveRoutingSidFn,
+    served: Option<crate::dns_resolver_ports::ResolverPrincipalsFn>,
+    paused: Option<Arc<crate::routing_pause::PausedPrincipals>>,
+    links: Arc<dyn crate::production_auto_rule_probe::EgressSources>,
+    activation: Option<&crate::activation_coordinator::ActivationCoordinator>,
+) -> Arc<dyn crate::dns_egress::DnsEgressPolicy> {
+    let rule_hosts = egress_rule_hosts_with_activation(
+        settings_conn,
+        Arc::clone(&active_sid),
+        served,
+        paused,
+        activation,
+    );
     let source = crate::dns_egress::PrincipalSecondarySource::new(
         active_sid,
         Arc::new(move |sid| links.secondary_dns_source(sid)),
@@ -338,6 +380,31 @@ impl crate::dns_resolver::CompanionRescueObserver for RescuedCompanions {
     }
 }
 
+pub(crate) fn listener_rule_hosts(
+    local: Arc<dyn crate::dns_resolver::RuleHostOracle>,
+    egress: Option<&dyn crate::dns_egress::DnsEgressPolicy>,
+) -> Arc<dyn crate::dns_resolver::RuleHostOracle> {
+    egress
+        .and_then(|policy| policy.listener_oracle())
+        .unwrap_or(local)
+}
+
+fn listener_ipv6_plan(
+    scope: crate::managed_policy_transition::ManagedDnsScope,
+    current: impl FnOnce() -> Option<String>,
+    plans: &crate::ipv6_disposition::Ipv6Dispositions,
+) -> Option<crate::enforcement_planner::Ipv6Guard> {
+    use crate::enforcement_planner::Ipv6Guard;
+    use crate::managed_policy_transition::ManagedDnsScope;
+    match scope {
+        ManagedDnsScope::Independent => {
+            current().map_or(Some(Ipv6Guard::Off), |sid| plans.of(&sid))
+        }
+        ManagedDnsScope::Unavailable => None,
+        ManagedDnsScope::Shared(binding) => plans.common_disposition(&binding.users),
+    }
+}
+
 /// Build ONE resolver instance. `None` when nobody is signed in or no upstream
 /// answers a probe: redirecting the OS to a resolver that cannot forward would
 /// black-hole every name.
@@ -390,6 +457,13 @@ fn build_dns_resolver_instance(
         .with_served(Arc::clone(&principals));
     if let Some(paused) = inputs.paused.as_ref() {
         oracle = oracle.with_paused(Arc::clone(paused));
+    }
+    if let Some(reader) = inputs
+        .egress
+        .as_ref()
+        .and_then(|policy| policy.listener_oracle())
+    {
+        oracle = oracle.with_managed_scope_from(reader);
     }
     let oracle = Arc::new(oracle);
     // Rule hosts go straight to the upstream over a raw socket: the system
@@ -480,8 +554,13 @@ fn build_dns_resolver_instance(
     secondary_owned.prime();
 
     let private_resolvers = private_resolvers_from(Arc::clone(&platform.system_dns));
+    let reader = listener_rule_hosts(oracle.clone(), inputs.egress.as_deref());
+    let enforced_view = Arc::new(
+        crate::dns_resolver_ports::ActiveSidEnforcedAddresses::new(Arc::clone(active_sid))
+            .with_host_owners(Arc::clone(&oracle)),
+    );
     let mut listener = DnsInterceptListener::new(
-        Arc::clone(&oracle) as Arc<dyn crate::dns_resolver::RuleHostOracle>,
+        Arc::clone(&reader),
         upstream,
         sink,
         Arc::clone(&reconciler) as Arc<dyn crate::dns_resolver::SyncReconciler>,
@@ -495,11 +574,18 @@ fn build_dns_resolver_instance(
     .with_direct_answer_steering(secondary_owned)
     // What the machine actually enforces, so the answer gate stops reading the
     // FQDN cache as proof that an address is carried.
-    .with_enforced_view(Arc::new(
-        crate::dns_resolver_ports::ActiveSidEnforcedAddresses::new(Arc::clone(active_sid))
-            .with_host_owners(Arc::clone(&oracle)),
-    ));
+    .with_enforced_view(enforced_view.clone());
     listener = listener.with_private_resolvers(private_resolvers);
+    if let Some(policy) = inputs.egress.clone() {
+        listener = listener.with_managed_source(move |grant| policy.managed_source(grant));
+    }
+    if let Some(coordinator) = inputs.route_coordinator.clone() {
+        listener = listener.with_managed_answer_path(move |grant, addresses, source| {
+            coordinator
+                .managed_answer_routes_match(&grant.users, addresses, source)
+                .is_some_and(|link| enforced_view.managed_paths_match(grant, addresses, link))
+        });
+    }
     let suffixes = crate::short_name_suffixes::global_user_short_name_suffixes();
     {
         let conn = inputs
@@ -528,9 +614,11 @@ fn build_dns_resolver_instance(
     listener = listener.with_ipv6_disposition({
         let sid = Arc::clone(active_sid);
         Arc::new(move || {
-            sid().map_or(Some(crate::enforcement_planner::Ipv6Guard::Off), |sid| {
-                crate::ipv6_disposition::global_ipv6_dispositions().of(&sid)
-            })
+            listener_ipv6_plan(
+                reader.managed_dns_scope(),
+                || sid(),
+                &crate::ipv6_disposition::global_ipv6_dispositions(),
+            )
         })
     });
     if let Some(coordinator) = inputs.route_coordinator.clone() {
@@ -793,6 +881,41 @@ mod tests {
     use nrr_storage::route_bindings::{BindingSource, RouteBindingsRepository, RoutePolicyRecord};
 
     const SID: &str = "S-1-5-21-0-0-0-1001";
+
+    #[test]
+    fn managed_dns_listener_cannot_use_only_the_active_users_ipv6_route() {
+        use crate::enforcement_planner::Ipv6Guard::{FiltersAndRoutes, FiltersOnly, Off};
+        use crate::managed_policy_transition::{ManagedDnsAuthority, ManagedDnsScope};
+        const OTHER: &str = "S-1-5-21-0-0-0-1002";
+        let authority = ManagedDnsAuthority::default();
+        authority.publish_for_test(SID, &[SID, OTHER]);
+        let plans = crate::ipv6_disposition::Ipv6Dispositions::default();
+        plans.expect_plans();
+        plans.set(SID, FiltersAndRoutes);
+        let current = || Some(SID.to_owned());
+        let shared = || authority.scope(|| Some(vec![SID.to_owned(), OTHER.to_owned()]));
+        assert_eq!(
+            listener_ipv6_plan(ManagedDnsScope::Independent, current, &plans),
+            Some(FiltersAndRoutes)
+        );
+        assert_eq!(listener_ipv6_plan(shared(), current, &plans), None);
+        for guard in [Off, FiltersOnly] {
+            plans.set(OTHER, guard);
+            assert_ne!(
+                listener_ipv6_plan(shared(), current, &plans),
+                Some(FiltersAndRoutes)
+            );
+        }
+        plans.set(OTHER, FiltersAndRoutes);
+        assert_eq!(
+            listener_ipv6_plan(shared(), || None, &plans),
+            Some(FiltersAndRoutes)
+        );
+        assert_eq!(
+            listener_ipv6_plan(ManagedDnsScope::Unavailable, current, &plans),
+            None
+        );
+    }
 
     fn settings_with(
         completion: bool,

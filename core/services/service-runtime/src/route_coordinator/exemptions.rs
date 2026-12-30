@@ -85,8 +85,12 @@ impl SecondaryRouteCoordinator {
             }
         };
         let primary_gateway = resolution.primary.map(|p| p.gateway);
-        let mut server_ips =
-            bootstrap_server_ips(&routes, secondary.interface_index, primary_gateway);
+        let observed = crate::route_reconciler::bootstrap_observation(
+            &routes,
+            secondary.interface_index,
+            primary_gateway,
+        );
+        let mut server_ips = observed.servers;
         // Cache last-known server IPs (keyed by secondary ifindex). When the
         // live table yields none (VPN disconnected → bootstrap route gone),
         // fall back to the cache so the exemption — and thus reconnection —
@@ -96,12 +100,20 @@ impl SecondaryRouteCoordinator {
                 .server_ip_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let cached = cache.entry(secondary.interface_index).or_default();
+            // Losing the competing route is precisely what happens on a cut.
+            // Keep the contradiction while the primary host route survives.
+            if primary_gateway.is_some() {
+                let live: std::collections::HashSet<_> = server_ips.iter().copied().collect();
+                cached.fallbacks.retain(|ip| live.contains(ip));
+                cached.fallbacks.extend(observed.fallbacks);
+            }
+            server_ips.retain(|ip| !cached.fallbacks.contains(ip));
             if server_ips.is_empty() {
-                if let Some(cached) = cache.get(&secondary.interface_index) {
-                    server_ips = cached.clone();
-                }
-            } else if cache.get(&secondary.interface_index) != Some(&server_ips) {
-                cache.insert(secondary.interface_index, server_ips.clone());
+                cached.servers.retain(|ip| !cached.fallbacks.contains(ip));
+                server_ips.clone_from(&cached.servers);
+            } else if cached.servers != server_ips {
+                cached.servers.clone_from(&server_ips);
                 // Written so the catch-all can arm after a restart; only on a
                 // change, because the write moves the pass's `state` input and
                 // a steady tunnel would otherwise force a full pass every tick.
@@ -327,7 +339,7 @@ impl SecondaryRouteCoordinator {
         );
         // Best-effort: exempt every VPN-server IP we have ever cached (we do
         // not know which secondary ifindex applies when it is unresolved).
-        // Exempting a stale server is harmless — it only permits a little more.
+        // A contradicted server must not re-enter through an older persisted row.
         //
         // union the PERSISTED server IPs (from a prior
         // run) with the live in-memory cache, deduped. After a service restart the
@@ -336,18 +348,25 @@ impl SecondaryRouteCoordinator {
         // set keeps the tunnel able to reconnect through the fail-closed block.
         let bootstrap_server_ips = {
             let mut seen = std::collections::HashSet::new();
-            let mut ips: Vec<Ipv4Addr> = self
+            let cache = self
                 .server_ip_cache
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|p| p.into_inner());
+            let fallbacks: std::collections::HashSet<_> = cache
                 .values()
-                .flatten()
+                .flat_map(|entry| entry.fallbacks.iter().copied())
+                .collect();
+            let mut ips: Vec<Ipv4Addr> = cache
+                .values()
+                .flat_map(|entry| &entry.servers)
                 .copied()
                 .filter(|ip| seen.insert(*ip))
                 .collect();
+            drop(cache);
             if let Some(loader) = self.server_ip_loader.as_ref() {
                 ips.extend(loader().into_iter().filter(|ip| seen.insert(*ip)));
             }
+            ips.retain(|ip| !fallbacks.contains(ip));
             // Learned endpoints stay out here for the reason given in
             // `kill_switch_exemptions`: an address is not a client.
             ips

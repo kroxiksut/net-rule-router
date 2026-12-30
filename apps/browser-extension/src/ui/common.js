@@ -53,22 +53,6 @@ export function normalizedHost(value) {
   return normalizeHost(value.trim());
 }
 
-export async function openExtensionPermissions(fallback) {
-  const agent = globalThis.navigator?.userAgent ?? '';
-  const brands = globalThis.navigator?.userAgentData?.brands;
-  const scheme = /\bYaBrowser\//u.test(agent) ? 'browser'
-    : /\bEdg\//u.test(agent) || brands?.some(entry => entry.brand === 'Microsoft Edge') ? 'edge' : 'chrome';
-  const url = `${scheme}://extensions/?id=${api.runtime.id}`;
-  try {
-    await api.tabs.create({ url });
-    fallback.hidden = true;
-  } catch {
-    fallback.value = url;
-    fallback.hidden = false;
-    fallback.select();
-  }
-}
-
 export function originsFor(profile) {
   return [`*://${profile.includeSubdomains ? '*.' : ''}${profile.host}/*`];
 }
@@ -132,7 +116,8 @@ export function setBusy(form, busy) {
 
 export function renderIntegration(integration, reason) {
   const ended = integration === 'unavailable' && reason === 'ended';
-  const status = ended ? 'ended' : String(integration || 'disconnected').replaceAll('-', '_');
+  const missingApi = integration === 'unavailable' && reason === 'api-unavailable';
+  const status = ended ? 'ended' : missingApi ? 'api_unavailable' : String(integration || 'disconnected').replaceAll('-', '_');
   document.getElementById('connection').textContent = tr(`connection_${status}`);
   const detail = document.getElementById('connection-detail');
   if (detail) detail.textContent = tr(ended ? 'nrr_connection_failure_ended' : `connection_${status}_detail`);
@@ -140,6 +125,9 @@ export function renderIntegration(integration, reason) {
 
 export function renderConnection(reply) {
   renderIntegration(reply.integration, reply.nrrConnectionFailure);
+  const restart = document.getElementById('restart-extension');
+  if (restart) restart.hidden = reply.integration !== 'unavailable' || reply.nrrConnectionFailure !== 'api-unavailable'
+    || typeof api.runtime.reload !== 'function';
   const failure = document.getElementById('nrr-connection-failure');
   if (failure) {
     const reason = reply.nrrConnectionFailure;
@@ -180,6 +168,7 @@ export function renderWebRtc(reply) {
   const key = !reply.capabilities.webRtc ? 'webrtc_unavailable'
     : restoring ? 'webrtc_removal_pending'
     : drift ? 'webrtc_drift'
+    : state?.owned && state.mode === 'public' ? 'webrtc_public_owned'
     : state?.owned ? 'webrtc_owned' : 'webrtc_unchanged';
   const element = document.getElementById('webrtc-state');
   element.textContent = tr(key);

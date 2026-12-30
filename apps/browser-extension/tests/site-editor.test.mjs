@@ -93,6 +93,9 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   globalThis.localStorage = { getItem: () => null };
   globalThis.browser = {
     i18n: { getMessage: (key, value) => value ? key + ' ' + value : key, getUILanguage: () => 'en' },
+    privacy: { network: { webRTCIPHandlingPolicy: {
+      onChange: { addListener(fn) { pageEvents.webRtc = fn; } },
+    } } },
     storage: { local: { get: async () => remembered, set: async value => Object.assign(remembered, value) } },
     permissions: {
       contains: async scope => scope.permissions?.includes('privacy') ? privacyAllowed
@@ -101,8 +104,9 @@ test('a popup link opens the saved time zone and saving both fields never drops 
       onRemoved: { addListener(fn) { const previous = pageEvents.removed; pageEvents.removed = e => { previous?.(e); fn(e); }; } },
       onAdded: { addListener(fn) { const previous = pageEvents.added; pageEvents.added = e => { previous?.(e); fn(e); }; } },
     },
-    userScripts: { getScripts: async () => [] },
-    runtime: { getManifest: () => ({ permissions: ['userScripts'] }), sendMessage: async message => {
+    scripting: { getRegisteredContentScripts: async () => [], registerContentScripts() {},
+      updateContentScripts() {}, unregisterContentScripts() {} },
+    runtime: { getManifest: () => ({ permissions: ['scripting'] }), sendMessage: async message => {
       if (message.type !== 'getState' && message.type !== 'getIntegration') mutations.push(message);
       if (message.type === 'setWebRtc' && !message.enabled && state.pendingWebRtc) {
         return { ok: false, error: 'apply_failed' };
@@ -212,6 +216,17 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     assert.ok(description().some(line => line.includes('popup_summary_pending')));
   });
   cancel();
+  await t.test('a mismatched WebRTC readback cannot produce a success banner', async () => {
+    const form = node('webrtc-form');
+    state.webRtc = { enabled: true, owned: false };
+    node('webrtc-mode').value = 'public';
+    form.elements.acknowledge.checked = true;
+    await form.events.submit({ preventDefault() {} });
+    assert.notEqual(node('notice').textContent, 'webrtc_saved');
+    assert.equal(mutations.at(-1).mode, 'public');
+    state.webRtc = { enabled: true, owned: true };
+    node('webrtc-mode').value = 'strict';
+  });
   await t.test('revoking privacy retires the previous WebRTC success banner', async () => {
     const form = node('webrtc-form');
     form.elements.acknowledge.checked = true;
@@ -247,6 +262,21 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     assert.deepEqual(mutations, []);
   });
   cancel();
+  await t.test('losing WebRTC control while options stay open clears stale success without changing drafts', async () => {
+    privacyAllowed = true;
+    state.webRtc = { enabled: true, owned: false };
+    const notice = node('notice');
+    notice.dataset.key = 'webrtc_saved';
+    notice.hidden = false;
+    node('global-language').value = 'unsaved';
+    const previous = mutations.length;
+    pageEvents.webRtc?.();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notice.hidden, true);
+    assert.equal(node('webrtc-state').textContent, 'webrtc_drift');
+    assert.equal(node('global-language').value, 'unsaved');
+    assert.equal(mutations.length, previous);
+  });
   await t.test('a failed WebRTC restore remains reachable until cleanup is confirmed', async () => {
     grants.length = 0;
     mutations.length = 0;
@@ -390,6 +420,7 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     }
   });
   await t.test('a browser permission prompt shows a waiting state and a refusal never writes WebRTC', async () => {
+    node('webrtc-mode').value = 'strict';
     const saved = browser.permissions.request;
     let answer;
     browser.permissions.request = () => new Promise(resolve => { answer = resolve; });

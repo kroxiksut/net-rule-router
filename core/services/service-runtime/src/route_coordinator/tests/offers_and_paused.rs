@@ -483,6 +483,33 @@ fn kill_switch_exemptions_resolves_luid_servers_and_subnets() {
     assert_eq!(ex.local_subnets, vec![(Ipv4Addr::new(192, 168, 1, 0), 24)]);
 }
 
+#[test]
+fn primary_fallback_does_not_reopen_from_server_memory_when_secondary_disappears() {
+    let api = Arc::new(MockWindowsApi::new());
+    let vpn = adapter("examplevpnvpn", 78, true, true, Some([10, 0, 0, 1]));
+    let eth = adapter("eth0", 12, true, true, Some([192, 168, 1, 1]));
+    let policy = Arc::new(FakePolicy::new());
+    policy.bind_primary("S-IVANOV", &eth.stable_id());
+    policy.bind_secondary("S-IVANOV", &vpn.stable_id());
+    api.set_adapter_infos(vec![vpn, eth.clone()]);
+    let host = Ipv4Addr::new(203, 0, 113, 213);
+    let server = Ipv4Addr::new(203, 0, 113, 7);
+    let coord = coordinator_with_policy(Arc::clone(&api), Arc::new(FakeRules::new()), policy)
+        .with_bootstrap_server_persistence(Arc::new(|_| {}), Arc::new(move || vec![host, server]));
+    let fallback = route_entry(host.octets(), 32, [192, 168, 1, 1], 12, 111);
+    api.set_route_table(vec![fallback.clone()]);
+    let _ = coord.kill_switch_exemptions("S-IVANOV", &coord.read_machine());
+    api.set_route_table(vec![
+        fallback.clone(),
+        route_entry(host.octets(), 32, [10, 0, 0, 1], 78, 17),
+    ]);
+    let _ = coord.kill_switch_exemptions("S-IVANOV", &coord.read_machine());
+    api.set_adapter_infos(vec![eth]);
+    api.set_route_table(vec![fallback]);
+    let ex = coord.fail_closed_exemptions("S-IVANOV", &coord.read_machine());
+    assert_eq!(ex.bootstrap_server_ips, vec![server]);
+}
+
 /// Mode B pulls primary-bound rules back to the primary NIC as `/32`
 /// exceptions — which is byte-for-byte the shape of a VPN bootstrap host
 /// route. Collected as "server IPs" they were exempted from the block-all

@@ -39,7 +39,7 @@ test.before(async () => {
       getDynamicRules: async () => dynamic(),
       getSessionRules: async () => session,
     },
-    runtime: { getManifest: () => ({ permissions: ['userScripts'] }), sendMessage: async () => reply },
+    runtime: { getManifest: () => ({ permissions: ['scripting'] }), sendMessage: async () => reply },
   };
   const original = globalThis.setInterval;
   globalThis.setInterval = fn => { refresh = fn; };
@@ -211,7 +211,7 @@ test('popup names missing browser access and links to the matching control', asy
   reply.localTimezones.available = false;
   await update();
   assert.equal(node('popup-site-access').hidden, true);
-  assert.equal(node('popup-script-help').hidden, false);
+  assert.equal(node('timezone-source').dataset.status, 'unavailable');
   assert.equal(node('reload-tab').hidden, true);
 });
 
@@ -226,6 +226,19 @@ test('a live response without site lists offers connection details and keeps the
   reply.nrrSecondaryPolicy.siteRules = { defaultRoute: 'primary', omitted: 0, primary: [], secondary: [] };
   await update();
   assert.equal(node('popup-missing-rules').hidden, true);
+});
+
+test('page diagnosis distinguishes an Intl zone match from different Date times', async t => {
+  reply.state.profiles = [ownZone];
+  reply.localTimezones.registeredHosts = [host];
+  browser.scripting = { executeScript: async () => [{ frameId: 0, result: {
+    language: 'en', timezone: 'Europe/Paris', dateTimes: ['12:15', '12:15'],
+  } }] };
+  t.after(() => { delete browser.scripting; });
+  await update();
+  await node('diagnose-site').events.click();
+  assert.equal(node('site-diagnostics-date').textContent, 'site_diag_date_differs');
+  assert.equal(node('site-diagnostics-status').textContent, 'site_diag_zone_matches Europe/Paris');
 });
 
 test('reload acts on the tab described by the popup and refuses a different page', async t => {
@@ -244,3 +257,85 @@ test('reload acts on the tab described by the popup and refuses a different page
   await node('reload-tab').events.click();
   assert.deepEqual(reloaded, [17]);
 });
+
+test('a different NRR zone retires the previous match without automatically reading the tab again', async t => {
+  const zone = { state: 'configured', value: 'America/Toronto' };
+  reply.state.regionalEnabled = true;
+  Object.assign(reply, {
+    integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated', regionalStatus: 'timezone_only',
+    nrrSecondaryPolicy: { timezone: zone, siteRules: { defaultRoute: 'secondary', primary: [], secondary: [] } },
+  });
+  let visits = 0;
+  browser.scripting = { executeScript: async () => {
+    visits++;
+    return [{ frameId: 0, result: { timezone: 'America/Toronto' } }];
+  } };
+  t.after(() => { delete browser.scripting; });
+  await update();
+  await node('diagnose-site').events.click();
+  assert.equal(node('site-diagnostics-status').textContent, 'site_diag_zone_matches America/Toronto');
+  await update();
+  assert.equal(node('site-diagnostics-values').hidden, false);
+  zone.value = 'Asia/Tokyo';
+  await update();
+  assert.equal(node('summary-timezone').textContent, 'Asia/Tokyo');
+  assert.equal(node('site-diagnostics-values').hidden, true);
+  assert.equal(node('site-diagnostics-status').textContent, 'site_diag_profile_changed');
+  assert.equal(visits, 1);
+  await node('diagnose-site').events.click();
+  assert.equal(node('site-diagnostics-status').textContent, 'site_diag_zone_differs Asia/Tokyo');
+  assert.equal(visits, 2);
+});
+
+test('a late page reading cannot confirm the old header after a site permission is revoked', async t => {
+  reply.state.profiles = [{ host, languageMode: 'manual', language: 'ja', includeSubdomains: false }];
+  const pending = Promise.withResolvers();
+  browser.scripting = { executeScript: () => pending.promise };
+  t.after(() => { delete browser.scripting; });
+  await update();
+  assert.equal(node('language-source').dataset.status, 'headers');
+  const reading = node('diagnose-site').events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  allows = () => false;
+  await update();
+  pending.resolve([{ frameId: 0, result: { language: 'ja', timezone: 'Asia/Tokyo' } }]);
+  await reading;
+  assert.equal(node('language-source').dataset.status, 'permission');
+  assert.equal(node('site-diagnostics-values').hidden, true);
+  assert.equal(node('site-diagnostics-status').textContent, 'site_diag_profile_changed');
+  assert.equal(node('diagnose-site').disabled, false);
+});
+
+for (const source of ['site', 'regional']) {
+  test(`changing only ${source} Date coverage retires a previous match for the same time zone`, async t => {
+    const local = { ...ownZone, extendedTimezone: true };
+    if (source === 'site') {
+      reply.state.profiles = [local];
+      reply.localTimezones.registeredHosts = [host];
+    } else {
+      reply.state.regionalEnabled = true;
+      reply.state.regionalExtendedTimezone = true;
+      Object.assign(reply, {
+        integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated', regionalStatus: 'timezone_only',
+        nrrSecondaryPolicy: {
+          timezone: { state: 'configured', value: ownZone.timezone },
+          siteRules: { defaultRoute: 'secondary', primary: [], secondary: [] },
+        },
+      });
+    }
+    browser.scripting = { executeScript: async () => [{ frameId: 0, result: {
+      timezone: ownZone.timezone, dateTimes: ['13:15', '14:15'],
+    } }] };
+    t.after(() => { delete browser.scripting; });
+    await update();
+    await node('diagnose-site').events.click();
+    assert.equal(node('site-diagnostics-date').textContent, 'site_diag_date_matches');
+    assert.equal(node('site-diagnostics-values').hidden, false);
+    if (source === 'site') delete local.extendedTimezone;
+    else delete reply.state.regionalExtendedTimezone;
+    await update();
+    assert.equal(node('summary-timezone').textContent, ownZone.timezone);
+    assert.equal(node('site-diagnostics-values').hidden, true);
+    assert.equal(node('site-diagnostics-status').textContent, 'site_diag_profile_changed');
+  });
+}

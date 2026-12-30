@@ -26,6 +26,25 @@ pub const MANAGED_CONFIRM_DISABLE: Key = key(
     "managed-policy.change.confirm-disable",
     "Return to independent rule books?",
 );
+pub const MANAGED_SAVE_OWNER: Key = key("managed-policy.change.save-owner", "Save owner for later");
+pub const MANAGED_SELECT_MY_ACCOUNT: Key = key(
+    "managed-policy.change.select-my-account",
+    "Select my account",
+);
+pub const MANAGED_CLEAR_OWNER: Key =
+    key("managed-policy.change.clear-owner", "Clear selected owner");
+pub const MANAGED_SELECTION_NEEDS_ADMIN: Key = key(
+    "managed-policy.change.selection-needs-admin",
+    "Choosing an owner requires service support and administrator privileges.",
+);
+pub const MANAGED_CONFIRM_SAVE_OWNER: Key = key(
+    "managed-policy.change.confirm-save-owner",
+    "Save {owner} as the selected owner? Each user will keep their own rules.",
+);
+pub const MANAGED_CONFIRM_CLEAR_OWNER: Key = key(
+    "managed-policy.change.confirm-clear-owner",
+    "Clear the selected owner? Each user will keep their own rules.",
+);
 pub const MANAGED_CHANGE_REVIEW_AGAIN: Key = key(
     "managed-policy.change.review-again",
     "Refresh the policy status and check the owner identifier before trying again.",
@@ -1665,6 +1684,12 @@ pub fn all() -> Vec<Key> {
         MANAGED_CHANGE_DISABLE,
         MANAGED_CONFIRM_ENABLE,
         MANAGED_CONFIRM_DISABLE,
+        MANAGED_SAVE_OWNER,
+        MANAGED_SELECT_MY_ACCOUNT,
+        MANAGED_CLEAR_OWNER,
+        MANAGED_SELECTION_NEEDS_ADMIN,
+        MANAGED_CONFIRM_SAVE_OWNER,
+        MANAGED_CONFIRM_CLEAR_OWNER,
         MANAGED_CHANGE_REVIEW_AGAIN,
         MANAGED_CHANGE_UNCONFIRMED,
         MANAGED_CHANGE_CHECKED,

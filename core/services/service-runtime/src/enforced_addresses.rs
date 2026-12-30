@@ -31,7 +31,8 @@
 
 use crate::per_sid_orchestrator::BookSource;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Identity of the inputs used to compile a book. This is not a packet proof.
@@ -54,6 +55,18 @@ impl ReadbackBook {
     }
 }
 
+fn stored_identity(book: &BookSource) -> Option<(&str, &str, &str)> {
+    match book {
+        BookSource::Stored {
+            owner,
+            revision_id,
+            content_hash,
+            ..
+        } => Some((owner, revision_id, content_hash)),
+        _ => None,
+    }
+}
+
 /// What the last complete WFP readback confirmed as a permit, keyed by SID.
 #[derive(Default)]
 pub struct EnforcedAddressRegister {
@@ -64,6 +77,7 @@ pub struct EnforcedAddressRegister {
 struct RegisterState {
     per_sid: HashMap<String, Arc<HashSet<Ipv4Addr>>>,
     books: HashMap<String, ReadbackBook>,
+    verified_paths: HashMap<String, HashSet<(IpAddr, NonZeroU64)>>,
     pending: HashMap<String, Arc<()>>,
 }
 
@@ -110,6 +124,7 @@ impl EnforcedAddressRegister {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.per_sid.remove(sid);
         state.books.remove(sid);
+        state.verified_paths.remove(sid);
         state.pending.insert(sid.to_string(), Arc::clone(&marker));
         ReadbackTicket {
             sid: sid.to_string(),
@@ -119,10 +134,22 @@ impl EnforcedAddressRegister {
     }
 
     /// Publish only if this readback has not been superseded or withdrawn.
+    #[cfg(test)]
     pub(crate) fn complete_readback<I: IntoIterator<Item = Ipv4Addr>>(
         &self,
         ticket: ReadbackTicket,
         addresses: I,
+    ) -> bool {
+        self.complete_managed_readback(ticket, addresses, HashSet::new())
+    }
+
+    /// Publish the additional corroborated per-destination filter conditions
+    /// under the same readback ticket as the ordinary permit membership.
+    pub(crate) fn complete_managed_readback<I: IntoIterator<Item = Ipv4Addr>>(
+        &self,
+        ticket: ReadbackTicket,
+        addresses: I,
+        verified: HashSet<(IpAddr, NonZeroU64)>,
     ) -> bool {
         let set: HashSet<Ipv4Addr> = addresses.into_iter().collect();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -136,9 +163,39 @@ impl EnforcedAddressRegister {
         state.pending.remove(&ticket.sid);
         if let Some(book) = ticket.book {
             state.books.insert(ticket.sid.clone(), book);
+            if !verified.is_empty() {
+                state.verified_paths.insert(ticket.sid.clone(), verified);
+            }
         }
         state.per_sid.insert(ticket.sid, Arc::new(set));
         true
+    }
+
+    /// Every named subject needs the current stored book and matching filter
+    /// conditions for each address on the interface read back with its route.
+    pub(crate) fn managed_paths_match(
+        &self,
+        subjects: &[(String, BookSource)],
+        addresses: &[IpAddr],
+        link: NonZeroU64,
+    ) -> bool {
+        let Some(identity) = subjects.first().and_then(|(_, book)| stored_identity(book)) else {
+            return false;
+        };
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        !addresses.is_empty()
+            && subjects.iter().all(|(sid, current)| {
+                stored_identity(current) == Some(identity)
+                    && state
+                        .books
+                        .get(sid)
+                        .is_some_and(|book| &book.source == current)
+                    && state.verified_paths.get(sid).is_some_and(|verified| {
+                        addresses.iter().all(|ip| verified.contains(&(*ip, link)))
+                    })
+            })
     }
 
     /// Discard a failed read without cancelling a newer read for the same SID.
@@ -165,6 +222,7 @@ impl EnforcedAddressRegister {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.per_sid.remove(sid);
         state.books.remove(sid);
+        state.verified_paths.remove(sid);
         state.pending.remove(sid);
     }
 
@@ -213,6 +271,88 @@ mod tests {
 
     fn ip(d: u8) -> Ipv4Addr {
         Ipv4Addr::new(203, 0, 113, d)
+    }
+
+    #[test]
+    fn managed_readback_requires_one_owner_and_revision_with_per_subject_fields() {
+        let register = EnforcedAddressRegister::new();
+        let stored =
+            |owner: &str, revision: &str, hash: &str, include_subdomains| BookSource::Stored {
+                owner: owner.to_owned(),
+                revision_id: revision.to_owned(),
+                content_hash: hash.to_owned(),
+                include_subdomains,
+                verify_generation: 1,
+                any_zone_generation: 1,
+                override_generation: 1,
+            };
+        let alice = stored("owner-a", "current", "signed", true);
+        let link = NonZeroU64::MIN;
+        let address = ip(61);
+        let addresses = [IpAddr::V4(address)];
+        let publish = |sid, book: &BookSource| {
+            let book = ReadbackBook::new(book, 9).expect("stored book");
+            let ticket = register.begin_readback_for_book(sid, Some(&book));
+            assert!(register.complete_managed_readback(
+                ticket,
+                [address],
+                HashSet::from([(addresses[0], link)]),
+            ));
+        };
+        publish("A", &alice);
+        for (bob, expected) in [
+            (stored("owner-a", "current", "signed", false), true),
+            (stored("owner-b", "current", "signed", false), false),
+            (stored("owner-a", "old", "signed", false), false),
+            (stored("owner-a", "current", "different", false), false),
+        ] {
+            publish("B", &bob);
+            let books = [("A".into(), alice.clone()), ("B".into(), bob)];
+            assert_eq!(
+                register.managed_paths_match(&books, &addresses, link),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn managed_readback_matches_each_subjects_book_address_and_link() {
+        let register = EnforcedAddressRegister::new();
+        let revision = |name: &str| BookSource::Stored {
+            owner: "owner".into(),
+            revision_id: name.into(),
+            content_hash: "hash".into(),
+            include_subdomains: true,
+            verify_generation: 1,
+            any_zone_generation: 1,
+            override_generation: 1,
+        };
+        let source = revision("active");
+        let book = ReadbackBook::new(&source, 7).expect("stored book");
+        let addresses = [IpAddr::V4(ip(40)), "2001:4860::1".parse().expect("IPv6")];
+        let link = NonZeroU64::MIN;
+        let other_link = NonZeroU64::new(2).expect("second interface");
+        let mut subjects = [("A".into(), source.clone()), ("B".into(), source)];
+        let verified_on = |link| addresses.into_iter().map(|ip| (ip, link)).collect();
+
+        let alice = register.begin_readback_for_book("A", Some(&book));
+        assert!(register.complete_managed_readback(alice, [ip(40)], verified_on(link)));
+        let bob = register.begin_readback_for_book("B", Some(&book));
+        assert!(register.complete_readback(bob, [ip(40)]));
+        assert!(!register.managed_paths_match(&subjects, &addresses, link));
+
+        let bob = register.begin_readback_for_book("B", Some(&book));
+        assert!(register.complete_managed_readback(bob, [ip(40)], verified_on(other_link)));
+        assert!(!register.managed_paths_match(&subjects, &addresses, link));
+
+        let bob = register.begin_readback_for_book("B", Some(&book));
+        assert!(register.complete_managed_readback(bob, [ip(40)], verified_on(link)));
+        assert!(register.managed_paths_match(&subjects, &addresses, link));
+        subjects[1].1 = revision("changed");
+        assert!(!register.managed_paths_match(&subjects, &addresses, link));
+        subjects[1].1 = revision("active");
+        register.forget("B");
+        assert!(!register.managed_paths_match(&subjects, &addresses, link));
     }
 
     #[test]

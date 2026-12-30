@@ -18,13 +18,47 @@ use crate::routing_pause::RoutingPauseCoordinator;
 use super::managed_policy_requests::{error, revision};
 
 pub(super) trait Provider: Send + Sync {
-    fn snapshot(&self) -> Result<ManagedPolicySnapshot, IpcError>;
+    fn coordinator(&self) -> &ActivationCoordinator;
+    fn supports_transition(&self) -> bool {
+        false
+    }
+    fn snapshot(&self) -> Result<ManagedPolicySnapshot, IpcError> {
+        self.coordinator()
+            .managed_policy_mutation_configuration()
+            .map_err(|_| recovery_required())
+    }
     fn change(
         &self,
         caller: &IpcRequestContext,
         expected: &ManagedPolicySnapshot,
         next: &ManagedPolicyConfiguration,
     ) -> Result<TransitionOutcome, IpcError>;
+}
+
+pub(super) struct OwnerSelection {
+    pub coordinator: Arc<ActivationCoordinator>,
+    pub verifier: Arc<dyn nrr_platform_api::managed_owner::ManagedOwnerVerifier>,
+}
+
+impl Provider for OwnerSelection {
+    fn coordinator(&self) -> &ActivationCoordinator {
+        &self.coordinator
+    }
+
+    fn change(
+        &self,
+        caller: &IpcRequestContext,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+    ) -> Result<TransitionOutcome, IpcError> {
+        self.coordinator
+            .select_inactive_managed_owner(caller, expected, next, |owner| {
+                self.verifier
+                    .verify_managed_owner(owner)
+                    .map_err(|err| err.to_string())
+            })
+            .map_err(|failure| change_error(self, failure))
+    }
 }
 
 pub(super) struct Adapter<P> {
@@ -34,10 +68,12 @@ pub(super) struct Adapter<P> {
 }
 
 impl<P: ManagedTransitionPort + Send> Provider for Adapter<P> {
-    fn snapshot(&self) -> Result<ManagedPolicySnapshot, IpcError> {
-        self.coordinator
-            .managed_policy_mutation_configuration()
-            .map_err(|_| recovery_required())
+    fn coordinator(&self) -> &ActivationCoordinator {
+        &self.coordinator
+    }
+
+    fn supports_transition(&self) -> bool {
+        true
     }
 
     fn change(
@@ -50,6 +86,14 @@ impl<P: ManagedTransitionPort + Send> Provider for Adapter<P> {
             TryLockError::WouldBlock => busy(),
             TryLockError::Poisoned(_) => recovery_required(),
         })?;
+        if !expected.enabled() && !next.enabled() {
+            return self
+                .coordinator
+                .select_inactive_managed_owner(caller, expected, next, |owner| {
+                    port.verify_owner(owner)
+                })
+                .map_err(|failure| change_error(self, failure));
+        }
         self.coordinator
             .change_managed_policy(
                 caller,
@@ -59,28 +103,32 @@ impl<P: ManagedTransitionPort + Send> Provider for Adapter<P> {
                 &mut *port,
                 crate::timed_window::now_ms(),
             )
-            .map_err(|failure| match failure {
-                TransitionError::Unauthorized => unauthorized(),
-                TransitionError::Precondition(_) => {
-                    // This error can also occur after the hold. Report recovery
-                    // if the journal is no longer available for a new write.
-                    self.snapshot().err().unwrap_or_else(|| {
-                        error(
-                            IpcErrorCode::PreconditionFailed,
-                            "managed policy transition precondition failed",
-                        )
-                    })
-                }
-                TransitionError::Platform {
-                    step: "capture", ..
-                } => error(
+            .map_err(|failure| change_error(self, failure))
+    }
+}
+
+fn change_error(provider: &dyn Provider, failure: TransitionError) -> IpcError {
+    match failure {
+        TransitionError::Unauthorized => unauthorized(),
+        TransitionError::Precondition(_) => {
+            // This error can also occur after the hold. Report recovery
+            // if the journal is no longer available for a new write.
+            provider.snapshot().err().unwrap_or_else(|| {
+                error(
                     IpcErrorCode::PreconditionFailed,
-                    "managed policy scope cannot be verified",
-                ),
-                TransitionError::Journal(_)
-                | TransitionError::JournalChanged
-                | TransitionError::Platform { .. } => recovery_required(),
+                    "managed policy transition precondition failed",
+                )
             })
+        }
+        TransitionError::Platform {
+            step: "capture", ..
+        } => error(
+            IpcErrorCode::PreconditionFailed,
+            "managed policy scope cannot be verified",
+        ),
+        TransitionError::Journal(_)
+        | TransitionError::JournalChanged
+        | TransitionError::Platform { .. } => recovery_required(),
     }
 }
 
@@ -159,6 +207,12 @@ impl CheckedIpcHandler for Change {
         if expected.revision() != expected_revision {
             return Err(stale());
         }
+        if !provider.supports_transition() && (next.enabled() || expected.enabled()) {
+            return Err(error(
+                IpcErrorCode::UnsupportedOperation,
+                "managed policy enforcement is unavailable",
+            ));
+        }
         Ok(CheckedChange { expected, next })
     }
 
@@ -221,9 +275,29 @@ mod tests {
 
     struct RejectUnknownOwner(Arc<Mutex<Vec<UserPrincipal>>>);
 
+    struct EligibleUser(UserPrincipal);
+
+    impl nrr_platform_api::managed_owner::ManagedOwnerVerifier for EligibleUser {
+        fn verify_managed_owner(
+            &self,
+            user: &UserPrincipal,
+        ) -> Result<(), nrr_platform_api::PlatformError> {
+            if &self.0 == user {
+                Ok(())
+            } else {
+                Err(nrr_platform_api::PlatformError::AccessDenied {
+                    operation: "verify user",
+                })
+            }
+        }
+    }
+
     impl ManagedTransitionPort for RejectUnknownOwner {
         fn verify_owner(&mut self, owner: &UserPrincipal) -> Result<(), String> {
             self.0.lock().expect("observed owners").push(owner.clone());
+            if owner.as_stored() == "S-1-5-21-1-2-3-1002" {
+                return Ok(());
+            }
             Err("unknown OS user".into())
         }
 
@@ -311,7 +385,7 @@ mod tests {
             ApplyFailurePolicy::AllOrNothing,
         ));
         let pause = Arc::new(RoutingPauseCoordinator::new(
-            state,
+            Arc::clone(&state),
             registry,
             Arc::new(ScriptedPauseDispatcher::new()),
             Arc::new(NoopRoutingPauseAudit),
@@ -353,5 +427,93 @@ mod tests {
             current,
             ManagedPolicySnapshot::new(ManagedPolicyConfiguration::default(), 0)
         );
+        request.payload["enabled"] = json!(false);
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        request.payload["selected-owner"] = json!("S-1-5-21-1-2-3-1002");
+        let saved = handler
+            .handle(&request, &context)
+            .expect("saving an inactive owner must not capture or change network policy");
+        assert_eq!(saved["outcome"], "applied");
+        let selected = coordinator
+            .managed_policy_mutation_configuration()
+            .expect("stable");
+        assert_eq!(selected.revision(), 1);
+        assert!(!selected.enabled());
+        assert!(selected.effective_owner().is_none());
+        assert_eq!(
+            selected.selected_owner().expect("selected").as_stored(),
+            "S-1-5-21-1-2-3-1002"
+        );
+        request.payload["selected-owner"] = serde_json::Value::Null;
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        request.payload["expected-revision"] = json!("1");
+        assert_eq!(
+            handler.handle(&request, &context).expect("clear")["outcome"],
+            "applied"
+        );
+        let cleared = coordinator
+            .managed_policy_mutation_configuration()
+            .expect("stable");
+        assert_eq!(cleared.revision(), 2);
+        assert!(cleared.selected_owner().is_none());
+
+        let selection = Change(Some(Arc::new(OwnerSelection {
+            coordinator: Arc::clone(&coordinator),
+            verifier: Arc::new(EligibleUser(admin.clone())),
+        })));
+        request.payload["expected-revision"] = json!("2");
+        request.payload["selected-owner"] = json!("S-1-5-21-1-2-3-1002");
+        assert_eq!(
+            selection.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        request.payload["selected-owner"] = json!(admin.as_stored());
+        request.payload["enabled"] = json!(true);
+        assert_eq!(
+            selection.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::UnsupportedOperation
+        );
+        request.payload["enabled"] = json!(false);
+        assert_eq!(
+            selection.handle(&request, &context).expect("select")["outcome"],
+            "applied"
+        );
+        let draft = coordinator
+            .managed_policy_mutation_configuration()
+            .expect("draft");
+        assert_eq!(draft.effective_owner(), None);
+        request.payload["expected-revision"] = json!("3");
+        assert_eq!(
+            selection.handle(&request, &context).expect("same")["outcome"],
+            "unchanged"
+        );
+        context.caller_is_elevated = false;
+        request.payload["selected-owner"] = serde_json::Value::Null;
+        assert_eq!(
+            selection.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::Forbidden
+        );
+        context.caller_is_elevated = true;
+        let active = ManagedPolicyConfiguration::new(true, Some(admin)).expect("active");
+        assert!(nrr_storage::managed_policy::ManagedPolicyRepository::new(
+            &crate::state_lock::lock_state(&state)
+        )
+        .compare_and_set(&draft, &active, 4)
+        .expect("fixture"));
+        request.payload["expected-revision"] = json!("4");
+        assert_eq!(
+            selection.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::UnsupportedOperation
+        );
+        assert!(coordinator
+            .managed_policy_mutation_configuration()
+            .expect("active")
+            .enabled());
     }
 }

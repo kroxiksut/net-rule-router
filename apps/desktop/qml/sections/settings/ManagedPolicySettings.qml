@@ -9,8 +9,9 @@ GroupBox {
     property var root
     property string draftRevision: ""
     property var reviewedChange: null
+    property bool reviewedOwnAccount: false
     property bool reviewCheckPending: false
-    readonly property string currentRevision: view.configurationSupported && root.managedPolicyStatus
+    readonly property string currentRevision: (view.configurationSupported || view.ownerSelectionSupported) && root.managedPolicyStatus
         ? root.managedPolicyStatus.revision : ""
     onCurrentRevisionChanged: draftRevision = ""
     readonly property var view: root.managedPolicyView || Pure.managedPolicyView(null)
@@ -19,17 +20,22 @@ GroupBox {
 
     Component.onCompleted: if (typeof root.refreshManagedPolicyStatus === "function") root.refreshManagedPolicyStatus()
 
-    function reviewChange(enabled, owner) {
-        if (root.managedPolicyChangePending || reviewCheckPending || !view.configurationSupported) return
-        var revision = enabled ? draftRevision : currentRevision
+    function reviewChange(enabled, owner, ownAccount) {
+        if (root.managedPolicyChangePending || reviewCheckPending) return
+        if (ownAccount && (!view.ownerCandidate || owner !== view.ownerCandidate)) return
+        if (!enabled && view.mode === "independent" && owner === "") return
+        var revision = !ownAccount && (enabled || (view.mode === "independent" && owner !== null))
+            ? draftRevision : currentRevision
         var request = Pure.managedPolicyChange(root.managedPolicyStatus, revision, enabled, owner)
         if (!request) return
+        reviewedOwnAccount = !!ownAccount
         reviewedChange = request
         changeReview.open()
     }
 
     function cancelReview() {
         reviewedChange = null
+        reviewedOwnAccount = false
         changeReview.close()
     }
 
@@ -41,8 +47,11 @@ GroupBox {
 
     function confirmReview() {
         var request = reviewedChange
-        if (!request || root.managedPolicyChangePending || !view.configurationSupported
-                || (request.enabled && ownerInput.text.trim() !== request["selected-owner"])
+        var needsDraft = usesOwnerInput(request)
+        var usesCandidate = reviewedOwnAccount
+        if (!request || root.managedPolicyChangePending
+                || (needsDraft && ownerInput.text.trim() !== request["selected-owner"])
+                || (usesCandidate && view.ownerCandidate !== request["selected-owner"])
                 || !Pure.managedPolicyChange(root.managedPolicyStatus, request["expected-revision"],
                     request.enabled, request["selected-owner"])) {
             reviewAgain()
@@ -57,15 +66,31 @@ GroupBox {
             panel.reviewCheckPending = false
             if (!ok || !status || panel.root.managedPolicyChangePending
                     || status.enabled !== oldEnabled || (status["selected-owner"] || null) !== oldOwner
-                    || (request.enabled && ownerInput.text.trim() !== request["selected-owner"])
+                    || (needsDraft && ownerInput.text.trim() !== request["selected-owner"])
+                    || (usesCandidate && Pure.managedPolicyView(status).ownerCandidate !== request["selected-owner"])
                     || !Pure.managedPolicyChange(status, request["expected-revision"],
                         request.enabled, request["selected-owner"])) {
                 panel.reviewAgain()
                 return
             }
-            panel.root.changeManagedPolicy(request["expected-revision"], request.enabled,
-                request.enabled ? request["selected-owner"] : "")
+            panel.root.changeManagedPolicy(request["expected-revision"], request.enabled, request["selected-owner"])
         })
+    }
+
+    function usesOwnerInput(request) {
+        return !!request && !reviewedOwnAccount
+            && (request.enabled || (view.mode === "independent" && request["selected-owner"] !== null))
+    }
+
+    function confirmationText(request) {
+        if (!request) return ""
+        if (request.enabled) return root.tr("managed-policy.change.confirm-enable", "Apply managed mode for {owner}? Other users will use the owner’s rules.")
+            .replace("{owner}", request["selected-owner"])
+        if (view.mode === "managed") return root.tr("managed-policy.change.confirm-disable", "Return to independent rule books for all users?")
+        return request["selected-owner"] === null
+            ? root.tr("managed-policy.change.confirm-clear-owner", "Clear the selected owner? Each user will keep their own rules.")
+            : root.tr("managed-policy.change.confirm-save-owner", "Save {owner} as the selected owner? Each user will keep their own rules.")
+                .replace("{owner}", request["selected-owner"])
     }
 
     // A refreshed status invalidates the review even when the displayed owner
@@ -131,7 +156,9 @@ GroupBox {
             wrapMode: Text.WordWrap
             color: root.mutedTextColor
             text: view.mode === "independent"
-                ? root.tr("managed-policy.independent-help", "Each user retains their own rule book.")
+                ? (view.configurationSupported
+                    ? root.tr("managed-policy.independent-help", "Managed mode is off. Each user keeps their own rules.")
+                    : root.tr("managed-policy.activation-unavailable", "Managed mode is currently unavailable. Each user keeps their own rules even if an owner is selected."))
                 : view.rulesLocked
                     ? root.tr("managed-policy.member-help", "Only the appointed owner can change the managed rules. You can ask the owner to review an address.")
                     : root.tr("managed-policy.owner-help", "Your account is the appointed policy owner.")
@@ -171,14 +198,22 @@ GroupBox {
         Label {
             Layout.fillWidth: true
             Layout.preferredWidth: 0
-            visible: view.mode !== "unknown" && !view.configurationSupported
-            text: root.tr("managed-policy.configuration-unavailable", "Changing managed mode and choosing its owner are unavailable until enforcement and recovery can be confirmed.")
+            visible: view.mode === "managed" && !view.recoveryRequired && !view.configurationSupported
+            text: root.tr("managed-policy.configuration-unavailable", "Changes to managed mode are currently unavailable.")
+            color: root.mutedTextColor
+            wrapMode: Text.WordWrap
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            visible: view.mode === "independent" && !view.recoveryRequired && !view.ownerSelectionSupported
+            text: root.tr("managed-policy.change.selection-needs-admin", "Choosing an owner requires service support and administrator privileges.")
             color: root.mutedTextColor
             wrapMode: Text.WordWrap
         }
         ColumnLayout {
             Layout.fillWidth: true
-            visible: view.configurationSupported
+            visible: view.configurationSupported || view.ownerSelectionSupported
             enabled: !root.managedPolicyChangePending && !panel.reviewCheckPending
 
             Label {
@@ -197,12 +232,37 @@ GroupBox {
                 placeholderText: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
                 accessibleLabel: root.tr("managed-policy.change.owner-id", "Owner’s OS identifier")
                 onTextEdited: panel.draftRevision = panel.currentRevision
-                onTextChanged: if (panel.reviewedChange && panel.reviewedChange.enabled
+                onTextChanged: if (panel.usesOwnerInput(panel.reviewedChange)
                         && text.trim() !== panel.reviewedChange["selected-owner"]) panel.cancelReview()
             }
             ThemedButton {
                 theme: root.uiTheme
+                text: root.tr("managed-policy.change.save-owner", "Save owner for later")
+                visible: view.ownerSelectionSupported
+                enabled: !!ownerInput.text.trim()
+                    && !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.draftRevision, false, ownerInput.text.trim())
+                onClicked: panel.reviewChange(false, ownerInput.text.trim())
+            }
+            ThemedButton {
+                objectName: "managedPolicyOwnAccount"
+                theme: root.uiTheme
+                text: root.tr("managed-policy.change.select-my-account", "Select my account")
+                visible: view.ownerCandidate !== null && view.ownerCandidate !== view.owner
+                enabled: !!view.ownerCandidate
+                    && !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.currentRevision, false, view.ownerCandidate)
+                onClicked: panel.reviewChange(false, view.ownerCandidate, true)
+            }
+            ThemedButton {
+                theme: root.uiTheme
+                text: root.tr("managed-policy.change.clear-owner", "Clear selected owner")
+                visible: view.ownerSelectionSupported && view.owner !== null
+                enabled: !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.currentRevision, false, null)
+                onClicked: panel.reviewChange(false, null)
+            }
+            ThemedButton {
+                theme: root.uiTheme
                 text: root.tr("managed-policy.change.apply", "Apply managed mode with this owner")
+                visible: view.configurationSupported
                 enabled: !!panel.currentRevision
                     && !!Pure.managedPolicyChange(root.managedPolicyStatus, panel.draftRevision, true, ownerInput.text.trim())
                 onClicked: panel.reviewChange(true, ownerInput.text.trim())
@@ -210,7 +270,7 @@ GroupBox {
             ThemedButton {
                 theme: root.uiTheme
                 text: root.tr("managed-policy.change.disable", "Return to independent rule books")
-                visible: view.mode === "managed"
+                visible: view.mode === "managed" && view.configurationSupported
                 enabled: !!panel.currentRevision
                 onClicked: panel.reviewChange(false, "")
             }
@@ -227,26 +287,27 @@ GroupBox {
         title: panel.root.tr("action.confirm", "Confirm")
         standardButtons: Dialog.NoButton
         closePolicy: Popup.CloseOnEscape
-        onClosed: panel.reviewedChange = null
+        onClosed: {
+            panel.reviewedChange = null
+            panel.reviewedOwnAccount = false
+        }
         contentItem: ColumnLayout {
             spacing: panel.root.uiTheme.spacingSm
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 color: panel.root.textColor
-                text: panel.reviewedChange && panel.reviewedChange.enabled
-                    ? panel.root.tr("managed-policy.change.confirm-enable", "Apply managed mode for {owner}? Other users will use the owner’s rules.")
-                        .replace("{owner}", panel.reviewedChange["selected-owner"])
-                    : panel.root.tr("managed-policy.change.confirm-disable", "Return to independent rule books for all users?")
+                textFormat: Text.PlainText
+                text: panel.confirmationText(panel.reviewedChange)
             }
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.WrapAnywhere
                 textFormat: Text.PlainText
                 color: panel.root.textColor
-                visible: !!panel.reviewedChange
+                visible: panel.view.mode === "managed" && !!panel.reviewedChange && !panel.reviewedChange.enabled
                 text: panel.root.tr("managed-policy.owner", "Selected policy owner: {owner}")
-                    .replace("{owner}", panel.reviewedChange ? panel.reviewedChange["selected-owner"] : "")
+                    .replace("{owner}", visible ? panel.reviewedChange["selected-owner"] : "")
             }
             RowLayout {
                 Layout.fillWidth: true

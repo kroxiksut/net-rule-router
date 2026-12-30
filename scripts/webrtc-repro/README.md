@@ -30,6 +30,19 @@ page instructs. Both peers should report `data-open`, received counters and,
 where the browser exposes it, `selected-pair`. A connection between local tabs
 is not a remote-route test. No nominated pair is inferred to be selected.
 
+## Offline Windows and Fedora comparison
+
+On the test laptop, use Node 22 or later to compare the IPv4 W5 receiver journal with the filtered Windows Security summary and one or more browser JSONL files. Use the actual test source, receiver, port and expected Windows interface index. Keep only a single capture window and one boot of the filtering engine per comparison.
+
+```text
+node --test verify-window.test.mjs
+node verify-window.mjs 198.51.100.2 203.0.113.213 34978 4 round1.jsonl w5read48.txt secice-e4698d4e24.jsonl secice-9637742b22.jsonl secice-388e76b69a.jsonl
+```
+
+The Security summary starts with `query exit 0 length N`. Its space-separated columns are event ID, UTC time, executable basename, decimal PID, source IP and port, destination IP and port, protocol number, filter runtime ID, layer runtime ID, origin and interface index. Supply the original receiver, frame and control records from the same run. The ordinary page export alone lacks this evidence.
+
+The comparison rejects missing controls, capture loss, ambiguous matches and mismatched paths. A reported allow identifies the observed Windows interface and runtime filter ID. Check that ID against the live provider and filter metadata from the same engine session before assigning responsibility. An empty interval means only that the receiver saw no matching request between the controls. Later packets, other interfaces, IPv6 and public address disclosure need separate checks. An exit code of zero means that the records agree within these limits.
+
 ## Route-test prerequisites
 
 ### First pass without a private server

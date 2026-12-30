@@ -22,11 +22,15 @@ pub const OWNER_HELP: Key = key(
 );
 pub const INDEPENDENT_HELP: Key = key(
     "managed-policy.independent-help",
-    "Each user retains their own rule book.",
+    "Managed mode is off. Each user keeps their own rules.",
+);
+pub const ACTIVATION_UNAVAILABLE: Key = key(
+    "managed-policy.activation-unavailable",
+    "Managed mode is currently unavailable. Each user keeps their own rules even if an owner is selected.",
 );
 pub const CONFIGURATION_UNAVAILABLE: Key = key(
     "managed-policy.configuration-unavailable",
-    "Changing managed mode and choosing its owner are unavailable until enforcement and recovery can be confirmed.",
+    "Changes to managed mode are currently unavailable.",
 );
 pub const RECOVERY_REQUIRED: Key = key(
     "managed-policy.recovery-required",

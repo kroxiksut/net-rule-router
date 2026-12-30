@@ -201,6 +201,9 @@ fn read_once(
     let mut rows = 0usize;
     for principal in principals {
         let snapshot = dns.snapshot_for_managed_capture(principal.as_stored())?;
+        if !snapshot.is_managed_capture_for(principal.as_stored()) {
+            return Err("managed DNS snapshot does not match the requested subject".into());
+        }
         rows = rows.saturating_add(snapshot.capture_address_count());
         if rows > 100_000 {
             return Err("managed DNS capture exceeds the aggregate limit".into());
@@ -260,8 +263,11 @@ mod tests {
         fn hostnames_under_suffix(&self, _: &str, _: usize) -> Vec<String> {
             Vec::new()
         }
-        fn snapshot_for_managed_capture(&self, _: &str) -> Result<Arc<FqdnCacheSnapshot>, String> {
-            Ok(Arc::new(FqdnCacheSnapshot::empty()))
+        fn snapshot_for_managed_capture(
+            &self,
+            principal: &str,
+        ) -> Result<Arc<FqdnCacheSnapshot>, String> {
+            Ok(crate::fqdn_cache_lookup::empty_managed_snapshot(principal))
         }
     }
 
@@ -277,6 +283,50 @@ mod tests {
         fn read_inventory(&self) -> AdapterInventory {
             AdapterInventory::Partial(Vec::new())
         }
+    }
+
+    #[test]
+    fn managed_capture_refuses_a_replayed_or_unattributed_dns_snapshot() {
+        use nrr_platform_api::active_principals::FixedActivePrincipals;
+
+        struct Replay(Arc<FqdnCacheSnapshot>);
+        impl FqdnCacheLookup for Replay {
+            fn ips_for_hostname(&self, _: &str) -> Vec<IpAddr> {
+                Vec::new()
+            }
+            fn hostnames_under_suffix(&self, _: &str, _: usize) -> Vec<String> {
+                Vec::new()
+            }
+            fn snapshot_for_managed_capture(
+                &self,
+                _: &str,
+            ) -> Result<Arc<FqdnCacheSnapshot>, String> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let first = principal(1001);
+        let second = principal(1002);
+        let presence = FixedActivePrincipals(vec![first.clone(), second.clone()]);
+        let capture_for = |snapshot| {
+            capture_for_subjects(
+                &presence,
+                &Replay(snapshot),
+                &MockWindowsApi::new(),
+                &Inventory,
+                std::slice::from_ref(&second),
+                Duration::from_secs(5),
+            )
+        };
+        let read = |user: &UserPrincipal| {
+            ScopedDns
+                .snapshot_for_managed_capture(user.as_stored())
+                .expect("scoped DNS read")
+        };
+        assert!(capture_for(read(&second)).is_ok());
+        assert!(capture_for(Arc::new(read(&second).scoped_to(&[]))).is_err());
+        assert!(capture_for(read(&first)).is_err());
+        assert!(capture_for(Arc::new(FqdnCacheSnapshot::empty())).is_err());
     }
 
     #[test]

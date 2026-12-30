@@ -50,6 +50,17 @@ impl Ipv6Dispositions {
         }
     }
 
+    /// Read all subjects under one lock. A missing or divergent plan cannot
+    /// authorize an AAAA answer shared by the Windows DNS Client.
+    pub(crate) fn common_disposition(&self, users: &[String]) -> Option<Ipv6Guard> {
+        let (first, rest) = users.split_first()?;
+        let plans = self.by_principal.lock().unwrap_or_else(|p| p.into_inner());
+        let common = *plans.get(first)?;
+        rest.iter()
+            .all(|sid| plans.get(sid) == Some(&common))
+            .then_some(common)
+    }
+
     /// The principal's enforcement is gone: it reads `Off`, not "first plan
     /// pending". One entry per principal ever planned, so this stays tiny.
     pub fn forget(&self, sid: &str) {

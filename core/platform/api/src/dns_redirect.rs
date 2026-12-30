@@ -83,7 +83,8 @@ pub trait SystemDnsRedirectPort: Send + Sync {
     fn verify(&self, handle: &RedirectHandle) -> Result<RedirectState, PlatformError>;
     /// Whether the OS honours a redirect [`Self::redirect_to`] just wrote, where
     /// it can accept the write and refuse the rule afterwards. Slow: the caller
-    /// asks off the serving path and withdraws the redirect on `Inactive`; an
+    /// asks off the serving path. On `Inactive` the caller can withdraw an
+    /// unprotected redirect or retain and retry one required by policy. An
     /// error means "could not ask", never a refusal. Default: `Active`, for a
     /// platform whose write is the configuration in force.
     fn confirm(&self, handle: &RedirectHandle) -> Result<RedirectState, PlatformError> {

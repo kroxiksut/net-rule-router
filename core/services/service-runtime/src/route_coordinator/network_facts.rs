@@ -111,7 +111,7 @@ impl SecondaryRouteCoordinator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
-                .flatten()
+                .flat_map(|entry| &entry.servers)
                 .map(|ip| IpAddr::V4(*ip)),
         );
         // Not the learned endpoints: a network is spared for the server it

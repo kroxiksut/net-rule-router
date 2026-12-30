@@ -20,6 +20,121 @@ use crate::testing::{
 const NOW_MS: i64 = 1_700_000_000_000;
 
 #[test]
+fn independent_owner_save_and_clear_require_separate_review_without_activation() {
+    let status = |revision: &str, owner: Option<&str>| {
+        json!({
+            "enabled": false, "revision": revision, "selected-owner": owner,
+            "caller-is-owner": false, "configuration-supported": false,
+            "owner-selection-supported": true, "enforcement-confirmed": false,
+        })
+    };
+    let fake = service();
+    fake.answer(IpcOperationName::ManagedPolicyStatusGet, status("41", None));
+    fake.answer(
+        IpcOperationName::ManagedPolicyChange,
+        json!({"outcome":"applied"}),
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    let row = |app: &AppState, id: &str| {
+        items::items(app, Category::Routing)
+            .iter()
+            .filter(|item| item.selectable())
+            .position(|item| item.id.search_id().as_deref() == Some(id))
+            .expect("owner selection action available")
+            + 1
+    };
+    let save = row(&app, "managed-policy-select-owner");
+    app.settings.search_item_pending = Some((Category::Routing, "managed-policy-owner".to_owned()));
+    apply_search_focus(&mut app);
+    assert_eq!(app.settings.cursor + 1, save);
+    answer(&mut app, &format!("i{save}"));
+    answer(&mut app, "unix:uid:1001");
+    assert!(matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { .. }
+    ));
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyChange),
+        [json!({"expected-revision":"41", "enabled":false, "selected-owner":"unix:uid:1001"})],
+    );
+
+    let selected = status("42", Some("unix:uid:1001"));
+    fake.answer(IpcOperationName::ManagedPolicyStatusGet, selected.clone());
+    crate::screens::managed_policy::adopt(
+        &mut app,
+        Some(serde_json::from_value(selected).expect("selected owner status")),
+    );
+    let save = row(&app, "managed-policy-select-owner");
+    answer(&mut app, &format!("i{save}"));
+    answer(&mut app, "");
+    assert!(!matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { .. }
+    ));
+    let clear = row(&app, "managed-policy-clear-owner");
+    answer(&mut app, &format!("i{clear}"));
+    assert!(matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { .. }
+    ));
+    assert_eq!(fake.sent(IpcOperationName::ManagedPolicyChange).len(), 1);
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert_eq!(
+        fake.sent(IpcOperationName::ManagedPolicyChange)[1],
+        json!({"expected-revision":"42", "enabled":false, "selected-owner":null}),
+    );
+}
+
+#[test]
+fn suggested_owner_requires_confirmation_and_the_same_fresh_account() {
+    let status = |candidate: &str| {
+        json!({
+            "enabled": false, "revision": "41", "selected-owner": null,
+            "caller-is-owner": false, "configuration-supported": false,
+            "owner-selection-supported": true, "enforcement-confirmed": false,
+            "owner-candidate": candidate,
+        })
+    };
+    let fake = service();
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1000"),
+    );
+    let mut app = on_settings();
+    open_category(&mut app, Category::Routing);
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    let select = row_of(
+        &app,
+        Category::Routing,
+        ItemId::ManagedPolicySelectCurrentAccount,
+    );
+    answer(&mut app, &format!("i{select}"));
+    assert!(matches!(
+        app.settings.mode,
+        Mode::ConfirmingManagedPolicy { .. }
+    ));
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    fake.answer(
+        IpcOperationName::ManagedPolicyStatusGet,
+        status("unix:uid:1001"),
+    );
+    answer(&mut app, "y");
+    drain(&mut app, &fake);
+    assert!(fake.sent(IpcOperationName::ManagedPolicyChange).is_empty());
+    assert_eq!(
+        said(&app),
+        texts_en().get(text::MANAGED_CHANGE_REVIEW_AGAIN)
+    );
+}
+
+#[test]
 fn managed_policy_settings_discards_stale_edits_and_rereads_after_a_refusal() {
     let status = |revision: &str, recovery: bool| {
         json!({

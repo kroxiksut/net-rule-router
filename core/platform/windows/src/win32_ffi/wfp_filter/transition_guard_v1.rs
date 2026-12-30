@@ -7,9 +7,11 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLA
 
 mod bound_batch;
 mod native_batch;
-mod readback;
+pub(super) mod readback;
 pub use bound_batch::{BoundBatch, BoundScope};
-pub use native_batch::{BoundBatchInstallAuthority, BoundBatchReleaseAuthority};
+pub use native_batch::{
+    BoundBatchInstallAuthority, BoundBatchPolicyAuthority, BoundBatchReleaseAuthority,
+};
 pub use readback::SnapshotReport;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

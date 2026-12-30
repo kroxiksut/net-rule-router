@@ -10,6 +10,36 @@ use nrr_platform_api::{
 };
 use std::net::Ipv4Addr;
 
+fn named_adapter(friendly_name: &str) -> nrr_platform_api::adapters::AdapterInfo {
+    nrr_platform_api::adapters::AdapterInfo {
+        index: 5,
+        adapter_name: "{ADAPTER-GUID}".to_owned(),
+        description: "Ethernet Controller".to_owned(),
+        friendly_name: friendly_name.to_owned(),
+        mac: None,
+        interface_type: InterfaceType::Ethernet,
+        oper_status: IfOperStatus::Up,
+        ipv4_addresses: vec![Ipv4Addr::new(192, 0, 2, 5)],
+        ipv6_addresses: Vec::new(),
+        gateways: Vec::new(),
+    }
+}
+
+#[test]
+fn adapter_entry_uses_connection_name_and_preserves_os_identity() {
+    let entry = adapter_to_entry(named_adapter(" Ethernet 5 "));
+    assert_eq!(entry.name, "Ethernet 5");
+    assert_eq!(entry.adapter_name, "{ADAPTER-GUID}");
+    assert_eq!(entry.persistent_id, "{ADAPTER-GUID}");
+}
+
+#[test]
+fn adapter_entry_falls_back_to_driver_description_for_blank_connection_name() {
+    let entry = adapter_to_entry(named_adapter("  "));
+    assert_eq!(entry.name, "Ethernet Controller");
+    assert_eq!(entry.adapter_name, "{ADAPTER-GUID}");
+}
+
 fn provider_over(api: Arc<MockWindowsApi>) -> MonitoredAdaptersSnapshotProvider {
     MonitoredAdaptersSnapshotProvider::new(
         api as Arc<dyn RouteTablePort>,

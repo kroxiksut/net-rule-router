@@ -1,4 +1,4 @@
-//! Bounded enumeration of readable filters in the dedicated sublayer.
+//! Bounded enumeration of readable filters across layers.
 //! WFP omits filters the caller cannot read. This can reject visible extras
 //! and cannot establish that no hidden filters exist.
 //! See FwpmFilterCreateEnumHandle0, remarks on read access and transactions.
@@ -17,6 +17,16 @@ const MAX_VISIBLE_FILTERS: usize = 65_536;
 const ENUM_BUDGET: Duration = Duration::from_secs(3);
 
 pub(super) fn visible_sublayer_keys(token: &WfpEngineToken) -> Result<Vec<GUID>, PlatformError> {
+    visible_filter_keys(token, bound_batch::SLOT_COUNT, |row| {
+        Ok(row.subLayerKey == bound_batch::SUBLAYER)
+    })
+}
+
+pub(in crate::win32_ffi::wfp_filter) fn visible_filter_keys(
+    token: &WfpEngineToken,
+    key_limit: usize,
+    matches: impl Fn(&FWPM_FILTER0) -> Result<bool, PlatformError>,
+) -> Result<Vec<GUID>, PlatformError> {
     let engine = token_to_handle(token);
     let mut handle = HANDLE::default();
     // SAFETY: the engine is live and the output slot is valid. A null
@@ -32,14 +42,19 @@ pub(super) fn visible_sublayer_keys(token: &WfpEngineToken) -> Result<Vec<GUID>,
         engine,
         handle: Some(handle),
     };
-    let result = collect_keys(engine, handle);
+    let result = collect_keys(engine, handle, key_limit, matches);
     let close = enumeration.close();
     let keys = result?;
     close?;
     Ok(keys)
 }
 
-fn collect_keys(engine: HANDLE, handle: HANDLE) -> Result<Vec<GUID>, PlatformError> {
+fn collect_keys(
+    engine: HANDLE,
+    handle: HANDLE,
+    key_limit: usize,
+    matches: impl Fn(&FWPM_FILTER0) -> Result<bool, PlatformError>,
+) -> Result<Vec<GUID>, PlatformError> {
     let started = Instant::now();
     let mut count = 0usize;
     let mut keys = Vec::new();
@@ -78,9 +93,9 @@ fn collect_keys(engine: HANDLE, handle: HANDLE) -> Result<Vec<GUID>, PlatformErr
                 // SAFETY: a non-null row belongs to the live page.
                 let row = unsafe { row.as_ref() }
                     .ok_or_else(|| unconfirmed("WFP returned a null filter row"))?;
-                if row.subLayerKey == bound_batch::SUBLAYER {
-                    if keys.len() >= bound_batch::SLOT_COUNT {
-                        return Err(unconfirmed("too many visible filters in guard sublayer"));
+                if matches(row)? {
+                    if keys.len() >= key_limit {
+                        return Err(unconfirmed("too many visible filters in the checked scope"));
                     }
                     keys.push(row.filterKey);
                 }

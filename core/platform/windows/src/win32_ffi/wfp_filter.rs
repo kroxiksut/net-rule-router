@@ -118,7 +118,9 @@ use crate::error::PlatformError;
 mod managed_static_readback;
 mod readback_coverage;
 pub use managed_static_readback::{
-    verify_managed_static_filter_set, verify_managed_static_filters,
+    validate_static_policy_set, verify_managed_static_filter_set,
+    verify_managed_static_filter_set_at_startup, verify_managed_static_filters,
+    StartupBootGuardReadback,
 };
 #[cfg(test)]
 mod transition_guard_experiment;
@@ -544,6 +546,32 @@ pub const BOOT_GUARD_IDS: [WfpFilterId; 2] = [
     },
 ];
 
+const BOOT_GUARD_LAYERS: [GUID; 2] = [
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+];
+const BOOT_GUARD_SDDL: &str = "D:(A;;CC;;;IU)";
+const BOOT_GUARD_FLAGS: FWPM_FILTER_FLAGS = FWPM_FILTER_FLAGS(
+    windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLAG_PERSISTENT.0
+        | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0,
+);
+
+fn boot_guard_non_loopback_condition() -> FWPM_FILTER_CONDITION0 {
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWPM_CONDITION_FLAGS, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_FLAGS_NONE_SET,
+    };
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_FLAGS,
+        matchType: FWP_MATCH_FLAGS_NONE_SET,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT32,
+            Anonymous: FWP_CONDITION_VALUE0_0 {
+                uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+            },
+        },
+    }
+}
+
 /// Add the boot guard inside the current transaction: one persistent block per
 /// family at the connect layer for processes of a signed-in person (the
 /// INTERACTIVE group), loopback spared. Services are not in that group, so
@@ -551,33 +579,18 @@ pub const BOOT_GUARD_IDS: [WfpFilterId; 2] = [
 /// Persistent filters need a persistent sub-layer; ours is not, so the
 /// built-in universal one holds them.
 pub fn add_boot_guard(token: &WfpEngineToken) -> Result<(), PlatformError> {
-    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FWPM_CONDITION_FLAGS, FWPM_FILTER_FLAG_PERSISTENT, FWPM_SUBLAYER_UNIVERSAL,
-        FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_FLAGS_NONE_SET,
-    };
-    let (sd, sd_size) = descriptor_from_sddl("D:(A;;CC;;;IU)", "INTERACTIVE")?;
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL;
+    let (sd, sd_size) = descriptor_from_sddl(BOOT_GUARD_SDDL, "INTERACTIVE")?;
     let handle = token_to_handle(token);
     let mut outcome = Ok(());
-    for (id, layer) in [
-        (BOOT_GUARD_IDS[0], FWPM_LAYER_ALE_AUTH_CONNECT_V4),
-        (BOOT_GUARD_IDS[1], FWPM_LAYER_ALE_AUTH_CONNECT_V6),
-    ] {
+    for (id, layer) in BOOT_GUARD_IDS.into_iter().zip(BOOT_GUARD_LAYERS) {
         let mut blob = FWP_BYTE_BLOB {
             size: sd_size,
             data: sd.0 as *mut u8,
         };
         let mut conditions = [
             condition_user_id(&mut blob),
-            FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_FLAGS,
-                matchType: FWP_MATCH_FLAGS_NONE_SET,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_UINT32,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
-                    },
-                },
-            },
+            boot_guard_non_loopback_condition(),
         ];
         let mut name_w: Vec<u16> = "NetRuleRouter:boot-guard"
             .encode_utf16()
@@ -595,9 +608,7 @@ pub fn add_boot_guard(token: &WfpEngineToken) -> Result<(), PlatformError> {
             name: PWSTR(name_w.as_mut_ptr()),
             description: PWSTR(desc_w.as_mut_ptr()),
         };
-        filter.flags = FWPM_FILTER_FLAGS(
-            FWPM_FILTER_FLAG_PERSISTENT.0 | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0,
-        );
+        filter.flags = BOOT_GUARD_FLAGS;
         filter.layerKey = layer;
         filter.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
         filter.numFilterConditions = conditions.len() as u32;

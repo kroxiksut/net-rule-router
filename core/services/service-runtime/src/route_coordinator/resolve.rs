@@ -556,8 +556,8 @@ impl SecondaryRouteCoordinator {
     /// name heal — which needs the name to be both unchanged and unique.
     ///
     /// Skipped for adapters whose MAC rotates with their GUID (see
-    /// [`mac_anchor_id`]) and for a binding that already knows it, so the steady
-    /// state costs one string compare per reconcile and no write.
+    /// [`mac_anchor_id`]) and for a binding that already knows it. Observing
+    /// the saved anchor re-arms the latch for a later assignment.
     pub(super) fn remember_mac_anchor(
         &self,
         sid: &str,
@@ -574,6 +574,7 @@ impl SecondaryRouteCoordinator {
                 .iter()
                 .any(|id| id.eq_ignore_ascii_case(&anchor))
         {
+            self.clear_anchor_persisted(sid, role, &anchor);
             return;
         }
         let Some(persist) = self.binding_anchor_persist.as_ref() else {

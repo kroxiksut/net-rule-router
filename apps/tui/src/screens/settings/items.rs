@@ -295,6 +295,9 @@ pub enum ItemId {
     RoutePrimaryLabel,
     ManagedPolicyOwner,
     ManagedPolicyDisable,
+    ManagedPolicySelectOwner,
+    ManagedPolicySelectCurrentAccount,
+    ManagedPolicyClearOwner,
     RouteSecondaryLabel,
     SafeDisableReason,
     SafeDisableTerm,
@@ -325,6 +328,17 @@ pub enum ItemId {
 }
 
 impl ItemId {
+    pub fn is_managed_policy_change(self) -> bool {
+        matches!(
+            self,
+            Self::ManagedPolicyOwner
+                | Self::ManagedPolicyDisable
+                | Self::ManagedPolicySelectOwner
+                | Self::ManagedPolicySelectCurrentAccount
+                | Self::ManagedPolicyClearOwner
+        )
+    }
+
     /// Stable catalogue destination; indices refer to runtime objects and are
     /// deliberately excluded from static navigation.
     pub fn search_id(self) -> Option<String> {
@@ -382,6 +396,9 @@ impl ItemId {
             Self::RoutePrimaryLabel => "route-primary-label",
             Self::ManagedPolicyOwner => "managed-policy-owner",
             Self::ManagedPolicyDisable => "managed-policy-disable",
+            Self::ManagedPolicySelectOwner => "managed-policy-select-owner",
+            Self::ManagedPolicySelectCurrentAccount => "managed-policy-select-current-account",
+            Self::ManagedPolicyClearOwner => "managed-policy-clear-owner",
             Self::RouteSecondaryLabel => "route-secondary-label",
             Self::PinLkg => "pin-lkg",
             Self::TrafficExportPath => "traffic-export-path",
@@ -1577,7 +1594,11 @@ fn routing(app: &AppState) -> Vec<Item> {
             v.push(info(Words::Key(mp::TRANSITION_NOTE)));
         }
     } else if managed.mode == "independent" {
-        v.push(info(Words::Key(mp::INDEPENDENT_HELP)));
+        v.push(info(Words::Key(if managed.configuration_supported {
+            mp::INDEPENDENT_HELP
+        } else {
+            mp::ACTIVATION_UNAVAILABLE
+        })));
     } else if managed.mode == "managed" {
         v.push(info(Words::Key(if managed.rules_locked {
             mp::MEMBER_HELP
@@ -1587,12 +1608,42 @@ fn routing(app: &AppState) -> Vec<Item> {
         if !managed.enforcement_confirmed {
             v.push(info(Words::Key(mp::VERIFICATION_UNCONFIRMED)));
         }
+        if !managed.configuration_supported {
+            v.push(info(Words::Key(mp::CONFIGURATION_UNAVAILABLE)));
+        }
     }
-    if managed.mode != "unknown" && !managed.configuration_supported {
-        v.push(info(Words::Key(mp::CONFIGURATION_UNAVAILABLE)));
+    if managed.mode == "independent"
+        && !managed.recovery_required
+        && !managed.owner_selection_supported
+    {
+        v.push(info(Words::Key(t::MANAGED_SELECTION_NEEDS_ADMIN)));
     }
-    if managed.configuration_supported && !app.settings.managed_policy_change_pending {
+    let idle = !app.settings.managed_policy_change_pending;
+    if idle && (managed.configuration_supported || managed.owner_selection_supported) {
         v.push(info(Words::Key(t::MANAGED_CHANGE_OWNER_HELP)));
+    }
+    if idle && managed.owner_selection_supported {
+        v.push(Item::new(
+            ItemId::ManagedPolicySelectOwner,
+            Words::Key(t::MANAGED_SAVE_OWNER),
+            Kind::Text(String::new()),
+        ));
+        if managed.owner_candidate.is_some() && managed.owner_candidate != managed.owner {
+            v.push(action(
+                ItemId::ManagedPolicySelectCurrentAccount,
+                t::MANAGED_SELECT_MY_ACCOUNT,
+                true,
+            ));
+        }
+        if managed.owner.is_some() {
+            v.push(action(
+                ItemId::ManagedPolicyClearOwner,
+                t::MANAGED_CLEAR_OWNER,
+                true,
+            ));
+        }
+    }
+    if idle && managed.configuration_supported {
         v.push(Item::new(
             ItemId::ManagedPolicyOwner,
             Words::Key(t::MANAGED_CHANGE_APPLY),

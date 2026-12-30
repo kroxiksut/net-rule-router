@@ -27,6 +27,7 @@ function harness(t, initial) {
     serviceCheck: () => ({ status: 'negotiated', checkedAt }),
     status: () => 'host-responded-unverified', secondaryPolicy: () => structuredClone(policy),
     sitePolicy: async () => ({ ...policy, siteDecision: 'secondary' }),
+    disconnect: () => { policy = null; },
   };
   const api = {
     runtime: { id: 'test', getManifest: () => ({ permissions: ['scripting'] }),
@@ -289,4 +290,25 @@ test('a wrong execution world is rolled back without touching local registration
   await assert.rejects(regionalTimezone(h.api, { timezone: zone, assignments: rules }), /timezone_registration_failed/u);
   assert.equal(await h.render('special.test'), 'Asia/Tokyo');
   assert.equal(await h.render(target), system);
+});
+
+test('retrying Disconnect after a failed regional cleanup clears the old time zone immediately', async t => {
+  const h = harness(t);
+  await siteTimezone(h.api, 'special.test', 'Asia/Tokyo');
+  const preserved = [...h.entries.keys()];
+  await h.enable(true);
+  const regional = () => [...h.entries.keys()].some(id => id.startsWith('nrr-regional-timezone-'));
+  assert.equal(regional(), true);
+  const unregister = h.api.scripting.unregisterContentScripts;
+  h.api.scripting.unregisterContentScripts = async () => { throw Error('browser unavailable'); };
+  const disconnect = () => h.send({ type: 'disconnectNrr' });
+  await assert.rejects(disconnect(), /timezone_registration_failed/u);
+  assert.equal((await h.send({ type: 'getState' })).state.regionalEnabled, false);
+  assert.equal(regional(), true);
+
+  h.api.scripting.unregisterContentScripts = unregister;
+  const result = await disconnect();
+  assert.equal(regional(), false);
+  assert.equal(result.regionalStatus, 'off');
+  assert.deepEqual([...h.entries.keys()], preserved);
 });

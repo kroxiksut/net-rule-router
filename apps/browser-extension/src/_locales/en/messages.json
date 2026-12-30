@@ -4,15 +4,19 @@
   "site_diag_result": {"message":"Page check"},
   "site_diag_reading": {"message":"Reading the current page…"},
   "site_diag_document_language": {"message":"Language reported by page"},
-  "site_diag_document_timezone": {"message":"Time zone reported by page"},
+  "site_diag_document_timezone": {"message":"Page time zone (Intl)"},
+  "site_diag_date_label": {"message":"Time formatted by Date"},
+  "site_diag_date_matches": {"message":"Matched Intl in January and July"},
+  "site_diag_date_differs": {"message":"Differs from Intl. Check extended time zone coverage and reload the tab."},
   "site_diag_header": {"message":"Accept-Language"},
   "site_diag_header_registered": {"message":"Browser rule registered for $LANGUAGE$. Delivery to the server is unverified.","placeholders":{"language":{"content":"$1"}}},
   "site_diag_header_unconfirmed": {"message":"No matching header rule confirmed. The header received by the server is unknown."},
-  "site_diag_scope": {"message":"Read from JavaScript in the main document when you clicked. Frames and workers may differ. Use NRR to check the network connection."},
+  "site_diag_scope": {"message":"This check compares two sample dates in the main document. Embedded pages and workers were not checked."},
   "site_diag_unknown": {"message":"Could not read"},
   "site_diag_zone_matches": {"message":"The document reports the configured time zone $ZONE$.","placeholders":{"zone":{"content":"$1"}}},
   "site_diag_zone_differs": {"message":"The document reports a different time zone from the configured $ZONE$. If you just changed the setting, reload the tab and check again.","placeholders":{"zone":{"content":"$1"}}},
   "site_diag_changed": {"message":"The page changed. Reopen the popup on the page you want to check."},
+  "site_diag_profile_changed": {"message":"Settings or permissions changed. Check the page again."},
   "site_diag_unavailable": {"message":"Could not read this page. Open a regular website and check that the extension has access to it."},
   "site_diag_nrr_started": {"message":"Asked NRR to open Diagnostics. Choose Check a site there to run a network check."},
   "site_diag_nrr_manual": {"message":"Open NetRuleRouter and choose Diagnostics → Check a site. To open it from here, connect the local component in extension settings and check that both components are up to date."},
@@ -54,7 +58,6 @@
   "popup_grant_regional": {"message":"Allow access to all sites"},
   "popup_global_access": {"message":"The default language needs access to all HTTP(S) sites. Open Browser defaults and select Save and apply, then confirm the browser prompt."},
   "popup_native_access": {"message":"To use NRR settings, open the connection settings, select Check local component and allow the connection."},
-  "popup_script_access": {"message":"To apply the time zone, open the extension details and enable Allow User Scripts. Then open this popup again."},
   "popup_webrtc_access": {"message":"Finishing WebRTC removal needs access to privacy settings. Open the WebRTC settings and select Allow access to remove the setting."},
   "popup_reload_tab": {"message":"Reload tab"},
   "popup_reload_page_changed": {"message":"This tab has changed. Open the extension again on the page you want to reload."},
@@ -99,13 +102,6 @@
   "popup_summary_pending": { "message": "Application pending" },
   "nrr_policy_timezone_received": { "message": "Time zone from NRR: $1." },
   "site_timezone_title": { "message": "Time zone for this site only" },
-  "site_timezone_permission_on": { "message": "User scripts available. Partial formatting coverage." },
-  "site_timezone_permission_off": { "message": "User scripts unavailable. Changing the time zone requires browser permission." },
-  "site_timezone_application_unavailable": { "message": "Time zone application is unavailable here. The browser does not currently expose user scripts to this extension." },
-  "site_timezone_permission_help_yandex": { "message": "Open the extension details in Yandex Browser. If a user scripts setting is available, enable it and return here." },
-  "site_timezone_permission_help": { "message": "Enable Allow User Scripts in this extension's details, then return here. If it is already enabled, reload this page." },
-  "site_timezone_open_permissions": { "message": "Open extension permissions" },
-  "site_timezone_permissions_link": { "message": "Copy this address into the browser's address bar" },
   "site_timezone_help": { "message": "By default the time zone applies only to Intl formatting in the main page. Sites using explicit zones, local Date calculations or background workers may show a different time. Reload after changes." },
   "timezone_extended": { "message": "Also format dates with Date and on embedded pages from this site" },
   "timezone_extended_help": { "message": "Only pages with the same scheme, host and port are included. Explicit zones, time calculations and background workers stay unchanged." },
@@ -116,7 +112,6 @@
   "site_timezone_saved": { "message": "Time zone saved for this host. Reload the tab to apply it to Intl date and time formatting." },
   "site_timezone_restored": { "message": "Override removed. Reload the tab to use the inherited time zone." },
   "error_invalid_timezone": { "message": "Enter a valid time zone, such as America/Toronto." },
-  "error_timezone_permission_required": { "message": "Enable Allow User Scripts in the extension details to change the time zone." },
   "sites_title": { "message": "Sites" },
   "regional_profile_title": { "message": "Additional connection profile" },
   "regional_profile_scope": { "message": "Use the language and available time zone for sites assigned to the additional connection. Access to all sites is required. For mixed rules, the extension sends only the names of open sites to the local NRR service. Local settings take priority. Reload a site when its decision is ready. Time zone coverage depends on the browser." },
@@ -200,6 +195,8 @@
   "connection_title": { "message": "NetRuleRouter connection" },
   "connection_connect": { "message": "Check local host" },
   "connection_disconnect": { "message": "Disconnect" },
+  "connection_restart": { "message": "Restart extension" },
+  "connection_restart_confirm": { "message": "Restarting will discard unsaved changes. Reopen the extension settings afterward and select Check local host. Restart now?" },
   "connection_permission_help": { "message": "Checking requests permission to read the connection rules and profile from the local app. The check sends no site names. Applying the profile to mixed rules requires separate consent on the Sites page." },
   "connection_disconnected": { "message": "Standalone" },
   "connection_disconnected_detail": { "message": "Local host has not been checked. Profiles work independently." },
@@ -213,6 +210,8 @@
   "nrr_service_checked_at": { "message": "Checked at $TIME$.", "placeholders": { "time": { "content": "$1" } } },
   "connection_unavailable": { "message": "Host unavailable" },
   "connection_unavailable_detail": { "message": "No response from the local host. Local profiles continue to work." },
+  "connection_api_unavailable": { "message": "Browser connection unavailable" },
+  "connection_api_unavailable_detail": { "message": "Permission to connect to local apps is granted. The browser has not made the connection available to the extension. Restart the extension, then check the connection to NRR again." },
   "nrr_connection_failure_not_found": { "message": "Chrome could not find the local component registration." },
   "nrr_connection_failure_permission": { "message": "Chrome denied access to the local component." },
   "nrr_connection_failure_launch": { "message": "The local component could not be started." },
@@ -309,10 +308,10 @@
     "message": "WebRTC"
   },
   "webrtc_unchanged": {
-    "message": "Browser default"
+    "message": "NRR has no active WebRTC request for this profile."
   },
   "webrtc_owned": {
-    "message": "Browser confirmed the WebRTC setting; network behavior and route are not verified."
+    "message": "The browser confirmed the strict WebRTC setting. UDP traffic and the network route are not verified."
   },
   "explicit_only": {
     "message": "Browser settings change only when you explicitly apply an option. Installing or opening the extension does not enable these changes."
@@ -410,9 +409,13 @@
   "webrtc_acknowledge": {
     "message": "I want to apply this change to the entire browser profile and understand that calls may stop working."
   },
-  "webrtc_enable": {
-    "message": "Restrict non-proxied UDP"
-  },
+  "webrtc_mode": { "message": "WebRTC mode" },
+  "webrtc_normal": { "message": "Normal — let the browser decide" },
+  "webrtc_public": { "message": "Public interface only" },
+  "webrtc_strict": { "message": "Strict — restrict non-proxied UDP" },
+  "webrtc_mode_help": { "message": "Normal removes the NRR setting. Public interface only follows the default HTTP route and still allows UDP. Strict requests a UDP restriction. Neither mode selects a VPN." },
+  "webrtc_public_owned": { "message": "The browser confirmed the public interface setting. UDP is allowed. The network route is not verified." },
+  "webrtc_enable": { "message": "Apply mode" },
   "webrtc_release": { "message": "Release setting and revoke access" },
   "webrtc_revoke_only": { "message": "Revoke access to privacy settings" },
   "webrtc_permission_wait": { "message": "Waiting for the browser. If a prompt for access to privacy settings appears, allow or deny it." },

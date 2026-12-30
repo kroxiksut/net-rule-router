@@ -75,6 +75,7 @@ mod build;
 mod conn_trace;
 mod dns_stack;
 mod ipc_surface;
+pub(crate) mod managed_readback;
 mod offline_reset;
 mod per_sid_apply;
 mod storage_integrity;

@@ -1279,6 +1279,13 @@ impl PerSidApplyOrchestrator {
                 ipv6.families() == crate::enforcement_planner::FamilyScope::Both,
             );
             filters.extend(floor);
+            if fail_closed_armed {
+                crate::killswitch_codegen::prioritize_app_cut(
+                    sid,
+                    &mut filters,
+                    &fail_closed_base().bootstrap_server_ips,
+                );
+            }
         }
         timings.mark("kill-switch");
         // leak-guard disarmed ⇒ reset the posture latch so a

@@ -10,6 +10,10 @@ use super::*;
 use nrr_platform_api::types::WfpFilterRecord;
 use nrr_platform_api::wfp::{RetireHeld, WfpReplaceError, WfpReplaceOutcome};
 
+mod managed_dns;
+#[cfg(test)]
+mod managed_dns_tests;
+
 struct ReconcileContext<'a> {
     book: Option<&'a crate::enforced_addresses::ReadbackBook>,
     audit_note: &'a str,
@@ -42,12 +46,24 @@ fn readback_matches_spec(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool
             spec.remote_ip,
             &spec.remote_ip_set,
         )
-        && record.remote_ip_set_v6 == spec.remote_ip_set_v6
+        && same_v6_destinations(record, spec)
         && record.remote_port == spec.remote_port
         && record.remote_subnet == spec.remote_subnet
-        && record.remote_subnet_v6 == spec.remote_subnet_v6
         && record.remote_subnet_set == spec.remote_subnet_set
         && record.ip_protocol == spec.ip_protocol
+}
+
+/// WFP reports a lone IPv6 address as a prefix even when the submitted
+/// filter used a packed one-element host set. Never widen a shorter prefix.
+fn same_v6_destinations(record: &WfpFilterRecord, spec: &WfpFilterSpec) -> bool {
+    let a = record.remote_ip_set_v6.as_slice();
+    let b = spec.remote_ip_set_v6.as_slice();
+    match (record.remote_subnet_v6, a, spec.remote_subnet_v6, b) {
+        (Some((ip, 128)), [], None, [host]) | (None, [host], Some((ip, 128)), []) => ip == *host,
+        (Some(left), [], Some(right), []) => left == right,
+        (None, _, None, _) => a == b,
+        _ => false,
+    }
 }
 
 impl PerSidApplyOrchestrator {
@@ -213,7 +229,9 @@ impl PerSidApplyOrchestrator {
         if let Some(mut records) = self.verify_installed_filters_live(sid, ids) {
             let by_id: std::collections::HashMap<_, _> =
                 specs.iter().map(|spec| (spec.id.raw, spec)).collect();
-            if by_id.len() != specs.len() {
+            let mut observed = HashSet::new();
+            if by_id.len() != specs.len() || records.iter().any(|row| !observed.insert(row.id.raw))
+            {
                 register.cancel_readback(ticket);
                 return;
             }
@@ -808,7 +826,13 @@ impl PerSidApplyOrchestrator {
                 && desired.iter().any(|spec| {
                     spec.action == WfpAction::Permit
                         && spec.user_sid.as_deref() == Some(sid)
-                        && (spec.remote_ip.is_some() || !spec.remote_ip_set.is_empty())
+                        && (spec.remote_ip.is_some()
+                            || !spec.remote_ip_set.is_empty()
+                            // A v6-only book has no v4 snapshot, even after
+                            // success. Retry on missing or changed book evidence.
+                            || (book_changed
+                                && (!spec.remote_ip_set_v6.is_empty()
+                                    || matches!(spec.remote_subnet_v6, Some((_, 128))))))
                 })
             {
                 // Retry a failed readback without rewriting the installed set.
@@ -2034,7 +2058,9 @@ impl PerSidApplyOrchestrator {
                     .chain(record.remote_ip_set.iter().copied())
             })
             .collect::<Vec<_>>();
-        crate::enforced_addresses::global_enforced_addresses().complete_readback(ticket, permitted);
+        let verified = managed_dns::paired_hosts(sid, filters);
+        crate::enforced_addresses::global_enforced_addresses()
+            .complete_managed_readback(ticket, permitted, verified);
     }
 
     /// What a filter set covers: the destinations it scopes to (deduplicated,

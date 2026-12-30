@@ -15,6 +15,10 @@ use rusqlite::Connection;
 
 use crate::managed_guard_scope::{compile_manifest, GuardDestination};
 
+mod dns;
+pub(crate) use dns::ManagedDnsAuthority;
+pub use dns::{ManagedDnsBinding, ManagedDnsScope};
+
 mod runtime;
 pub use runtime::{ManagedExecutionBackend, ManagedTransitionRuntime};
 
@@ -34,6 +38,16 @@ pub trait ManagedTransitionPort {
         Err("managed owner identity verification is unavailable".into())
     }
 
+    /// Attest continuity, live routes, DNS and packet enforcement since boot.
+    /// A matching current filter inventory alone cannot establish continuity.
+    fn verify_restart(
+        &mut self,
+        _snapshot: &ManagedPolicySnapshot,
+        _manifest: &ManagedTransitionManifest,
+    ) -> Result<(), String> {
+        Err("managed restart evidence is unavailable".into())
+    }
+
     /// Read-only capture of all affected OS principals and replayable old/new
     /// plans. Refuse unsupported scope or incomplete inputs before any change.
     fn capture_manifest(
@@ -45,6 +59,11 @@ pub trait ManagedTransitionPort {
     /// known unsupported scope before creating a durable pending attempt.
     fn validate_hold_scope(&mut self, _scope: &[GuardDestination]) -> Result<(), String> {
         Err("managed guard scope is unsupported by this platform".into())
+    }
+    /// Only new changes need admission. Recovery must remain available for
+    /// attempts that were already journaled by an earlier service instance.
+    fn validate_new_change(&mut self, _manifest: &ManagedTransitionManifest) -> Result<(), String> {
+        Err("managed policy restart recovery is unavailable".into())
     }
     /// Install and verify a guard for the complete scope derived from the
     /// journal's pinned plans. An empty scope still requires independent
@@ -101,6 +120,7 @@ impl<'a> ManagedReleaseAuthorization<'a> {
                 "guard release requires a reconciled journal and its pinned target".into(),
             ));
         }
+        attempt.validate_restart_capacity().map_err(journal_error)?;
         Ok(Self { attempt, target })
     }
 
@@ -137,11 +157,39 @@ pub enum TransitionOutcome {
 pub(crate) struct ManagedTransitionCoordinator<'a, P> {
     conn: &'a Mutex<Connection>,
     port: &'a mut P,
+    dns: ManagedDnsAuthority,
 }
 
 impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
     pub(crate) fn new(conn: &'a Mutex<Connection>, port: &'a mut P) -> Self {
-        Self { conn, port }
+        Self {
+            conn,
+            port,
+            dns: ManagedDnsAuthority::default(),
+        }
+    }
+
+    pub(crate) fn with_dns(mut self, dns: ManagedDnsAuthority) -> Self {
+        self.dns = dns;
+        self
+    }
+
+    fn finish(
+        &self,
+        attempt: &ManagedPolicyTransition,
+        target: &ManagedPolicySnapshot,
+    ) -> Result<(), TransitionError> {
+        let manifest = attempt
+            .manifest
+            .as_ref()
+            .ok_or(TransitionError::JournalChanged)?;
+        require_change(self.with_journal(|journal| {
+            let finished = journal.finish(attempt.id)?;
+            if finished {
+                self.dns.finish(target, manifest);
+            }
+            Ok(finished)
+        }))
     }
 
     fn capture_guard_context(&mut self) -> Result<[u8; 32], TransitionError> {
@@ -177,8 +225,8 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         &mut self,
         attempt: &ManagedPolicyTransition,
         scope: &[GuardDestination],
-        expected_phase: nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase,
-    ) -> Result<(), TransitionError> {
+        expected_phase: ManagedPolicyTransitionPhase,
+    ) -> Result<ManagedPolicyTransition, TransitionError> {
         self.verify_guard_context(attempt)?;
         self.port
             .verify_hold(attempt, scope)
@@ -196,10 +244,13 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         let mut identity = current.clone();
         identity.phase = attempt.phase;
         identity.updated_at_ms = attempt.updated_at_ms;
-        if current.phase != expected_phase || identity != *attempt {
+        if current.phase != expected_phase
+            || current.updated_at_ms < attempt.updated_at_ms
+            || identity != *attempt
+        {
             return Err(TransitionError::JournalChanged);
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Keep the shared database lock only for journal operations. Platform
@@ -313,6 +364,9 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         // entry or asking the platform to mutate anything.
         let scope = compile_manifest(&manifest).map_err(TransitionError::Precondition)?;
         self.port
+            .validate_new_change(&manifest)
+            .map_err(TransitionError::Precondition)?;
+        self.port
             .validate_hold_scope(&scope)
             .map_err(TransitionError::Precondition)?;
         if let Some(owner) = owner_to_verify {
@@ -323,14 +377,18 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         let guard_context = self.capture_guard_context()?;
         let attempt = match self
             .with_journal(|journal| {
-                journal.prepare_bound(
+                let result = journal.prepare_bound(
                     administrator,
                     expected,
                     next,
                     &manifest,
                     guard_context,
                     now_ms,
-                )
+                )?;
+                if matches!(result, BeginManagedPolicyTransition::Prepared(_)) {
+                    self.dns.hold();
+                }
+                Ok(result)
             })
             .map_err(journal_error)?
         {
@@ -349,11 +407,9 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             .map_err(platform_error("hold"))?;
         require_change(self.with_journal(|journal| journal.mark_guarded(attempt.id, now_ms)))?;
         require_change(self.with_journal(|journal| journal.begin_apply(attempt.id, now_ms)))?;
-        self.verify_live_hold(
-            &attempt,
-            &scope,
-            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying,
-        )?;
+        // Native plan operations must see the journal row that authorized them.
+        let attempt =
+            self.verify_live_hold(&attempt, &scope, ManagedPolicyTransitionPhase::Applying)?;
         self.port
             .apply(&attempt, &attempt.proposed)
             .map_err(platform_error("apply"))?;
@@ -362,11 +418,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             .map_err(platform_error("verify"))?;
         // Applying policy can disturb the platform guard. Never publish a
         // transition whose hold disappeared during application or verification.
-        self.verify_live_hold(
-            &attempt,
-            &scope,
-            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying,
-        )?;
+        self.verify_live_hold(&attempt, &scope, ManagedPolicyTransitionPhase::Applying)?;
         if let Some(owner) = owner_to_verify {
             self.port
                 .verify_owner(owner)
@@ -392,8 +444,65 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             _ => return Err(TransitionError::JournalChanged),
         };
         self.verify_and_release(&committed, &committed.proposed)?;
-        require_change(self.with_journal(|journal| journal.finish(committed.id)))?;
+        self.finish(&committed, &committed.proposed)?;
         Ok(TransitionOutcome::Applied)
+    }
+
+    fn recover_stable(
+        &mut self,
+        snapshot: &ManagedPolicySnapshot,
+    ) -> Result<TransitionOutcome, TransitionError> {
+        self.dns.hold();
+        let owner = snapshot
+            .effective_owner()
+            .ok_or(TransitionError::JournalChanged)?;
+        let pinned = self
+            .with_journal(|journal| journal.stable_manifest(snapshot))
+            .map_err(journal_error)?
+            .ok_or_else(|| TransitionError::Precondition("missing managed restart plan".into()))?;
+        crate::managed_policy_manifest::decode(&pinned).map_err(TransitionError::Precondition)?;
+        let context = self.capture_guard_context()?;
+        self.check_restart_target(snapshot, owner, &pinned)?;
+        self.port
+            .verify_restart(snapshot, &pinned)
+            .map_err(platform_error("verify restart"))?;
+        self.check_restart_target(snapshot, owner, &pinned)?;
+        if self.capture_guard_context()? != context {
+            return Err(TransitionError::Precondition(
+                "managed restart context changed".into(),
+            ));
+        }
+        // No release or write is permitted on this read-only recovery path.
+        require_change(self.with_journal(|journal| {
+            if journal.stable_manifest(snapshot)?.as_ref() != Some(&pinned) {
+                return Ok(false);
+            }
+            crate::production_rules_provider::note_managed_policy_changed();
+            self.dns.finish(snapshot, &pinned);
+            Ok(true)
+        }))?;
+        Ok(TransitionOutcome::Recovered)
+    }
+
+    fn check_restart_target(
+        &mut self,
+        snapshot: &ManagedPolicySnapshot,
+        owner: &UserPrincipal,
+        pinned: &ManagedTransitionManifest,
+    ) -> Result<(), TransitionError> {
+        self.port
+            .verify_owner(owner)
+            .map_err(TransitionError::Precondition)?;
+        let observed = self
+            .port
+            .capture_manifest(snapshot, snapshot.configuration())
+            .map_err(platform_error("restart capture"))?;
+        if &observed != pinned {
+            return Err(TransitionError::Precondition(
+                "managed restart subjects or plans changed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Re-establish protection even when the journal says a guard was held.
@@ -404,19 +513,18 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
                 "invalid transition time".into(),
             ));
         }
-        let (attempt, target, restore) = match self
+        let recovery = self
             .with_journal(|journal| journal.recovery_state())
-            .map_err(journal_error)?
-        {
+            .map_err(|error| {
+                self.dns.hold();
+                journal_error(error)
+            })?;
+        let (attempt, target, restore) = match recovery {
             ManagedPolicyRecoveryState::Stable(snapshot) if !snapshot.enabled() => {
+                self.dns.independent();
                 return Ok(TransitionOutcome::Stable);
             }
-            ManagedPolicyRecoveryState::Stable(_) => {
-                return Err(TransitionError::Precondition(
-                    "enabled managed policy requires fresh platform reconciliation; no pending pinned plan exists"
-                        .into(),
-                ));
-            }
+            ManagedPolicyRecoveryState::Stable(snapshot) => return self.recover_stable(&snapshot),
             ManagedPolicyRecoveryState::RestorePrevious(record) => {
                 let target = record.previous.clone();
                 (record, target, true)
@@ -429,6 +537,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
                 (record, target, false)
             }
         };
+        self.dns.hold();
         if attempt.manifest.is_none() {
             return Err(TransitionError::Precondition(
                 "the transition has no pinned manifest; manual recovery is required".into(),
@@ -475,7 +584,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
         // The journal write can outlive the platform observation. Verify again
         // immediately before releasing the guard, as in the normal change path.
         self.verify_and_release(&reconciled, &target)?;
-        require_change(self.with_journal(|journal| journal.finish(reconciled.id)))?;
+        self.finish(&reconciled, &target)?;
         Ok(TransitionOutcome::Recovered)
     }
 }
@@ -536,6 +645,7 @@ mod tests {
         events: Vec<&'static str>,
         held: bool,
         fail_capture: bool,
+        restart_attested: bool,
         fail_guard_context: bool,
         guard_context_reads: usize,
         drift_guard_context_at: Option<usize>,
@@ -555,12 +665,29 @@ mod tests {
         lose_hold_after_verify_at: Option<usize>,
         verify_count: usize,
         applied: Vec<ManagedPolicySnapshot>,
+        plan_phases: Vec<ManagedPolicyTransitionPhase>,
         finish_during_final_verify: Option<std::sync::Arc<Mutex<Connection>>>,
         retire_during_hold_read: Option<std::sync::Arc<Mutex<Connection>>>,
         books_at_release: Option<RememberedBooks>,
     }
 
     impl ManagedTransitionPort for Port {
+        fn verify_restart(
+            &mut self,
+            _: &ManagedPolicySnapshot,
+            _: &ManagedTransitionManifest,
+        ) -> Result<(), String> {
+            if self.restart_attested {
+                Ok(())
+            } else {
+                Err("no live protection evidence".into())
+            }
+        }
+
+        fn validate_new_change(&mut self, _: &ManagedTransitionManifest) -> Result<(), String> {
+            Ok(())
+        }
+
         fn capture_guard_context(&mut self) -> Result<[u8; 32], String> {
             self.guard_context_reads += 1;
             if self.fail_guard_context {
@@ -692,6 +819,7 @@ mod tests {
             assert!(self.held);
             assert!(attempt.manifest.is_some());
             self.events.push("apply");
+            self.plan_phases.push(attempt.phase);
             self.applied.push(snapshot.clone());
             Ok(())
         }
@@ -704,6 +832,7 @@ mod tests {
             assert!(self.held || self.lose_hold_after_verify_at.is_some());
             assert!(attempt.manifest.is_some());
             self.events.push("verify");
+            self.plan_phases.push(attempt.phase);
             self.verify_count += 1;
             if self.verify_count == 2 {
                 if let Some(conn) = &self.finish_during_final_verify {
@@ -760,6 +889,88 @@ mod tests {
     fn policy() -> ManagedPolicyConfiguration {
         ManagedPolicyConfiguration::new(true, Some(UserPrincipal::from_linux_uid(1001)))
             .expect("owner")
+    }
+
+    #[test]
+    fn managed_release_refuses_legacy_attempt_too_large_for_restart_record() {
+        use nrr_storage::managed_policy_transition::ManagedTransitionSubject;
+
+        let db = state();
+        let conn = crate::state_lock::lock_state(&db);
+        let old = ManagedPolicyRepository::new(&conn).get().expect("old");
+        let proposed = policy();
+        let manifest = |size| {
+            ManagedTransitionManifest::new(
+                "test-v1".into(),
+                (1001..1010)
+                    .map(|id| ManagedTransitionSubject {
+                        principal: native_principal(id),
+                        previous_plan: vec![1],
+                        proposed_plan: vec![2; size],
+                    })
+                    .collect(),
+            )
+            .expect("the original two-sided journal fits")
+        };
+        let BeginManagedPolicyTransition::Prepared(mut record) =
+            ManagedPolicyTransitionRepository::new(&conn)
+                .prepare_bound(
+                    &UserPrincipal::from_linux_uid(0),
+                    &old,
+                    &proposed,
+                    &manifest(1),
+                    [1; 32],
+                    1,
+                )
+                .expect("prepare")
+        else {
+            panic!("expected prepared transition")
+        };
+        record.phase = ManagedPolicyTransitionPhase::Committed;
+        assert!(ManagedReleaseAuthorization::reconciled(&record, &record.proposed).is_ok());
+        // A pre-upgrade journal could fit a large proposed plan plus a tiny
+        // previous plan, but could not retain two copies of the chosen side.
+        record.manifest = Some(manifest(256 * 1024));
+        assert!(
+            ManagedReleaseAuthorization::reconciled(&record, &record.proposed).is_err(),
+            "must discover an unretainable plan before releasing the guard"
+        );
+    }
+
+    #[test]
+    fn managed_dns_is_not_published_by_a_commit_without_verified_release() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port {
+            fail_release: true,
+            ..Port::default()
+        };
+        let dns = ManagedDnsAuthority::default();
+        let mut coordinator =
+            ManagedTransitionCoordinator::new(&conn, &mut port).with_dns(dns.clone());
+        assert!(coordinator
+            .change(&UserPrincipal::from_linux_uid(0), &before, &policy(), 10)
+            .is_err());
+        assert!(matches!(
+            ManagedPolicyTransitionRepository::new(&crate::state_lock::lock_state(&conn))
+                .recovery_state()
+                .expect("pending"),
+            ManagedPolicyRecoveryState::ReconcileCommitted(_)
+        ));
+        let users = || Some(vec![native_principal(1001).as_stored().to_owned()]);
+        assert!(matches!(dns.scope(users), ManagedDnsScope::Unavailable));
+        port.fail_release = false;
+        let mut retry = ManagedTransitionCoordinator::new(&conn, &mut port).with_dns(dns.clone());
+        assert_eq!(retry.recover(11), Ok(TransitionOutcome::Recovered));
+        assert!(matches!(dns.scope(users), ManagedDnsScope::Shared(_)));
+        let fresh = ManagedDnsAuthority::default();
+        assert!(ManagedTransitionCoordinator::new(&conn, &mut port)
+            .with_dns(fresh.clone())
+            .recover(12)
+            .is_err());
+        assert!(matches!(fresh.scope(users), ManagedDnsScope::Unavailable));
     }
 
     #[test]
@@ -1346,6 +1557,71 @@ mod tests {
     }
 
     #[test]
+    fn managed_policy_restart_needs_current_os_evidence_before_resuming_shared_dns() {
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut writer = Port::default();
+        assert_eq!(
+            ManagedTransitionCoordinator::new(&conn, &mut writer).change(
+                &UserPrincipal::from_linux_uid(0),
+                &before,
+                &policy(),
+                10
+            ),
+            Ok(TransitionOutcome::Applied)
+        );
+        let users = || Some(vec![native_principal(1001).as_stored().to_owned()]);
+        let dns = ManagedDnsAuthority::default();
+        for mut port in [
+            Port::default(),
+            Port {
+                restart_attested: true,
+                fail_owner_at: Some(2),
+                ..Port::default()
+            },
+            Port {
+                restart_attested: true,
+                drift_on_second_capture: true,
+                ..Port::default()
+            },
+            Port {
+                restart_attested: true,
+                drift_guard_context_at: Some(2),
+                ..Port::default()
+            },
+            Port {
+                restart_attested: true,
+                capture_host: true,
+                ..Port::default()
+            },
+            Port {
+                restart_attested: true,
+                ..Port::default()
+            },
+        ] {
+            let ready = port.restart_attested
+                && port.fail_owner_at.is_none()
+                && !port.drift_on_second_capture
+                && port.drift_guard_context_at.is_none()
+                && !port.capture_host;
+            let result = ManagedTransitionCoordinator::new(&conn, &mut port)
+                .with_dns(dns.clone())
+                .recover(20);
+            if ready {
+                assert_eq!(result, Ok(TransitionOutcome::Recovered));
+                assert!(matches!(dns.scope(users), ManagedDnsScope::Shared(_)));
+            } else {
+                assert!(result.is_err());
+                assert!(matches!(dns.scope(users), ManagedDnsScope::Unavailable));
+            }
+            assert!(port.applied.is_empty());
+            assert!(!port.held);
+        }
+    }
+
+    #[test]
     fn stable_enabled_policy_without_pinned_plan_must_not_report_recovered() {
         let conn = state();
         {
@@ -1360,6 +1636,24 @@ mod tests {
         let result = ManagedTransitionCoordinator::new(&conn, &mut port).recover(20);
         assert!(matches!(result, Err(TransitionError::Precondition(_))));
         assert!(port.events.is_empty());
+    }
+
+    #[test]
+    fn plan_callbacks_cannot_use_preparation_as_authority_to_apply() {
+        use ManagedPolicyTransitionPhase::{Applying, Committed};
+        let conn = state();
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("current");
+        let mut port = Port::default();
+        let result = ManagedTransitionCoordinator::new(&conn, &mut port).change(
+            &UserPrincipal::from_linux_uid(0),
+            &before,
+            &policy(),
+            10,
+        );
+        assert_eq!(result, Ok(TransitionOutcome::Applied));
+        assert_eq!(port.plan_phases, [Applying, Applying, Committed]);
     }
 
     #[test]
@@ -1495,6 +1789,11 @@ mod tests {
         assert_eq!(
             port.events,
             ["hold", "apply", "verify", "hold", "apply", "verify", "verify", "release"]
+        );
+        use ManagedPolicyTransitionPhase::{Applying, Restored};
+        assert_eq!(
+            port.plan_phases,
+            [Applying, Applying, Applying, Applying, Restored]
         );
         assert!(!port.held);
         assert_eq!(

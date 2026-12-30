@@ -82,6 +82,75 @@ Item {
             panel.confirmReview()
             compare(canvas.changes.length, 0)
         }
+        function test_save_owner_requires_review_and_leaves_mode_independent() {
+            var panel = fresh(false, false)
+            var independent = status(false, false, "1")
+            independent["owner-selection-supported"] = true
+            canvas.managedPolicyStatus = independent
+            var input = findChild(panel, "managedPolicyOwnerInput")
+            input.text = "unix:uid:1001"
+            panel.draftRevision = "1"
+            panel.reviewChange(false, input.text)
+            compare(canvas.changes.length, 0)
+            verify(!!panel.reviewedChange)
+            compare(panel.reviewedChange.enabled, false)
+            panel.confirmReview()
+            compare(canvas.changes.length, 1)
+            compare(canvas.changes[0].revision, "1")
+            compare(canvas.changes[0].enabled, false)
+            compare(canvas.changes[0].owner, "unix:uid:1001")
+        }
+        function test_clear_owner_sends_explicit_null() {
+            var panel = fresh(false, false)
+            var independent = status(false, false, "9")
+            independent["selected-owner"] = "unix:uid:1001"
+            independent["owner-selection-supported"] = true
+            canvas.managedPolicyStatus = independent
+            panel.reviewChange(false, null)
+            verify(!!panel.reviewedChange)
+            panel.confirmReview()
+            compare(canvas.changes.length, 1)
+            compare(canvas.changes[0].revision, "9")
+            compare(canvas.changes[0].enabled, false)
+            compare(canvas.changes[0].owner, null)
+        }
+        function test_own_account_is_offered_without_selecting_it_automatically() {
+            var panel = fresh(false, false)
+            var independent = status(false, false, "12")
+            independent["owner-selection-supported"] = true
+            independent["owner-candidate"] = "S-1-5-21-1-2-3-1000"
+            canvas.managedPolicyStatus = independent
+            var own = findChild(panel, "managedPolicyOwnAccount")
+            verify(!!own && own.visible && own.enabled)
+            compare(findChild(panel, "managedPolicyOwnerInput").text, "")
+            compare(canvas.changes.length, 0)
+            own.clicked()
+            verify(!!panel.reviewedChange)
+            compare(canvas.changes.length, 0)
+            panel.confirmReview()
+            compare(canvas.changes.length, 1)
+            compare(canvas.changes[0].enabled, false)
+            compare(canvas.changes[0].owner, independent["owner-candidate"])
+        }
+        function test_changed_candidate_during_fresh_read_sends_nothing() {
+            var panel = fresh(false, false)
+            var independent = status(false, false, "12")
+            independent["owner-selection-supported"] = true
+            independent["owner-candidate"] = "S-1-5-21-1-2-3-1000"
+            canvas.managedPolicyStatus = independent
+            canvas.deferRefresh = true
+            findChild(panel, "managedPolicyOwnAccount").clicked()
+            panel.confirmReview()
+            verify(panel.reviewCheckPending)
+
+            var changed = status(false, false, "12")
+            changed["owner-selection-supported"] = true
+            changed["owner-candidate"] = "S-1-5-21-1-2-3-1001"
+            canvas.managedPolicyStatus = changed
+            canvas.refreshCallback(true, changed)
+            compare(canvas.changes.length, 0)
+            verify(canvas.statusLine !== "")
+        }
         function test_changed_owner_cancels_the_review() {
             var panel = fresh(false, true)
             verify(panel !== null)

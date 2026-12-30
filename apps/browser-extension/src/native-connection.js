@@ -137,6 +137,7 @@ export function createNativeConnection(api, os) {
   let secondaryPolicy = null;
   let activePort = null;
   const pendingSites = new Map();
+  let connectionAttempt = null;
   let settle = null;
   let failureReason = null;
   const listeners = new Set();
@@ -145,6 +146,7 @@ export function createNativeConnection(api, os) {
   function close(next, reason = null) {
     const port = activePort;
     activePort = null;
+    connectionAttempt = null;
     state = next;
     failureReason = reason;
     capabilityStates = null;
@@ -165,11 +167,15 @@ export function createNativeConnection(api, os) {
   }
 
   async function connect() {
-    if (state === 'connecting') return state;
+    if (connectionAttempt) return connectionAttempt;
     close('disconnected');
     let port;
     try {
       if (!host) throw new Error('platform_unknown');
+      if (typeof api.runtime.connectNative !== 'function') {
+        close('unavailable', 'api-unavailable');
+        return state;
+      }
       port = api.runtime.connectNative(host);
     } catch {
       close('unavailable', 'launch');
@@ -184,7 +190,7 @@ export function createNativeConnection(api, os) {
     let supportsPolicy = false;
     let serviceRetryUsed = false;
     let serviceRetryTimer;
-    return new Promise(resolve => {
+    const attempt = new Promise(resolve => {
       function finishHostConnection() {
         state = 'host-responded-unverified';
         const finish = settle;
@@ -204,6 +210,7 @@ export function createNativeConnection(api, os) {
         else finishHostConnection();
       }, TIMEOUT_MS);
       settle = result => {
+        connectionAttempt = null;
         clearTimeout(timer);
         clearTimeout(serviceRetryTimer);
         resolve(result);
@@ -283,12 +290,14 @@ export function createNativeConnection(api, os) {
         }
         finishHostConnection();
       });
-      try {
-        port.postMessage({ type: 'hello', protocol: 1, requestId });
-      } catch {
-        close('unavailable');
-      }
     });
+    connectionAttempt = attempt;
+    try {
+      port.postMessage({ type: 'hello', protocol: 1, requestId });
+    } catch {
+      close('unavailable');
+    }
+    return attempt;
   }
 
   return {

@@ -414,6 +414,42 @@ fn a_skipped_guard_does_not_report_success_while_an_obsolete_permit_remains() {
 }
 
 #[test]
+fn managed_dns_ipv6_only_retry_must_recover_after_an_incomplete_readback() {
+    let sid = "S-1-5-21-99-98-97-1019";
+    let host = "v6-retry.example";
+    let address = "2001:db8::17".parse().expect("IPv6 address");
+    let (api, orch, source, rules) = fixture_with_ipv6(Some(KS_LUID), host, vec![address]);
+    source.set(sid, snap_full("Wi-Fi", "TAP"));
+    rules.set(rules_with_secondary_host(host));
+    let book = BookSource::Stored {
+        owner: sid.to_owned(),
+        revision_id: "ipv6-only".into(),
+        content_hash: "test".into(),
+        include_subdomains: true,
+        verify_generation: 1,
+        any_zone_generation: 1,
+        override_generation: 1,
+    };
+    *rules.source.lock().expect("book") = Some((book.clone(), 1));
+    let current = crate::enforced_addresses::ReadbackBook::new(&book, 1).expect("stored");
+    let register = crate::enforced_addresses::global_enforced_addresses();
+    api.set_incomplete_wfp_enumeration(true);
+    orch.install_for_sid(sid).expect("initial install");
+    assert!(!register.book_matches(sid, Some(&current)));
+    let ids = orch.installed_filter_ids(sid);
+    assert!(!ids.is_empty());
+    api.set_incomplete_wfp_enumeration(false);
+    orch.reconcile_secondary_coverage(sid)
+        .expect("readback retry");
+    assert_eq!(ids, orch.installed_filter_ids(sid));
+    assert!(
+        register.book_matches(sid, Some(&current)),
+        "IPv6 permits need a fresh readback too"
+    );
+    register.forget(sid);
+}
+
+#[test]
 fn incomplete_layer_readback_cannot_publish_dns_evidence() {
     let sid = "S-1-5-21-incomplete-readback";
     let dest = Ipv4Addr::new(192, 0, 2, 43);

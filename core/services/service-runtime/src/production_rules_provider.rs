@@ -1166,13 +1166,13 @@ pub fn keeps_names_off_main_for(guard: &Connection, principal: &str) -> bool {
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nrr_storage::migration::SqliteMigrationRunner;
     use nrr_storage::repository::MigrationRunner;
 
     /// Build a state-DB connection with the v7 schema applied.
-    fn make_state_conn() -> Arc<Mutex<Connection>> {
+    pub(crate) fn make_state_conn() -> Arc<Mutex<Connection>> {
         let conn = Connection::open_in_memory().expect("open in-memory");
         let runner = SqliteMigrationRunner::for_state_db(conn);
         runner.run_pending_migrations().expect("migrate");
@@ -2062,7 +2062,11 @@ mod tests {
     }
 
     /// Insert an active revision under an arbitrary principal.
-    fn insert_active_revision_for(conn: &Mutex<Connection>, principal: &str, rules_json: &str) {
+    pub(crate) fn insert_active_revision_for(
+        conn: &Mutex<Connection>,
+        principal: &str,
+        rules_json: &str,
+    ) {
         let g = conn.lock().unwrap();
         g.execute(
             "INSERT INTO revisions (

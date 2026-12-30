@@ -14,7 +14,19 @@ use crate::managed_policy_manifest;
 /// leave the hold in place on every failure. An apply receipt is insufficient
 /// for `verify_plans`.
 pub trait ManagedExecutionBackend {
+    /// Verify that both pinned plans can be installed and reconciled across
+    /// restart before allowing a new durable attempt. Never mutate the OS here.
+    fn validate_new_change(&mut self, _manifest: &ManagedTransitionManifest) -> Result<(), String> {
+        Err("managed policy restart recovery is unavailable".into())
+    }
     fn guard_context(&mut self) -> Result<[u8; 32], String>;
+    fn verify_restart(
+        &mut self,
+        _snapshot: &ManagedPolicySnapshot,
+        _manifest: &ManagedTransitionManifest,
+    ) -> Result<(), String> {
+        Err("managed restart evidence is unavailable".into())
+    }
     fn verify_owner(&mut self, owner: &UserPrincipal) -> Result<(), String>;
     fn validate_scope(&mut self, scope: &[GuardDestination]) -> Result<(), String>;
     fn hold(
@@ -29,11 +41,13 @@ pub trait ManagedExecutionBackend {
     ) -> Result<(), String>;
     fn apply_plans(
         &mut self,
+        attempt: &ManagedPolicyTransition,
         target: &ManagedPolicySnapshot,
         plans: &[EnforcementPlan],
     ) -> Result<(), String>;
     fn verify_plans(
         &mut self,
+        attempt: &ManagedPolicyTransition,
         target: &ManagedPolicySnapshot,
         plans: &[EnforcementPlan],
     ) -> Result<(), String>;
@@ -57,31 +71,6 @@ impl<C, B> ManagedTransitionRuntime<C, B> {
     pub fn new(capture: C, backend: B) -> Self {
         Self { capture, backend }
     }
-}
-
-fn pinned_plans(
-    manifest: &ManagedTransitionManifest,
-    previous: &ManagedPolicySnapshot,
-    proposed: &ManagedPolicySnapshot,
-    target: &ManagedPolicySnapshot,
-) -> Result<Vec<EnforcementPlan>, String> {
-    let use_proposed = if target == proposed {
-        true
-    } else if target == previous {
-        false
-    } else {
-        return Err("managed execution target is not pinned to the attempt".into());
-    };
-    Ok(managed_policy_manifest::decode(manifest)?
-        .into_iter()
-        .map(|pair| {
-            if use_proposed {
-                pair.proposed
-            } else {
-                pair.previous
-            }
-        })
-        .collect())
 }
 
 impl<C, B: ManagedExecutionBackend> ManagedTransitionRuntime<C, B> {
@@ -112,15 +101,29 @@ impl<C, B: ManagedExecutionBackend> ManagedTransitionRuntime<C, B> {
         attempt: &ManagedPolicyTransition,
         target: &ManagedPolicySnapshot,
     ) -> Result<Vec<EnforcementPlan>, String> {
-        pinned_plans(
-            attempt
-                .manifest
-                .as_ref()
-                .ok_or("managed manifest is missing")?,
-            &attempt.previous,
-            &attempt.proposed,
-            target,
-        )
+        use nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::*;
+        // While applying, a failed change may need to restore the previous plan.
+        let use_proposed = match attempt.phase {
+            Applying | Committed if target == &attempt.proposed => true,
+            Prepared | Guarded | Applying | Verified | Restored if target == &attempt.previous => {
+                false
+            }
+            _ => return Err("managed plan is not authorized by the journal phase".into()),
+        };
+        let manifest = attempt
+            .manifest
+            .as_ref()
+            .ok_or("managed manifest is missing")?;
+        Ok(managed_policy_manifest::decode(manifest)?
+            .into_iter()
+            .map(|pair| {
+                if use_proposed {
+                    pair.proposed
+                } else {
+                    pair.previous
+                }
+            })
+            .collect())
     }
 }
 
@@ -140,6 +143,14 @@ where
         self.backend.verify_owner(owner)
     }
 
+    fn verify_restart(
+        &mut self,
+        snapshot: &ManagedPolicySnapshot,
+        manifest: &ManagedTransitionManifest,
+    ) -> Result<(), String> {
+        self.backend.verify_restart(snapshot, manifest)
+    }
+
     fn capture_manifest(
         &mut self,
         previous: &ManagedPolicySnapshot,
@@ -150,6 +161,10 @@ where
 
     fn validate_hold_scope(&mut self, scope: &[GuardDestination]) -> Result<(), String> {
         self.backend.validate_scope(scope)
+    }
+
+    fn validate_new_change(&mut self, manifest: &ManagedTransitionManifest) -> Result<(), String> {
+        self.backend.validate_new_change(manifest)
     }
 
     fn hold(
@@ -187,7 +202,7 @@ where
         let plans = Self::plans(attempt, target)?;
         let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
         self.check_hold(attempt, &scope)?;
-        self.backend.apply_plans(target, &plans)?;
+        self.backend.apply_plans(attempt, target, &plans)?;
         self.check_hold(attempt, &scope)
     }
 
@@ -199,7 +214,7 @@ where
         let plans = Self::plans(attempt, target)?;
         let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
         self.check_hold(attempt, &scope)?;
-        self.backend.verify_plans(target, &plans)?;
+        self.backend.verify_plans(attempt, target, &plans)?;
         self.check_hold(attempt, &scope)
     }
 
@@ -209,7 +224,7 @@ where
         let plans = Self::plans(attempt, target)?;
         let scope = scope_for_attempt(attempt).map_err(|e| format!("{e:?}"))?;
         self.check_hold(attempt, &scope)?;
-        self.backend.verify_plans(target, &plans)?;
+        self.backend.verify_plans(attempt, target, &plans)?;
         self.check_hold(attempt, &scope)?;
         self.backend.release(authorization, &scope)
     }
@@ -319,6 +334,7 @@ mod tests {
         }
         fn apply_plans(
             &mut self,
+            _: &ManagedPolicyTransition,
             _: &ManagedPolicySnapshot,
             _: &[EnforcementPlan],
         ) -> Result<(), String> {
@@ -327,6 +343,7 @@ mod tests {
         }
         fn verify_plans(
             &mut self,
+            _: &ManagedPolicyTransition,
             _: &ManagedPolicySnapshot,
             _: &[EnforcementPlan],
         ) -> Result<(), String> {
@@ -347,8 +364,67 @@ mod tests {
     }
 
     #[test]
+    fn backend_without_restart_recovery_cannot_start_a_durable_change() {
+        use super::super::{ManagedTransitionCoordinator, TransitionError};
+        use nrr_storage::managed_policy_transition::ManagedPolicyRecoveryState;
+        use std::sync::Mutex;
+
+        let fixture = attempt();
+        let manifest = fixture.manifest.expect("fixture manifest");
+        let runner = SqliteMigrationRunner::for_state_db(
+            rusqlite::Connection::open_in_memory().expect("database"),
+        );
+        runner.run_pending_migrations().expect("migrate");
+        let conn = Mutex::new(runner.into_connection());
+        let mut runtime = ManagedTransitionRuntime::new(
+            |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Ok(manifest.clone()),
+            Backend::default(),
+        );
+        let result = ManagedTransitionCoordinator::new(&conn, &mut runtime).change(
+            &principal(),
+            &fixture.previous,
+            fixture.proposed.configuration(),
+            10,
+        );
+        assert!(matches!(result, Err(TransitionError::Precondition(_))));
+        assert!(!runtime.backend.held);
+        assert_eq!(runtime.backend.applied, 0);
+        assert_eq!(
+            ManagedPolicyTransitionRepository::new(&conn.lock().expect("lock"))
+                .recovery_state()
+                .expect("journal"),
+            ManagedPolicyRecoveryState::Stable(fixture.previous)
+        );
+    }
+
+    #[test]
+    fn managed_runtime_refuses_a_pinned_plan_from_the_wrong_journal_phase() {
+        use nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::*;
+        let mut attempt = attempt();
+        let mut runtime = ManagedTransitionRuntime::new(
+            |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
+            Backend::default(),
+        );
+        runtime.hold(&attempt, &[]).expect("hold");
+        for phase in [Prepared, Guarded, Verified, Restored, Committed] {
+            attempt.phase = phase;
+            let wrong = if phase == Committed {
+                &attempt.previous
+            } else {
+                &attempt.proposed
+            };
+            assert!(runtime.apply(&attempt, wrong).is_err(), "{phase:?}");
+            assert!(runtime.verify(&attempt, wrong).is_err(), "{phase:?}");
+        }
+        assert_eq!(runtime.backend.applied, 0);
+        assert!(runtime.backend.held);
+    }
+
+    #[test]
     fn managed_runtime_refuses_unpinned_targets_and_missing_holds() {
-        let attempt = attempt();
+        let mut attempt = attempt();
+        attempt.phase =
+            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying;
         let mut runtime = ManagedTransitionRuntime::new(
             |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
             Backend::default(),
@@ -364,7 +440,9 @@ mod tests {
 
     #[test]
     fn managed_runtime_never_releases_after_verification_loses_the_hold() {
-        let attempt = attempt();
+        let mut attempt = attempt();
+        attempt.phase =
+            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Restored;
         let mut runtime = ManagedTransitionRuntime::new(
             |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
             Backend {
@@ -383,7 +461,9 @@ mod tests {
 
     #[test]
     fn managed_runtime_refuses_apply_when_context_changes_during_hold_readback() {
-        let attempt = attempt();
+        let mut attempt = attempt();
+        attempt.phase =
+            nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase::Applying;
         let mut runtime = ManagedTransitionRuntime::new(
             |_: &ManagedPolicySnapshot, _: &ManagedPolicyConfiguration| Err("unused".into()),
             Backend::default(),

@@ -20,6 +20,7 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   node('webrtc-form').elements = { acknowledge: node('acknowledge') };
   node('profile-form').hidden = true;
   node('profile-form').reset = () => {};
+  node('restart-extension').hidden = true;
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } }, hidden: false,
     getElementById: node, querySelector: () => node('main'), querySelectorAll: () => [], createElement: () => ({}), addEventListener() {},
@@ -34,6 +35,14 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
   };
   let integration = { ok: true, integration: 'unavailable' };
   const requests = [];
+  let reloads = 0;
+  const confirmations = [];
+  let restartConfirmed = false;
+  const originalConfirm = globalThis.confirm;
+  globalThis.confirm = message => {
+    confirmations.push(message);
+    return restartConfirmed;
+  };
   let removePermission;
   const originalSetInterval = globalThis.setInterval;
   globalThis.setInterval = (callback, delay) => { timer = callback; interval = delay; return 1; };
@@ -43,11 +52,15 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
       request: async () => true,
       onRemoved: { addListener: fn => { removePermission = fn; } },
     },
-    userScripts: { getScripts: async () => {
-      if (!scriptsAllowed) throw new Error('permission unavailable');
-      return [];
-    } },
-    runtime: { id: 'test-extension', getManifest: () => ({ version: '2.10.3', permissions: ['userScripts'] }), sendMessage: async message => {
+    scripting: {
+      getRegisteredContentScripts: async () => {
+        if (!scriptsAllowed) throw new Error('registrations unavailable');
+        return [];
+      },
+      registerContentScripts() {}, updateContentScripts() {}, unregisterContentScripts() {},
+    },
+    runtime: { id: 'test-extension', getManifest: () => ({ version: '2.10.3', permissions: ['scripting'] }),
+      reload: () => { reloads += 1; }, sendMessage: async message => {
       requests.push(message.type);
       if (message.type === 'getState') return { ok: true, integration: 'host-responded-unverified',
         nrrServiceStatus: 'negotiated', nrrServiceCheckedAt: 1700000000000,
@@ -69,8 +82,7 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     await import('../src/ui/options.js');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(node('extension-version').textContent, '2.10.3', 'show the installed version even without NRR');
-    assert.equal(node('site-timezone-permission').textContent, 'site_timezone_permission_off');
-    assert.equal(node('site-timezone-permission-help').hidden, false);
+    assert.equal(node('site-timezone-permission').textContent, 'error_timezone_packaged_unavailable');
     assert.equal(node('connection').textContent, 'connection_host_responded_unverified');
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_negotiated');
     assert.ok(node('nrr-service-checked-at').textContent.includes('2023'));
@@ -98,14 +110,29 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('connection').textContent, 'connection_ended');
     assert.equal(node('connection-detail').textContent, 'nrr_connection_failure_ended');
     assert.equal(node('nrr-connection-failure').hidden, true);
+    const restart = node('restart-extension');
+    const clickRestart = () => listeners.get('restart-extension:click')({ currentTarget: restart });
+    assert.equal(restart.hidden, true);
+    renderConnection({ integration: 'unavailable', nrrConnectionFailure: 'api-unavailable', state: { pending: false } });
+    assert.equal(restart.hidden, false, 'offer restart only while the browser API is unavailable');
+    clickRestart();
+    assert.deepEqual(confirmations, ['connection_restart_confirm']);
+    assert.equal(reloads, 0, 'cancelling preserves the current extension session');
+    restartConfirmed = true;
+    clickRestart();
+    assert.equal(reloads, 1);
+    assert.ok(!requests.includes('connectNrr'), 'restarting must not request a connection');
+    renderConnection({ integration: 'unavailable', nrrConnectionFailure: 'not-found', state: { pending: false } });
+    assert.equal(restart.hidden, true);
+    clickRestart();
+    assert.equal(reloads, 1, 'a stale button action must not restart the extension');
     node('global-language').value = 'unsaved input';
     scriptsAllowed = true;
     assert.equal(typeof timer, 'function', 'the open page must refresh the host status');
     assert.equal(interval, 3000);
     await timer();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(node('site-timezone-permission').textContent, 'site_timezone_permission_on');
-    assert.equal(node('site-timezone-permission-help').hidden, true);
+    assert.equal(node('site-timezone-permission').textContent, 'site_timezone_packaged');
     assert.equal(node('connection').textContent, 'connection_unavailable');
     assert.equal(node('nrr-service-status').textContent, 'nrr_service_unknown');
     assert.equal(node('nrr-service-checked-at').textContent, '');
@@ -157,6 +184,8 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('site-timezone-value').value, 'America/Toronto', 'explicit disconnect preserves the user draft');
   } finally {
     globalThis.setInterval = originalSetInterval;
+    if (originalConfirm === undefined) delete globalThis.confirm;
+    else globalThis.confirm = originalConfirm;
     delete globalThis.browser;
     delete globalThis.document;
     delete globalThis.localStorage;

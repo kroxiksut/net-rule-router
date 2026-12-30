@@ -64,6 +64,19 @@ pub(crate) fn is_doh_canary(hostname: &str) -> bool {
 pub trait RuleHostOracle: Send + Sync {
     fn is_rule_host(&self, hostname: &str) -> bool;
 
+    fn managed_dns_scope(&self) -> crate::managed_policy_transition::ManagedDnsScope {
+        crate::managed_policy_transition::ManagedDnsScope::Independent
+    }
+
+    /// Only a complete and unanimous reading permits a machine-wide decision.
+    fn managed_requires_secondary(
+        &self,
+        _binding: &crate::managed_policy_transition::ManagedDnsBinding,
+        _hostname: &str,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Number of distinct served principals, including paused ones. `None`
     /// means the complete list is unavailable, so an unowned query cannot be
     /// attributed to a single user's secondary link.

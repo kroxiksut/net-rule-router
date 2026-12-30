@@ -810,6 +810,8 @@ fn oracle_fails_open_when_no_active_user() {
 const ALICE: &str = "S-1-5-21-100-1001";
 const BOB: &str = "S-1-5-21-100-1002";
 
+mod managed_dns;
+
 /// Each user's own book, by SID.
 struct PerUserRules(Vec<(&'static str, CanonicalRuleBook)>);
 
@@ -2632,6 +2634,7 @@ fn secondary_ptr_does_not_send_or_retry_after_binding_disappears() {
         .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
     ));
     let pinned = PinnedEgress {
+        managed: None,
         egress: DnsEgress {
             server: secondary_addr,
             bind: Some(Ipv4Addr::LOCALHOST.into()),
@@ -2746,6 +2749,7 @@ fn rejected_secondary_binding_sends_no_udp_query_or_tcp_handshake() {
     let host = "protected.example";
     assert!(resolver.resolve(host, AddressFamily::Ipv4).is_err());
     let tcp_egress = BoundDnsEgress {
+        managed: None,
         egress: crate::dns_egress::DnsEgress {
             server: tcp.local_addr().expect("TCP server address"),
             ..egress

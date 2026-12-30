@@ -12,6 +12,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -25,6 +27,8 @@
           "selected-owner": null,
           "caller-is-owner": false,
           "configuration-supported": false,
+          "owner-selection-supported": false,
+          "owner-candidate": "S-1-5-21-1-2-3-1000",
           "enforcement-confirmed": false
         }
       },
@@ -34,6 +38,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -44,18 +50,74 @@
         "status": {
           "enabled": false,
           "revision": "2",
-          "selected-owner": "unix:uid:1000",
+          "selected-owner": "S-1-5-21-1-2-3-1001",
           "caller-is-owner": false,
           "configuration-supported": false,
+          "owner-selection-supported": true,
+          "owner-candidate": "S-1-5-21-1-2-3-1000",
           "enforcement-confirmed": false
         }
       },
       "expected": {
         "mode": "independent",
-        "owner": "unix:uid:1000",
+        "owner": "S-1-5-21-1-2-3-1001",
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": true,
+        "ownerCandidate": "S-1-5-21-1-2-3-1000",
+        "enforcementConfirmed": false,
+        "recoveryRequired": false, "lastTransitionPhase": null
+      }
+    },
+    {
+      "name": "elevated nonroot Unix account can be offered for selection",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": null,
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "owner-selection-supported": true,
+          "owner-candidate": "unix:uid:1000",
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "independent",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "ownerSelectionSupported": true,
+        "ownerCandidate": "unix:uid:1000",
+        "enforcementConfirmed": false,
+        "recoveryRequired": false, "lastTransitionPhase": null
+      }
+    },
+    {
+      "name": "a root identity is never offered as the caller account",
+      "input": {
+        "status": {
+          "enabled": false,
+          "revision": "2",
+          "selected-owner": null,
+          "caller-is-owner": false,
+          "configuration-supported": false,
+          "owner-selection-supported": true,
+          "owner-candidate": "unix:uid:0",
+          "enforcement-confirmed": false
+        }
+      },
+      "expected": {
+        "mode": "independent",
+        "owner": null,
+        "canRequest": false,
+        "rulesLocked": false,
+        "configurationSupported": false,
+        "ownerSelectionSupported": true,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -78,6 +140,8 @@
         "canRequest": true,
         "rulesLocked": true,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -100,6 +164,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -122,6 +188,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -144,6 +212,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -166,6 +236,8 @@
         "canRequest": false,
         "rulesLocked": false,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": false, "lastTransitionPhase": null
       }
@@ -179,6 +251,8 @@
           "selected-owner": null,
           "caller-is-owner": false,
           "configuration-supported": true,
+          "owner-selection-supported": true,
+          "owner-candidate": "S-1-5-21-1-2-3-1000",
           "enforcement-confirmed": true,
           "recovery-required": true
         }
@@ -189,6 +263,8 @@
         "canRequest": false,
         "rulesLocked": true,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": true, "lastTransitionPhase": null
       }
@@ -212,6 +288,8 @@
         "canRequest": false,
         "rulesLocked": true,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": true, "lastTransitionPhase": null
       }
@@ -236,6 +314,8 @@
         "canRequest": false,
         "rulesLocked": true,
         "configurationSupported": false,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": false,
         "recoveryRequired": true, "lastTransitionPhase": "committed"
       }
@@ -258,6 +338,8 @@
         "canRequest": true,
         "rulesLocked": true,
         "configurationSupported": true,
+        "ownerSelectionSupported": false,
+        "ownerCandidate": null,
         "enforcementConfirmed": true,
         "recoveryRequired": false, "lastTransitionPhase": null
       }

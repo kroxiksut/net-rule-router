@@ -613,6 +613,10 @@ pub(crate) fn build_ipc_surface(
     let deps = deps
         .with_browser_policy_state(Arc::clone(&stats_state_conn))
         .with_managed_policy_requests(Arc::clone(&stats_state_conn))
+        .with_managed_owner_selection(
+            Some(Arc::clone(&coordinator)),
+            Arc::new(nrr_platform_linux::managed_owner::LinuxManagedOwnerVerifier),
+        )
         .with_ctl_rules_source(Arc::new(ProductionRulesProvider::new(Arc::clone(
             &stats_state_conn,
         ))))

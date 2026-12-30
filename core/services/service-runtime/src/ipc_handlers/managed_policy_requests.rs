@@ -35,8 +35,15 @@ use crate::ipc::{
 
 type State = Option<Arc<Mutex<Connection>>>;
 
-pub(super) struct Status(pub State, pub bool);
-pub(super) struct List(pub State, pub bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    ReadOnly,
+    Selection,
+    Transition,
+}
+
+pub(super) struct Status(pub State, pub Access);
+pub(super) struct List(pub State, pub Access);
 pub(super) struct Submit(pub State);
 pub(super) struct Reject(pub State);
 pub(super) struct Approve(
@@ -107,8 +114,12 @@ fn response(
     phase: Option<nrr_storage::managed_policy_transition::ManagedPolicyTransitionPhase>,
     ctx: &IpcRequestContext,
     caller: &UserPrincipal,
-    configuration_supported: bool,
+    access: Access,
 ) -> ManagedPolicyStatusResponse {
+    let owner_selection_supported = access != Access::ReadOnly
+        && ctx.caller_is_elevated
+        && !snapshot.enabled()
+        && phase.is_none();
     ManagedPolicyStatusResponse {
         enabled: snapshot.enabled(),
         revision: snapshot.revision().to_string(),
@@ -118,7 +129,10 @@ fn response(
             None
         },
         caller_is_owner: snapshot.effective_owner() == Some(caller),
-        configuration_supported,
+        configuration_supported: access == Access::Transition,
+        owner_selection_supported,
+        owner_candidate: (owner_selection_supported && caller.as_unix_uid() != Some(0))
+            .then(|| caller.as_stored().to_owned()),
         enforcement_confirmed: false,
         recovery_required: phase.is_some(),
         last_transition_phase: phase.map(|phase| {
@@ -582,7 +596,7 @@ mod tests {
     #[test]
     fn managed_policy_ipc_read_only_status_reflects_configuration_without_claiming_enforcement() {
         let state = state();
-        let status = Status(Some(Arc::clone(&state)), false);
+        let status = Status(Some(Arc::clone(&state)), Access::ReadOnly);
         let ordinary = ctx(1001, false);
         let request = req(IpcOperationName::ManagedPolicyStatusGet, json!({}));
         let initial: ManagedPolicyStatusResponse =
@@ -591,6 +605,31 @@ mod tests {
         assert!(!initial.enabled);
         assert!(!initial.configuration_supported);
         assert!(!initial.enforcement_confirmed);
+        assert!(!initial.owner_selection_supported);
+        let admin = ctx(1000, true);
+        let editable = Status(Some(Arc::clone(&state)), Access::Selection);
+        let capabilities = editable.handle(&request, &admin).expect("administrator");
+        assert_eq!(capabilities["owner-selection-supported"], true);
+        assert_eq!(capabilities["configuration-supported"], false);
+        assert_eq!(capabilities["owner-candidate"], "unix:uid:1000");
+        let mut windows = ctx(1000, true);
+        let sid = "S-1-5-21-1-2-3-1001";
+        windows.caller_principal = Some(UserPrincipal::from_windows_sid(sid).expect("sid"));
+        assert_eq!(
+            editable.handle(&request, &windows).expect("SID")["owner-candidate"],
+            sid
+        );
+        for other in [ctx(0, true), ctx(1000, false)] {
+            assert!(editable
+                .handle(&request, &other)
+                .expect("no shortcut")
+                .get("owner-candidate")
+                .is_none());
+        }
+        assert_eq!(
+            editable.handle(&request, &ordinary).expect("ordinary")["owner-selection-supported"],
+            false
+        );
         let result: ManagedPolicyRequestsSubmitResponse = serde_json::from_value(
             Submit(Some(Arc::clone(&state)))
                 .handle(&submit("0"), &ordinary)
@@ -617,6 +656,9 @@ mod tests {
         assert_eq!(managed.selected_owner.as_deref(), Some("unix:uid:1000"));
         assert!(!managed.caller_is_owner);
         assert!(!managed.enforcement_confirmed);
+        let active = editable.handle(&request, &admin).expect("active");
+        assert_eq!(active["owner-selection-supported"], false);
+        assert!(active.get("owner-candidate").is_none());
     }
 
     #[test]
@@ -667,7 +709,7 @@ mod tests {
         assert_eq!(record.requester, "unix:uid:1001");
         assert_eq!(record.owner, "unix:uid:1000");
         assert_eq!(record.address, "example.test");
-        let list = List(Some(state), false);
+        let list = List(Some(state), Access::ReadOnly);
         let query = req(IpcOperationName::ManagedPolicyRequestsList, json!({}));
         let applicant: ManagedPolicyRequestsListResponse =
             serde_json::from_value(list.handle(&query, &sender).expect("applicant"))
@@ -797,8 +839,8 @@ mod tests {
             repo.get().expect("managed")
         };
         let revision = active.revision().to_string();
-        let status = Status(Some(Arc::clone(&state)), false);
-        let list = List(Some(Arc::clone(&state)), false);
+        let status = Status(Some(Arc::clone(&state)), Access::ReadOnly);
+        let list = List(Some(Arc::clone(&state)), Access::ReadOnly);
         let submit_handler = Submit(Some(Arc::clone(&state)));
         let reject_handler = Reject(Some(Arc::clone(&state)));
         let status_query = req(IpcOperationName::ManagedPolicyStatusGet, json!({}));

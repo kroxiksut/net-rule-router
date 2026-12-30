@@ -1,6 +1,10 @@
 //! Native transactions for a bound batch. Installation alone does not establish
 //! packet classification or authorize a managed transition or guard release.
 
+use super::super::managed_static_readback::{
+    require_complete_startup_boot_guard, validate_static_policy_set,
+    verify_bound_static_replacement_in_transaction, verify_startup_static_policy_in_transaction,
+};
 use super::bound_batch::SUBLAYER;
 use super::*;
 use crate::error::win32_codes::{FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND};
@@ -21,7 +25,23 @@ pub trait BoundBatchInstallAuthority {
 /// the reconciled journal, ownership continuity and live replacement protection
 /// through commit. An observed matching configuration is not this authority.
 pub trait BoundBatchReleaseAuthority {
+    /// Return the exact ordinary target derived from the durable attempt.
+    /// Absence of the target is an error. An explicitly empty target is valid.
+    fn pinned_replacement(
+        &mut self,
+        batch: &BoundBatch,
+    ) -> Result<Vec<WfpFilterSpec>, PlatformError>;
+
+    /// Recheck live authority without opening or re-entering WFP. Native
+    /// replacement verification is performed by the existing transaction.
     fn verify_release(&mut self, batch: &BoundBatch) -> Result<(), PlatformError>;
+}
+
+/// Require a live, serialized journal attempt and fresh platform bindings.
+/// This callback runs inside the WFP writer and must not enter another WFP
+/// transaction. The caller must independently verify actual hold enforcement.
+pub trait BoundBatchPolicyAuthority {
+    fn verify_policy_change(&mut self, batch: &BoundBatch) -> Result<(), PlatformError>;
 }
 
 impl BoundBatch {
@@ -55,25 +75,115 @@ impl BoundBatch {
         &self,
         authority: &mut impl BoundBatchReleaseAuthority,
     ) -> Result<(), PlatformError> {
+        let replacement = authority.pinned_replacement(self)?;
+        validate_static_policy_set(&replacement)?;
         authority.verify_release(self)?;
         let token = wfp_engine::engine_open()?;
-        let result = release(&token, self, authority);
+        let result = release(&token, self, &replacement, authority);
+        let close = wfp_engine::engine_close(token);
+        result?;
+        close
+    }
+
+    /// Apply or restore a complete static policy while leaving both holds
+    /// installed. An exact target is an idempotent retry; any live inventory
+    /// other than the exact source or target aborts. The caller supplies plans
+    /// pinned to this attempt and holds the service transition lock.
+    pub fn replace_native_static_policy(
+        &self,
+        source: &[WfpFilterSpec],
+        target: &[WfpFilterSpec],
+        authority: &mut impl BoundBatchPolicyAuthority,
+    ) -> Result<(), PlatformError> {
+        validate_static_policy_set(source)?;
+        validate_static_policy_set(target)?;
+        authority.verify_policy_change(self)?;
+        let token = wfp_engine::engine_open()?;
+        let result = replace_static_policy(&token, self, source, target, authority);
+        let close = wfp_engine::engine_close(token);
+        result?;
+        close?;
+        self.verify_native_static_policy(target)?;
+        authority.verify_policy_change(self)
+    }
+
+    /// Check the ordinary policy and both holds in a fresh WFP read snapshot.
+    /// Visibility, routes, DNS, packet classification and reboot continuity
+    /// require separate platform evidence.
+    pub fn verify_native_static_policy(
+        &self,
+        specs: &[WfpFilterSpec],
+    ) -> Result<(), PlatformError> {
+        validate_static_policy_set(specs)?;
+        let token = wfp_engine::engine_open()?;
+        let result: Result<(), PlatformError> = (|| {
+            wfp_transaction::transaction_begin_read_only(&token)?;
+            let mut transaction = NativeTransaction {
+                token: &token,
+                armed: true,
+            };
+            verify_bound_configuration(&token, self)?;
+            verify_bound_static_policy(&token, specs)?;
+            wfp_transaction::transaction_commit(&token)?;
+            transaction.armed = false;
+            Ok(())
+        })();
         let close = wfp_engine::engine_close(token);
         result?;
         close
     }
 }
 
+fn verify_bound_configuration(
+    token: &WfpEngineToken,
+    batch: &BoundBatch,
+) -> Result<(), PlatformError> {
+    if !super::readback::read_in_transaction(token, batch)?.matches_visible_configuration() {
+        return Err(unconfirmed("bound hold configuration does not match"));
+    }
+    Ok(())
+}
+
+fn replace_static_policy(
+    token: &WfpEngineToken,
+    batch: &BoundBatch,
+    source: &[WfpFilterSpec],
+    target: &[WfpFilterSpec],
+    authority: &mut impl BoundBatchPolicyAuthority,
+) -> Result<(), PlatformError> {
+    wfp_transaction::transaction_begin(token)?;
+    let mut transaction = NativeTransaction { token, armed: true };
+    verify_bound_configuration(token, batch)?;
+    let replace = verify_bound_static_replacement_in_transaction(token, source, target)?;
+    authority.verify_policy_change(batch)?;
+    if replace {
+        // The entire delta commits atomically. Unchanged rows are retained,
+        // and a stable key whose content changes must be deleted before add.
+        for spec in source.iter().filter(|spec| !target.contains(spec)) {
+            super::super::delete_filter(token, spec.id)?;
+        }
+        for spec in target.iter().filter(|spec| !source.contains(spec)) {
+            super::super::add_filter(token, spec)?;
+        }
+    }
+    verify_bound_static_policy(token, target)?;
+    verify_bound_configuration(token, batch)?;
+    authority.verify_policy_change(batch)?;
+    wfp_transaction::transaction_commit(token)?;
+    transaction.armed = false;
+    Ok(())
+}
+
 fn release(
     token: &WfpEngineToken,
     batch: &BoundBatch,
+    replacement: &[WfpFilterSpec],
     authority: &mut impl BoundBatchReleaseAuthority,
 ) -> Result<(), PlatformError> {
     wfp_transaction::transaction_begin(token)?;
-    let mut transaction = WriteTransaction { token, armed: true };
-    if !super::readback::read_in_transaction(token, batch)?.matches_visible_configuration() {
-        return Err(unconfirmed("guard configuration differs before release"));
-    }
+    let mut transaction = NativeTransaction { token, armed: true };
+    verify_bound_configuration(token, batch)?;
+    verify_bound_static_policy(token, replacement)?;
     authority.verify_release(batch)?;
     for key in batch.keys() {
         // SAFETY: the exact key is bound to the verified batch and lives
@@ -87,9 +197,17 @@ fn release(
     let code = unsafe { FwpmSubLayerDeleteByKey0(token_to_handle(token), &SUBLAYER) };
     check_status("FwpmSubLayerDeleteByKey0", code)?;
     authority.verify_release(batch)?;
+    verify_bound_static_policy(token, replacement)?;
     wfp_transaction::transaction_commit(token)?;
     transaction.armed = false;
     Ok(())
+}
+
+fn verify_bound_static_policy(
+    token: &WfpEngineToken,
+    target: &[WfpFilterSpec],
+) -> Result<(), PlatformError> {
+    require_complete_startup_boot_guard(verify_startup_static_policy_in_transaction(token, target)?)
 }
 
 fn install(
@@ -98,7 +216,7 @@ fn install(
     authority: &mut impl BoundBatchInstallAuthority,
 ) -> Result<(), PlatformError> {
     wfp_transaction::transaction_begin(token)?;
-    let mut transaction = WriteTransaction { token, armed: true };
+    let mut transaction = NativeTransaction { token, armed: true };
     ensure_absent("FwpmSubLayerGetByKey0", FWP_E_SUBLAYER_NOT_FOUND, |out| {
         // SAFETY: token, key and output slot remain live for the call.
         unsafe { FwpmSubLayerGetByKey0(token_to_handle(token), &SUBLAYER, out) }
@@ -135,12 +253,12 @@ fn install(
     Ok(())
 }
 
-struct WriteTransaction<'a> {
+struct NativeTransaction<'a> {
     token: &'a WfpEngineToken,
     armed: bool,
 }
 
-impl Drop for WriteTransaction<'_> {
+impl Drop for NativeTransaction<'_> {
     fn drop(&mut self) {
         if self.armed {
             // A lost commit reply may already have committed. Aborting a
@@ -302,6 +420,7 @@ impl Layout<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::managed_static_readback::StartupBootGuardReadback;
     use super::*;
 
     struct Denied {
@@ -316,9 +435,33 @@ mod tests {
     }
 
     impl BoundBatchReleaseAuthority for Denied {
+        fn pinned_replacement(
+            &mut self,
+            _: &BoundBatch,
+        ) -> Result<Vec<WfpFilterSpec>, PlatformError> {
+            Ok(Vec::new())
+        }
+
         fn verify_release(&mut self, _: &BoundBatch) -> Result<(), PlatformError> {
             self.calls += 1;
             Err(unconfirmed("test authorization denied"))
+        }
+    }
+
+    struct Unpinned;
+
+    impl BoundBatchReleaseAuthority for Unpinned {
+        fn pinned_replacement(
+            &mut self,
+            _: &BoundBatch,
+        ) -> Result<Vec<WfpFilterSpec>, PlatformError> {
+            Err(unconfirmed(
+                "managed release has no pinned replacement policy",
+            ))
+        }
+
+        fn verify_release(&mut self, _: &BoundBatch) -> Result<(), PlatformError> {
+            panic!("release must obtain the pinned replacement before callbacks")
         }
     }
 
@@ -344,6 +487,99 @@ mod tests {
         assert!(batch.install_native_hold(&mut denied).is_err());
         assert!(batch.release_native_hold(&mut denied).is_err());
         assert_eq!(denied.calls, 2);
+    }
+
+    #[test]
+    fn managed_release_refuses_an_unpinned_replacement_before_any_native_work() {
+        let batch = batch();
+        let error = batch
+            .release_native_hold(&mut Unpinned)
+            .expect_err("unpinned release");
+        assert!(
+            error.to_string().contains("no pinned replacement policy"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn managed_release_requires_the_legacy_pair_even_with_matching_static_filters() {
+        assert!(require_complete_startup_boot_guard(StartupBootGuardReadback::Absent).is_err());
+        assert!(require_complete_startup_boot_guard(StartupBootGuardReadback::Complete).is_ok());
+    }
+
+    fn read_synthetic_bound_inventory(
+        legacy_slots: usize,
+    ) -> Result<StartupBootGuardReadback, PlatformError> {
+        use super::super::super::managed_static_readback::{
+            bound_static_inventory_key, startup_key_inventory,
+        };
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL;
+
+        let ordinary = WfpFilterSpec {
+            id: WfpFilterId::from_raw(1),
+            layer: WfpLayerKey::AleAuthConnectV4,
+            action: WfpAction::Block,
+            remote_ip: Some([192, 0, 2, 1].into()),
+            remote_ip_set: Vec::new(),
+            remote_ip_set_v6: Vec::new(),
+            remote_port: None,
+            weight: 42,
+            user_sid: Some("S-1-5-21-1-2-3-1000".into()),
+            app_pattern: None,
+            local_interface_luid: None,
+            remote_subnet: None,
+            remote_subnet_v6: None,
+            remote_subnet_set: Vec::new(),
+            ip_protocol: None,
+        };
+        let mut inventory = Vec::new();
+        let mut observe = |row: &FWPM_FILTER0| -> Result<(), PlatformError> {
+            inventory.extend(bound_static_inventory_key(row)?);
+            Ok(())
+        };
+        observe(&FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(ordinary.id),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: NRR_SUBLAYER_GUID,
+            ..Default::default()
+        })?;
+        let batch = batch();
+        let pair = &batch.pairs[0];
+        for slot in [Slot::Permit, Slot::Block] {
+            with_filter(&pair.expected, Layout(&pair.marker), slot, |row| {
+                observe(row)
+            })?;
+        }
+        for (id, layer) in BOOT_GUARD_IDS
+            .into_iter()
+            .zip(BOOT_GUARD_LAYERS)
+            .take(legacy_slots)
+        {
+            observe(&FWPM_FILTER0 {
+                filterKey: filter_id_to_guid(id),
+                layerKey: layer,
+                subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+                ..Default::default()
+            })?;
+        }
+        startup_key_inventory(&[filter_id_to_guid(ordinary.id)], &inventory)
+    }
+
+    #[test]
+    fn managed_bound_static_inventory_separates_legacy_and_dedicated_holds() {
+        assert_eq!(
+            read_synthetic_bound_inventory(2).expect("ordinary plus both guards"),
+            StartupBootGuardReadback::Complete
+        );
+    }
+
+    #[test]
+    fn managed_bound_static_inventory_refuses_partial_legacy_pair() {
+        let error = read_synthetic_bound_inventory(1).expect_err("incomplete boot pair");
+        assert!(
+            error.to_string().contains("incomplete boot guard"),
+            "{error}"
+        );
     }
 
     #[test]

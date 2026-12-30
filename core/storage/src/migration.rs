@@ -790,6 +790,14 @@ pub(crate) const STATE_MIGRATIONS: &[MigrationDef] = &[
             "ALTER TABLE managed_policy_transition ADD COLUMN guard_context BLOB CHECK (guard_context IS NULL OR (guard_binding IS NOT NULL AND typeof(guard_context) = 'blob' AND length(guard_context) = 32))",
         ],
     },
+    MigrationDef {
+        version: 97,
+        name: "retain_managed_policy_restart_plan",
+        stmts: &[
+            "ALTER TABLE managed_policy_configuration ADD COLUMN stable_manifest BLOB CHECK (stable_manifest IS NULL OR (typeof(stable_manifest) = 'blob' AND length(stable_manifest) BETWEEN 1 AND 4194304))",
+            "ALTER TABLE managed_policy_configuration ADD COLUMN stable_hash BLOB CHECK (stable_hash IS NULL OR (typeof(stable_hash) = 'blob' AND length(stable_hash) = 32))",
+        ],
+    },
 ];
 
 // nrr_conn_history.db. Rebuildable and versioned on its own, like the traffic

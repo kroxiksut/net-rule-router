@@ -2,6 +2,7 @@ use super::*;
 use crate::secondary_address_owners::SecondaryAddressOwners;
 use nrr_platform_api::dns::AddressFamily;
 
+mod managed_dns;
 mod split_dns;
 
 /// A name one server calls non-existent is not settled: the machine may
@@ -893,6 +894,7 @@ fn the_direct_path_answers_each_query_type_as_before() {
         &question(&a),
         reply_for("shared.example", &[DIRECT_PINNED, DIRECT_CLEAN]),
         QUERY_BUDGET,
+        &ManagedDnsScope::Independent,
     );
     match crate::dns_wire::parse_address_response(0x1234, "shared.example", QTYPE_A, &heard) {
         crate::dns_wire::AddressResponseOutcome::Answers { addresses, .. } => {
@@ -902,7 +904,13 @@ fn the_direct_path_answers_each_query_type_as_before() {
     }
     let clean = reply_for("shared.example", &[DIRECT_CLEAN]);
     assert_eq!(
-        l.answer_direct(&a, &question(&a), clean.clone(), QUERY_BUDGET),
+        l.answer_direct(
+            &a,
+            &question(&a),
+            clean.clone(),
+            QUERY_BUDGET,
+            &ManagedDnsScope::Independent
+        ),
         clean,
         "a clean answer is relayed byte for byte"
     );
@@ -1325,14 +1333,19 @@ fn a_forward_relays_an_answer_and_gives_up_at_the_window() {
 
     let prompt = udp_resolver_answering_after(Duration::ZERO);
     let reply = listener
-        .forward_to(&q, prompt, Duration::from_secs(30))
+        .forward_to(
+            &q,
+            prompt,
+            Duration::from_secs(30),
+            &ManagedDnsScope::Independent,
+        )
         .expect("an answer inside the window");
     assert!(reply_answers_query(&q, &reply));
 
     let late = udp_resolver_answering_after(Duration::from_secs(10));
     let window = Duration::from_millis(200);
     let started = Instant::now();
-    let reply = listener.forward_to(&q, late, window);
+    let reply = listener.forward_to(&q, late, window, &ManagedDnsScope::Independent);
     let took = started.elapsed();
     assert_eq!(reply, None);
     // Slack for a timer that fires a tick early.
@@ -1432,6 +1445,7 @@ fn the_rule_host_branch_answers_inside_the_budget_it_was_given() {
         &question(&q),
         Duration::ZERO,
         Duration::from_millis(200),
+        &ManagedDnsScope::Independent,
     );
     let spent = started.elapsed();
     assert_empty_response(action, RCODE_SERVFAIL);
@@ -1481,7 +1495,13 @@ fn assert_no_unowned_cache_answer(served: Option<usize>) {
         .map(|_| l.rule_host_lane.enter(Duration::ZERO).expect("slot"))
         .collect();
     let request = query("routed.example", QTYPE_A);
-    let action = l.answer_query_within(&request, &question(&request), Duration::ZERO, QUERY_BUDGET);
+    let action = l.answer_query_within(
+        &request,
+        &question(&request),
+        Duration::ZERO,
+        QUERY_BUDGET,
+        &ManagedDnsScope::Independent,
+    );
     assert_empty_response(action, RCODE_SERVFAIL);
     assert_eq!(
         l.answer_query(&query("ordinary.example", QTYPE_A)),

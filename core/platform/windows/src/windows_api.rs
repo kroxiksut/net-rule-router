@@ -40,18 +40,26 @@ use crate::{
 /// succeeds on Linux/macOS CI runners.
 pub struct ProductionWindowsApi;
 
-/// Two agreeing read-only interface selections in the caller's Windows
+/// Two agreeing read-only route and source selections in the caller's Windows
 /// routing context. This value carries no subject SID or DNS observation.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowsUnboundRouteObservation {
+    pub destination: std::net::IpAddr,
+    pub source: std::net::IpAddr,
     pub interface_index: std::num::NonZeroU32,
     pub interface_luid: std::num::NonZeroU64,
+    pub route_prefix: (std::net::IpAddr, u8),
+    pub next_hop: Option<std::net::IpAddr>,
+    /// Nonzero scope reported for an IPv6 next hop, in Windows representation.
+    pub next_hop_scope_id: Option<std::num::NonZeroU32>,
+    /// Windows route metric offset. Does not include the interface metric.
+    pub route_metric: u32,
 }
 
 #[cfg(windows)]
 impl ProductionWindowsApi {
-    /// Observe the interface for an unconstrained destination without opening
+    /// Observe the route and source for an unconstrained destination without opening
     /// a socket. This does not resolve a network compartment for another SID.
     pub fn observe_unbound_route(
         &self,

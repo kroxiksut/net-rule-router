@@ -559,6 +559,26 @@ impl IpcHandlerDeps {
         self
     }
 
+    /// This capability may store an inactive owner only. It cannot change
+    /// enforcement, and the status reader must observe the same database.
+    pub fn with_managed_owner_selection(
+        mut self,
+        coordinator: Option<Arc<crate::activation_coordinator::ActivationCoordinator>>,
+        verifier: Arc<dyn nrr_platform_api::managed_owner::ManagedOwnerVerifier>,
+    ) -> Self {
+        if let (Some(coordinator), Some(state)) = (coordinator, &self.managed_policy_requests) {
+            if self.managed_policy_change.is_none() && coordinator.uses_managed_policy_state(state)
+            {
+                self.managed_policy_change =
+                    Some(Arc::new(managed_policy_change::OwnerSelection {
+                        coordinator,
+                        verifier,
+                    }));
+            }
+        }
+        self
+    }
+
     /// Install only when the port can enforce and recover a managed transition.
     pub fn with_managed_policy_change<P>(
         mut self,

@@ -27,7 +27,7 @@ export function applyBeforeExpiry(apply, timezone, maxAge, extended = false) {
   delete globalThis[key];
   if (lease?.count !== 10 || location.hostname.endsWith('.')) return;
   const remaining = lease.seconds * 1000 - Date.now();
-  if (remaining > 0 && remaining <= maxAge) apply(location.hostname.toLowerCase(), timezone, null, extended);
+  if (remaining > 0 && remaining <= maxAge) apply(timezone, extended);
 }
 
 const pattern = rule => `*://${rule.kind === 'suffix' ? '*.' : ''}${rule.host}/*`;

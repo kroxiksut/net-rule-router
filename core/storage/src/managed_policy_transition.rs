@@ -10,6 +10,7 @@ use crate::error::{StorageError, StorageResult};
 use crate::managed_policy::ManagedPolicyRepository;
 
 mod manifest;
+mod stable;
 pub use manifest::{
     ManagedTransitionManifest, ManagedTransitionSubject, MAX_MANIFEST_BYTES, MAX_SUBJECTS,
 };
@@ -185,6 +186,35 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
         Self { conn }
     }
 
+    /// The caller must hold this IMMEDIATE transaction through the very last
+    /// cleanup operation, including a worker that outlives its timeout.
+    /// A disabled draft is independent. A pending attempt or even a leftover
+    /// restart plan prevents destructive cleanup.
+    pub fn independent_for_cleanup(tx: &Transaction<'_>) -> StorageResult<bool> {
+        let current = ManagedPolicyRepository::new(tx).get()?;
+        if current.enabled() {
+            return Ok(false);
+        }
+        let pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_policy_transition)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        Ok(!pending && Self::no_restart_data(tx)?)
+    }
+
+    fn no_restart_data(tx: &Transaction<'_>) -> StorageResult<bool> {
+        tx.query_row(
+            "SELECT stable_manifest IS NULL AND stable_hash IS NULL
+             FROM managed_policy_configuration WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
+    }
+
     /// Begin an audited change authorized by the service. Until publication,
     /// the ordinary configuration repository keeps serving the previous mode.
     pub fn prepare(
@@ -253,6 +283,16 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
             return Err(invalid("managed policy revision exhausted"));
         }
         let proposed = ManagedPolicySnapshot::new(next.clone(), current.revision() + 1);
+        // Check both possible targets before preparing the journal. A plan
+        // that cannot fit the restart record must never enter application.
+        if platform_context.is_some() {
+            if current.enabled() {
+                stable::projection(manifest, false)?;
+            }
+            if proposed.enabled() {
+                stable::projection(manifest, true)?;
+            }
+        }
         let manifest_bytes = manifest.encode();
         let guard_binding = ManagedGuardBinding::generate(platform_context)?;
         tx.execute(
@@ -409,6 +449,7 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
             return Ok(false);
         }
         record.require_guard_binding()?;
+        stable::persist(&tx, &record)?;
         let changed = tx
             .execute("DELETE FROM managed_policy_transition WHERE id = ?1", [id])
             .map_err(sql_error)?;
@@ -433,7 +474,15 @@ impl<'c> ManagedPolicyTransitionRepository<'c> {
                     ManagedPolicyRecoveryState::RestorePrevious(record)
                 }
             }
-            None => ManagedPolicyRecoveryState::Stable(ManagedPolicyRepository::new(&tx).get()?),
+            None => {
+                let current = ManagedPolicyRepository::new(&tx).get()?;
+                if !current.enabled() && !Self::no_restart_data(&tx)? {
+                    return Err(invalid(
+                        "disabled managed policy retains unexpected restart data",
+                    ));
+                }
+                ManagedPolicyRecoveryState::Stable(current)
+            }
         };
         tx.commit().map_err(sql_error)?;
         Ok(state)
@@ -1053,6 +1102,187 @@ mod tests {
         assert!(next.id > record.id);
         assert!(!journal.mark_guarded(record.id, 14).expect("stale attempt"));
         assert_eq!(journal.staged_view(next.id).expect("still prepared"), None);
+    }
+
+    #[test]
+    fn managed_disabled_with_restart_residue_is_not_safe_for_independent_startup() {
+        let (_dir, conn) = migrated();
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        for residue in [
+            "UPDATE managed_policy_configuration SET stable_hash = zeroblob(32)",
+            "UPDATE managed_policy_configuration SET stable_manifest = x'01', stable_hash = NULL",
+        ] {
+            conn.execute(residue, [])
+                .expect("simulate stale restart data");
+            let tx =
+                Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).expect("reserve");
+            assert!(
+                !ManagedPolicyTransitionRepository::independent_for_cleanup(&tx).expect("cleanup")
+            );
+            drop(tx);
+            assert!(
+                journal.recovery_state().is_err(),
+                "independent startup would discard retained protection"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_stable_upgrade_preserves_owner_without_inventing_a_restart_plan() {
+        use crate::migration::STATE_MIGRATIONS;
+        let mut conn = Connection::open_in_memory().expect("legacy");
+        let old = STATE_MIGRATIONS
+            .iter()
+            .position(|m| m.name == "retain_managed_policy_restart_plan")
+            .expect("migration");
+        nrr_sqlite_support::migrate(&mut conn, &STATE_MIGRATIONS[..old]).expect("legacy schema");
+        let owner = UserPrincipal::from_linux_uid(1001);
+        conn.execute("UPDATE managed_policy_configuration SET enabled=1, owner_principal=?1, revision=9 WHERE id=1", [owner.as_stored()]).expect("legacy policy");
+        let before = ManagedPolicyRepository::new(&conn).get().expect("before");
+        nrr_sqlite_support::migrate(&mut conn, STATE_MIGRATIONS).expect("upgrade");
+        let after = ManagedPolicyRepository::new(&conn).get().expect("after");
+        assert_eq!(before, after);
+        assert_eq!(
+            ManagedPolicyTransitionRepository::new(&conn)
+                .stable_manifest(&after)
+                .expect("legacy"),
+            None
+        );
+    }
+
+    #[test]
+    fn managed_stable_restart_keeps_only_the_selected_plan_after_retirement() {
+        let (dir, conn) = migrated();
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let before = ManagedPolicyRepository::new(&conn).get().expect("before");
+        let BeginManagedPolicyTransition::Prepared(record) = journal
+            .prepare_bound(
+                &UserPrincipal::from_linux_uid(0),
+                &before,
+                &enabled(1001),
+                &manifest(),
+                [7; 32],
+                10,
+            )
+            .expect("prepare")
+        else {
+            panic!("expected prepared transition")
+        };
+        assert!(journal.mark_guarded(record.id, 11).expect("guard"));
+        assert!(journal.begin_apply(record.id, 12).expect("apply"));
+        assert!(journal.mark_verified(record.id, 13).expect("verify"));
+        assert!(journal.commit(record.id, 14).expect("commit"));
+        assert!(journal.finish(record.id).expect("retire"));
+        drop(conn);
+        let reopened = open_connection(&dir.path().join("state.db")).expect("reopen");
+        let journal = ManagedPolicyTransitionRepository::new(&reopened);
+        assert!(journal.stable_manifest(&before).is_err());
+        let pinned = journal
+            .stable_manifest(&record.proposed)
+            .expect("read restart plan")
+            .expect("retirement discarded the only pinned plan needed on restart");
+        assert_eq!(pinned.subjects().len(), 1);
+        assert_eq!(pinned.subjects()[0].previous_plan, vec![2]);
+        assert_eq!(pinned.subjects()[0].proposed_plan, vec![2]);
+        reopened
+            .execute(
+                "UPDATE managed_policy_configuration SET revision=revision+1",
+                [],
+            )
+            .expect("next revision");
+        let advanced = ManagedPolicyRepository::new(&reopened)
+            .get()
+            .expect("advanced");
+        assert!(
+            journal.stable_manifest(&advanced).is_err(),
+            "old plan replayed at a new revision"
+        );
+        reopened
+            .execute(
+                "UPDATE managed_policy_configuration SET revision=revision-1",
+                [],
+            )
+            .expect("reset revision");
+        reopened
+            .execute(
+                "UPDATE managed_policy_configuration SET stable_hash = zeroblob(32)",
+                [],
+            )
+            .expect("damage checksum");
+        assert!(journal.stable_manifest(&record.proposed).is_err());
+    }
+
+    #[test]
+    fn managed_stable_rollback_is_atomic_and_disable_discards_the_restart_plan() {
+        let (_dir, conn) = migrated();
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let prepare = |next: &ManagedPolicyConfiguration| {
+            let current = ManagedPolicyRepository::new(&conn).get().expect("current");
+            let BeginManagedPolicyTransition::Prepared(record) = journal
+                .prepare_bound(
+                    &UserPrincipal::from_linux_uid(0),
+                    &current,
+                    next,
+                    &manifest(),
+                    [8; 32],
+                    10,
+                )
+                .expect("prepare")
+            else {
+                panic!("expected a new transition")
+            };
+            assert!(journal.stable_manifest(&current).is_err());
+            record
+        };
+        let commit = |id| {
+            assert!(journal.mark_guarded(id, 11).expect("guard"));
+            assert!(journal.begin_apply(id, 12).expect("apply"));
+            assert!(journal.mark_verified(id, 13).expect("verify"));
+            assert!(journal.commit(id, 14).expect("commit"));
+        };
+        let record = prepare(&enabled(1001));
+        commit(record.id);
+        assert!(journal.finish(record.id).expect("retire"));
+        let transfer = prepare(&enabled(1002));
+        assert!(journal.mark_restored(transfer.id, 12).expect("restore"));
+        conn.execute_batch("CREATE TRIGGER refuse_retire BEFORE DELETE ON managed_policy_transition BEGIN SELECT RAISE(ABORT, 'busy'); END;").expect("fault");
+        assert!(journal.finish(transfer.id).is_err());
+        assert!(matches!(
+            journal.recovery_state().expect("pending"),
+            ManagedPolicyRecoveryState::RestorePrevious(_)
+        ));
+        let pending_bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT stable_manifest FROM managed_policy_configuration WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old plan");
+        assert_eq!(
+            ManagedTransitionManifest::decode(&pending_bytes)
+                .expect("old plan")
+                .subjects()[0]
+                .proposed_plan,
+            vec![2]
+        );
+        conn.execute_batch("DROP TRIGGER refuse_retire")
+            .expect("resume");
+        assert!(journal.finish(transfer.id).expect("retire restored"));
+        let restored = journal
+            .stable_manifest(&record.proposed)
+            .expect("read")
+            .expect("restored plan");
+        assert_eq!(restored.subjects()[0].proposed_plan, vec![1]);
+        assert_eq!(restored.subjects()[0].previous_plan, vec![1]);
+        let disabled = prepare(&ManagedPolicyConfiguration::new(false, None).expect("off"));
+        commit(disabled.id);
+        assert!(journal.finish(disabled.id).expect("retire disabled"));
+        assert_eq!(
+            journal
+                .stable_manifest(&disabled.proposed)
+                .expect("no residual plan"),
+            None
+        );
     }
 
     #[test]

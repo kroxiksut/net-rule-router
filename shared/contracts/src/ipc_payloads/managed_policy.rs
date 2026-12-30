@@ -13,6 +13,14 @@ pub struct ManagedPolicyStatusResponse {
     pub caller_is_owner: bool,
     /// Whether this build can safely change and recover the machine mode.
     pub configuration_supported: bool,
+    /// This caller can explicitly save or clear a future owner while
+    /// independent. This never grants permission to enable enforcement.
+    #[serde(default)]
+    pub owner_selection_supported: bool,
+    /// Optional shortcut for the authenticated administrator. The service
+    /// must still verify eligibility on an explicit selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_candidate: Option<String>,
     /// Configuration alone cannot establish successful enforcement.
     pub enforcement_confirmed: bool,
     /// A durable transition still requires reconciliation, even if its

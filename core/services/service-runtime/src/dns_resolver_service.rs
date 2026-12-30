@@ -24,6 +24,8 @@ use crate::dns_listener::DnsInterceptListener;
 use crate::service_tasks::ServiceTaskKind;
 use crate::task_liveness::{TaskLiveness, ThreadExit, ThreadLease, Watch};
 
+mod cold_start;
+
 /// How often the serve loop wakes to check the stop flag (the socket read
 /// timeout). Small enough that stop is honoured promptly on shutdown.
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -154,10 +156,8 @@ pub struct DnsResolverCompletion {
     pub report: DnsResolverRunReport,
 }
 
-/// How often the guard re-checks that the redirect is still configured and
-/// the table around it is sane. The check is a registry read; the failure it
-/// catches (a rule vanishing, a half-written rule from another process) left
-/// the machine resolving past us for minutes without a single log line.
+/// How often the guard checks the configured redirect and, when policy may
+/// protect DNS, asks separately whether the OS is still using it.
 const REDIRECT_GUARD_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long the claims may go unread while a change feed is wired. The feed
@@ -585,6 +585,8 @@ impl DnsResolverService {
     ) {
         // The arm has just read the claims.
         let mut last_read = BootInstant::now();
+        let mut last_effective_check = last_read;
+        let mut protected_retry_after = last_read;
         // Something that undoes the redirect on every check is said once, not
         // every tick; a check that finds it in place ends the streak.
         let mut missing_streak = false;
@@ -630,7 +632,7 @@ impl DnsResolverService {
                 let Some(pool) = links.pool.as_ref() else {
                     continue;
                 };
-                let protected_dns = links.protected_dns_required();
+                let protected_dns = links.latch.protected_dns_required();
                 if !protected_dns && pool.reprobe().is_none() {
                     links.say_upstream(pool.upstream_dark_cause());
                     continue;
@@ -652,7 +654,7 @@ impl DnsResolverService {
                             Arc::clone(&redirect),
                             handle.clone(),
                             Arc::clone(&links.latch),
-                            generation,
+                            RedirectConfirmation::Install(generation),
                         );
                         if protected_dns {
                             tracing::info!(
@@ -677,14 +679,29 @@ impl DnsResolverService {
                 }
                 continue;
             }
-            if refused {
+            let protected_retry_due = links.latch.protected_retry.load(Ordering::SeqCst)
+                && BootInstant::now() >= protected_retry_after
+                && links.latch.protected_dns_required();
+            if refused || protected_retry_due {
                 let _held = links.latch.hold();
                 if links.latch.is_restored() {
                     continue;
                 }
+                // A background verdict may have confirmed effective policy
+                // and cancelled the retry before this turn was acquired.
+                let protected_retry =
+                    protected_retry_due && links.latch.protected_retry.load(Ordering::SeqCst);
+                if !refused && !protected_retry {
+                    continue;
+                }
+                if protected_retry {
+                    protected_retry_after = BootInstant::now() + interval;
+                }
                 match redirect.redirect_to(handle.listener) {
                     Ok(_) => {
                         refused = false;
+                        links.latch.protected_retry.store(false, Ordering::SeqCst);
+                        applied.clear();
                         let generation = links.latch.next_generation();
                         Self::apply_exemptions(&redirect, &claims, &current, &mut applied);
                         short_names.keep(&redirect, &current);
@@ -693,14 +710,25 @@ impl DnsResolverService {
                             Arc::clone(&redirect),
                             handle.clone(),
                             Arc::clone(&links.latch),
-                            generation,
+                            RedirectConfirmation::Install(generation),
                         );
                     }
-                    Err(error) => tracing::debug!(
-                        target: "nrr::dns-resolver",
-                        error = %error,
-                        "Mode B: trying the refused redirect again failed",
-                    ),
+                    Err(error) => {
+                        if protected_retry {
+                            last_effective_check = BootInstant::now();
+                            confirm_in_background(
+                                Arc::clone(&redirect),
+                                handle.clone(),
+                                Arc::clone(&links.latch),
+                                RedirectConfirmation::Periodic,
+                            );
+                        }
+                        tracing::debug!(
+                            target: "nrr::dns-resolver",
+                            error = %error,
+                            "Mode B: trying the refused redirect again failed",
+                        );
+                    }
                 }
                 continue;
             }
@@ -725,7 +753,10 @@ impl DnsResolverService {
                     dark_since = None;
                     Duration::ZERO
                 };
-                if dark && held_for >= links.lift_after_dark && !links.protected_dns_required() {
+                if dark
+                    && held_for >= links.lift_after_dark
+                    && !links.latch.protected_dns_required()
+                {
                     dark_since = None;
                     links.say_upstream(pool.upstream_dark_cause());
                     let _held = links.latch.hold();
@@ -774,6 +805,29 @@ impl DnsResolverService {
                 Ok(RedirectState::Active) => {
                     missing_streak = false;
                     last_reinstall_error = None;
+                    // Registry integrity cannot confirm effective NRPT. Feed
+                    // wakeups do not accelerate the periodic effective read.
+                    let generation = links.latch.generation.load(Ordering::SeqCst);
+                    if generation != links.latch.last_install_check.load(Ordering::SeqCst) {
+                        // A prior worker can still be finishing when the
+                        // next generation first asks for confirmation.
+                        confirm_in_background(
+                            Arc::clone(&redirect),
+                            handle.clone(),
+                            Arc::clone(&links.latch),
+                            RedirectConfirmation::Install(generation),
+                        );
+                    } else if links.latch.protected_dns.is_some()
+                        && last_effective_check.elapsed() >= interval
+                    {
+                        last_effective_check = BootInstant::now();
+                        confirm_in_background(
+                            Arc::clone(&redirect),
+                            handle.clone(),
+                            Arc::clone(&links.latch),
+                            RedirectConfirmation::Periodic,
+                        );
+                    }
                 }
                 Ok(RedirectState::Inactive) => {
                     let repeat = std::mem::replace(&mut missing_streak, true);
@@ -809,7 +863,7 @@ impl DnsResolverService {
                                 Arc::clone(&redirect),
                                 handle.clone(),
                                 Arc::clone(&links.latch),
-                                generation,
+                                RedirectConfirmation::Install(generation),
                             );
                             last_reinstall_error = None;
                             if !repeat {
@@ -990,16 +1044,13 @@ impl DnsResolverService {
             pulse.handle = Some(handle.clone());
             pulse.beat = Some(BootInstant::now());
         }
-        let latch = evidence
-            .latch
-            .get_or_init(|| Arc::new(RedirectLatch::default()));
+        let latch = evidence.latch.get_or_init(|| {
+            Arc::new(RedirectLatch {
+                protected_dns: self.protected_dns.clone(),
+                ..RedirectLatch::default()
+            })
+        });
         let generation = latch.next_generation();
-        confirm_in_background(
-            Arc::clone(&self.redirect),
-            handle.clone(),
-            Arc::clone(latch),
-            generation,
-        );
         let restore = RestoreGuard {
             redirect: Arc::clone(&self.redirect),
             handle: handle.clone(),
@@ -1029,6 +1080,12 @@ impl DnsResolverService {
                  bypass the resolver until they expire",
             );
         }
+        confirm_in_background(
+            Arc::clone(&self.redirect),
+            handle.clone(),
+            Arc::clone(latch),
+            RedirectConfirmation::Install(generation),
+        );
         tracing::info!(
             target: "nrr::dns-resolver",
             msg_key = "dns-resolver-active",
@@ -1060,7 +1117,6 @@ impl DnsResolverService {
                     pool: Some(Arc::clone(self.listener.upstream_pool())),
                     liveness: self.liveness.clone(),
                     lift_after_dark: self.lift_after_dark,
-                    protected_dns: self.protected_dns.clone(),
                 };
                 move || {
                     Self::guard(
@@ -1195,6 +1251,13 @@ struct RedirectLatch {
     refused: AtomicBool,
     /// The refusal was said; again only after an install is honoured.
     refusal_told: AtomicBool,
+    /// An ineffective protected redirect still needs repair. Failed writes
+    /// leave this pending. A write or effective confirmation clears it.
+    protected_retry: AtomicBool,
+    protected_dns: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    confirmation: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The latest install generation for which a worker was started.
+    last_install_check: std::sync::atomic::AtomicU64,
     earlier_restore_rejected: AtomicBool,
 }
 
@@ -1207,44 +1270,83 @@ impl RedirectLatch {
         self.restored.load(Ordering::SeqCst)
     }
 
+    fn protected_dns_required(&self) -> bool {
+        self.protected_dns
+            .as_ref()
+            .is_some_and(|required| required())
+    }
+
     /// Call with the turn held, after an install or a lift.
     fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 }
 
-/// Ask whether the OS honours the install of `generation`, on a thread of its
-/// own: the answer can cost a process, and neither the listener nor a stop
-/// waits on it. A refused install is withdrawn — left in place it buys
-/// nothing while the resolver reads as armed — unless the run moved on.
+enum RedirectConfirmation {
+    Install(u64),
+    Periodic,
+}
+
+/// Ask whether the OS honours this generation, off the serving path. Stop
+/// does not wait on the read. An ineffective redirect for protected DNS is
+/// left configured while the guard attempts one repair for this refusal.
 fn confirm_in_background(
     redirect: Arc<dyn SystemDnsRedirectPort>,
     handle: RedirectHandle,
     latch: Arc<RedirectLatch>,
-    generation: u64,
+    check: RedirectConfirmation,
 ) {
+    let mut worker = latch.confirmation.lock().unwrap_or_else(|p| p.into_inner());
+    if latch.is_restored() || worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        return;
+    }
+    let flight = Arc::clone(&latch);
+    let periodic = matches!(check, RedirectConfirmation::Periodic);
+    let generation = match check {
+        RedirectConfirmation::Install(generation) => generation,
+        RedirectConfirmation::Periodic => latch.generation.load(Ordering::SeqCst),
+    };
     let ask = move || {
-        match redirect.confirm(&handle) {
-            Ok(RedirectState::Active) => {
-                latch.refusal_told.store(false, Ordering::SeqCst);
-                return;
-            }
-            Ok(RedirectState::Inactive) => {}
+        if periodic && !flight.protected_dns_required() {
+            return;
+        }
+        let state = match redirect.confirm(&handle) {
+            Ok(state) => state,
             Err(error) => {
                 tracing::debug!(target: "nrr::dns-resolver", error = %error, "redirect verdict unavailable");
                 return;
             }
+        };
+        let protected = state == RedirectState::Inactive && flight.protected_dns_required();
+        let _held = flight.hold();
+        if flight.is_restored() || flight.generation.load(Ordering::SeqCst) != generation {
+            return;
         }
-        let _held = latch.hold();
-        if latch.is_restored() || latch.generation.load(Ordering::SeqCst) != generation {
+        if state == RedirectState::Active {
+            flight.refusal_told.store(false, Ordering::SeqCst);
+            flight.protected_retry.store(false, Ordering::SeqCst);
+            return;
+        }
+        if protected {
+            if !flight.refusal_told.swap(true, Ordering::SeqCst) {
+                flight.protected_retry.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    target: "nrr::dns-resolver",
+                    msg_key = "dns-resolver-protected-redirect-ineffective",
+                    "Mode B: effective redirect is absent for protected DNS; keeping the configuration and scheduling a retry",
+                );
+            }
+            return;
+        }
+        if periodic {
             return;
         }
         match redirect.restore(&handle) {
             Ok(()) => {
                 let _ = redirect.flush_cache();
-                latch.next_generation();
-                latch.refused.store(true, Ordering::SeqCst);
-                if !latch.refusal_told.swap(true, Ordering::SeqCst) {
+                flight.next_generation();
+                flight.refused.store(true, Ordering::SeqCst);
+                if !flight.refusal_told.swap(true, Ordering::SeqCst) {
                     tracing::warn!(
                         target: "nrr::dns-resolver",
                         msg_key = "dns-resolver-redirect-refused",
@@ -1253,7 +1355,9 @@ fn confirm_in_background(
                 }
             }
             Err(error) => {
-                latch.earlier_restore_rejected.store(true, Ordering::SeqCst);
+                flight
+                    .earlier_restore_rejected
+                    .store(true, Ordering::SeqCst);
                 tracing::warn!(
                     target: "nrr::dns-resolver",
                     msg_key = "dns-resolver-restore-failed",
@@ -1263,11 +1367,19 @@ fn confirm_in_background(
             }
         }
     };
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("nrr-dns-redirect-confirm".to_string())
         .spawn(ask)
     {
-        tracing::debug!(target: "nrr::dns-resolver", error = %error, "could not ask for the redirect verdict");
+        Ok(new_worker) => {
+            *worker = Some(new_worker);
+            if !periodic {
+                latch.last_install_check.store(generation, Ordering::SeqCst);
+            }
+        }
+        Err(error) => {
+            tracing::debug!(target: "nrr::dns-resolver", error = %error, "could not ask for the redirect verdict");
+        }
     }
 }
 
@@ -1280,16 +1392,9 @@ struct GuardLinks {
     liveness: Option<Arc<TaskLiveness>>,
     /// [`LIFT_AFTER_DARK`]; zero lifts at the first dark check.
     lift_after_dark: Duration,
-    protected_dns: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl GuardLinks {
-    fn protected_dns_required(&self) -> bool {
-        self.protected_dns
-            .as_ref()
-            .is_some_and(|required| required())
-    }
-
     /// Health says so when the only answering resolver is another VPN's;
     /// every other cause (offline, say) is not a standing fault.
     fn say_upstream(&self, cause: Option<crate::dns_upstream::UpstreamDarkCause>) {
@@ -1576,6 +1681,7 @@ impl RunningResolver {
 
 #[derive(Default)]
 struct ControllerInner {
+    cold_start: Option<cold_start::ColdStart>,
     mode_epoch: u64,
     inspection: Option<ResolverInspection>,
     /// Identity of each resolver built by this controller. Not a factory version.
@@ -1700,7 +1806,9 @@ impl DnsResolverController {
     /// Installs the platform factory used to (re)build a resolver on each start.
     /// Called once during boot wiring, before any live `apply`.
     pub fn set_factory(&self, factory: DnsResolverFactory) {
-        self.lock().factory = Some(factory);
+        let mut inner = self.lock();
+        inner.cold_start = None;
+        inner.factory = Some(factory);
     }
 
     /// Installs the cheap "is anyone signed in" check an arm waiting for a
@@ -1798,6 +1906,11 @@ impl DnsResolverController {
     }
 
     fn record_mode(inner: &mut ControllerInner, desired: bool) {
+        if !desired {
+            if let Some(retry) = &mut inner.cold_start {
+                retry.reset();
+            }
+        }
         inner.mode_epoch = inner.mode_epoch.wrapping_add(1);
         inner.desired = desired;
     }
@@ -2205,7 +2318,11 @@ impl DnsResolverController {
         };
         // Re-captures the current upstream DNS (the network may have changed
         // since boot). A failure to arm is fail-open — general DNS keeps working.
-        let service = match factory() {
+        let result = factory();
+        if let Some(retry) = &mut inner.cold_start {
+            retry.observe(matches!(&result, Err(ArmRefusal::NoUpstream)));
+        }
+        let service = match result {
             Ok(service) => service,
             Err(ArmRefusal::AwaitingSignIn) => {
                 inner.awaiting_sign_in = true;
@@ -2405,15 +2522,26 @@ mod tests {
         short_names_fail: std::sync::atomic::AtomicUsize,
         /// How many confirmations answer that the OS refused the redirect.
         refusals: std::sync::atomic::AtomicUsize,
+        /// A later check can see the effective policy disappear while the
+        /// configured rule stays intact.
+        effective_loss_on_check: Option<usize>,
+        fail_first_reapply: bool,
         /// A confirmation waits here until the test lets it answer.
         confirm_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
     impl SystemDnsRedirectPort for RecordingRedirect {
         fn confirm(&self, _handle: &RedirectHandle) -> Result<RedirectState, PlatformError> {
-            self.calls.lock().unwrap().push("confirm");
+            let check = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push("confirm");
+                calls.iter().filter(|call| **call == "confirm").count()
+            };
             let gate = self.confirm_gate.lock().unwrap().take();
             if let Some(gate) = gate {
                 let _ = gate.recv();
+            }
+            if self.effective_loss_on_check == Some(check) {
+                return Ok(RedirectState::Inactive);
             }
             let left = self.refusals.load(Ordering::SeqCst);
             if left > 0 {
@@ -2426,7 +2554,14 @@ mod tests {
             *self.bound.lock().unwrap() = Some(listener);
             let mut calls = self.calls.lock().unwrap();
             calls.push("redirect_to");
-            if calls.iter().filter(|c| **c == "redirect_to").count() > 1 {
+            let attempt = calls.iter().filter(|c| **c == "redirect_to").count();
+            if attempt == 2 && self.fail_first_reapply {
+                return Err(PlatformError::Transient {
+                    operation: "test",
+                    detail: "NRPT write temporarily unavailable".into(),
+                });
+            }
+            if attempt > 1 {
                 if let Some(flag) = self.reinstalled.as_ref() {
                     flag.store(true, Ordering::SeqCst);
                 }
@@ -4633,6 +4768,93 @@ mod tests {
             count_of(&redirect, "restore"),
             2,
             "withdrawn, then the stop"
+        );
+    }
+
+    #[test]
+    fn a_refused_effective_redirect_keeps_protected_dns_configured() {
+        protected_redirect_recovers_without_withdrawal(1);
+    }
+
+    #[test]
+    fn a_lost_effective_redirect_is_reapplied_even_when_configuration_is_intact() {
+        protected_redirect_recovers_without_withdrawal(2);
+    }
+
+    #[test]
+    fn a_failed_effective_redirect_reapply_is_retried_without_rewriting_after_success() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let redirect = Arc::new(RecordingRedirect {
+            refusals: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            fail_first_reapply: true,
+            ..Default::default()
+        });
+        let service =
+            DnsResolverService::new(listener(), redirect.clone(), "127.0.0.1:0".parse().unwrap())
+                .with_protected_dns(Arc::new(|| true))
+                .with_guard_interval(Duration::from_millis(20));
+        let run = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || service.run(&stop)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (count_of(&redirect, "redirect_to") < 3 || count_of(&redirect, "confirm") < 4)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            run.join().expect("run"),
+            DnsResolverRunOutcome::ServedAndRestored
+        );
+        assert_eq!(
+            count_of(&redirect, "redirect_to"),
+            3,
+            "one initial write, one failed reapply, then one successful reapply"
+        );
+        assert!(
+            count_of(&redirect, "confirm") >= 4,
+            "effective refusal continued"
+        );
+        assert_eq!(
+            count_of(&redirect, "restore"),
+            1,
+            "only shutdown restores DNS"
+        );
+    }
+
+    fn protected_redirect_recovers_without_withdrawal(effective_loss_on_check: usize) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let redirect = Arc::new(RecordingRedirect {
+            effective_loss_on_check: Some(effective_loss_on_check),
+            ..Default::default()
+        });
+        let service =
+            DnsResolverService::new(listener(), redirect.clone(), "127.0.0.1:0".parse().unwrap())
+                .with_protected_dns(Arc::new(|| true))
+                .with_guard_interval(Duration::from_millis(20));
+        let run = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || service.run(&stop)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count_of(&redirect, "redirect_to") < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reapplied = count_of(&redirect, "redirect_to") == 2;
+        let withdrawn = count_of(&redirect, "restore");
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            run.join().expect("run"),
+            DnsResolverRunOutcome::ServedAndRestored
+        );
+        assert!(reapplied, "effective redirect loss did not trigger a retry");
+        assert_eq!(withdrawn, 0, "retry removed the protected DNS redirect");
+        assert_eq!(
+            count_of(&redirect, "restore"),
+            1,
+            "normal shutdown must restore DNS"
         );
     }
 }

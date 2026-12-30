@@ -218,8 +218,8 @@ fn is_split_default_half(route: &RouteEntry) -> bool {
         || (route.destination == OVERLAY_HIGH.0 && route.prefix_length == OVERLAY_HIGH.1)
 }
 
-/// the VPN **server** IPs the
-/// kill-switch must never block, so the tunnel can (re)establish.
+/// VPN server candidates for reconnect, excluding primary fallbacks for
+/// destinations also routed as individual hosts through the secondary.
 ///
 /// These are the destinations of the bootstrap host-routes: a `/32` reached
 /// via the primary gateway (see [`classify_route_ownership`]). The VPN client
@@ -233,13 +233,46 @@ pub fn bootstrap_server_ips(
     secondary_ifindex: u32,
     primary_gateway: Option<Ipv4Addr>,
 ) -> Vec<Ipv4Addr> {
-    bootstrap_servers(routes, secondary_ifindex, primary_gateway.map(IpAddr::V4))
-        .into_iter()
-        .filter_map(|ip| match ip {
-            IpAddr::V4(d) => Some(d),
-            IpAddr::V6(_) => None,
+    bootstrap_observation(routes, secondary_ifindex, primary_gateway).servers
+}
+
+#[derive(Default)]
+pub(crate) struct BootstrapObservation {
+    pub(crate) servers: Vec<Ipv4Addr>,
+    pub(crate) fallbacks: HashSet<Ipv4Addr>,
+}
+
+pub(crate) fn bootstrap_observation(
+    routes: &[RouteEntry],
+    secondary_ifindex: u32,
+    primary_gateway: Option<Ipv4Addr>,
+) -> BootstrapObservation {
+    let Some(gateway) = primary_gateway else {
+        return BootstrapObservation::default();
+    };
+    // Keep ownership conservative: never strip a possible VPN route. A
+    // machine-wide permit requires stronger evidence than leaving it alone.
+    let secondary_hosts: HashSet<_> = routes
+        .iter()
+        .filter(|r| {
+            secondary_ifindex != 0
+                && r.interface_index == secondary_ifindex
+                && r.is_host_route()
+                && r.next_hop != IpAddr::V4(gateway)
         })
-        .collect()
+        .map(|r| r.destination)
+        .collect();
+    let mut observation = BootstrapObservation::default();
+    for ip in bootstrap_servers(routes, secondary_ifindex, Some(IpAddr::V4(gateway))) {
+        if let IpAddr::V4(addr) = ip {
+            if secondary_hosts.contains(&ip) {
+                observation.fallbacks.insert(addr);
+            } else {
+                observation.servers.push(addr);
+            }
+        }
+    }
+    observation
 }
 
 /// The IPv6 half of [`bootstrap_server_ips`]: the tunnel's v6 endpoints, read
@@ -1770,6 +1803,23 @@ mod tests {
     }
 
     // ── Kill-switch exemptions ──────────────────────────────────────────────
+
+    #[test]
+    fn primary_fallback_for_a_secondary_host_does_not_exempt_application_traffic() {
+        let pg = [192, 0, 2, 1];
+        let target = [203, 0, 113, 213];
+        let server = [203, 0, 113, 7];
+        let mut fallback = raw_route(target, 32, pg, 2, false);
+        fallback.metric = 111;
+        let mut preferred = raw_route(target, 32, [198, 51, 100, 1], 4, false);
+        preferred.metric = 17;
+        let endpoint = raw_route(server, 32, pg, 2, false);
+        let routes = [fallback, preferred, endpoint];
+        assert_eq!(
+            bootstrap_server_ips(&routes, 4, Some(Ipv4Addr::from(pg))),
+            [Ipv4Addr::from(server)]
+        );
+    }
 
     #[test]
     fn bootstrap_server_ips_collects_host_routes_via_primary_gateway() {

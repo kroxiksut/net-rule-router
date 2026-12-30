@@ -2236,13 +2236,14 @@ fn adapter_to_entry(
         )
     });
     let stable_id = info.stable_id();
+    let name = nrr_platform_api::adapters::preferred_display_name(&info).to_owned();
     let usable = crate::route_coordinator::BoundCandidate::usable(&info);
     nrr_shared::ipc_payloads::AdapterEntry {
         persistent_id: stable_id,
-        adapter_name: info.adapter_name.clone(),
+        adapter_name: info.adapter_name,
         ipv6_if_index: info.index,
         physical_address: mac_hex,
-        name: info.adapter_name,
+        name,
         interface_description: info.description,
         interface_type: format!("{:?}", info.interface_type),
         oper_status: format!("{:?}", info.oper_status),

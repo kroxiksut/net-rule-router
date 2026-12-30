@@ -17,25 +17,26 @@ function setup(connection = null) {
   let languageWriteFails = false;
   const revokedOrigins = new Set();
   const api = {
-    runtime: { id: sender.id, getURL: path => `chrome-extension://test-extension/${path}` },
+    runtime: { id: sender.id, getManifest: () => ({ permissions: ['scripting'] }),
+      getURL: path => path.startsWith('ui/') ? `chrome-extension://test-extension/${path}` : `data:text/plain,${path}` },
     permissions: { contains: async ({ origins }) => !origins?.some(origin => revokedOrigins.has(origin)) },
     storage: { local: {
       get: async () => structuredClone(stored),
       set: async value => { stored = structuredClone(value); },
     } },
-    userScripts: {
-      getScripts: async () => {
+    scripting: {
+      getRegisteredContentScripts: async () => {
         if (!scriptsAvailable) throw new Error('scripts unavailable');
         return [...registrations.values()];
       },
-      register: async entries => {
+      registerContentScripts: async entries => {
         if (registrationFails) throw new Error('script registration interrupted');
         for (const entry of entries) registrations.set(entry.id, entry);
       },
-      update: async entries => {
+      updateContentScripts: async entries => {
         for (const entry of entries) registrations.set(entry.id, entry);
       },
-      unregister: async ({ ids }) => {
+      unregisterContentScripts: async ({ ids }) => {
         for (const id of ids) registrations.delete(id);
       },
     },
@@ -136,7 +137,8 @@ test('startup restores only saved timezones with host access and preserves legac
   h.loseHostAccess(deniedHost);
 
   await h.makeController().recover();
-  assert.ok(h.registered(host), 'the saved host should be registered again');
+  assert.deepEqual(h.registered(host)?.js, ['timezones/Asia--Tokyo.js'], 'the saved host should be registered again');
+  assert.equal(h.registered(host)?.allFrames, false, 'restoring the saved host cannot widen its scope');
   assert.equal(h.registered(deniedHost), undefined);
   assert.ok(h.registered(legacyHost), 'unmigrated registration is outside reconciliation');
 });
@@ -153,7 +155,7 @@ test('an accepted timezone registration interrupted after persistence is retried
   assert.equal(h.snapshot().pending, false);
 });
 
-test('deleting both settings still clears language when user scripts cannot be read', async () => {
+test('deleting both settings still clears language when packaged registrations cannot be read', async () => {
   const h = setup();
   await h.command('saveProfile', { profile: language });
   await h.command('setSiteTimezone', { host, mode: 'manual', timezone: 'Asia/Tokyo' });

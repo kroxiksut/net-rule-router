@@ -125,6 +125,7 @@ pub struct ActivationCoordinator {
     served_sids: Option<crate::per_sid_orchestrator::ServedSidsFn>,
     activation_gate: gate::ActivationGate,
     managed_policy_gate: gate::ActivationGate,
+    managed_dns: crate::managed_policy_transition::ManagedDnsAuthority,
     activation_wait: std::time::Duration,
 }
 
@@ -197,8 +198,21 @@ impl ActivationCoordinator {
             served_sids: None,
             activation_gate: gate::ActivationGate::default(),
             managed_policy_gate: gate::ActivationGate::default(),
+            managed_dns: crate::managed_policy_transition::ManagedDnsAuthority::default(),
             activation_wait: gate::ACTIVATION_GATE_WAIT,
         }
+    }
+
+    pub(crate) fn managed_dns_for(
+        &self,
+        connection: &Arc<Mutex<Connection>>,
+    ) -> Option<crate::managed_policy_transition::ManagedDnsAuthority> {
+        self.uses_managed_policy_state(connection)
+            .then(|| self.managed_dns.clone())
+    }
+
+    pub(crate) fn uses_managed_policy_state(&self, connection: &Arc<Mutex<Connection>>) -> bool {
+        Arc::ptr_eq(&self.conn, connection)
     }
 
     pub(crate) fn begin_managed_policy_write(
@@ -207,6 +221,59 @@ impl ActivationCoordinator {
         self.managed_policy_gate
             .enter(self.activation_wait)
             .ok_or(PolicyError::ActivationBusy)
+    }
+
+    /// An inactive selection confers no authority. Never switch modes or
+    /// change a live owner through this path, even after a concurrent edit.
+    pub(crate) fn select_inactive_managed_owner(
+        &self,
+        caller: &crate::ipc::IpcRequestContext,
+        expected: &ManagedPolicySnapshot,
+        next: &ManagedPolicyConfiguration,
+        verify: impl FnOnce(&nrr_domain::user_principal::UserPrincipal) -> Result<(), String>,
+    ) -> Result<
+        crate::managed_policy_transition::TransitionOutcome,
+        crate::managed_policy_transition::TransitionError,
+    > {
+        use crate::managed_policy_transition::{TransitionError, TransitionOutcome};
+        if !caller.caller_is_elevated
+            || !caller
+                .caller_principal
+                .as_ref()
+                .is_some_and(|p| p.has_valid_os_user_key())
+            || expected.enabled()
+            || next.enabled()
+        {
+            return Err(TransitionError::Unauthorized);
+        }
+        // Account lookup may block. Do not retain database or writer locks.
+        // A later activation must revalidate even a previously accepted owner.
+        if let Some(owner) = next.selected_owner() {
+            verify(owner).map_err(TransitionError::Precondition)?;
+        }
+        let Ok(_policy_write) = self.begin_managed_policy_write() else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let Some(_activation) = self.activation_gate.enter(self.activation_wait) else {
+            return Ok(TransitionOutcome::Busy);
+        };
+        let conn = lock_state(&self.conn);
+        let current = crate::managed_policy_authority::load_for_write(&conn)
+            .map_err(TransitionError::Journal)?;
+        if &current != expected {
+            return Ok(TransitionOutcome::StalePolicy);
+        }
+        if current.configuration() == next {
+            return Ok(TransitionOutcome::Unchanged);
+        }
+        let updated = nrr_storage::managed_policy::ManagedPolicyRepository::new(&conn)
+            .compare_and_set(expected, next, crate::timed_window::now_ms())
+            .map_err(|error| TransitionError::Journal(error.to_string()))?;
+        Ok(if updated {
+            TransitionOutcome::Applied
+        } else {
+            TransitionOutcome::StalePolicy
+        })
     }
 
     /// Run a managed-policy transition under the same gates as rule writers.
@@ -240,6 +307,7 @@ impl ActivationCoordinator {
             .guard_managed_mode_readiness()
             .map_err(|error| TransitionError::Precondition(error.to_string()))?;
         crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+            .with_dns(self.managed_dns.clone())
             .change(administrator, expected, next, now_ms)
     }
 
@@ -265,6 +333,7 @@ impl ActivationCoordinator {
             .guard_managed_mode_readiness()
             .map_err(|error| TransitionError::Precondition(error.to_string()))?;
         crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+            .with_dns(self.managed_dns.clone())
             .recover(now_ms)
     }
 

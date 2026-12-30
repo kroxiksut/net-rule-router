@@ -76,6 +76,20 @@ fn negotiate_as(
     io: &mut (impl Read + Write),
     kind: ContractNegotiateClientKind,
 ) -> Result<(), &'static str> {
+    negotiate_with_denial(io, kind, "ipc-handshake-access-denied")
+}
+
+fn negotiate_security_read(io: &mut (impl Read + Write)) -> Result<(), &'static str> {
+    // Only a matching refusal from the service is an authorization decision.
+    // A local pipe read can independently fail with Win32 ERROR_ACCESS_DENIED.
+    negotiate_with_denial(io, ContractNegotiateClientKind::Ctl, "access-denied")
+}
+
+fn negotiate_with_denial(
+    io: &mut (impl Read + Write),
+    kind: ContractNegotiateClientKind,
+    denial: &'static str,
+) -> Result<(), &'static str> {
     let request = build_contract_negotiate_as(CLIENT_PROTOCOL_VERSION, kind);
     write_frame(io, &request).map_err(|_| "ipc-handshake-write")?;
     let response: Value = read_frame(io).map_err(handshake_read_error)?;
@@ -88,9 +102,7 @@ fn negotiate_as(
                 .pointer("/error/code")
                 .and_then(|value| serde_json::from_value::<IpcErrorCode>(value.clone()).ok());
             return Err(match code {
-                Some(IpcErrorCode::Forbidden | IpcErrorCode::Unauthorized) => {
-                    "ipc-handshake-access-denied"
-                }
+                Some(IpcErrorCode::Forbidden | IpcErrorCode::Unauthorized) => denial,
                 Some(IpcErrorCode::InvalidVersion) => "ipc-handshake-version",
                 _ => "ipc-handshake-rejected",
             });
@@ -276,10 +288,17 @@ fn diagnostic_events(
     )
 }
 
+fn negotiate_security_observation(io: &mut (impl Read + Write)) -> Result<(), DnsObservationError> {
+    negotiate_security_read(io).map_err(|error| match error {
+        "access-denied" => DnsObservationError::Denied,
+        _ => DnsObservationError::Unavailable,
+    })
+}
+
 fn security_summary(
     io: &mut (impl Read + Write),
 ) -> Result<CtlSecuritySummaryResponse, DnsObservationError> {
-    negotiate(io).ok_or(DnsObservationError::Unavailable)?;
+    negotiate_security_observation(io)?;
     exchange_reply(
         io,
         IpcOperationName::CtlSecuritySummary,
@@ -291,7 +310,7 @@ fn security_summary(
 fn security_alerts(
     io: &mut (impl Read + Write),
 ) -> Result<CtlSecurityAlertsResponse, DnsObservationError> {
-    negotiate(io).ok_or(DnsObservationError::Unavailable)?;
+    negotiate_security_observation(io)?;
     exchange_reply(
         io,
         IpcOperationName::CtlSecurityAlertsList,
@@ -304,7 +323,7 @@ fn security_ack_preview(
     io: &mut (impl Read + Write),
     request: CtlSecurityAckRequest,
 ) -> Result<CtlSecurityAckPreview, &'static str> {
-    negotiate_preview(io)?;
+    negotiate_security_read(io)?;
     let payload = serde_json::to_value(request).map_err(|_| "preview-unavailable")?;
     const ID: &str = "ctl-security-preview-1";
     write_frame(
@@ -1155,6 +1174,49 @@ mod tests {
         Exchange {
             incoming: Cursor::new(bytes),
             outgoing: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn security_reads_preserve_denial_only_for_a_matching_negative_handshake() {
+        for (id, ok, code, denied) in [
+            ("handshake-1", Some(false), "forbidden", true),
+            ("handshake-1", Some(false), "unauthorized", true),
+            ("other", Some(false), "forbidden", false),
+            ("handshake-1", None, "forbidden", false),
+            ("handshake-1", Some(false), "internal", false),
+        ] {
+            let make_io = || {
+                let mut reply = Vec::new();
+                write_frame(
+                    &mut reply,
+                    &serde_json::json!({
+                        "request-id": id, "ok": ok,
+                        "error": {"code": code, "message": "private detail"}
+                    }),
+                )
+                .expect("handshake");
+                Exchange {
+                    incoming: Cursor::new(reply),
+                    outgoing: Vec::new(),
+                }
+            };
+            let expected = if denied {
+                DnsObservationError::Denied
+            } else {
+                DnsObservationError::Unavailable
+            };
+            assert_eq!(security_summary(&mut make_io()).err(), Some(expected));
+            assert_eq!(security_alerts(&mut make_io()).err(), Some(expected));
+            let mut io = make_io();
+            let request = CtlSecurityAckRequest {
+                alert_id: "fixture".into(),
+            };
+            let error = security_ack_preview(&mut io, request).err();
+            assert_eq!(error == Some("access-denied"), denied);
+            let mut sent = Cursor::new(io.outgoing);
+            let _: Value = read_frame(&mut sent).expect("handshake only");
+            assert_eq!(sent.position() as usize, sent.get_ref().len());
         }
     }
 

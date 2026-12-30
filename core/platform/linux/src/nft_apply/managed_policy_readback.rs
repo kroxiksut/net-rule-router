@@ -1,9 +1,19 @@
 //! Strict, read-only comparison of a bounded ordinary NRR table.
 
-use serde_json::{json, Value};
+use nrr_platform_api::own_traffic::OWN_TRAFFIC_MARK;
+use serde_json::{json, Map, Value};
 
 use super::{render_batch_with, DropReporting};
-use crate::nft_ir::{NftMatch, NftRuleset, NftVerdict};
+use crate::nft_ir::{NftMatch, NftRule, NftRuleset, NftVerdict};
+
+#[cfg(target_os = "linux")]
+use super::{managed_hold_context::HoldMutation, NftApplyError, NftManagedHoldBinding};
+#[cfg(target_os = "linux")]
+use crate::nft_managed_hold::NftManagedHoldPlan;
+#[cfg(target_os = "linux")]
+use nrr_platform_api::enforcement::{
+    AppScope, Coverage, EgressConstraint, EnforcementPlan, PrincipalScope, UserPrincipal,
+};
 
 const MAX_RULES: usize = 4096;
 const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
@@ -39,23 +49,11 @@ fn expected_objects(ruleset: &NftRuleset) -> Option<Vec<Value>> {
         || ruleset.chain != crate::lower_linux::NRR_CHAIN
         || !ruleset.forward.is_empty()
         || ruleset.rules.len() > MAX_RULES
-        || ruleset.rules.iter().any(|rule| {
-            !matches!(rule.verdict, NftVerdict::Accept | NftVerdict::Drop)
-                || rule.comment.len() > 256
-                || rule.matches.len() != 2
-                || rule.matches.iter().filter(|m| matches!(m, NftMatch::SkUid(1000..=60_000))).count() != 1
-                || rule.matches.iter().filter(|m| matches!(m,
-                    NftMatch::DstV4 { prefix: 32, net } if !net.is_unspecified() && !net.is_loopback() && !net.is_multicast() && !net.is_broadcast() && !net.is_link_local()
-                ) || matches!(m,
-                    NftMatch::DstV6 { prefix: 128, net } if !net.is_unspecified() && !net.is_loopback() && !net.is_multicast() && !net.is_unicast_link_local() && net.to_ipv4_mapped().is_none()
-                )).count() != 1
-                || rule.matches.iter().any(|condition| !matches!(
-                    condition,
-                    NftMatch::SkUid(_)
-                        | NftMatch::DstV4 { prefix: 32, .. }
-                        | NftMatch::DstV6 { prefix: 128, .. }
-                ))
-        })
+        || ruleset
+            .rules
+            .iter()
+            .enumerate()
+            .any(|(index, rule)| !(static_host_rule(rule) || index == 0 && own_traffic(rule)))
     {
         return None;
     }
@@ -114,6 +112,8 @@ fn expected_objects(ruleset: &NftRuleset) -> Option<Vec<Value>> {
                 if chain.is_none() || body.get("chain")?.as_str()? != ruleset.chain {
                     return None;
                 }
+                let mut body = body.as_object()?.clone();
+                normalize_conntrack(&mut body);
                 rules.push(json!({ "rule": body }));
             }
             _ => return None,
@@ -122,6 +122,79 @@ fn expected_objects(ruleset: &NftRuleset) -> Option<Vec<Value>> {
     let mut objects = vec![table?, chain?];
     objects.extend(rules);
     Some(objects)
+}
+
+fn own_traffic(rule: &NftRule) -> bool {
+    rule.matches == [NftMatch::Mark(OWN_TRAFFIC_MARK)]
+        && rule.verdict == NftVerdict::Accept
+        && rule.comment == "own-traffic"
+}
+
+fn static_host_rule(rule: &NftRule) -> bool {
+    let [NftMatch::SkUid(1000..=60_000), destination] = rule.matches.as_slice() else {
+        return false;
+    };
+    rule.comment.len() <= 256
+        && match destination {
+            NftMatch::DstV4 { prefix: 32, net } => {
+                !net.is_unspecified()
+                    && !net.is_loopback()
+                    && !net.is_multicast()
+                    && !net.is_broadcast()
+                    && !net.is_link_local()
+            }
+            NftMatch::DstV6 { prefix: 128, net } => {
+                !net.is_unspecified()
+                    && !net.is_loopback()
+                    && !net.is_multicast()
+                    && !net.is_unicast_link_local()
+                    && net.to_ipv4_mapped().is_none()
+            }
+            _ => false,
+        }
+}
+
+/// `nft list` may project the named conntrack states as their numeric flags
+/// and include bits of the OR operand in the AND mask. Preserve every other
+/// part of the expression and compare the effective mask in both forms.
+fn normalize_conntrack(rule: &mut Map<String, Value>) {
+    let Some(expressions) = rule.get_mut("expr").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let named_states = json!({"match": {
+        "left": {"ct": {"key": "state"}},
+        "op": "in",
+        "right": ["established", "related"]
+    }});
+    let conntrack_mark = json!({"ct": {"key": "mark"}});
+    for expression in expressions {
+        if *expression == named_states {
+            expression["match"]["right"] = json!([2, 4]);
+        }
+        if expression.pointer("/mangle/key") != Some(&conntrack_mark) {
+            continue;
+        }
+        let Some([masked_mark, generation]) = expression
+            .pointer_mut("/mangle/value/|")
+            .and_then(Value::as_array_mut)
+            .map(Vec::as_mut_slice)
+        else {
+            continue;
+        };
+        let Some([mark, mask]) = masked_mark
+            .get_mut("&")
+            .and_then(Value::as_array_mut)
+            .map(Vec::as_mut_slice)
+        else {
+            continue;
+        };
+        let (Some(bits), Some(generation)) = (mask.as_u64(), generation.as_u64()) else {
+            continue;
+        };
+        if *mark == conntrack_mark && u32::try_from(bits | generation).is_ok() {
+            *mask = json!(bits & !generation);
+        }
+    }
 }
 
 fn listed_objects(listing: &Value) -> Option<Vec<Value>> {
@@ -158,6 +231,9 @@ fn listed_objects(listing: &Value) -> Option<Vec<Value>> {
         if !handles.insert((kind.clone(), handle)) {
             return None;
         }
+        if kind == "rule" {
+            normalize_conntrack(&mut body);
+        }
         objects.push(json!({ (kind): body }));
     }
     Some(objects)
@@ -185,6 +261,77 @@ impl super::NftCliEnforcement {
             return Err(rejected());
         }
         Ok(())
+    }
+
+    /// Read the exact, silent table for the pinned plans while the same
+    /// hold instance is present in the bound namespace. This observes
+    /// filters only. The caller still needs route, DNS, and startup evidence.
+    pub fn inspect_managed_plans_while_held(
+        &self,
+        plans: &[EnforcementPlan],
+        hold: &NftManagedHoldPlan,
+        binding: &NftManagedHoldBinding,
+    ) -> Result<(), NftApplyError> {
+        let ruleset = lower_managed_plans(plans)?;
+        let observation = HoldMutation::begin(binding)?;
+        let held = self
+            .inspect_managed_hold(hold)?
+            .ok_or_else(|| NftApplyError::Rejected {
+                detail: "managed hold is absent".into(),
+            })?;
+        observation.verify()?;
+        self.inspect_managed_policy(&ruleset)?;
+        if self.inspect_managed_hold(hold)?.as_ref() != Some(&held) {
+            return Err(NftApplyError::Rejected {
+                detail: "managed hold changed during policy readback".into(),
+            });
+        }
+        observation.verify()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lower_managed_plans(plans: &[EnforcementPlan]) -> Result<NftRuleset, NftApplyError> {
+    use std::collections::BTreeSet;
+
+    let unsupported = || NftApplyError::Rejected {
+        detail: "managed policy needs complete static Linux UID and host plans".into(),
+    };
+    if plans.is_empty()
+        || plans.len() > MAX_RULES
+        || plans
+            .iter()
+            .fold(0usize, |total, plan| total.saturating_add(plan.flows.len()))
+            > MAX_RULES
+    {
+        return Err(unsupported());
+    }
+    let mut subjects = BTreeSet::new();
+    for plan in plans {
+        let uid = plan
+            .principal
+            .as_unix_uid()
+            .filter(|&uid| (1000..=60_000).contains(&uid))
+            .ok_or_else(unsupported)?;
+        if plan.principal != UserPrincipal::from_linux_uid(uid)
+            || !subjects.insert(uid)
+            || !plan.routes.is_empty()
+            || !plan.policy_rules.is_empty()
+            || plan.flows.iter().any(|flow| {
+                !matches!(&flow.principal, PrincipalScope::User(user) if *user == plan.principal)
+                    || flow.app != AppScope::Any
+                    || flow.egress != EgressConstraint::Any
+                    || flow.coverage != Coverage::AllPackets
+            })
+        {
+            return Err(unsupported());
+        }
+    }
+    let lowered = crate::lower_linux::lower_plans(plans, &Default::default());
+    if lowered.unsupported.is_empty() {
+        Ok(lowered.ruleset)
+    } else {
+        Err(unsupported())
     }
 }
 
@@ -233,6 +380,114 @@ mod tests {
         };
         let listing = expected_managed_listing(&other).expect("fixture");
         assert!(!matches_managed_policy_listing(&expected, &listing));
+    }
+
+    fn plans_for_two_users() -> [nrr_platform_api::enforcement::EnforcementPlan; 2] {
+        use nrr_platform_api::enforcement::{
+            AppScope, Coverage, DstMatch, EgressConstraint, EnforcementPlan, FlowMatch, FlowRule,
+            Precedence, PrecedenceClass, PrincipalScope, UserPrincipal, Verdict,
+        };
+
+        [1001, 1002].map(|uid| {
+            let principal = UserPrincipal::from_linux_uid(uid);
+            EnforcementPlan {
+                principal: principal.clone(),
+                flows: vec![FlowRule {
+                    verdict: Verdict::Block,
+                    precedence: Precedence {
+                        class: PrecedenceClass::HardBlock,
+                        ordinal: 1,
+                    },
+                    flow: FlowMatch {
+                        dst: DstMatch::HostV4([192, 0, 2, 1].into()),
+                        dst_port: None,
+                        protocol: None,
+                    },
+                    principal: PrincipalScope::User(principal),
+                    app: AppScope::Any,
+                    egress: EgressConstraint::Any,
+                    coverage: Coverage::AllPackets,
+                    observed_by_program: false,
+                }],
+                routes: vec![],
+                policy_rules: vec![],
+            }
+        })
+    }
+
+    fn lowered_policy_for_two_users() -> NftRuleset {
+        let plans = plans_for_two_users();
+        let lowered = crate::lower_linux::lower_plans(&plans, &Default::default());
+        assert!(lowered.unsupported.is_empty());
+        lowered.ruleset
+    }
+
+    #[test]
+    fn managed_policy_readback_accepts_the_native_lowering_for_two_users() {
+        let ruleset = lowered_policy_for_two_users();
+        let mut listing = expected_managed_listing(&ruleset)
+            .expect("the native rules for both UIDs must be verifiable");
+        assert!(matches_managed_policy_listing(&ruleset, &listing));
+        let second_subject = listing["nftables"]
+            .as_array_mut()
+            .expect("nftables objects")
+            .iter_mut()
+            .filter_map(|row| row.get_mut("rule"))
+            .find(|row| row["expr"][0]["match"]["right"] == 1002)
+            .expect("second subject match");
+        second_subject["expr"][0]["match"]["right"] = json!(1001);
+        assert!(!matches_managed_policy_listing(&ruleset, &listing));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root and a private network namespace with no NRR table"]
+    fn managed_policy_readback_compares_actual_owners_in_the_kernel() {
+        let namespace = std::fs::read_link("/proc/self/ns/net").expect("current namespace");
+        let initial_namespace = std::fs::read_link("/proc/1/ns/net").expect("initial namespace");
+        assert_ne!(
+            namespace, initial_namespace,
+            "must run in an isolated namespace"
+        );
+
+        let cli = super::super::NftCliEnforcement::new();
+        let tables = cli
+            .run(
+                &["-j", "-n", "-a", "list", "tables", "inet"],
+                None,
+                Some(MAX_LISTING_BYTES),
+            )
+            .expect("read namespace tables before installing the test policy");
+        assert!(
+            crate::nft_managed_hold::table_index(&tables).is_some_and(|tables| tables.is_empty()),
+            "must run with no existing inet tables"
+        );
+        let mut ruleset = lowered_policy_for_two_users();
+        let batch = render_batch_with(&ruleset, DropReporting::Silent);
+        cli.apply_json(&super::super::batch_json(&batch).expect("encode rules"))
+            .expect("install into the test namespace");
+        cli.inspect_managed_policy(&ruleset)
+            .expect("read back both users' kernel rules");
+
+        ruleset.rules[2].matches[0] = NftMatch::SkUid(1003);
+        assert!(cli.inspect_managed_policy(&ruleset).is_err());
+
+        let binding = NftManagedHoldBinding::capture().expect("test namespace binding");
+        let hold = NftManagedHoldPlan::new(
+            [7; 32],
+            &[(
+                UserPrincipal::from_linux_uid(1001),
+                "192.0.2.1".parse().expect("address"),
+            )],
+        )
+        .expect("hold plan");
+        assert!(cli
+            .inspect_managed_plans_while_held(&plans_for_two_users(), &hold, &binding)
+            .is_err());
+        cli.create_managed_hold(&hold, &binding)
+            .expect("install the test hold");
+        cli.inspect_managed_plans_while_held(&plans_for_two_users(), &hold, &binding)
+            .expect("match the native plans with protection still held");
     }
 
     #[test]

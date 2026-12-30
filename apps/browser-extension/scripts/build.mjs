@@ -35,7 +35,7 @@ async function writeTimezones(output) {
     await mkdir(join(output, 'regional', subdir), { recursive: true });
     for (const zone of zones) {
       const file = timezoneFile(zone, extended);
-      const body = `${timezoneSource}(location.hostname.toLowerCase().replace(/\\.$/u, ''), ${JSON.stringify(zone)}, null, ${extended});\n`;
+      const body = `${timezoneSource}(${JSON.stringify(zone)}, ${extended});\n`;
       await writeFile(join(output, file), body);
       const regional = `if (${eligible}) (${applyBeforeExpiry.toString()})(${timezoneSource}, ${JSON.stringify(zone)}, ${MAX_ZONE_AGE}, ${extended});\n`;
       await writeFile(join(output, 'regional', file), regional);

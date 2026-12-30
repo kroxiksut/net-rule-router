@@ -294,13 +294,15 @@ fn skipped_restart_plan(leak_guard_armed: bool) -> StopPlan {
 
 /// Carry out [`skipped_restart_plan`] on a machine with no service running.
 /// `true` when everything reachable went.
-fn sweep_after_skipped_restart() -> bool {
+fn sweep_after_skipped_restart(
+    lease: std::sync::Arc<crate::runtime_deps::IndependentCleanupLease>,
+) -> bool {
     // Unknown counts as armed; the plan removes all either way, so the read
     // only documents the input.
     let plan = skipped_restart_plan(true);
     if plan.filters == FilterTeardown::RemoveAll {
         return matches!(
-            crate::runtime_deps::sweep_orphaned_machine_state(),
+            crate::runtime_deps::sweep_orphaned_machine_state_with_lease(Some(lease)),
             crate::runtime_deps::SweepOutcome::Done
         );
     }
@@ -309,6 +311,60 @@ fn sweep_after_skipped_restart() -> bool {
         &nrr_platform_windows::dns_redirect::WindowsSearchList,
     )
     .is_clean()
+}
+
+fn sweep_skipped_restart_with_state(
+    conn: Result<rusqlite::Connection, String>,
+    sweep: impl FnOnce(std::sync::Arc<crate::runtime_deps::IndependentCleanupLease>) -> bool,
+) -> Result<bool, String> {
+    let lease = crate::runtime_deps::IndependentCleanupLease::acquire(conn?)?;
+    Ok(sweep(std::sync::Arc::new(lease)))
+}
+
+fn open_skipped_restart_cleanup_db() -> Result<rusqlite::Connection, String> {
+    use nrr_platform_windows::trusted_location;
+    use rusqlite::OpenFlags;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let topology = nrr_storage::resolve_storage_topology(&StorageProfile::ProductionService)
+        .map_err(|error| error.to_string())?;
+    let path = &topology.state_db_path;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut entry = path.as_os_str().to_os_string();
+        entry.push(suffix);
+        let entry = std::path::PathBuf::from(entry);
+        let metadata = match std::fs::symlink_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect the cleanup state database: {error}"
+                ))
+            }
+        };
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || !trusted_location::owner_is_trusted(&entry)?
+            || trusted_location::untrusted_writer(&entry)?.is_some()
+        {
+            return Err("the cleanup state database or its sidecars are not trusted".into());
+        }
+    }
+
+    // Reserve the existing database without creating or migrating it here.
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| format!("cannot open the existing cleanup state database: {error}"))?;
+    conn.busy_timeout(Duration::from_secs(2))
+        .map_err(|error| error.to_string())?;
+    Ok(conn)
 }
 
 fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmError> {
@@ -448,12 +504,12 @@ fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmE
             wait_hint: SKIPPED_RESTART_SWEEP_HINT,
             process_id: None,
         });
-        if sweep_after_skipped_restart() {
-            eprintln!("nrr-service: what the stopped instance left on the machine was removed");
-        } else {
-            eprintln!(
+        match sweep_skipped_restart_with_state(open_skipped_restart_cleanup_db(), sweep_after_skipped_restart) {
+            Ok(true) => eprintln!("nrr-service: what the stopped instance left on the machine was removed"),
+            Ok(false) => eprintln!(
                 "nrr-service: what the stopped instance left could not all be removed; run `nrr-cli reset-network --confirm` or reboot"
-            );
+            ),
+            Err(reason) => eprintln!("nrr-service: skipped restart did not run network cleanup: {reason}"),
         }
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -823,6 +879,84 @@ mod tests {
         assert_eq!(start_path(true, true), StartPath::DataTreeRefused);
         assert_eq!(start_path(false, true), StartPath::StayStopped);
         assert_eq!(start_path(false, false), StartPath::Run);
+    }
+
+    #[test]
+    fn managed_skipped_restart_never_sweeps_without_a_known_disabled_policy() {
+        use nrr_domain::{
+            managed_policy::ManagedPolicyConfiguration, user_principal::UserPrincipal,
+        };
+        use nrr_storage::{
+            managed_policy::ManagedPolicyRepository,
+            managed_policy_transition::{
+                BeginManagedPolicyTransition, ManagedPolicyTransitionRepository,
+                ManagedTransitionManifest, ManagedTransitionSubject,
+            },
+            migration::SqliteMigrationRunner,
+            repository::MigrationRunner,
+        };
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let path = directory.path().join("state.sqlite");
+        let runner =
+            SqliteMigrationRunner::for_state_db(rusqlite::Connection::open(&path).expect("db"));
+        runner.run_pending_migrations().expect("migrate");
+        let conn = runner.into_connection();
+        let open = || rusqlite::Connection::open(&path).map_err(|error| error.to_string());
+        assert_eq!(sweep_skipped_restart_with_state(open(), |_| true), Ok(true));
+        assert!(sweep_skipped_restart_with_state(
+            Err("missing state database".into()),
+            |_| panic!("swept without state database")
+        )
+        .is_err());
+
+        let mut late_worker_lease = None;
+        assert_eq!(
+            sweep_skipped_restart_with_state(open(), |lease| {
+                late_worker_lease = Some(lease);
+                false
+            }),
+            Ok(false)
+        );
+        conn.busy_timeout(Duration::ZERO).expect("no retry");
+        assert!(
+            conn.execute_batch("BEGIN IMMEDIATE").is_err(),
+            "late WFP worker must still exclude a managed writer"
+        );
+        drop(late_worker_lease);
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+            .expect("released after worker exit");
+
+        let owner = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("owner");
+        let enabled = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("enabled");
+        let initial = ManagedPolicyRepository::new(&conn).get().expect("policy");
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let manifest = ManagedTransitionManifest::new(
+            "test-v1".into(),
+            vec![ManagedTransitionSubject {
+                principal: owner.clone(),
+                previous_plan: vec![1],
+                proposed_plan: vec![2],
+            }],
+        )
+        .expect("manifest");
+        assert!(matches!(
+            journal
+                .prepare_bound(&owner, &initial, &enabled, &manifest, [7; 32], 1)
+                .expect("prepare"),
+            BeginManagedPolicyTransition::Prepared(_)
+        ));
+        let pending = journal.recovery_state().expect("pending");
+        assert!(sweep_skipped_restart_with_state(open(), |_| panic!(
+            "swept during a pending managed transition"
+        ))
+        .is_err());
+        assert_eq!(
+            ManagedPolicyTransitionRepository::new(&conn)
+                .recovery_state()
+                .expect("state"),
+            pending
+        );
     }
 
     /// Every control the handler branches on has to be advertised too — an

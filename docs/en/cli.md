@@ -86,8 +86,6 @@ Flags:
 
 ## Exit codes
 
-During IPC negotiation, `ipc-handshake-access-denied` identifies a matching authorization refusal and `ipc-handshake-version` identifies a version mismatch. Unrecognized refusals remain `ipc-handshake-rejected`; malformed or mismatched responses return `ipc-handshake-response`. The client does not print the service's free-form error message.
-
 The exit code is the one part of the output a script may depend on. It is the same set on every operating system.
 
 | Code | Meaning |
@@ -117,12 +115,16 @@ Automation of routing policy is out of scope for this console by design. Keeping
 
 ## Structured local diagnostics with `nrr-ctl` (development)
 
+For `security status`, `security alerts` and `security ack-preview`, an explicit authorization refusal from the service during IPC negotiation returns `access-denied` and exit code 3. The client checks the response ID and recognizes only known refusal codes. A pipe read error, a reply to another request or a version mismatch cannot establish that the service denied access. If the summary is unavailable, compare the client and installed service versions. The `status` command can confirm that a service is running even when that version lacks `security status`.
+
+For commands with detailed negotiation errors, `ipc-handshake-access-denied` can also indicate a local Windows pipe access error. The code `ipc-handshake-version` indicates a version mismatch, `ipc-handshake-rejected` an unrecognized refusal, and `ipc-handshake-response` a malformed or mismatched response. The client does not print the service's free-form error message.
+
 The separate `nrr-ctl` client provides a versioned JSON interface for a matching development build of the service. Run it under the current user account. Its currently implemented operations are:
 
 | Command | Result |
 |---|---|
 | `nrr-ctl status` | Service registration and run state reported by the service manager. |
-| `nrr-ctl security status` | A restricted summary of alert availability and audit verification for the calling user. |
+| `nrr-ctl security status` | A summary of alert availability and audit verification for the calling user. `active-alert-count` includes open alerts that have already been acknowledged. Alerts belonging to other users appear as one entry. Use the administrative `security alerts` list to select an alert. |
 | `nrr-ctl security alerts` | Active machine-wide security alerts; requires an elevated administrator. An empty list does not verify store integrity or authorize changes; audit verification remains unknown. |
 | `nrr-ctl security ack-preview <alert-id>` | Review a rollback alert and the complete active rule books it would accept. Requires administrator rights. |
 | `nrr-ctl security ack-confirm` | Confirm the reviewed alert with the one-use token on standard input. A changed rule set or inactive alert is refused. |
@@ -172,10 +174,22 @@ Review the returned proposal before confirming it. Confirmation reads its token 
 
 For an explicitly isolated test profile, `scripts/nrr-ctl-acceptance.py --help` describes the acceptance run and guarded recovery. It requires two reconstructible bindings, a third usable unassigned test adapter and a committed caller-owned rule book. `book_source` distinguishes `caller`, `baseline`, `managed`, `applying` and `unknown`; an older service without this information is treated as unknown. Deleting a temporary rule cannot restore inheritance of a baseline book, so the script refuses those profiles before making changes. The script checks the DNS result and verifies the original policy and rule fingerprints after restoring its temporary changes. Keep the private recovery journal until restoration is verified. Journals from earlier versions require manual review. This control-plane test does not establish packet enforcement.
 
+The saved name of each connection must match `assignment_name`. On Windows the service may also record the same MAC address as `win-mac:XX-XX-XX-XX-XX-XX`. The runner accepts a single alias in this form only when it exactly matches the stable MAC address. If the service records it asynchronously, the runner polls the policy for up to eight seconds without repeating the assignment. Restoration requires the original full policy fingerprint.
+
 Use `--preflight` in place of `--journal` to check the same prerequisites without changing policy or writing a journal. Supply the trusted absolute `--ctl` path, `--hostname`, `--adapter-id` and `--confirm-isolated-test` as for the acceptance run. This starts a DNS observation and reads a connection preview. `preflight-ready` does not confirm an alert, apply a rule or verify enforcement.
+
+For an empty rulebook, preflight checks that deleting the temporary rule would restore the original bytes. A different schema version or extra JSON whitespace changes the fingerprint even when both lists are empty. If this check fails, use a separate test profile with a canonical empty book. Leave the original book intact.
 
 For a live rollback-alert check, use an isolated test profile with an independently identified active alert. An ordinary user should be denied `security alerts` and `security ack-preview`. An elevated administrator can list alerts, select the exact rollback alert and inspect the complete `active-rules` returned by `security ack-preview <alert-id>`. Keep the response private. Only after reviewing those books may the administrator pass its `confirmation-token` to `security ack-confirm` on standard input. If the result is unknown, do not repeat the confirmation blindly. Read the current alerts and the audit trail before deciding how to proceed. An empty alert list alone does not prove that the audit chain is intact.
 
 `security ack-confirm` returns exit code 5 with `confirmation-rejected` when the service rejects the confirmation, `operation-failed` when the reported operation failed, or `confirmation-result-unknown` when completion cannot be established. Treat the token as single-use. After a failure or unknown result, inspect the current alert and audit state before obtaining a fresh preview and deciding whether to confirm again.
 
 For an administrative rollback acknowledgement, the service records preparation before changing the alert state and records completion after the state is saved. An interruption can leave a saved acknowledgement with only the preparation record. In that case, inspect the persisted alert and audit records before taking further action.
+
+### Why a Linux administrator may receive `access-denied`
+
+To list alerts, the service checks both the caller's UID and the client profile. If the service cannot read the `nrr-ctl` process's `/proc/<pid>/exe` link, it cannot verify that profile. It may reject protocol negotiation before reading any alerts. Exit code 3 alone does not identify the stage that failed.
+
+In an isolated test environment, check whether the service can identify the client process. Reading the link in the opposite direction does not establish this. Within the same user namespace, compare the client's permitted capabilities (`CapPrm`) with the service's effective capabilities (`CapEff`). Even with matching UIDs, extra client capabilities can prevent the service from reading the link. Keep profile verification enabled and avoid granting the service extra privileges for the test.
+
+For a control run in rootless Podman, run the test client as container UID 0 in a separate systemd unit with `NoNewPrivileges=yes`. Limit its `CapabilityBoundingSet` to capabilities already available to both the client and the service. Start with the read-only `security alerts` command. Separately verify that an ordinary user still receives a denial.

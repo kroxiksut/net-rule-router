@@ -3,7 +3,7 @@
 //!
 //! Backs the route-table operations on `WindowsApiPort`:
 //! - `get_ip_forward_table` — enumerate all routes, IPv4 and IPv6
-//! - `observe_unbound_route` — observe the current unconstrained egress interface
+//! - `observe_unbound_route` — observe the current unconstrained route and source
 //! - `create_ip_forward_entry` — add one route
 //! - `delete_ip_forward_entry` — remove one route
 //!
@@ -41,13 +41,13 @@ use std::num::{NonZeroU32, NonZeroU64};
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
-    GetBestInterfaceEx, GetIpForwardTable2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
-    MIB_IPFORWARD_TABLE2,
+    GetBestInterfaceEx, GetBestRoute2, GetIpForwardTable2, GetUnicastIpAddressEntry,
+    InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN,
-    SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
+    IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
 };
 
 use nrr_platform_api::own_route_writes::{process_route_writes, OwnRouteWrites, RouteChangeKey};
@@ -61,6 +61,8 @@ const CREATE_OP: &str = "CreateIpForwardEntry2";
 const DELETE_OP: &str = "DeleteIpForwardEntry2";
 const LUID_OP: &str = "ConvertInterfaceIndexToLuid";
 const BEST_INTERFACE_OP: &str = "GetBestInterfaceEx";
+const BEST_ROUTE_OP: &str = "GetBestRoute2";
+const SOURCE_ADDRESS_OP: &str = "GetUnicastIpAddressEntry";
 
 fn observe_consistent_route(
     mut query: impl FnMut() -> Result<WindowsUnboundRouteObservation, PlatformError>,
@@ -68,8 +70,8 @@ fn observe_consistent_route(
     let first = query()?;
     if query()? != first {
         return Err(PlatformError::Transient {
-            operation: BEST_INTERFACE_OP,
-            detail: "Windows changed the selected interface during the route observation".into(),
+            operation: BEST_ROUTE_OP,
+            detail: "Windows changed the selected route or source during observation".into(),
         });
     }
     Ok(first)
@@ -80,21 +82,29 @@ fn observe_consistent_route(
 pub fn observe_unbound_route(
     destination: IpAddr,
 ) -> Result<WindowsUnboundRouteObservation, PlatformError> {
-    let requires_scope = match destination {
-        IpAddr::V4(ip) => ip.is_broadcast(),
-        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
-    };
-    if requires_scope || destination.is_unspecified() || destination.is_multicast() {
+    if !is_unicast_address(destination)
+        || matches!(destination, IpAddr::V6(ip) if ip.is_unicast_link_local())
+    {
         return Err(PlatformError::NotSupported {
             reason: "unbound route observation requires an ordinary unicast destination",
         });
     }
 
     let address = inet_from_ip(destination);
-    observe_consistent_route(|| sample_unbound_route(&address))
+    observe_consistent_route(|| sample_unbound_route(destination, &address))
+}
+
+fn is_unicast_address(address: IpAddr) -> bool {
+    !address.is_unspecified()
+        && !address.is_multicast()
+        && match address {
+            IpAddr::V4(ip) => !ip.is_broadcast(),
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().is_none(),
+        }
 }
 
 fn sample_unbound_route(
+    destination: IpAddr,
     address: &SOCKADDR_INET,
 ) -> Result<WindowsUnboundRouteObservation, PlatformError> {
     let mut index = 0;
@@ -118,10 +128,139 @@ fn sample_unbound_route(
             detail: "Windows reported an unspecified interface LUID".into(),
         }
     })?;
+
+    let luid = NET_LUID_LH {
+        Value: interface_luid.get(),
+    };
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: all pointers are valid for this synchronous call. The interface
+    // has just been resolved and the destination has a family-specific address.
+    let status = unsafe {
+        GetBestRoute2(
+            Some(std::ptr::from_ref(&luid)),
+            interface_index.get(),
+            None,
+            address,
+            0,
+            &mut row,
+            &mut source,
+        )
+    };
+    if status != NO_ERROR {
+        return Err(PlatformError::Win32 {
+            operation: BEST_ROUTE_OP,
+            code: status.0,
+            message: format!("{BEST_ROUTE_OP} returned 0x{:08X}", status.0),
+        });
+    }
+    let observed =
+        decode_selected_route(destination, interface_index, interface_luid, &row, &source)?;
+
+    let mut assigned = MIB_UNICASTIPADDRESS_ROW {
+        Address: source,
+        InterfaceLuid: luid,
+        InterfaceIndex: interface_index.get(),
+        ..Default::default()
+    };
+    // SAFETY: the initialized row contains a verified source family and
+    // interface identity, and stays writable through the synchronous lookup.
+    let status = unsafe { GetUnicastIpAddressEntry(&mut assigned) };
+    if status != NO_ERROR {
+        return Err(PlatformError::Win32 {
+            operation: SOURCE_ADDRESS_OP,
+            code: status.0,
+            message: format!("{SOURCE_ADDRESS_OP} returned 0x{:08X}", status.0),
+        });
+    }
+    verify_source_assignment(&assigned, &observed)?;
+    Ok(observed)
+}
+
+fn decode_selected_route(
+    destination: IpAddr,
+    interface_index: NonZeroU32,
+    interface_luid: NonZeroU64,
+    row: &MIB_IPFORWARD_ROW2,
+    source: &SOCKADDR_INET,
+) -> Result<WindowsUnboundRouteObservation, PlatformError> {
+    // SAFETY: `Value` is the integer view of all bits of `NET_LUID_LH`.
+    let row_luid = unsafe { row.InterfaceLuid.Value };
+    if row.InterfaceIndex != interface_index.get() || row_luid != interface_luid.get() {
+        return Err(PlatformError::Transient {
+            operation: BEST_ROUTE_OP,
+            detail: "Windows returned a different route interface".into(),
+        });
+    }
+    let route = decode_row(row)
+        .filter(|route| prefix_covers(route, destination))
+        .ok_or_else(|| PlatformError::Transient {
+            operation: BEST_ROUTE_OP,
+            detail: "Windows returned a route outside the destination prefix or family".into(),
+        })?;
+    let source = read_ip_from_inet(source)
+        .filter(|source| source.is_ipv4() == destination.is_ipv4() && is_unicast_address(*source))
+        .ok_or_else(|| PlatformError::Transient {
+            operation: BEST_ROUTE_OP,
+            detail: "Windows did not return a usable source in the destination family".into(),
+        })?;
+    let next_hop = (!route.next_hop.is_unspecified()).then_some(route.next_hop);
+    if next_hop.is_some_and(|hop| !is_unicast_address(hop)) {
+        return Err(PlatformError::Transient {
+            operation: BEST_ROUTE_OP,
+            detail: "Windows returned a next hop that is not unicast".into(),
+        });
+    }
+    let next_hop_scope_id = if matches!(next_hop, Some(IpAddr::V6(_))) {
+        // SAFETY: `decode_row` checked the IPv6 family in the union, and
+        // `sin6_scope_id` is the integer view of the scope union.
+        NonZeroU32::new(unsafe { row.NextHop.Ipv6.Anonymous.sin6_scope_id })
+    } else {
+        None
+    };
     Ok(WindowsUnboundRouteObservation {
+        destination,
+        source,
         interface_index,
         interface_luid,
+        route_prefix: (route.destination, route.prefix_length),
+        next_hop,
+        next_hop_scope_id,
+        route_metric: route.metric,
     })
+}
+
+fn prefix_covers(route: &RouteEntry, destination: IpAddr) -> bool {
+    let matching_bits = match (route.destination, destination) {
+        (IpAddr::V4(prefix), IpAddr::V4(ip)) => (u32::from(prefix) ^ u32::from(ip)).leading_zeros(),
+        (IpAddr::V6(prefix), IpAddr::V6(ip)) => {
+            (u128::from(prefix) ^ u128::from(ip)).leading_zeros()
+        }
+        _ => return false,
+    };
+    matching_bits >= u32::from(route.prefix_length)
+}
+
+fn verify_source_assignment(
+    assigned: &MIB_UNICASTIPADDRESS_ROW,
+    observed: &WindowsUnboundRouteObservation,
+) -> Result<(), PlatformError> {
+    // SAFETY: `Value` is the integer view of all bits of `NET_LUID_LH`.
+    let assigned_luid = unsafe { assigned.InterfaceLuid.Value };
+    if assigned.InterfaceIndex != observed.interface_index.get()
+        || assigned_luid != observed.interface_luid.get()
+        || read_ip_from_inet(&assigned.Address) != Some(observed.source)
+        || assigned.DadState != IpDadStatePreferred
+        || assigned.ValidLifetime == 0
+        || assigned.PreferredLifetime == 0
+        || assigned.SkipAsSource.0 != 0
+    {
+        return Err(PlatformError::Transient {
+            operation: SOURCE_ADDRESS_OP,
+            detail: "Windows did not confirm a ready source on the selected interface".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Resolve a Windows `IfIndex` to its interface LUID (`NET_LUID.Value`).
@@ -457,12 +596,20 @@ mod tests {
     use super::*;
     use crate::windows_api::ProductionWindowsApi;
     use nrr_platform_api::route_table::RouteTablePort;
+    use windows::Win32::Foundation::BOOLEAN;
+    use windows::Win32::Networking::WinSock::IpDadStateTentative;
 
     #[test]
-    fn windows_route_observation_rejects_replaced_adapter_or_index() {
+    fn windows_route_observation_rejects_changes_between_reads() {
         let expected = WindowsUnboundRouteObservation {
+            destination: "2001:db8:14::55".parse().expect("destination"),
+            source: "2001:db8:14::3".parse().expect("source"),
             interface_index: NonZeroU32::new(23).expect("interface index"),
             interface_luid: NonZeroU64::new(81).expect("interface LUID"),
+            route_prefix: ("2001:db8:14::".parse().expect("prefix"), 64),
+            next_hop: Some("fe80::1".parse().expect("gateway")),
+            next_hop_scope_id: NonZeroU32::new(23),
+            route_metric: 2,
         };
         assert_eq!(
             observe_consistent_route(|| Ok(expected)).expect("consistent route"),
@@ -477,9 +624,116 @@ mod tests {
                 interface_luid: NonZeroU64::new(82).expect("replacement adapter"),
                 ..expected
             },
+            WindowsUnboundRouteObservation {
+                source: "2001:db8:14::4".parse().expect("different source"),
+                ..expected
+            },
+            WindowsUnboundRouteObservation {
+                route_prefix: (expected.route_prefix.0, 96),
+                ..expected
+            },
+            WindowsUnboundRouteObservation {
+                next_hop: Some("fe80::2".parse().expect("different gateway")),
+                ..expected
+            },
+            WindowsUnboundRouteObservation {
+                next_hop_scope_id: NonZeroU32::new(24),
+                ..expected
+            },
+            WindowsUnboundRouteObservation {
+                route_metric: 3,
+                ..expected
+            },
         ] {
             let mut snapshots = [Ok(expected), Ok(changed)].into_iter();
             assert!(observe_consistent_route(|| snapshots.next().expect("next sample")).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_route_observation_checks_native_prefix_scope_and_source_readiness() {
+        let destination = "2001:db8:14::55".parse().expect("destination");
+        let subnet = "2001:db8:14::".parse().expect("subnet");
+        let gateway = "fe80::1".parse().expect("link-local gateway");
+        let source = "2001:db8:14::3".parse().expect("source");
+        let index = NonZeroU32::new(23).expect("interface index");
+        let luid = NonZeroU64::new(81).expect("interface LUID");
+        let mut row = build_row(
+            &RouteEntry {
+                destination: subnet,
+                prefix_length: 64,
+                next_hop: gateway,
+                interface_index: index.get(),
+                metric: 2,
+                is_ours: false,
+                table: nrr_platform_api::RouteTableRef::Main,
+            },
+            true,
+        );
+        row.InterfaceLuid = NET_LUID_LH { Value: luid.get() };
+        // SAFETY: the fixture gateway was initialized as IPv6.
+        let mut scoped_gateway = unsafe { row.NextHop.Ipv6 };
+        scoped_gateway.Anonymous = SOCKADDR_IN6_0 {
+            sin6_scope_id: index.get(),
+        };
+        row.NextHop.Ipv6 = scoped_gateway;
+        let source_address = inet_from_ip(source);
+        let observed = decode_selected_route(destination, index, luid, &row, &source_address)
+            .expect("matching native route");
+        assert_eq!(observed.route_prefix, (subnet, 64));
+        assert_eq!(observed.next_hop, Some(gateway));
+        assert_eq!(observed.next_hop_scope_id, Some(index));
+        assert_eq!(observed.route_metric, 2);
+
+        let different_destination = "2001:db8:15::55".parse().expect("outside the prefix");
+        assert!(
+            decode_selected_route(different_destination, index, luid, &row, &source_address)
+                .is_err()
+        );
+        let wrong_family = inet_from_ip(Ipv4Addr::LOCALHOST.into());
+        assert!(decode_selected_route(destination, index, luid, &row, &wrong_family).is_err());
+
+        let ready = MIB_UNICASTIPADDRESS_ROW {
+            Address: source_address,
+            InterfaceLuid: NET_LUID_LH { Value: luid.get() },
+            InterfaceIndex: index.get(),
+            DadState: IpDadStatePreferred,
+            ValidLifetime: 10,
+            PreferredLifetime: 5,
+            ..Default::default()
+        };
+        verify_source_assignment(&ready, &observed).expect("source is ready");
+        for stale in [
+            MIB_UNICASTIPADDRESS_ROW {
+                DadState: IpDadStateTentative,
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                PreferredLifetime: 0,
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                ValidLifetime: 0,
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                SkipAsSource: BOOLEAN(1),
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                InterfaceLuid: NET_LUID_LH { Value: 82 },
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                InterfaceIndex: 24,
+                ..ready
+            },
+            MIB_UNICASTIPADDRESS_ROW {
+                Address: inet_from_ip(Ipv6Addr::LOCALHOST.into()),
+                ..ready
+            },
+        ] {
+            assert!(verify_source_assignment(&stale, &observed).is_err());
         }
     }
 
@@ -501,6 +755,12 @@ mod tests {
             let observed = api
                 .observe_unbound_route(destination)
                 .expect("Windows must observe the live unconstrained loopback route");
+            assert_eq!(observed.destination, destination);
+            assert_eq!(
+                observed.source, destination,
+                "the OS-selected loopback source"
+            );
+            assert_eq!(observed.next_hop, None, "loopback has no gateway");
             assert_eq!(observed.interface_index.get(), *expected_index);
             assert_eq!(
                 observed.interface_luid.get(),
@@ -560,13 +820,23 @@ mod tests {
                 .interface_luid_for_index(expected_index)
                 .expect("resolve the expected lab interface");
             let observed = api
-                .observe_unbound_egress(destination.ip())
+                .observe_unbound_route(destination.ip())
                 .expect("observe the unconstrained lab route");
-            assert_eq!(observed.get(), expected_luid, "destination {destination}");
+            assert_eq!(
+                observed.interface_index.get(),
+                expected_index,
+                "destination {destination}"
+            );
+            assert_eq!(
+                observed.interface_luid.get(),
+                expected_luid,
+                "destination {destination}"
+            );
 
             let stream = TcpStream::connect_timeout(&destination, Duration::from_secs(3))
                 .expect("connect to the isolated lab listener");
             let source = stream.local_addr().expect("read the connected source");
+            assert_eq!(observed.source, source.ip(), "destination {destination}");
             let interfaces: HashSet<_> = api
                 .unicast_ip_addresses()
                 .expect("read current local addresses")

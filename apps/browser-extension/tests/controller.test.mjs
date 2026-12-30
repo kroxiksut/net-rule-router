@@ -441,6 +441,44 @@ function webRtcHarness(setting, contains = async () => true, extra = {}) {
   return harness(state, { permissions: { contains }, privacy: { network: { webRTCIPHandlingPolicy: setting } } });
 }
 
+test('WebRTC rejects unknown modes before changing the profile or its saved intent', async () => {
+  let writes = 0;
+  const h = webRtcHarness({ get: async () => restricted, set: async () => { writes++; } });
+  await assert.rejects(h.controller.handle({
+    type: 'setWebRtc', enabled: true, mode: 'site-only', confirmed: true, baseRevision: 0,
+  }, h.sender), /invalid_request/);
+  assert.equal(writes, 0);
+  assert.equal(h.readStored().revision, 0);
+});
+
+test('WebRTC public interface mode survives restart, detects drift and releases only its own value', async () => {
+  let current = released;
+  const writes = [];
+  const h = webRtcHarness({
+    get: async () => current,
+    set: async change => {
+      writes.push(change);
+      current = { ...restricted, value: change.value };
+    },
+    clear: async () => { current = released; },
+  });
+  await h.controller.handle({
+    type: 'setWebRtc', enabled: true, mode: 'public', confirmed: true, baseRevision: 0,
+  }, h.sender);
+  assert.deepEqual(writes, [{ value: 'default_public_interface_only', scope: 'regular' }]);
+  const restart = h.restart();
+  const read = async () => (await restart.handle(getState, h.sender)).state.webRtc;
+  assert.deepEqual(await read(), { enabled: true, owned: true, mode: 'public' });
+  const saved = current;
+  current = restricted;
+  assert.equal((await read()).owned, false);
+  current = saved;
+  await restart.handle({ ...restoreWebRtc, baseRevision: 1 }, h.sender);
+  assert.equal(current, released);
+  assert.equal((await read()).enabled, false);
+  assert.equal(writes.length, 1);
+});
+
 function revokeHarness(current = restricted) {
   const browser = { current, allowed: true, clears: 0, removals: [] };
   const state = { ...emptyState(), webRtc: { owned: true, enabled: true } };
@@ -854,6 +892,7 @@ function routePermissionHarness() {
   };
   const connection = {
     status: () => language ? 'host-responded-unverified' : 'unavailable',
+    serviceCheck: () => language ? { status: 'negotiated', checkedAt: Date.now() } : null,
     secondaryPolicy: () => language ? {
       language: { state: 'configured', value: language },
       timezone: { state: 'configured', value: 'Asia/Tokyo' },
@@ -862,6 +901,10 @@ function routePermissionHarness() {
     disconnect: () => { language = null; },
   };
   const h = harness(undefined, {
+    runtime: {
+      id: 'test-extension', getManifest: () => ({ permissions: ['scripting'] }),
+      getURL: path => path.startsWith('regional/') ? `data:text/plain,${path}` : `moz-extension://test-extension/${path}`,
+    },
     permissions: { contains: async ({ permissions, origins }) => {
       const allowed = (!permissions?.includes('nativeMessaging') || nativeAllowed)
         && !origins?.some(origin => revokedOrigins.has(origin));
@@ -869,11 +912,11 @@ function routePermissionHarness() {
       if (revokeOnNextRouteCheck && origins?.includes(routeOrigin)) revokedOrigins.add(routeOrigin);
       return allowed;
     } },
-    userScripts: {
-      getScripts: async () => [...scripts.values()],
-      register: async values => { for (const script of values) scripts.set(script.id, script); },
-      update: async values => { for (const script of values) scripts.set(script.id, script); },
-      unregister: async ({ ids }) => { for (const id of ids) scripts.delete(id); },
+    scripting: {
+      getRegisteredContentScripts: async () => [...scripts.values()],
+      registerContentScripts: async values => { for (const script of values) scripts.set(script.id, script); },
+      updateContentScripts: async values => { for (const script of values) scripts.set(script.id, script); },
+      unregisterContentScripts: async ({ ids }) => { for (const id of ids) scripts.delete(id); },
     },
     declarativeNetRequest: {
       getDynamicRules: async () => [...dynamicRules.values()],
@@ -904,7 +947,7 @@ function routePermissionHarness() {
     failDynamicUpdates: () => { dynamicFailure = true; },
     failSessionRead: () => { sessionFailure = true; },
     revokeAfterRouteCheck: () => { revokeOnNextRouteCheck = true; },
-    hasRegionalTimezone: () => scripts.has('nrr-regional-timezone'),
+    hasRegionalTimezone: () => [...scripts.keys()].some(id => id.startsWith('nrr-regional-timezone-')),
     revokeNativePermission: () => { nativeAllowed = false; },
     grantNativePermission: () => { nativeAllowed = true; },
     revokeHostPermission: host => { revokedOrigins.add(`*://${host}/*`); },

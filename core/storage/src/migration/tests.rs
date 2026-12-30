@@ -329,6 +329,7 @@ fn run_state_migrations_empty_db() {
             "pin_managed_transition_manifest",
             "pin_managed_transition_guard_binding",
             "pin_managed_transition_platform_context",
+            "retain_managed_policy_restart_plan",
         ]
     );
 }
@@ -908,6 +909,7 @@ fn shipped_state_checksums_are_unchanged() {
             (94, "a798fb422aecf47e"),
             (95, "e2485a7dbf9b610c"),
             (96, "219fc74f20336011"),
+            (97, "3b7b733c3a287d18"),
         ],
     );
 }
@@ -1461,6 +1463,7 @@ fn upgrade_state_db_from_v1_to_v2() {
             "pin_managed_transition_manifest",
             "pin_managed_transition_guard_binding",
             "pin_managed_transition_platform_context",
+            "retain_managed_policy_restart_plan",
         ]
     );
 
@@ -1599,6 +1602,7 @@ fn upgrade_state_db_from_v2_to_v3() {
             "pin_managed_transition_manifest",
             "pin_managed_transition_guard_binding",
             "pin_managed_transition_platform_context",
+            "retain_managed_policy_restart_plan",
         ]
     );
 

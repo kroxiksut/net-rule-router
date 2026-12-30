@@ -76,6 +76,36 @@ pub(super) fn base_ale_exemptions(
     out
 }
 
+/// Apply only after merging the per-app floor with any blanket. The same
+/// server permit can come from either. Forwarded traffic has no app identity
+/// and keeps its own policy even when it shares this destination.
+pub(crate) fn prioritize_app_cut(sid: &str, filters: &mut [WfpFilterSpec], servers: &[Ipv4Addr]) {
+    if servers.is_empty() {
+        return;
+    }
+    let ids: std::collections::HashSet<_> = servers
+        .iter()
+        .filter(|ip| **ip != Ipv4Addr::BROADCAST)
+        .map(|ip| bootstrap_host_id(sid, *ip))
+        .collect();
+    for permit in filters {
+        if permit.layer != WfpLayerKey::AleAuthConnectV4 || !ids.contains(&permit.id) {
+            continue;
+        }
+        if let Some(ip) = permit.remote_ip {
+            // A weight change needs a distinct immutable WFP key.
+            permit.weight = crate::wfp_bands::RECONNECT_HOST_WEIGHT;
+            permit.id = filter_id_for(
+                sid,
+                KILLSWITCH_ROLE,
+                "",
+                "ks-reconnect-host",
+                &ip.to_string(),
+            );
+        }
+    }
+}
+
 /// Packet-layer twin of [`base_ale_exemptions`]. The named-protocol blocks live
 /// at `OUTBOUND_TRANSPORT_V4`, which has no `IP_PROTOCOL` condition at the
 /// packet layer, so that layer needs its own copy of the same floor.
@@ -662,6 +692,10 @@ pub(super) fn exempt_subnet(
     }
 }
 
+fn bootstrap_host_id(sid: &str, ip: Ipv4Addr) -> nrr_platform_api::types::WfpFilterId {
+    filter_id_for(sid, KILLSWITCH_ROLE, "", "ks-ca-host", &ip.to_string())
+}
+
 /// Exemption permit for an exact remote host (VPN server / broadcast).
 /// `pub(super)` because the emitters moved out of `killswitch_codegen` and it
 /// is now the caller.
@@ -674,7 +708,7 @@ pub(super) fn exempt_host(sid: &str, ip: Ipv4Addr, weight: u64) -> WfpFilterSpec
         remote_ip_set_v6: Vec::new(),
         remote_port: None,
         weight,
-        id: filter_id_for(sid, KILLSWITCH_ROLE, "", "ks-ca-host", &ip.to_string()),
+        id: bootstrap_host_id(sid, ip),
         user_sid: Some(sid.to_string()),
         app_pattern: None,
         local_interface_luid: None,

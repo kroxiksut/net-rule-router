@@ -78,6 +78,12 @@ mod tests {
     }
 
     #[test]
+    fn managed_full_set_can_verify_an_empty_rollback_without_accepting_residue() {
+        assert!(complete_set_matches(&[], &[]));
+        assert!(!complete_set_matches(&[], &[projected(&static_spec())]));
+    }
+
+    #[test]
     fn managed_namespace_rejects_foreign_keys_in_our_sublayer() {
         let mut row = FWPM_FILTER0 {
             filterKey: GUID::from_u128(0),
@@ -91,6 +97,104 @@ mod tests {
         assert!(!super::super::managed_namespace_allowed(&row));
         row.subLayerKey = NRR_SUBLAYER_GUID;
         assert!(super::super::managed_namespace_allowed(&row));
+    }
+
+    #[test]
+    fn managed_startup_separates_the_universal_boot_guard_from_ordinary_filters() {
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL;
+
+        let mut row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(BOOT_GUARD_IDS[0]),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+            ..FWPM_FILTER0::default()
+        };
+        assert!(!managed_namespace_allowed(&row));
+        assert!(startup_namespace_allowed(&row), "an exact reserved slot needs native boot-guard verification, not rejection as a foreign ordinary filter");
+        row.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+        assert!(!startup_namespace_allowed(&row));
+        row.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        row.subLayerKey = NRR_SUBLAYER_GUID;
+        assert!(!startup_namespace_allowed(&row));
+        row.filterKey = filter_id_to_guid(WfpFilterId::from_raw(1));
+        row.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
+        assert!(!startup_namespace_allowed(&row));
+    }
+
+    #[test]
+    fn managed_startup_rejects_partial_duplicate_and_extra_keys() {
+        let spec = static_spec();
+        let ordinary = filter_id_to_guid(spec.id);
+        let [v4, v6] = BOOT_GUARD_IDS.map(filter_id_to_guid);
+        let extra = filter_id_to_guid(WfpFilterId::from_raw(999));
+        assert_eq!(
+            startup_key_inventory(&[ordinary], &[ordinary]).expect("ordinary"),
+            StartupBootGuardReadback::Absent
+        );
+        assert_eq!(
+            startup_key_inventory(&[ordinary], &[v6, ordinary, v4]).expect("whole guard"),
+            StartupBootGuardReadback::Complete
+        );
+        for incomplete in [
+            &[ordinary, v4][..],
+            &[ordinary, v4, v4],
+            &[v4, v6],
+            &[ordinary, v4, v6, extra],
+        ] {
+            assert!(startup_key_inventory(&[ordinary], incomplete).is_err());
+        }
+        assert!(startup_key_inventory(&[v4], &[v4, v6]).is_err());
+    }
+
+    #[test]
+    fn managed_startup_requires_exact_native_boot_guard_conditions() {
+        let mut user = [1u8, 2, 3];
+        let mut descriptor = FWP_BYTE_BLOB {
+            size: 3,
+            data: user.as_mut_ptr(),
+        };
+        let mut conditions = [
+            boot_guard_non_loopback_condition(),
+            condition_user_id(&mut descriptor),
+        ];
+        let mut effective_weight = 17u64;
+        let mut row = FWPM_FILTER0 {
+            filterKey: filter_id_to_guid(BOOT_GUARD_IDS[0]),
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+            flags: BOOT_GUARD_FLAGS,
+            numFilterConditions: 2,
+            filterCondition: conditions.as_mut_ptr(),
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                ..Default::default()
+            },
+            effectiveWeight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut effective_weight,
+                },
+            },
+            ..Default::default()
+        };
+        // SAFETY: the fixture owns the condition buffers, descriptor, and weight.
+        let matches = |row: &FWPM_FILTER0| unsafe { startup_boot_guard_row_matches(row, &user) };
+        assert!(matches(&row));
+        row.flags = FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        assert!(!matches(&row));
+        row.flags = BOOT_GUARD_FLAGS;
+        row.action.r#type = FWP_ACTION_PERMIT;
+        assert!(!matches(&row));
+        row.action.r#type = FWP_ACTION_BLOCK;
+        row.numFilterConditions = 1;
+        assert!(!matches(&row));
+        row.numFilterConditions = 2;
+        conditions[0].matchType = FWP_MATCH_EQUAL;
+        row.filterCondition = conditions.as_mut_ptr();
+        assert!(!matches(&row));
+        conditions[0] = boot_guard_non_loopback_condition();
+        row.filterCondition = conditions.as_mut_ptr();
+        assert!(!unsafe { startup_boot_guard_row_matches(&row, &[1, 2, 4]) });
     }
 
     #[test]
@@ -195,7 +299,10 @@ mod tests {
 
         let mut mixed_row = projected(&spec);
         mixed_row.remote_ip_set_v6 = vec!["2001:db8::3".parse().expect("IPv6")];
-        assert!(!complete_set_matches(&[spec.clone()], &[mixed_row]));
+        assert!(!complete_set_matches(
+            std::slice::from_ref(&spec),
+            &[mixed_row]
+        ));
     }
 
     #[test]
@@ -273,7 +380,10 @@ mod tests {
         assert!(complete_set_matches(&[singleton], &[projection]));
         let mut mixed_projection = projected(&spec);
         mixed_projection.remote_ip = Some(Ipv4Addr::new(192, 0, 2, 1));
-        assert!(!complete_set_matches(&[spec.clone()], &[mixed_projection]));
+        assert!(!complete_set_matches(
+            std::slice::from_ref(&spec),
+            &[mixed_projection]
+        ));
         assert!(!supported(&WfpFilterSpec {
             remote_ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
             ..spec.clone()
