@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the kernel route observation tests in a disposable network namespace.
-# Requires Linux, cargo, python3, iproute2, unshare, and root or sudo access.
+# Run kernel route and nftables tests in a disposable network namespace.
+# Requires Linux, cargo, python3, iproute2, nftables, unshare, and root or sudo access.
 set -euo pipefail
 
 if [[ ${1:-} == --inside-netns ]]; then
@@ -34,19 +34,25 @@ if [[ ${1:-} == --inside-netns ]]; then
     exit 1
   fi
 
-  run_lookup() {
-    local name=$1 device=$2 uid=$3 index output
-    index=$(ip -j link show dev "$device" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["ifindex"])')
-    output=$(NRR_LOOKUP_DESTINATION=198.51.100.1 NRR_LOOKUP_UID="$uid" NRR_LOOKUP_EXPECTED_INDEX="$index" \
-      "$test_binary" --ignored --exact "route_table::tests::$name")
+  run_exact() {
+    local name=$1 output
+    output=$("$test_binary" --ignored --exact "$name") || { printf '%s\n' "$output" >&2; exit 1; }
     printf '%s\n' "$output"
     if ! grep -Fq 'test result: ok. 1 passed; 0 failed;' <<< "$output"; then
-      echo "Expected exactly one successful route lookup test: $name" >&2
+      echo "Expected exactly one successful isolated test: $name" >&2
       exit 1
     fi
   }
+  run_lookup() {
+    local name=$1 device=$2 uid=$3 index
+    index=$(ip -j link show dev "$device" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["ifindex"])')
+    NRR_LOOKUP_DESTINATION=198.51.100.1 NRR_LOOKUP_UID="$uid" NRR_LOOKUP_EXPECTED_INDEX="$index" \
+      run_exact "route_table::tests::$name"
+  }
   run_lookup live_destination_lookup_matches_kernel_route nrrci-a 12346
   run_lookup live_principal_lookup_matches_kernel_route_for_requested_uid nrrci-b 12345
+  # The managed hold lasts until this namespace is destroyed.
+  run_exact nft_apply::managed_policy_readback::tests::managed_policy_readback_compares_actual_owners_in_the_kernel
   exit 0
 fi
 

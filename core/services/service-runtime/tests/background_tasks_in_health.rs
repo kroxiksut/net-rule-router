@@ -254,6 +254,12 @@ const THREADS: &[(&str, &str, usize, Verdict)] = &[
         ),
     ),
     (
+        "service-runtime/src/dns_resolver_service/cold_start.rs",
+        "nrr-dns-upstream-retry",
+        1,
+        Verdict::Bounded("at most 15 upstream retries per arm, cancelled when the ticket expires"),
+    ),
+    (
         "service-runtime/src/dns_resolver_service.rs",
         "nrr-dns-resolver",
         1,
