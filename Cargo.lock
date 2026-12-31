@@ -71,6 +71,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -785,6 +791,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -827,6 +839,12 @@ dependencies = [
  "parking",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "futures-sink"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
 name = "futures-task"
@@ -889,6 +907,25 @@ dependencies = [
  "libc",
  "r-efi 6.0.0",
  "rand_core",
+]
+
+[[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1417,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-application"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-domain",
  "nrr-mock-backend",
@@ -1426,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-broker"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "getrandom 0.2.17",
  "nrr-ipc-client",
@@ -1441,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-browser-native-host"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-ipc-client",
  "nrr-platform-api",
@@ -1455,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-cli"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "embed-resource",
  "nrr-ipc-client",
@@ -1468,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-client-logic"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "boa_engine",
  "nrr-shared",
@@ -1478,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-ctl"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "embed-resource",
  "nrr-ipc-client",
@@ -1491,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-desktop-gui"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "boa_engine",
  "nrr-application",
@@ -1505,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-desktop-tray"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-platform-api",
  "nrr-shared",
@@ -1516,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-diagnostics"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "getrandom 0.3.4",
  "hmac",
@@ -1536,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-docs-html"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-shared",
  "pulldown-cmark",
@@ -1545,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-domain"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "idna",
  "nrr-shared",
@@ -1554,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-ipc-client"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-service-runtime",
  "nrr-shared",
@@ -1566,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-launcher"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "embed-resource",
  "jiff",
@@ -1596,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-linux-service"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-diagnostics",
  "nrr-domain",
@@ -1613,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-mock-backend"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-diagnostics",
  "nrr-domain",
@@ -1625,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-api"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
@@ -1643,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-linux"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "libc",
  "nftables",
@@ -1663,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-platform-windows"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1685,14 +1722,17 @@ dependencies = [
 
 [[package]]
 name = "nrr-qt-host"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 
 [[package]]
 name = "nrr-service-runtime"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "getrandom 0.3.4",
+ "h2",
+ "http",
  "ip-insight-rs",
  "nrr-diagnostics",
  "nrr-domain",
@@ -1709,6 +1749,8 @@ dependencies = [
  "smoltcp",
  "socket2",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
@@ -1717,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-shared"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1727,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-sqlite-support"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -1735,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-storage"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "bitflags 2.13.2",
  "getrandom 0.3.4",
@@ -1752,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-storage-sidecar"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-sqlite-support",
  "rusqlite",
@@ -1762,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-tui"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -1784,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-ui-support"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "nrr-platform-api",
  "nrr-shared",
@@ -1793,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "nrr-windows-service"
-version = "0.1.1-dev-301226-2"
+version = "0.1.1-dev-311226-1"
 dependencies = [
  "embed-resource",
  "nrr-diagnostics",
@@ -2900,6 +2942,30 @@ dependencies = [
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "libc",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

@@ -54,3 +54,38 @@ test('an incomplete list never guesses the channel from an exact entry', () => {
   assert.equal(previewSite(site, mixed).needsDecision, false);
   assert.equal(previewSite(site, mixed).current.role, 'primary');
 });
+
+test('Sites shows the compatibility recommendation only while the checked address needs it and has access', async t => {
+  const mixed = structuredClone(reply);
+  mixed.ok = true;
+  mixed.state.regionalHostConsent = true;
+  mixed.state.profiles = [];
+  mixed.nrrPolicyReadStatus = 'partial';
+  mixed.nrrSecondaryPolicy.siteRules = { revision: 'rules-7', omitted: 1,
+    primary: [], secondary: [{ kind: 'exact', host: site }] };
+  const nodes = new Map();
+  function node(id) {
+    if (!nodes.has(id)) nodes.set(id, { events: {}, addEventListener(type, fn) { this.events[type] = fn; } });
+    return nodes.get(id);
+  }
+  let allowed = true;
+  globalThis.document = { getElementById: node };
+  globalThis.browser = { i18n: { getMessage: key => key, getUILanguage: () => 'en' },
+    permissions: { contains: async () => allowed },
+    runtime: { sendMessage: async () => mixed } };
+  t.after(() => { delete globalThis.document; delete globalThis.browser; });
+  const { setupAddressCheck } = await import('../src/ui/address-check.js');
+  setupAddressCheck(() => {});
+  node('address-check-input').value = site;
+  const submit = () => node('address-check-form').events.submit({ preventDefault() {} });
+  const status = node('address-check-status');
+  await submit();
+  assert.equal(status.textContent, 'regional_site_check_update');
+  allowed = false;
+  await submit();
+  assert.equal(status.textContent, 'address_check_needs_nrr');
+  allowed = true;
+  mixed.siteDecision = 'primary';
+  await submit();
+  assert.equal(status.hidden, true);
+});

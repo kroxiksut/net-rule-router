@@ -268,6 +268,14 @@ impl PerSidApplyOrchestrator {
         )
     }
 
+    fn begin_filter_write(
+        &self,
+    ) -> Result<crate::enforcement_write_gate::OrdinaryWrite<'_>, OrchestratorError> {
+        self.enforcement_writes
+            .ordinary()
+            .map_err(|error| OrchestratorError::WfpFailed(error.to_string()))
+    }
+
     pub fn install_for_sid(&self, sid: &str) -> Result<usize, OrchestratorError> {
         self.install_for_sid_observed(sid)
             .map(|report| report.filters_added)
@@ -278,6 +286,7 @@ impl PerSidApplyOrchestrator {
         &self,
         sid: &str,
     ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.install_for_sid_with(sid, None)
@@ -688,6 +697,7 @@ impl PerSidApplyOrchestrator {
         &self,
         sid: &str,
     ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         if self.adds_refused(sid, "leak-guard-coverage") {
             return Ok(SidFilterReconcileReport::skipped(sid));
         }
@@ -1036,6 +1046,7 @@ impl PerSidApplyOrchestrator {
         if sid.is_empty() {
             return Err(OrchestratorError::EmptySid);
         }
+        let _writer = self.begin_filter_write()?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.remove_for_sid_locked(sid).map(|(count, _)| count)
@@ -1095,6 +1106,10 @@ impl PerSidApplyOrchestrator {
     /// Strip owned keys before sweeping enumerated orphans. Keep tracking and
     /// the crash ledger until both passes acknowledge completion.
     pub fn cleanup_wfp(&self) -> Result<usize, OrchestratorError> {
+        let _writer = self
+            .enforcement_writes
+            .ordinary_within(Duration::ZERO)
+            .map_err(|error| OrchestratorError::WfpFailed(error.to_string()))?;
         // A stop that came before the engine answered still owes the machine
         // the strip: one more attempt, bounded by the caller's deadline.
         if !self.session.is_open() {
@@ -1220,6 +1235,10 @@ impl PerSidApplyOrchestrator {
     /// Strip blocks for persist-stop, keeping permits. Ownership records stay
     /// available to cleanup and require replay before later enforcement.
     pub fn cleanup_wfp_blocks_only(&self) -> Result<usize, OrchestratorError> {
+        let _writer = self
+            .enforcement_writes
+            .ordinary_within(Duration::ZERO)
+            .map_err(|error| OrchestratorError::WfpFailed(error.to_string()))?;
         let _filter_state = self
             .filter_state_lock
             .lock()
@@ -1244,6 +1263,9 @@ impl PerSidApplyOrchestrator {
     /// the ledger until they are settled, so a stop before then loses none;
     /// [`Self::adopt_orphans_after_pass`] settles what the pass did not claim.
     pub fn defer_orphans_to_first_pass(&self) {
+        let Ok(_writer) = self.begin_filter_write() else {
+            return;
+        };
         let inherited = self.ledger.as_ref().map(|l| l.read()).unwrap_or_default();
         tracing::info!(
             target: "nrr::per_sid_orchestrator",
@@ -1260,6 +1282,9 @@ impl PerSidApplyOrchestrator {
     /// Delete the deferred inherited filters by id now, for a start that may
     /// lift them at once before any pass is wired. Returns how many ids went.
     pub fn strip_inherited_now(&self) -> usize {
+        let Ok(_writer) = self.begin_filter_write() else {
+            return 0;
+        };
         if self.engine_pending("orphan-reap") {
             return 0;
         }
@@ -1327,6 +1352,7 @@ impl PerSidApplyOrchestrator {
     /// meanwhile is never taken for an orphan. Returns `None` when nothing was
     /// deferred.
     pub fn adopt_orphans_after_pass(&self) -> Option<usize> {
+        let _writer = self.begin_filter_write().ok()?;
         let locks = self.every_apply_lock();
         let _held: Vec<std::sync::MutexGuard<'_, ()>> = locks
             .iter()
@@ -1407,6 +1433,7 @@ impl PerSidApplyOrchestrator {
         &self,
         sid: &str,
     ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         self.settle_if_untracked(sid)?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1471,6 +1498,7 @@ impl PerSidApplyOrchestrator {
         sid: &str,
         rules: RulesOverride<'_>,
     ) -> Result<SidFilterReconcileReport, OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         self.settle_if_untracked(sid)?;
         let lock = self.apply_lock_for(sid);
         let _apply_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1620,11 +1648,22 @@ impl PerSidApplyOrchestrator {
     /// One user's failure never stalls the others: every SID is visited, the
     /// first error comes back after the full pass, and what applied stays.
     pub fn reconcile(&self, snapshot: &[String]) -> Result<(), OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         let _membership = self
             .membership_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         self.reconcile_locked(snapshot)
+    }
+
+    /// The first membership pass before the service reports readiness.
+    pub fn settle_at_start(&self) -> Result<(), OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
+        let _membership = self
+            .membership_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.reconcile_membership(&self.decide_membership()?, true)
     }
 
     /// Bring the set of enforced users to what the decider says right now.
@@ -1635,6 +1674,7 @@ impl PerSidApplyOrchestrator {
     /// ideas of who is signed in — whichever runs second sees the newer state.
     /// Returns the users decided on. An unknown answer touches nothing.
     pub fn settle(&self) -> Result<Vec<String>, OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         let _membership = self
             .membership_lock
             .lock()
@@ -1648,6 +1688,7 @@ impl PerSidApplyOrchestrator {
     /// that alters what each set contains (a fake-IP stack transition) and
     /// must not, on its way, put back a set the decider has just withdrawn.
     pub fn settle_and_recompile(&self) -> Result<(), OrchestratorError> {
+        let _writer = self.begin_filter_write()?;
         let _membership = self
             .membership_lock
             .lock()
@@ -1691,9 +1732,22 @@ impl PerSidApplyOrchestrator {
     }
 
     fn reconcile_locked(&self, snapshot: &[String]) -> Result<(), OrchestratorError> {
+        self.reconcile_membership(snapshot, false)
+    }
+
+    fn reconcile_membership(
+        &self,
+        snapshot: &[String],
+        startup: bool,
+    ) -> Result<(), OrchestratorError> {
         // Before the adoption below: an inherited set is settled only by a pass
         // that really ran.
         if self.engine_pending("reconcile") {
+            if startup {
+                return Err(OrchestratorError::WfpFailed(
+                    "engine not ready at startup".into(),
+                ));
+            }
             return Ok(());
         }
         let want: std::collections::BTreeSet<String> = snapshot.iter().cloned().collect();
@@ -1719,8 +1773,29 @@ impl PerSidApplyOrchestrator {
                 first_err = Some(e);
             }
         };
+        let checked = |report: SidFilterReconcileReport| {
+            if startup
+                && matches!(
+                    report.disposition,
+                    FilterReconcileDisposition::Skipped
+                        | FilterReconcileDisposition::Submitted {
+                            skipped_filters: 1..,
+                            ..
+                        }
+                        | FilterReconcileDisposition::Submitted {
+                            retirement_held: true,
+                            ..
+                        }
+                )
+            {
+                return Err(OrchestratorError::WfpFailed(
+                    "incomplete startup filter transaction".into(),
+                ));
+            }
+            Ok(report)
+        };
         for sid in want.difference(&have) {
-            match self.install_for_sid_observed(sid) {
+            match self.install_for_sid_observed(sid).and_then(checked) {
                 Ok(report) => {
                     report.log_observation("membership-install");
                     fresh.insert(sid.clone());
@@ -1740,8 +1815,11 @@ impl PerSidApplyOrchestrator {
                 .unwrap_or_else(|p| p.into_inner())
                 .get(sid)
                 .is_some_and(|entry| entry.replay_required);
-            if replay_required {
-                if let Err(error) = self.reconcile_secondary_coverage(sid) {
+            if replay_required || startup {
+                if let Err(error) = self
+                    .reconcile_secondary_coverage_with_source(sid)
+                    .and_then(checked)
+                {
                     note(sid, "recover", error);
                 }
             }
@@ -1749,9 +1827,55 @@ impl PerSidApplyOrchestrator {
         let outcome = self.follow_route_table_owner(&fresh);
         // A failed or empty membership pass cannot replace inherited guards.
         if !want.is_empty() && outcome.is_ok() && first_err.is_none() {
+            if startup {
+                self.confirm_startup_filters()?;
+            }
             self.adopt_orphans_after_pass();
         }
         outcome.and(first_err.map_or(Ok(()), Err))
+    }
+
+    /// Before retiring inherited guards, require the acknowledged keys in
+    /// one complete snapshot. This verifies presence, not a packet verdict.
+    fn confirm_startup_filters(&self) -> Result<(), OrchestratorError> {
+        let _filter_state = self
+            .filter_state_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if (self.teardown_gate)() || !self.engine_open() {
+            return Err(OrchestratorError::WfpFailed("startup interrupted".into()));
+        }
+        let mut expected = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state
+                .values()
+                .any(|entry| entry.replay_required || !entry.uncertain.is_empty())
+            {
+                return Err(OrchestratorError::WfpFailed(
+                    "startup commit not confirmed".into(),
+                ));
+            }
+            state
+                .values()
+                .flat_map(|entry| entry.installed.iter().map(|id| id.raw))
+                .collect::<HashSet<_>>()
+        };
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let live = self
+            .session
+            .enumerate_our_filters_complete()
+            .map_err(|error| OrchestratorError::WfpFailed(error.to_string()))?;
+        for record in live {
+            expected.remove(&record.id.raw);
+        }
+        if !expected.is_empty() {
+            return Err(OrchestratorError::WfpFailed(
+                "startup filters missing on readback".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn withdraw_policy_filters(

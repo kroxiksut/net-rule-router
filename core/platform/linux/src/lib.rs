@@ -425,6 +425,14 @@ fn not_yet<T>() -> Result<T, PlatformError> {
 pub struct LinuxApi;
 
 impl RouteTablePort for LinuxApi {
+    fn ipv6_index_for_ipv4_link(
+        &self,
+        ipv4_index: std::num::NonZeroU32,
+    ) -> Result<std::num::NonZeroU32, PlatformError> {
+        // A Linux netdevice has one ifindex for both address families.
+        Ok(ipv4_index)
+    }
+
     #[cfg(target_os = "linux")]
     fn observe_principal_egress(
         &self,

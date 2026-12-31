@@ -15,7 +15,7 @@
 //! its own Windows-shaped port.
 
 use std::net::IpAddr;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::adapters::AdapterInfo;
 use crate::enforcement::{RouteTableRef, UserPrincipal};
@@ -32,6 +32,18 @@ pub trait RouteTablePort: Send + Sync {
 
     /// Enumerate the routes, both families.
     fn get_ip_forward_table(&self) -> Result<Vec<RouteEntry>, PlatformError>;
+
+    /// Read the current IPv6 index of the link identified by its IPv4 index.
+    /// A missing mapping cannot attest a machine-wide IPv6 route, even when
+    /// a stale route still carries the IPv4 index.
+    fn ipv6_index_for_ipv4_link(
+        &self,
+        _ipv4_index: NonZeroU32,
+    ) -> Result<NonZeroU32, PlatformError> {
+        Err(PlatformError::NotSupported {
+            reason: "IPv6 link identity is not available on this platform",
+        })
+    }
 
     /// Observe the OS-selected egress LUID to a unicast destination in the
     /// calling thread's routing context, with no bound source or interface.

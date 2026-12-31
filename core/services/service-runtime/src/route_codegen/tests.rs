@@ -203,7 +203,10 @@ fn target() -> SecondaryRouteTarget {
 /// The same tunnel, on a network that carries IPv6.
 fn v6_capable_target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway_v6: Some("fe80::1".parse().expect("literal")),
+        gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
+            "fe80::1".parse().expect("literal"),
+            7,
+        )),
         ..target()
     }
 }
@@ -767,7 +770,10 @@ fn every_shape_the_codegen_emits_is_one_adoption_recognises() {
     );
     let primary = SecondaryRouteTarget {
         gateway: ip(192, 168, 1, 1),
-        gateway_v6: Some("2001:db8:ffff::1".parse().expect("literal")),
+        gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
+            "2001:db8:ffff::1".parse().expect("literal"),
+            12,
+        )),
         interface_index: 12,
     };
 

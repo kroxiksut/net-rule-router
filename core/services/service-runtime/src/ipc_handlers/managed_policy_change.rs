@@ -22,6 +22,9 @@ pub(super) trait Provider: Send + Sync {
     fn supports_transition(&self) -> bool {
         false
     }
+    /// Schedule an optional observation without waiting for its result.
+    fn observe_unsupported_activation(&self) {}
+
     fn snapshot(&self) -> Result<ManagedPolicySnapshot, IpcError> {
         self.coordinator()
             .managed_policy_mutation_configuration()
@@ -35,14 +38,24 @@ pub(super) trait Provider: Send + Sync {
     ) -> Result<TransitionOutcome, IpcError>;
 }
 
+/// The request result identifies the trigger without passing any account data.
+pub type ActivationPreflight = dyn Fn(Result<(), IpcErrorCode>) + Send + Sync;
+
 pub(super) struct OwnerSelection {
     pub coordinator: Arc<ActivationCoordinator>,
     pub verifier: Arc<dyn nrr_platform_api::managed_owner::ManagedOwnerVerifier>,
+    pub activation_preflight: Option<Arc<ActivationPreflight>>,
 }
 
 impl Provider for OwnerSelection {
     fn coordinator(&self) -> &ActivationCoordinator {
         &self.coordinator
+    }
+
+    fn observe_unsupported_activation(&self) {
+        if let Some(observe) = self.activation_preflight.as_ref() {
+            observe(Err(IpcErrorCode::UnsupportedOperation));
+        }
     }
 
     fn change(
@@ -51,13 +64,21 @@ impl Provider for OwnerSelection {
         expected: &ManagedPolicySnapshot,
         next: &ManagedPolicyConfiguration,
     ) -> Result<TransitionOutcome, IpcError> {
-        self.coordinator
+        let outcome = self
+            .coordinator
             .select_inactive_managed_owner(caller, expected, next, |owner| {
                 self.verifier
                     .verify_managed_owner(owner)
                     .map_err(|err| err.to_string())
             })
-            .map_err(|failure| change_error(self, failure))
+            .map_err(|failure| change_error(self, failure))?;
+        // The coordinator has committed the selection and released its writer gates.
+        if outcome == TransitionOutcome::Applied && next.selected_owner().is_some() {
+            if let Some(observe) = self.activation_preflight.as_ref() {
+                observe(Ok(()));
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -208,6 +229,9 @@ impl CheckedIpcHandler for Change {
             return Err(stale());
         }
         if !provider.supports_transition() && (next.enabled() || expected.enabled()) {
+            if next.enabled() && !expected.enabled() {
+                provider.observe_unsupported_activation();
+            }
             return Err(error(
                 IpcErrorCode::UnsupportedOperation,
                 "managed policy enforcement is unavailable",
@@ -272,6 +296,185 @@ mod tests {
     use nrr_storage::migration::SqliteMigrationRunner;
     use nrr_storage::repository::MigrationRunner;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SelectionWithPreflight {
+        coordinator: ActivationCoordinator,
+        observations: Arc<AtomicUsize>,
+    }
+
+    impl Provider for SelectionWithPreflight {
+        fn coordinator(&self) -> &ActivationCoordinator {
+            &self.coordinator
+        }
+
+        fn observe_unsupported_activation(&self) {
+            self.observations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn change(
+            &self,
+            _: &IpcRequestContext,
+            _: &ManagedPolicySnapshot,
+            _: &ManagedPolicyConfiguration,
+        ) -> Result<TransitionOutcome, IpcError> {
+            panic!("a diagnostic request must never enter the mutation path");
+        }
+    }
+
+    fn selection_fixture() -> (
+        ActivationCoordinator,
+        IpcRequestContext,
+        IpcRequestEnvelope,
+        UserPrincipal,
+    ) {
+        let admin = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1000").expect("admin");
+        let owner = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("owner");
+        let migration = SqliteMigrationRunner::for_state_db(
+            rusqlite::Connection::open_in_memory().expect("open"),
+        );
+        migration.run_pending_migrations().expect("migrate");
+        let state = Arc::new(Mutex::new(migration.into_connection()));
+        let coordinator = ActivationCoordinator::new(
+            Arc::clone(&state),
+            Arc::new(ActiveSidRegistry::new()),
+            Arc::new(ScriptedDispatcher::new()),
+            Arc::new(InMemoryMarkerStore::new()),
+            Arc::new(NoopActivationAudit),
+            FixedClock::new(1_700_000_000),
+            Arc::new(CounterIds::new()),
+            ApplyFailurePolicy::AllOrNothing,
+        );
+        let context = IpcRequestContext {
+            client_profile: IpcClientProfile::GuiInteractive,
+            caller_is_elevated: false,
+            caller_principal: Some(admin),
+            caller_pid: None,
+        };
+        let request = IpcRequestEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: "managed-enable".into(),
+            correlation_id: None,
+            operation: IpcOperationName::ManagedPolicyChange,
+            operation_class: IpcOperationClass::MachineScopedConfiguration,
+            confirmation_token: None,
+            payload: json!({
+                "expected-revision": "0",
+                "enabled": true,
+                "selected-owner": owner.as_stored(),
+            }),
+        };
+
+        (coordinator, context, request, owner)
+    }
+
+    #[test]
+    fn inactive_owner_preflight_observes_only_a_committed_new_selection() {
+        let (coordinator, mut context, mut request, owner) = selection_fixture();
+        let coordinator = Arc::new(coordinator);
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let handler = Change(Some(Arc::new(OwnerSelection {
+            coordinator: Arc::clone(&coordinator),
+            verifier: Arc::new(EligibleUser(owner.clone())),
+            activation_preflight: Some(Arc::new({
+                let observations = Arc::clone(&observations);
+                let coordinator = Arc::clone(&coordinator);
+                move |result| {
+                    assert_eq!(result, Ok(()));
+                    let snapshot = coordinator
+                        .managed_policy_mutation_configuration()
+                        .expect("stable");
+                    observations.lock().expect("observations").push(snapshot);
+                }
+            })),
+        })));
+        request.payload["enabled"] = json!(false);
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::Forbidden
+        );
+        context.caller_is_elevated = true;
+        let caller = context.caller_principal.take();
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::Unauthorized
+        );
+        context.caller_principal = caller;
+        request.payload["selected-owner"] = json!("S-1-5-21-1-2-3-1002");
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        assert!(observations.lock().expect("observations").is_empty());
+
+        request.payload["selected-owner"] = json!(owner.as_stored());
+        assert_eq!(
+            handler.handle(&request, &context).expect("save")["outcome"],
+            "applied"
+        );
+        let selected = ManagedPolicyConfiguration::new(false, Some(owner)).expect("inactive");
+        assert_eq!(
+            observations.lock().expect("observations").as_slice(),
+            &[ManagedPolicySnapshot::new(selected, 1)]
+        );
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        request.payload["expected-revision"] = json!("1");
+        assert_eq!(
+            handler.handle(&request, &context).expect("same")["outcome"],
+            "unchanged"
+        );
+        request.payload["selected-owner"] = serde_json::Value::Null;
+        assert_eq!(
+            handler.handle(&request, &context).expect("clear")["outcome"],
+            "applied"
+        );
+        assert_eq!(observations.lock().expect("observations").len(), 1);
+        assert_eq!(
+            coordinator
+                .managed_policy_mutation_configuration()
+                .expect("cleared"),
+            ManagedPolicySnapshot::new(ManagedPolicyConfiguration::default(), 2)
+        );
+    }
+
+    #[test]
+    fn unsupported_managed_activation_observes_only_an_authorized_current_request() {
+        let (coordinator, mut context, mut request, _) = selection_fixture();
+        let observations = Arc::new(AtomicUsize::new(0));
+        let handler = Change(Some(Arc::new(SelectionWithPreflight {
+            coordinator,
+            observations: Arc::clone(&observations),
+        })));
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::Forbidden
+        );
+        context.caller_is_elevated = true;
+        request.payload["expected-revision"] = json!("1");
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::PreconditionFailed
+        );
+        assert_eq!(observations.load(Ordering::Relaxed), 0);
+
+        request.payload["expected-revision"] = json!("0");
+        assert_eq!(
+            handler.handle(&request, &context).unwrap_err().code,
+            IpcErrorCode::UnsupportedOperation
+        );
+        assert_eq!(observations.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            handler
+                .provider()
+                .expect("selection")
+                .snapshot()
+                .expect("stable"),
+            ManagedPolicySnapshot::new(ManagedPolicyConfiguration::default(), 0)
+        );
+    }
 
     struct RejectUnknownOwner(Arc<Mutex<Vec<UserPrincipal>>>);
 
@@ -466,6 +669,7 @@ mod tests {
         let selection = Change(Some(Arc::new(OwnerSelection {
             coordinator: Arc::clone(&coordinator),
             verifier: Arc::new(EligibleUser(admin.clone())),
+            activation_preflight: None,
         })));
         request.payload["expected-revision"] = json!("2");
         request.payload["selected-owner"] = json!("S-1-5-21-1-2-3-1002");

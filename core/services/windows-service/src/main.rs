@@ -548,8 +548,13 @@ fn run_console() -> std::process::ExitCode {
     println!("Console mode — press Ctrl+C to stop.");
     eprintln!("[dbg] step=1 after-banner");
 
-    struct ConsoleController;
+    #[derive(Default)]
+    struct ConsoleController(std::sync::atomic::AtomicBool);
     impl ServiceController for ConsoleController {
+        fn startup_failed(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn report(&self, state: ServiceRuntimeState) {
             eprintln!("[service] state -> {state:?}");
         }
@@ -665,8 +670,13 @@ fn run_console() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
-        run_supervised_runtime(&ConsoleController, &stop, artifacts, deps);
-        std::process::ExitCode::SUCCESS
+        let controller = ConsoleController::default();
+        run_supervised_runtime(&controller, &stop, artifacts, deps);
+        if controller.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::process::ExitCode::FAILURE
+        } else {
+            std::process::ExitCode::SUCCESS
+        }
     }
     // Console mode drives the same supervised runtime the SCM path does, and
     // its dependency bundle is built from Win32 handles. Off Windows there is
@@ -674,7 +684,12 @@ fn run_console() -> std::process::ExitCode {
     // `unreachable!` that makes every statement after it dead code.
     #[cfg(not(windows))]
     {
-        let _ = (verbosity_handle, artifacts, stop, ConsoleController);
+        let _ = (
+            verbosity_handle,
+            artifacts,
+            stop,
+            ConsoleController::default(),
+        );
         eprintln!("nrr-service: console mode needs Windows; on this host use nrr-serviced");
         std::process::ExitCode::FAILURE
     }

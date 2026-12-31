@@ -582,8 +582,10 @@ fn build_dns_resolver_instance(
     if let Some(coordinator) = inputs.route_coordinator.clone() {
         listener = listener.with_managed_answer_path(move |grant, addresses, source| {
             coordinator
-                .managed_answer_routes_match(&grant.users, addresses, source)
-                .is_some_and(|link| enforced_view.managed_paths_match(grant, addresses, link))
+                .managed_answer_routes_match(&grant.users, addresses, source, |link| {
+                    enforced_view.managed_paths_match(grant, addresses, link)
+                })
+                .is_some()
         });
     }
     let suffixes = crate::short_name_suffixes::global_user_short_name_suffixes();

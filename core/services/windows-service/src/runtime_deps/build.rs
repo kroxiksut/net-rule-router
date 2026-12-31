@@ -2,18 +2,72 @@
 //! function that calls every other submodule in this tree.
 
 use super::*;
-use nrr_platform_windows::win32_ffi::wfp_filter::StartupBootGuardReadback;
+use nrr_platform_windows::win32_ffi::wfp_filter::{
+    inspect_managed_startup_blocks, StartupBlockInventory, StartupBootGuardReadback,
+};
 
 /// The exit code of a process the hang watchdog ended. Any non-zero exit
 /// without a `Stopped` report is a crash to SCM, which runs its recovery.
 const HUNG_SERVICE_EXIT_CODE: i32 = 3;
 
 fn check_managed_policy_startup(conn: Option<&Connection>) -> Result<(), String> {
-    check_managed_policy_startup_with_readback(
+    check_managed_policy_startup_with_repair(
         conn,
         read_managed_startup_filters,
         super::managed_readback::check,
+        inspect_restart_state,
+        restore_restart_blocks,
     )
+}
+
+fn inspect_restart_state(
+    owner: &nrr_domain::user_principal::UserPrincipal,
+    manifest: &nrr_storage::managed_policy_transition::ManagedTransitionManifest,
+    blocks: &[nrr_platform_api::types::WfpFilterSpec],
+) -> Result<StartupBlockInventory, String> {
+    let owner = owner.clone();
+    let blocks = blocks.to_vec();
+    let users: Vec<_> = manifest
+        .subjects()
+        .iter()
+        .map(|row| row.principal.clone())
+        .collect();
+    // Domain lookup and the first BFE call can stall. Only these reads may
+    // outlive their shared budget; the worker cannot enter the writer.
+    // The durable plan is pinned again before starting the synchronous write.
+    super::boot_budgets::with_budget(
+        "managed startup identities and filter inventory",
+        std::time::Duration::from_secs(10),
+        move || {
+            use nrr_platform_windows::managed_owner::verify_managed_owner_identity;
+            verify_managed_owner_identity(&owner)?;
+            for user in users {
+                if user != owner {
+                    verify_managed_owner_identity(&user)?;
+                }
+            }
+            inspect_managed_startup_blocks(&blocks)
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn restore_restart_blocks(blocks: &[nrr_platform_api::types::WfpFilterSpec]) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    // SQLite holds the exact stable generation throughout this call. Never
+    // detach a writer or try to acquire a second database lock from WFP.
+    nrr_platform_windows::win32_ffi::wfp_filter::restore_managed_startup_blocks(blocks, || {
+        if nrr_service_runtime::teardown_in_progress()
+            || start.elapsed() >= std::time::Duration::from_secs(10)
+        {
+            return Err(nrr_platform_windows::PlatformError::Transient {
+                operation: "managed startup blocks",
+                detail: "shutdown or restoration deadline reached".into(),
+            });
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn read_managed_startup_filters(
@@ -33,16 +87,43 @@ pub(crate) fn read_managed_startup_filters(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn check_managed_policy_startup_with_readback(
+    conn: Option<&Connection>,
+    readback: impl FnMut(
+        Vec<nrr_platform_api::types::WfpFilterSpec>,
+    ) -> Result<StartupBootGuardReadback, String>,
+    check_paths: impl FnMut(
+        &Connection,
+        &nrr_storage::managed_policy_transition::ManagedTransitionManifest,
+        bool,
+    ) -> Result<super::managed_readback::LivePaths, String>,
+) -> Result<(), String> {
+    check_managed_policy_startup_with_repair(
+        conn,
+        readback,
+        check_paths,
+        |_, _, _| Ok(StartupBlockInventory::Missing),
+        |_| Ok(()),
+    )
+}
+
+fn check_managed_policy_startup_with_repair(
     conn: Option<&Connection>,
     mut readback: impl FnMut(
         Vec<nrr_platform_api::types::WfpFilterSpec>,
     ) -> Result<StartupBootGuardReadback, String>,
-    check_paths: impl FnOnce(
+    mut check_paths: impl FnMut(
         &Connection,
         &nrr_storage::managed_policy_transition::ManagedTransitionManifest,
         bool,
-    ) -> Result<(), String>,
+    ) -> Result<super::managed_readback::LivePaths, String>,
+    inspect: impl FnOnce(
+        &nrr_domain::user_principal::UserPrincipal,
+        &nrr_storage::managed_policy_transition::ManagedTransitionManifest,
+        &[nrr_platform_api::types::WfpFilterSpec],
+    ) -> Result<StartupBlockInventory, String>,
+    restore: impl FnOnce(&[nrr_platform_api::types::WfpFilterSpec]) -> Result<(), String>,
 ) -> Result<(), String> {
     use nrr_storage::managed_policy_transition::{
         ManagedPolicyRecoveryState, ManagedPolicyTransitionRepository,
@@ -56,7 +137,7 @@ fn check_managed_policy_startup_with_readback(
             .map_err(|error| format!("cannot verify managed policy startup state: {error}"))
     };
     let state = recovery_state()?;
-    let (reason, retained, filters) = match &state {
+    let (reason, retained) = match &state {
         ManagedPolicyRecoveryState::Stable(snapshot) if !snapshot.enabled() => return Ok(()),
         ManagedPolicyRecoveryState::Stable(snapshot) => {
             let manifest = journal
@@ -65,18 +146,15 @@ fn check_managed_policy_startup_with_readback(
                     format!("cannot verify the retained managed policy manifest: {error}")
                 })?
                 .ok_or("stable managed policy has no retained manifest")?;
-            let filters = crate::managed_batch_authority::startup_stable_static_filters(&manifest);
             (
                 "enabled managed policy requires verified Windows startup recovery",
                 Some((snapshot, manifest)),
-                filters,
             )
         }
-        ManagedPolicyRecoveryState::RestorePrevious(attempt)
-        | ManagedPolicyRecoveryState::ReconcileCommitted(attempt) => (
+        ManagedPolicyRecoveryState::RestorePrevious(_)
+        | ManagedPolicyRecoveryState::ReconcileCommitted(_) => (
             "pending managed policy transition requires verified Windows recovery",
             None,
-            crate::managed_batch_authority::startup_static_filters(attempt),
         ),
     };
     // Never combine rows observed before an external operation with a new
@@ -97,9 +175,35 @@ fn check_managed_policy_startup_with_readback(
         }
         Ok(())
     };
-    let observed = filters.and_then(|filters| {
-        let before = readback(filters.clone())?;
-        unchanged()?;
+    // Restore only from a finished generation. Pending transitions retain
+    // their own authority and must never be treated as a finished policy.
+    let repair = (|| -> Result<&'static str, String> {
+        let Some((snapshot, manifest)) = &retained else {
+            return Ok("pending transition left unchanged");
+        };
+        let blocks = crate::managed_batch_authority::startup_stable_blocks(manifest)?;
+        if blocks.is_empty() {
+            return Ok("no retained address blocks");
+        }
+        let owner = snapshot.effective_owner().ok_or("missing managed owner")?;
+        match inspect(owner, manifest, &blocks)? {
+            StartupBlockInventory::AlreadyHeld => {
+                return Ok("retained address blocks already held behind the legacy boot guard");
+            }
+            // This read does not authorize a write. Revalidate the generation
+            // under SQLite, then the whole inventory inside WFP.
+            StartupBlockInventory::Missing => {}
+        }
+        journal
+            .with_stable_restart_pin(snapshot, manifest, || restore(&blocks))
+            .map_err(|error| format!("cannot pin managed startup policy: {error}"))??;
+        Ok("retained address blocks verified behind the legacy boot guard")
+    })();
+    unchanged()?;
+    let repair = repair
+        .map(str::to_owned)
+        .unwrap_or_else(|error| format!("address block restoration unconfirmed: {error}"));
+    let observed = (|| -> Result<StartupBootGuardReadback, String> {
         let (manifest, proposed) = match &state {
             ManagedPolicyRecoveryState::Stable(_) => (
                 &retained.as_ref().ok_or("missing retained Windows plan")?.1,
@@ -120,21 +224,34 @@ fn check_managed_policy_startup_with_readback(
                 true,
             ),
         };
+        let first = check_paths(conn, manifest, proposed)?;
+        unchanged()?;
+        let filters = match &state {
+            ManagedPolicyRecoveryState::Stable(_) => {
+                crate::managed_batch_authority::startup_stable_static_filters(manifest, &first)
+            }
+            ManagedPolicyRecoveryState::RestorePrevious(attempt)
+            | ManagedPolicyRecoveryState::ReconcileCommitted(attempt) => {
+                crate::managed_batch_authority::startup_pending_readback_filters(attempt, &first)
+            }
+        }?;
+        let before = readback(filters.clone())?;
+        unchanged()?;
         let paths = check_paths(conn, manifest, proposed);
         unchanged()?;
         if readback(filters)? != before {
             return Err("Windows boot guard changed during session and route readback".into());
         }
-        paths?;
+        first.require_same(&paths?)?;
         Ok(before)
-    });
+    })();
     unchanged()?;
     let detail = match observed {
         Ok(StartupBootGuardReadback::Absent) => "expected visible WFP static policy observed with no legacy boot guard. Restart protection is unconfirmed".into(),
         Ok(StartupBootGuardReadback::Complete) => "expected visible WFP static policy and exact legacy boot guard observed around session and machine route checks. Per-user packet enforcement and restart protection are unconfirmed".into(),
         Err(error) => format!("Windows managed protection could not be verified: {error}"),
     };
-    Err(format!("{reason} ({detail})"))
+    Err(format!("{reason} ({repair}. {detail})"))
 }
 
 /// Build the production dependency bundle that `run_supervised_runtime`
@@ -456,6 +573,8 @@ pub(crate) fn build_supervised_runtime_deps(
     // ── Per-SID apply orchestrator ──────────────────────────────────
     // Lives in `runtime_deps::per_sid_apply`; see that module for why it moved
     // and what crosses the boundary.
+    let enforcement_writes =
+        Arc::new(nrr_service_runtime::enforcement_write_gate::EnforcementWriteGate::default());
     let per_sid_apply::PerSidApplyStack {
         api,
         app_enforcement,
@@ -484,6 +603,7 @@ pub(crate) fn build_supervised_runtime_deps(
         artifacts,
         cache_refresh_secs,
         cache_store: cache_store.clone(),
+        enforcement_writes: Arc::clone(&enforcement_writes),
         event_bus: Arc::clone(&event_bus),
         fake_ip_controller: Arc::clone(&fake_ip_controller),
         health_agg: Arc::clone(&health_agg),
@@ -550,6 +670,7 @@ pub(crate) fn build_supervised_runtime_deps(
         artifacts,
         settings_conn: settings_conn.clone(),
         cache_store: cache_store.clone(),
+        enforcement_writes: Arc::clone(&enforcement_writes),
         event_bus: Arc::clone(&event_bus),
         health_agg: Arc::clone(&health_agg),
         sid_registry: Arc::clone(&sid_registry),
@@ -619,7 +740,8 @@ pub(crate) fn build_supervised_runtime_deps(
             Arc::clone(&audit),
             nrr_service_runtime::ipc::MUTATION_QUEUE_CAPACITY,
         )
-        .with_managed_policy_storage(settings_conn.clone()),
+        .with_managed_policy_storage(settings_conn.clone())
+        .with_enforcement_write_gate(enforcement_writes),
     );
     // The pipe server MUST share the SAME
     // `ActiveSidRegistry` the route coordinator + WFP orchestrator read. With
@@ -1662,6 +1784,7 @@ pub(crate) fn build_supervised_runtime_deps(
             "startup: could not take back a DNS suffix search list left by a previous run",
         );
     }
+    nrr_platform_windows::dns_redirect::recover_local_doh_at_boot();
     // Install the platform resolver factory now that the cache / routing-SID /
     // recompute-hook inputs exist, and read the persisted boot mode. The factory
     // re-captures the current upstream DNS on each start (correct after a network
@@ -2182,6 +2305,16 @@ pub(crate) fn build_supervised_runtime_deps(
         // the neutral cycle beside it would give one machine two authorities on
         // what is applied, and the losing one would still be writing filters.
         principal_enforcement: None,
+        startup_filter_pass: Some(Box::new(move || {
+            if !super::offline_reset::leak_guard_armed_anywhere() {
+                return Ok(());
+            }
+            per_sid_orchestrator
+                .as_ref()
+                .ok_or("startup protection requires the filter orchestrator")?
+                .settle_at_start()
+                .map_err(|error| error.to_string())
+        })),
         traffic_tick,
         activation_coordinator,
         revision_watch,
@@ -2284,7 +2417,11 @@ mod managed_policy_startup_tests {
             Vec<nrr_platform_api::types::WfpFilterSpec>,
         ) -> Result<StartupBootGuardReadback, String>,
     ) -> Result<(), String> {
-        super::check_managed_policy_startup_with_readback(conn, readback, |_, _, _| Ok(()))
+        super::check_managed_policy_startup_with_readback(
+            conn,
+            readback,
+            super::super::managed_readback::check_without_network,
+        )
     }
 
     fn migrated() -> Connection {
@@ -2297,6 +2434,329 @@ mod managed_policy_startup_tests {
         let owner = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1001").expect("owner SID");
         let config = ManagedPolicyConfiguration::new(true, Some(owner.clone())).expect("enabled");
         (owner, config)
+    }
+
+    const PREVIOUS_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(203, 0, 113, 51);
+    const PROPOSED_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(203, 0, 113, 52);
+    const PREVIOUS_V6: &str = "2001:db8::51";
+    const PROPOSED_V6: &str = "2001:db8::52";
+
+    fn pending_secondary_startup(committed: bool) -> (Connection, [UserPrincipal; 2]) {
+        let owner = enabled().0;
+        let member = UserPrincipal::from_windows_sid("S-1-5-21-1-2-3-1002").expect("member SID");
+        pending_secondary_for(committed, [owner, member])
+    }
+
+    fn pending_secondary_for(
+        committed: bool,
+        users: [UserPrincipal; 2],
+    ) -> (Connection, [UserPrincipal; 2]) {
+        use nrr_platform_api::enforcement::{
+            managed_plan, DstMatch, EgressRef, EnforcementPlan, RouteIntent, RouteTableRef,
+        };
+        use nrr_service_runtime::enforcement_planner::plan_kill_switch_destinations;
+        use nrr_service_runtime::killswitch_codegen::KillSwitchProtocols;
+        use nrr_storage::route_bindings::{
+            BindingSource, RouteBindingRecord, RouteBindingsRepository, RoutePolicyRecord,
+        };
+
+        let conn = migrated();
+        let config =
+            ManagedPolicyConfiguration::new(true, Some(users[0].clone())).expect("enabled");
+        let previous = [PREVIOUS_V4.into(), PREVIOUS_V6.parse().expect("IPv6 host")];
+        let proposed = [PROPOSED_V4.into(), PROPOSED_V6.parse().expect("IPv6 host")];
+        let routes = [
+            DstMatch::HostV4(PREVIOUS_V4),
+            DstMatch::HostV4(PROPOSED_V4),
+            DstMatch::HostV6(PREVIOUS_V6.parse().expect("IPv6 host")),
+            DstMatch::HostV6(PROPOSED_V6.parse().expect("IPv6 host")),
+        ]
+        .map(|dst| RouteIntent {
+            dst,
+            egress: EgressRef::Secondary,
+            metric: 1,
+            table: RouteTableRef::Main,
+        });
+        let mut policy = RoutePolicyRecord::empty(BindingSource::UserAssigned);
+        policy.secondary = Some(RouteBindingRecord {
+            stable_id: "win-adapter:test-secondary".into(),
+            display_name: "Secondary".into(),
+            user_confirmed: true,
+            known_stable_ids: Vec::new(),
+        });
+        let bindings = RouteBindingsRepository::new(&conn);
+        let subjects = users
+            .iter()
+            .map(|principal| {
+                bindings
+                    .update_for_sid(principal.as_stored(), &policy, 1)
+                    .expect("binding");
+                let encode = |hosts: &[std::net::IpAddr]| {
+                    managed_plan::encode(&EnforcementPlan {
+                        principal: principal.clone(),
+                        flows: plan_kill_switch_destinations(
+                            principal.as_stored(),
+                            hosts,
+                            KillSwitchProtocols::from_bits(3),
+                        ),
+                        routes: routes.to_vec(),
+                        policy_rules: Vec::new(),
+                    })
+                    .expect("plan")
+                };
+                ManagedTransitionSubject {
+                    principal: principal.clone(),
+                    previous_plan: encode(&previous),
+                    proposed_plan: encode(&proposed),
+                }
+            })
+            .collect();
+        let manifest = ManagedTransitionManifest::new("neutral-enforcement-v1".into(), subjects)
+            .expect("manifest");
+        let initial = ManagedPolicyRepository::new(&conn)
+            .get()
+            .expect("initial policy");
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let BeginManagedPolicyTransition::Prepared(attempt) = journal
+            .prepare_bound(&users[0], &initial, &config, &manifest, [7; 32], 1)
+            .expect("prepare")
+        else {
+            panic!("missing prepared attempt")
+        };
+        assert!(journal.mark_guarded(attempt.id, 2).expect("guarded"));
+        assert!(journal.begin_apply(attempt.id, 3).expect("applying"));
+        assert!(journal.mark_verified(attempt.id, 4).expect("verified"));
+        if committed {
+            assert!(journal.commit(attempt.id, 5).expect("commit"));
+        }
+        (conn, users)
+    }
+
+    #[test]
+    fn managed_restart_repairs_only_retained_blocks_before_vpn_or_logon() {
+        use nrr_platform_api::types::{WfpAction, WfpLayerKey};
+        use nrr_storage::managed_policy_transition::ManagedPolicyRecoveryState;
+        let (conn, users) = pending_secondary_startup(true);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let ManagedPolicyRecoveryState::ReconcileCommitted(attempt) =
+            journal.recovery_state().expect("committed")
+        else {
+            panic!("missing committed policy")
+        };
+        assert!(journal.finish(attempt.id).expect("retain"));
+        let original = journal.recovery_state().expect("stable");
+        let restored = std::cell::RefCell::new(Vec::new());
+        let error = super::check_managed_policy_startup_with_repair(
+            Some(&conn),
+            |_| panic!("no route evidence"),
+            |_, _, _| Err("VPN and logon not yet available".into()),
+            |owner, manifest, _| {
+                assert_eq!(owner, &users[0]);
+                assert_eq!(manifest.subjects().len(), users.len());
+                Ok(StartupBlockInventory::Missing)
+            },
+            |blocks| {
+                restored.borrow_mut().extend_from_slice(blocks);
+                Ok(())
+            },
+        )
+        .expect_err("blocks alone cannot authorize ordinary service startup");
+        assert!(error.contains("VPN and logon not yet available"), "{error}");
+        let blocks = restored.into_inner();
+        assert_eq!(blocks.len(), 4, "must hold IPv4 and IPv6 for both users");
+        for user in users {
+            for layer in [WfpLayerKey::AleAuthConnectV4, WfpLayerKey::AleAuthConnectV6] {
+                let row = blocks
+                    .iter()
+                    .find(|row| {
+                        row.layer == layer && row.user_sid.as_deref() == Some(user.as_stored())
+                    })
+                    .expect("subject and family");
+                assert_eq!(row.action, WfpAction::Block);
+                assert!(row.local_interface_luid.is_none());
+                if layer == WfpLayerKey::AleAuthConnectV4 {
+                    assert!(row.covers_v4(PROPOSED_V4) && !row.covers_v4(PREVIOUS_V4));
+                } else {
+                    assert!(
+                        row.covers_v6(PROPOSED_V6.parse().expect("v6"))
+                            && !row.covers_v6(PREVIOUS_V6.parse().expect("old v6"))
+                    );
+                }
+            }
+        }
+        assert_eq!(journal.recovery_state().expect("stable"), original);
+    }
+
+    #[test]
+    fn managed_restart_already_held_or_unreadable_inventory_never_enters_a_writer() {
+        use nrr_storage::managed_policy_transition::ManagedPolicyRecoveryState;
+        let (conn, _) = pending_secondary_startup(true);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let ManagedPolicyRecoveryState::ReconcileCommitted(attempt) =
+            journal.recovery_state().expect("committed")
+        else {
+            panic!("missing committed policy")
+        };
+        assert!(journal.finish(attempt.id).expect("retain"));
+        let original = journal.recovery_state().expect("stable");
+        for observed in [
+            Err("BFE unavailable".to_owned()),
+            Ok(StartupBlockInventory::AlreadyHeld),
+        ] {
+            let unavailable = observed.is_err();
+            let checked = std::cell::Cell::new(false);
+            let error = super::check_managed_policy_startup_with_repair(
+                Some(&conn),
+                |_| panic!("no paths to confirm"),
+                |_, _, _| Err("no user session".into()),
+                |_, _, blocks| {
+                    assert!(
+                        conn.is_autocommit(),
+                        "BFE preflight must not hold the SQLite writer"
+                    );
+                    assert_eq!(blocks.len(), 4);
+                    checked.set(true);
+                    observed
+                },
+                |_| panic!("a failed read or an intact guard must never enter the WFP writer"),
+            )
+            .expect_err("neither observation can authorize ordinary startup");
+            assert!(checked.get());
+            assert!(
+                error.contains(if unavailable {
+                    "BFE unavailable"
+                } else {
+                    "already held"
+                }),
+                "{error}"
+            );
+            assert_eq!(journal.recovery_state().expect("no transition"), original);
+        }
+    }
+
+    #[test]
+    fn managed_restart_cannot_repair_an_unstable_or_inactive_plan() {
+        for conn in [
+            migrated(),
+            pending_secondary_startup(true).0,
+            pending_secondary_startup(false).0,
+        ] {
+            let state = ManagedPolicyTransitionRepository::new(&conn)
+                .recovery_state()
+                .expect("state");
+            let result = super::check_managed_policy_startup_with_repair(
+                Some(&conn),
+                |_| panic!("no routes"),
+                |_, _, _| Err("no routes".into()),
+                |_, _, _| panic!("no stable-policy identities"),
+                |_| panic!("stable-policy repair must not touch these filters"),
+            );
+            assert_eq!(
+                result.is_ok(),
+                matches!(
+                    state,
+                    nrr_storage::managed_policy_transition::ManagedPolicyRecoveryState::Stable(_)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn managed_pending_startup_reads_secondary_pairs_for_the_durable_phase() {
+        use nrr_platform_api::types::{WfpAction, WfpLayerKey};
+
+        for committed in [false, true] {
+            let (conn, users) = pending_secondary_startup(committed);
+            let journal = ManagedPolicyTransitionRepository::new(&conn);
+            let pending = journal.recovery_state().expect("pending");
+            let (expected_v4, excluded_v4, expected_v6, excluded_v6) = if committed {
+                (PROPOSED_V4, PREVIOUS_V4, PROPOSED_V6, PREVIOUS_V6)
+            } else {
+                (PREVIOUS_V4, PROPOSED_V4, PREVIOUS_V6, PROPOSED_V6)
+            };
+            let mut inventories = 0;
+            let mut path_reads = 0;
+            let error = super::check_managed_policy_startup_with_readback(
+                Some(&conn),
+                |filters| {
+                    inventories += 1;
+                    assert_eq!(filters.len(), 8);
+                    for user in &users {
+                        for layer in [WfpLayerKey::AleAuthConnectV4, WfpLayerKey::AleAuthConnectV6]
+                        {
+                            let pair: Vec<_> = filters
+                                .iter()
+                                .filter(|row| {
+                                    row.user_sid.as_deref() == Some(user.as_stored())
+                                        && row.layer == layer
+                                })
+                                .collect();
+                            assert_eq!(pair.len(), 2);
+                            assert!(pair.iter().any(|row| row.action == WfpAction::Permit
+                                && row.local_interface_luid == Some(72)));
+                            assert!(pair.iter().any(|row| row.action == WfpAction::Block
+                                && row.local_interface_luid.is_none()));
+                            assert!(pair.iter().all(|row| {
+                                if layer == WfpLayerKey::AleAuthConnectV4 {
+                                    row.covers_v4(expected_v4) && !row.covers_v4(excluded_v4)
+                                } else {
+                                    row.covers_v6(expected_v6.parse().expect("expected IPv6"))
+                                        && !row
+                                            .covers_v6(excluded_v6.parse().expect("excluded IPv6"))
+                                }
+                            }));
+                        }
+                    }
+                    Ok(StartupBootGuardReadback::Complete)
+                },
+                |conn, manifest, proposed| {
+                    path_reads += 1;
+                    assert_eq!(
+                        proposed, committed,
+                        "read only the routes of the durable phase"
+                    );
+                    super::super::managed_readback::paths_for_startup_test(
+                        conn, manifest, proposed, 72,
+                    )
+                },
+            )
+            .expect_err("startup still requires independent restart evidence");
+            assert!(
+                error.contains("exact legacy boot guard observed"),
+                "{error}"
+            );
+            assert_eq!(inventories, 2);
+            assert_eq!(path_reads, 2);
+            assert_eq!(journal.recovery_state().expect("unchanged"), pending);
+        }
+    }
+
+    #[test]
+    fn managed_pending_startup_does_not_confirm_a_changed_secondary_path() {
+        let (conn, _) = pending_secondary_startup(true);
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let pending = journal.recovery_state().expect("pending");
+        let mut read = 0;
+        let error = super::check_managed_policy_startup_with_readback(
+            Some(&conn),
+            |_| Ok(StartupBootGuardReadback::Complete),
+            |conn, manifest, proposed| {
+                read += 1;
+                super::super::managed_readback::paths_for_startup_test(
+                    conn,
+                    manifest,
+                    proposed,
+                    71 + read,
+                )
+            },
+        )
+        .expect_err("startup still requires independent restart evidence");
+        assert!(
+            error.contains("Windows managed sessions, bindings or routes changed"),
+            "{error}"
+        );
+        assert_eq!(read, 2);
+        assert_eq!(journal.recovery_state().expect("unchanged"), pending);
     }
 
     #[test]

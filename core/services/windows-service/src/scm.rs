@@ -32,6 +32,8 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
+mod startup_apps;
+
 use nrr_platform_api::service_control::{ServiceControlError, ServiceControlPort};
 use nrr_platform_windows::event_log::WindowsEventLog;
 use nrr_platform_windows::service_control::WindowsServiceControl;
@@ -115,11 +117,42 @@ fn control() -> impl ServiceControlPort {
 
 define_windows_service!(ffi_service_main, scm_service_main);
 
+// SCM invokes ServiceMain on a different thread with a fixed ABI.
+static DISPATCH_PROTECTION: std::sync::Mutex<Option<startup_apps::DispatchProtection>> =
+    std::sync::Mutex::new(None);
+
+fn take_protection() -> Option<startup_apps::DispatchProtection> {
+    DISPATCH_PROTECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
 /// Connect to SCM and block here until SCM tells us to stop. Returns
 /// `Err(NotLaunchedBySCM)` when invoked from a non-SCM parent so the
 /// caller can fall back to console mode.
 pub fn run_under_scm() -> Result<(), ScmError> {
-    match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
+    if nrr_platform_windows::process_lineage::system_service_launch() {
+        // Leave headroom under SCM's dispatcher deadline. A failed or late
+        // install must not acknowledge an unguarded start to the caller.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("nrr-startup-guard".into())
+            .spawn(move || {
+                let _ = tx.send(startup_apps::DispatchProtection::prepare());
+            })
+            .map_err(|e| ScmError::Dispatch(e.to_string()))?;
+        let protection = rx
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|e| ScmError::Dispatch(format!("startup protection: {e}")))?
+            .map_err(ScmError::Dispatch)?;
+        *DISPATCH_PROTECTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(protection);
+    }
+    let result = service_dispatcher::start(SERVICE_NAME, ffi_service_main);
+    drop(take_protection());
+    match result {
         Ok(()) => Ok(()),
         Err(windows_service::Error::Winapi(io_err)) => {
             // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT = 1063
@@ -141,15 +174,19 @@ pub fn run_under_scm() -> Result<(), ScmError> {
 fn scm_service_main(_args: Vec<OsString>) {
     // Before stderr is pointed into the log directory: that file is the first
     // thing written into the data tree.
-    let lockdown_started = std::time::Instant::now();
-    let refused = crate::lock_down_data_tree().err();
-    let lockdown = lockdown_started.elapsed();
+    let early = take_protection();
+    let (refused, lockdown) = if let Some(guard) = &early {
+        (None, guard.lockdown)
+    } else {
+        let started = std::time::Instant::now();
+        (crate::lock_down_data_tree().err(), started.elapsed())
+    };
     // Without the capture, a panic during startup leaves no trace anywhere.
     if refused.is_none() {
         capture_stderr();
     }
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_scm_inner(refused, lockdown)
+        run_scm_inner(refused, lockdown, early)
     }));
     if ran.is_err() {
         report_stopped_after_panic();
@@ -367,7 +404,11 @@ fn open_skipped_restart_cleanup_db() -> Result<rusqlite::Connection, String> {
     Ok(conn)
 }
 
-fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmError> {
+fn run_scm_inner(
+    refused: Option<String>,
+    lockdown: Duration,
+    early: Option<startup_apps::DispatchProtection>,
+) -> Result<(), ScmError> {
     // Left by a stop that never arrived; they must not speak for a later one.
     let _ = nrr_platform_windows::service_control::take_deliberate_stop_marker();
     let _ = nrr_platform_windows::service_control::take_upgrade_stop_marker();
@@ -540,6 +581,11 @@ fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmE
         unasked_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl ServiceController for ScmController {
+        fn startup_failed(&self) {
+            self.unasked_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn report(&self, state: ServiceRuntimeState) {
             self.journal.observe(state);
             let scm_state = scm_state_for(state);
@@ -591,6 +637,15 @@ fn run_scm_inner(refused: Option<String>, lockdown: Duration) -> Result<(), ScmE
         journal: LifecycleJournal::new(std::sync::Arc::new(WindowsEventLog::new())),
         unasked_stop,
     };
+    // A deliberate stop removed even the filters that a crash would leave
+    // for adoption. Cover the signed-in user's pinned apps before bootstrap.
+    controller.report(ServiceRuntimeState::Starting);
+    if let Err(reason) = startup_apps::arm(early) {
+        eprintln!("nrr-service: early application protection failed: {reason}");
+        controller.startup_failed();
+        controller.report(ServiceRuntimeState::Stopped);
+        return Err(ScmError::Handler(reason));
+    }
     // Production bootstrap profile (`%ProgramData%`-rooted service-owned
     // topology). The topology resolver itself is profile-agnostic.
     let cfg = BootstrapConfig::new(StorageProfile::ProductionService);

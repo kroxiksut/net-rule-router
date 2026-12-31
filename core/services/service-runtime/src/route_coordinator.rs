@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nrr_domain::ipv4_network::Ipv4Network;
@@ -25,6 +25,7 @@ use nrr_platform_api::reachability::ReachabilityProbe;
 use nrr_platform_api::route_table::RouteTablePort;
 use nrr_platform_api::{classify_availability, AdapterAvailability, PlatformError, RouteEntry};
 
+use crate::active_sid_registry::ActiveSidRegistry;
 use crate::app_observation_lookup::{AppObservationLookup, AppObservationStore};
 use crate::fqdn_cache_lookup::FqdnCacheLookup;
 use crate::killswitch_codegen::{FailClosedExemptions, KillSwitchResolution};
@@ -230,6 +231,8 @@ const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Owns the route reconciler and the inputs needed to recompute the desired
 /// route set for the served users.
 pub struct SecondaryRouteCoordinator {
+    enforcement_writes: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
+    tray_registry: Option<Weak<ActiveSidRegistry>>,
     reconciler: SecondaryRouteReconciler,
     /// Held from reading who is served and paused through to the table write.
     /// The reconciler locks only the write, so a pause landing between a

@@ -36,10 +36,18 @@
       </dl>
     </section>
     <div id="popup-missing-rules" class="notice popup-step" data-tone="warning" hidden>
-      <p data-i18n="regional_profile_missing_rules"></p>
+      <p id="popup-rules-hint" data-i18n="regional_profile_missing_rules"></p>
       <button id="popup-rules-connection" type="button" data-i18n="popup_open_connection"></button>
     </div>
     <section id="site-panel" hidden>
+      <div id="quick-panel" hidden>
+        <label for="quick-profile" data-i18n="quick_title"></label>
+        <div class="quick-actions">
+          <select id="quick-profile" aria-describedby="quick-summary"></select>
+          <button type="button" class="primary" id="quick-apply" data-i18n="quick_apply" disabled></button>
+        </div>
+        <p id="quick-summary" class="help" aria-live="polite"></p>
+      </div>
       <div id="popup-site-access" class="notice popup-step" data-tone="warning" hidden>
         <p id="popup-site-access-text"></p>
         <button id="popup-review-site" type="button" data-i18n="popup_summary_edit_site"></button>
@@ -64,6 +72,13 @@
       <div class="actions">
         <button class="primary" type="button" id="edit-language" aria-controls="site-form" aria-expanded="false" data-i18n="popup_summary_edit_language"></button>
         <button id="edit-timezone" type="button" data-i18n="popup_summary_edit_timezone"></button>
+      </div>
+      <div class="popup-step">
+        <p id="temporary-site-state" class="help" role="status" hidden></p>
+        <div class="actions">
+          <button id="temporary-site-edit" type="button" data-i18n="temporary_site_create"></button>
+          <button id="temporary-site-end" type="button" data-i18n="temporary_site_end" hidden></button>
+        </div>
       </div>
       <form id="site-form" class="panel" hidden>
         <input name="host" type="hidden">

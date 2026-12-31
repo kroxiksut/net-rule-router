@@ -276,6 +276,7 @@ fn deps(
         audit_retention: nrr_diagnostics::AuditRetentionPolicy::default(),
         state_db_conn: None,
         principal_enforcement: Some(Arc::clone(cycle)),
+        startup_filter_pass: None,
         traffic_tick: None,
         activation_coordinator: None,
         revision_watch: None,

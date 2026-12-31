@@ -1,4 +1,4 @@
-import { request, tr } from './common.js';
+import { api, request, tr } from './common.js';
 import { languageName } from './language-picker.js';
 import { previewHostname, previewSite } from './site-summary.js';
 
@@ -21,7 +21,8 @@ export function setupAddressCheck(editSite) {
   function describe(field, host, isLanguage) {
     const value = field.value ? isLanguage ? languageName(field.value) : field.value : tr('mode_system');
     let source;
-    if (field.sourceHost && field.sourceHost !== host) source = tr('popup_summary_inherited', field.sourceHost);
+    if (field.source === 'temporary') source = tr('temporary_site_create');
+    else if (field.sourceHost && field.sourceHost !== host) source = tr('popup_summary_inherited', field.sourceHost);
     else if (field.sourceHost) source = tr('site_local_override');
     else if (field.source === 'global') source = tr('global_profile');
     else if (field.source === 'regional') source = tr('popup_summary_regional');
@@ -41,6 +42,10 @@ export function setupAddressCheck(editSite) {
       const reply = await request({ type: 'getState', hostname: host });
       if (ticket !== sequence) return;
       const { current, inherited, hasException, needsDecision } = previewSite(host, reply);
+      const needsUpdate = current.needsRegionalNameCheck && await Promise.resolve()
+        .then(() => api.permissions.contains({ origins: ['*://*/*'], permissions: ['nativeMessaging'] }))
+        .catch(() => false);
+      if (ticket !== sequence) return;
       document.getElementById('address-check-host').textContent = host;
       document.getElementById('address-check-channel').textContent = tr(current.role === 'unknown'
         ? 'popup_summary_unknown' : `sites_${current.role}`);
@@ -52,7 +57,8 @@ export function setupAddressCheck(editSite) {
       const zoneLimited = current.timezone.value && current.timezone.status === 'unavailable';
       const missingLists = reply.nrrServiceStatus === 'negotiated' && reply.nrrSecondaryPolicy
         && !reply.nrrSecondaryPolicy.siteRules;
-      const explanation = needsDecision ? 'address_check_needs_nrr'
+      const explanation = needsUpdate ? 'regional_site_check_update'
+        : needsDecision ? 'address_check_needs_nrr'
         : missingLists ? 'address_check_missing_rules' : zoneLimited ? 'popup_summary_unavailable' : '';
       status.textContent = explanation ? tr(explanation) : '';
       status.hidden = !explanation;

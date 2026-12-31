@@ -953,13 +953,48 @@ impl SecondaryRouteCoordinator {
         // The IPv6 next hop is derived, never cached: unlike the v4 one it is
         // not what keeps the link usable, so a pass that cannot read the table
         // simply names no v6 route rather than steering on a stale peer.
-        let gateway_v6 = self
-            .routes_of(reading)
-            .and_then(|t| derive_secondary_next_hop_v6(&t, info.index));
+        let gateway_v6 = self.routes_of(reading).and_then(|routes| {
+            if !routes.iter().any(|r| r.destination.is_ipv6()) {
+                return None;
+            }
+            let (interface_index, link) = self.ipv6_route_link(info.index)?;
+            let gateway = Self::independent_ipv6_gateway(&routes, interface_index)?;
+            Some(crate::route_codegen::Ipv6RouteHop {
+                gateway,
+                interface_index,
+                link: Some(link),
+            })
+        });
         Some(SecondaryRouteTarget {
             gateway,
             gateway_v6,
             interface_index: info.index,
         })
+    }
+
+    /// An installed /128 can outlive the tunnel route that authorized it.
+    /// The OS table does not retain our in-memory ownership flag.
+    pub(super) fn independent_ipv6_gateway(
+        routes: &[RouteEntry],
+        index: u32,
+    ) -> Option<std::net::Ipv6Addr> {
+        let external: Vec<_> = routes
+            .iter()
+            .filter(|row| {
+                row.interface_index == index
+                    && row.destination.is_ipv6()
+                    && !row.is_ours
+                    && !nrr_platform_api::route_signature::is_owned_route(row)
+            })
+            .cloned()
+            .collect();
+        derive_secondary_next_hop_v6(&external, index)
+    }
+
+    pub(super) fn ipv6_route_link(&self, index: u32) -> Option<(u32, std::num::NonZeroU64)> {
+        let ipv4 = std::num::NonZeroU32::new(index)?;
+        let link = std::num::NonZeroU64::new(self.api.interface_luid_for_index(index).ok()?)?;
+        let ipv6 = self.api.ipv6_index_for_ipv4_link(ipv4).ok()?.get();
+        (self.api.interface_luid_for_index(ipv6).ok()? == link.get()).then_some((ipv6, link))
     }
 }

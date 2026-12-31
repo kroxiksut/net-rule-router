@@ -631,7 +631,7 @@ unsafe fn row_matches(row: &FWPM_FILTER0, spec: &WfpFilterSpec, user: &[u8]) -> 
             }
         || row.subLayerKey != NRR_SUBLAYER_GUID
         || row.action.r#type != action
-        || row.flags != flags
+        || !ordinary_flags_match(row, flags)
         || !row.providerKey.is_null()
         || row.providerData.size != 0
         || read_weight(&row.weight) != Some(spec.weight)

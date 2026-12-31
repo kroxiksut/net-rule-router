@@ -68,6 +68,32 @@ pub fn lower_kill_switch(plan: &EnforcementPlan, secondary_luid: u64) -> Vec<Wfp
     out
 }
 
+/// At boot the secondary interface may not exist yet. Derive only the
+/// unconditional half of the same host pins, without manufacturing a LUID.
+pub fn lower_startup_pin_blocks(
+    principal: &nrr_platform_api::enforcement::UserPrincipal,
+    destinations: &[IpAddr],
+) -> Vec<WfpFilterSpec> {
+    pack_both(destinations.iter().copied())
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            ale_pin_block(chunk, index as u64, Some(principal.as_stored().to_owned()))
+        })
+        .collect()
+}
+
+fn ale_pin_block(chunk: &FamilyChunk, index: u64, sid: Option<String>) -> WfpFilterSpec {
+    ale_set_filter(
+        WfpAction::Block,
+        chunk,
+        None,
+        KILLSWITCH_BLOCK_BASE + index,
+        sid,
+        None,
+    )
+}
+
 fn lower_kill_switch_flows(flows: &[&FlowRule], secondary_luid: u64) -> Vec<WfpFilterSpec> {
     let mut out = Vec::new();
     // Per-destination flows are COLLECTED, then packed into chunks below —
@@ -223,14 +249,7 @@ fn lower_kill_switch_flows(flows: &[&FlowRule], secondary_luid: u64) -> Vec<WfpF
             ale_pins.user_sid.clone(),
             Some(secondary_luid),
         ));
-        out.push(ale_set_filter(
-            WfpAction::Block,
-            chunk,
-            None,
-            KILLSWITCH_BLOCK_BASE + idx,
-            ale_pins.user_sid.clone(),
-            None,
-        ));
+        out.push(ale_pin_block(chunk, idx, ale_pins.user_sid.clone()));
     }
     for (k, (proto, ips)) in packet_pins.groups.iter().enumerate() {
         for (idx, chunk) in pack_v4(only_v4(ips)).iter().enumerate() {

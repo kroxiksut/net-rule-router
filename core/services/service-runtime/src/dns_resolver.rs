@@ -391,6 +391,13 @@ pub struct ResolvedAddresses {
 /// the one the client asked about, so it never pays for a round trip it would
 /// throw away.
 pub trait UpstreamResolver: Send + Sync {
+    /// A shared resolver can lose its policy generation or egress while the
+    /// network or the cache is busy. Check before learning from the answer.
+    /// Ordinary resolvers do not carry a managed request binding.
+    fn answer_context_current(&self) -> bool {
+        true
+    }
+
     /// `budget` is the deadline for the WHOLE call, stages included. The answer
     /// path shares one budget across resolve and reconcile, so an implementation
     /// that waits on the network divides it rather than adding its own timeouts

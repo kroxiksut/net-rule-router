@@ -2,6 +2,7 @@
 //! feeds, and the first-contact route that beats the DNS answer.
 
 use super::*;
+use crate::route_codegen::network_routes::NetworkRouteFacts;
 
 mod sampling;
 use sampling::{sample_first_contact_egress, EgressSample};
@@ -10,9 +11,30 @@ pub(super) use crate::fqdn_cache_lookup::snapshot_or_live;
 
 /// What a pass planned one principal's routes from.
 pub(super) struct PlanInputs {
+    pub(super) generation: u64,
     pub(super) policy: Option<PerSidPolicySnapshot>,
     pub(super) rule_book: nrr_domain::canonical::CanonicalRuleBook,
     pub(super) book_source: crate::per_sid_orchestrator::BookSource,
+    kept_direct: NetworkRouteFacts,
+}
+
+impl PlanInputs {
+    /// A later observation may add exclusions. Clearing the diagnostic
+    /// publication must not erase the ones the active plan was built with.
+    fn first_contact_facts(&self, sid: &str) -> NetworkRouteFacts {
+        let mut current = crate::kept_direct::published_facts(sid);
+        let plan = &self.kept_direct;
+        if current != *plan {
+            current.lan_segments.extend_from_slice(&plan.lan_segments);
+            current
+                .foreign_tunnel_routes
+                .extend_from_slice(&plan.foreign_tunnel_routes);
+            current
+                .tunnel_servers
+                .extend_from_slice(&plan.tunnel_servers);
+        }
+        current
+    }
 }
 
 impl SecondaryRouteCoordinator {
@@ -155,9 +177,16 @@ impl SecondaryRouteCoordinator {
         self.pass_inputs.record(
             sid,
             PlanInputs {
+                generation: self.enforcement_writes.generation(),
                 policy: stored_policy.cloned(),
                 rule_book: rules.snapshot.rule_book.clone(),
                 book_source: rules.source.clone(),
+                kept_direct: NetworkRouteFacts {
+                    lan_segments: networks.lan_segments.clone(),
+                    foreign_tunnel_routes: networks.foreign_tunnel_routes.clone(),
+                    tunnel_servers: networks.tunnel_servers.clone(),
+                    ..Default::default()
+                },
             },
         );
         self.routes_from(
@@ -254,8 +283,13 @@ impl SecondaryRouteCoordinator {
         if gone.is_empty() {
             return;
         }
-        let on_gone =
-            |t: &Option<SecondaryRouteTarget>| t.is_some_and(|t| gone.contains(&t.interface_index));
+        let on_gone = |target: &Option<SecondaryRouteTarget>| {
+            target.is_some_and(|t| {
+                gone.contains(&t.interface_index)
+                    || t.gateway_v6
+                        .is_some_and(|hop| gone.contains(&hop.interface_index))
+            })
+        };
         self.last_resolution
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -265,9 +299,9 @@ impl SecondaryRouteCoordinator {
     /// Routes `addresses` now, the way the next full recompute for `sid` will,
     /// so a rule host's first connect to a new address leaves through the link
     /// its rule names instead of racing that recompute. Plans from the
-    /// resolution, book and policy the last recompute used — nothing
-    /// enumerates adapters or reads the stores on the DNS path; a rule edited
-    /// since waits for the pass the first contact forces — and installs only
+    /// resolution, book and policy the last recompute used, rechecking
+    /// IPv6 link identity and gateway on new IPv6 answers. A rule edited
+    /// since waits for the pass the first contact forces. Installs only
     /// the `/32`s the planner asks for these
     /// addresses: one it declines (a shared address, a main-link claim) stays
     /// unrouted, and so does one another signed-in user already routes through
@@ -282,7 +316,18 @@ impl SecondaryRouteCoordinator {
         if addresses.is_empty() {
             return 0;
         }
-        let Some(resolution) = self
+        let Ok(_writer) = self.enforcement_writes.ordinary_within(Duration::ZERO) else {
+            return 0;
+        };
+        let generation = self.enforcement_writes.generation();
+        let cached = self.pass_inputs.last(sid);
+        if cached
+            .as_ref()
+            .map_or(generation != 0, |inputs| inputs.generation != generation)
+        {
+            return 0;
+        }
+        let Some(mut resolution) = self
             .last_resolution
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -291,6 +336,29 @@ impl SecondaryRouteCoordinator {
         else {
             return 0;
         };
+        // A DNS answer may arrive after an interface index was reused.
+        // Drop only the stale family before generating first-contact routes.
+        if addresses.iter().any(std::net::IpAddr::is_ipv6) {
+            let routes = std::cell::OnceCell::new();
+            for target in [&mut resolution.primary, &mut resolution.secondary]
+                .into_iter()
+                .flatten()
+            {
+                target.gateway_v6 = target.gateway_v6.filter(|hop| {
+                    hop.link.is_none_or(|link| {
+                        self.ipv6_route_link(target.interface_index)
+                            == Some((hop.interface_index, link))
+                            && routes
+                                .get_or_init(|| self.api.get_ip_forward_table().ok())
+                                .as_deref()
+                                .and_then(|rows| {
+                                    Self::independent_ipv6_gateway(rows, hop.interface_index)
+                                })
+                                == Some(hop.gateway)
+                    })
+                });
+            }
+        }
         let Some(secondary) = resolution.secondary else {
             return 0;
         };
@@ -307,16 +375,18 @@ impl SecondaryRouteCoordinator {
         }
         // The last pass's book and policy: the stores sit behind the lock every
         // settings write takes. Only before any pass are they read here.
-        let inputs = match self.pass_inputs.last(sid) {
+        let inputs = match cached {
             Some(inputs) => inputs,
             None => {
                 let Some(snapshot) = self.rules_provider.active_rules_for(sid) else {
                     return 0;
                 };
                 std::sync::Arc::new(PlanInputs {
+                    generation,
                     policy: self.route_source.load_for_sid(sid),
                     rule_book: snapshot.rule_book,
                     book_source: crate::per_sid_orchestrator::BookSource::Untracked,
+                    kept_direct: NetworkRouteFacts::default(),
                 })
             }
         };
@@ -330,7 +400,7 @@ impl SecondaryRouteCoordinator {
                 &inputs.rule_book,
                 cache,
                 &[],
-                &crate::kept_direct::published_facts(sid),
+                &inputs.first_contact_facts(sid),
             )
             .routes
             .into_iter()

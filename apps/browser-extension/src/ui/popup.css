@@ -34,3 +34,10 @@ body.popup { width: 390px; }
 .popup-diagnostics-actions { margin-top: 12px; }
 #site-diagnostics h2 { font-size: 1rem; margin: 0; }
 #site-diagnostics-status:empty { display: none; }
+#quick-panel { margin-bottom: 12px; }
+.quick-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 5px; }
+.quick-actions select { min-width: 0; width: 100%; }
+#quick-summary { margin: 6px 0 0; overflow-wrap: anywhere; }
+#quick-summary:empty { display: none; }
+#temporary-site-state { overflow-wrap: anywhere; }
+.popup-step:has(#temporary-site-state) { margin-top: 8px; }

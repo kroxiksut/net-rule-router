@@ -74,6 +74,14 @@ pub struct BrowserSiteRulesDto {
     /// role selection and the additional connection is bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_route: Option<crate::RouteRole>,
+    /// True only when the explicit domain matches are authoritative despite
+    /// omitted address routes. It conveys no default for unmatched names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_domains: Option<bool>,
+    /// One exact-name decision per secondary entry, in the same revision and
+    /// order. A suffix entry refers only to the apex here, never its children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_decisions: Option<Vec<BrowserSiteDecision>>,
     pub primary: Vec<BrowserSiteRuleDto>,
     pub secondary: Vec<BrowserSiteRuleDto>,
     /// Enabled rules outside this projection's scope or size limit.

@@ -146,6 +146,13 @@ pub fn handle_a_query(
     // rotating pool (which is what dragged the CDN front-end into the
     // kill-switch). Record the answered subset only, then drive the
     // synchronous bounded reconcile.
+    let cached = sink.cached_routable_ips(hostname);
+    let answered = stable_answer_subset(&usable, &cached, MAX_RULE_ANSWER_IPS);
+    // The preference lookup may wait for a writer. Do not populate either
+    // the recent-address index or the durable cache from a superseded query.
+    if !upstream.answer_context_current() {
+        return QueryOutcome::Withheld;
+    }
     // Remember the FULL answer, not just the subset we are about to hand out.
     // An app with its own address cache may connect to one of the addresses we
     // did not answer with; when that connection is dropped, this memory is what
@@ -167,8 +174,6 @@ pub fn handle_a_query(
             "upstream answered two unrelated hostnames with one identical address set — suspect a provider stub rather than a destination",
         );
     }
-    let cached = sink.cached_routable_ips(hostname);
-    let answered = stable_answer_subset(&usable, &cached, MAX_RULE_ANSWER_IPS);
     sink.record(
         hostname,
         &ResolvedAddresses {
@@ -368,6 +373,9 @@ pub fn handle_aaaa_query(
     // path's rule for an unusable answer.
     if answered.is_empty() {
         return AaaaOutcome::Answer(all);
+    }
+    if !upstream.answer_context_current() {
+        return AaaaOutcome::Withheld;
     }
     sink.record(
         hostname,

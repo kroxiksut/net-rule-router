@@ -1,4 +1,4 @@
-import { validBrowserHost } from './regional-profile.js';
+import { validBrowserHost, SITE_RULE_LIMIT } from './regional-profile.js';
 
 const WINDOWS_CHROMIUM_HOST = 'netrulerouter.chromium.v1';
 const STANDARD_HOST = 'netrulerouter';
@@ -7,7 +7,6 @@ const SERVICE_RETRY_DELAY_MS = 350;
 const CAPABILITY_NAMES = ['language', 'timezone', 'webrtc'];
 const CAPABILITY_STATES = ['supported', 'applied', 'unsupported', 'unknown'];
 const SERVICE_STATES = ['negotiated', 'unavailable', 'unknown'];
-const SITE_RULE_LIMIT = 512;
 
 function readSiteRules(report) {
   if (!report || !Array.isArray(report.primary) || !Array.isArray(report.secondary)
@@ -19,11 +18,27 @@ function readSiteRules(report) {
   if (report.omitted === 0 && ['primary', 'secondary'].includes(report.default_route)) {
     parsed.defaultRoute = report.default_route;
   }
+  if (report.explicit_domains === true && report.omitted > 0 && report.revision && report.default_route == null) {
+    parsed.explicitDomains = true;
+  }
   for (const role of ['primary', 'secondary']) {
     for (const entry of report[role]) {
       if (!['exact', 'suffix'].includes(entry?.kind) || !validBrowserHost(entry.host)) return null;
       parsed[role].push({ kind: entry.kind, host: entry.host });
     }
+  }
+  if (report.secondary_decisions !== undefined) {
+    const decisions = report.secondary_decisions;
+    if (!parsed.revision || !parsed.omitted || report.explicit_domains != null || report.default_route != null
+        || !Array.isArray(decisions) || decisions.length !== parsed.secondary.length) return null;
+    const byName = new Map();
+    for (const [index, role] of decisions.entries()) {
+      const { host } = parsed.secondary[index];
+      if (!['primary', 'secondary', 'unknown'].includes(role)
+          || (byName.has(host) && byName.get(host) !== role)) return null;
+      byName.set(host, role);
+    }
+    parsed.secondaryDecisions = [...decisions];
   }
   return parsed;
 }
@@ -135,6 +150,7 @@ export function createNativeConnection(api, os) {
   let capabilityStates = null;
   let browserSettings = null;
   let secondaryPolicy = null;
+  let supportsPolicy = false;
   let activePort = null;
   const pendingSites = new Map();
   let connectionAttempt = null;
@@ -152,6 +168,7 @@ export function createNativeConnection(api, os) {
     capabilityStates = null;
     browserSettings = null;
     secondaryPolicy = null;
+    supportsPolicy = false;
     for (const resolve of pendingSites.values()) resolve(null);
     pendingSites.clear();
     serviceCheck = { status: 'unknown', checkedAt: null };
@@ -187,7 +204,6 @@ export function createNativeConnection(api, os) {
     let capabilityRequestId = null;
     let serviceRequestId = null;
     let policyRequestId = null;
-    let supportsPolicy = false;
     let serviceRetryUsed = false;
     let serviceRetryTimer;
     const attempt = new Promise(resolve => {
@@ -202,8 +218,21 @@ export function createNativeConnection(api, os) {
         try {
           port.postMessage({ type: 'service-negotiate', protocol: 1, requestId: serviceRequestId });
         } catch {
-          close('unavailable');
+          close('unavailable', 'disconnected');
         }
+      }
+      // The service socket can appear after hello, or disappear between the
+      // probe and the policy read. The Windows host consumes its snapshot on
+      // read, so both cases need a fresh probe under the original deadline.
+      function retryService() {
+        if (!supportsPolicy || serviceRetryUsed) return false;
+        serviceRetryUsed = true;
+        policyRequestId = null;
+        serviceRetryTimer = setTimeout(() => {
+          serviceRetryTimer = undefined;
+          requestServiceNegotiation();
+        }, SERVICE_RETRY_DELAY_MS);
+        return true;
       }
       const timer = setTimeout(() => {
         if (serviceRequestId === null) close('unavailable', 'timeout');
@@ -232,6 +261,7 @@ export function createNativeConnection(api, os) {
         if (policyRequestId !== null) {
           if (message?.type !== 'secondary-policy-get' || message.protocol !== 1
               || message.requestId !== policyRequestId) return;
+          if (message.policy === null && retryService()) return;
           secondaryPolicy = readSecondaryPolicy(message.policy);
           finishHostConnection();
           return;
@@ -253,7 +283,7 @@ export function createNativeConnection(api, os) {
           try {
             port.postMessage({ type: 'capabilities-get', protocol: 1, requestId: capabilityRequestId });
           } catch {
-            close('unavailable');
+            close('unavailable', 'disconnected');
           }
           return;
         }
@@ -271,20 +301,13 @@ export function createNativeConnection(api, os) {
             || message.product !== 'NetRuleRouter' || message.requestId !== serviceRequestId
             || !SERVICE_STATES.includes(message.service)) return;
         serviceCheck = { status: message.service, checkedAt: Date.now() };
-        if (supportsPolicy && message.service === 'unknown' && !serviceRetryUsed) {
-          serviceRetryUsed = true;
-          serviceRetryTimer = setTimeout(() => {
-            serviceRetryTimer = undefined;
-            requestServiceNegotiation();
-          }, SERVICE_RETRY_DELAY_MS);
-          return;
-        }
+        if (message.service !== 'negotiated' && retryService()) return;
         if (supportsPolicy && message.service === 'negotiated') {
           policyRequestId = globalThis.crypto.randomUUID();
           try {
             port.postMessage({ type: 'secondary-policy-get', protocol: 1, requestId: policyRequestId });
           } catch {
-            finishHostConnection();
+            close('unavailable', 'disconnected');
           }
           return;
         }
@@ -295,15 +318,15 @@ export function createNativeConnection(api, os) {
     try {
       port.postMessage({ type: 'hello', protocol: 1, requestId });
     } catch {
-      close('unavailable');
+      close('unavailable', 'disconnected');
     }
     return attempt;
   }
 
   return {
     connect,
-    sitePolicy(hostname) {
-      if (!activePort || state !== 'host-responded-unverified' || serviceCheck.status !== 'negotiated'
+    sitePolicy(hostname, timeout = TIMEOUT_MS) {
+      if (!activePort || state !== 'host-responded-unverified' || !supportsPolicy || serviceCheck.status !== 'negotiated'
           || pendingSites.size >= 4) return Promise.resolve(null);
       const requestId = globalThis.crypto.randomUUID();
       return new Promise(resolve => {
@@ -312,12 +335,12 @@ export function createNativeConnection(api, os) {
           pendingSites.delete(requestId);
           resolve(result);
         };
-        const timer = setTimeout(() => finish(null), TIMEOUT_MS);
+        const timer = setTimeout(() => finish(null), Math.min(timeout, TIMEOUT_MS));
         pendingSites.set(requestId, finish);
         try {
           activePort.postMessage({ type: 'secondary-policy-get', protocol: 1, requestId, hostname });
         } catch {
-          finish(null);
+          close('unavailable', 'disconnected');
         }
       });
     },
@@ -328,6 +351,15 @@ export function createNativeConnection(api, os) {
     capabilityStates: () => capabilityStates && { ...capabilityStates },
     browserSettings: () => browserSettings && structuredClone(browserSettings),
     secondaryPolicy: () => secondaryPolicy && structuredClone(secondaryPolicy),
+    policyReadStatus() {
+      if (state !== 'host-responded-unverified') return 'unknown';
+      if (!supportsPolicy) return 'unsupported';
+      if (serviceCheck.status !== 'negotiated') return 'unknown';
+      if (!secondaryPolicy) return 'unavailable';
+      const rules = secondaryPolicy.siteRules;
+      if (rules?.omitted && !rules.explicitDomains && !rules.secondaryDecisions) return 'partial';
+      return 'ready';
+    },
     serviceCheck: () => ({ ...serviceCheck }),
   };
 }

@@ -9,6 +9,8 @@ use nrr_shared::ipc::IpcClientProfile;
 use nrr_storage::migration::{open_connection, SqliteMigrationRunner};
 use nrr_storage::repository::MigrationRunner;
 
+mod managed_enforcement_writers;
+
 struct Fixture {
     coordinator: ActivationCoordinator,
     clock: Arc<FixedClock>,

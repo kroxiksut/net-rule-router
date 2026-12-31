@@ -2,7 +2,7 @@ import { api, request, tr } from './common.js';
 import { languageName } from './language-picker.js';
 import { MAX_TRANSFER_BYTES } from '../profile-transfer.js';
 
-function describe(profile) {
+export function describe(profile) {
   if (!profile) return tr('transfer_no_local');
   let mode = {
     inherit: () => tr('mode_global_inherit'),
@@ -11,7 +11,8 @@ function describe(profile) {
     route: () => tr('mode_route'),
   }[profile.languageMode]();
   if (profile.languageMode !== 'inherit') mode += ' · ' + tr(profile.includeSubdomains ? 'list_subdomains' : 'list_exact');
-  const zone = [profile.timezone || tr('mode_global_inherit'), profile.extendedTimezone && tr('timezone_extended')]
+  const zone = [profile.timezone || tr(profile.timezoneMode === 'system' ? 'mode_system' : 'mode_global_inherit'),
+    profile.extendedTimezone && tr('timezone_extended')]
     .filter(Boolean).join(' · ');
   return [tr('transfer_language_value', mode), tr('transfer_timezone_value', zone)].join(' / ');
 }
@@ -70,6 +71,7 @@ export function setupProfileTransfer(refresh) {
       const item = element('li', '');
       item.append(element('strong', row.after.host), element('span', tr(`transfer_${row.status}`), 'transfer-kind'));
       if (row.status !== 'same') {
+        if (row.paused) item.append(element('p', tr('bulk_paused_replace'), 'help'));
         item.append(element('p', tr('transfer_before', describe(row.before))),
           element('p', tr('transfer_after', describe(row.after))));
         const notices = row.blocked ? ['transfer_timezone_unavailable'] : [

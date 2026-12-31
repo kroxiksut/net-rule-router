@@ -43,6 +43,34 @@ test('a negotiated service with mixed rules does not assign this site to Seconda
   assert.notEqual(summary.timezone.value, 'America/Toronto');
 });
 
+test('only an unresolved name affected by the active compatibility path needs update guidance', async () => {
+  const known = { ...policy.siteRules, revision: 'rules-7',
+    secondary: [{ kind: 'exact', host }] };
+  const settings = { global: { languageMode: 'system' }, profiles: [],
+    regionalEnabled: true, regionalHostConsent: true };
+  const live = { state: settings, nrrPolicyReadStatus: 'partial',
+    nrrSecondaryPolicy: { ...policy, siteRules: known } };
+  const hint = async changes => (await summarize([], { ...live, ...changes })).needsRegionalNameCheck;
+  assert.equal(await hint(), true);
+  for (const changes of [
+    { siteDecision: 'primary' }, { siteDecision: 'secondary' }, { integration: 'unavailable' },
+    { nrrServiceStatus: 'unknown' }, { nrrPolicyReadStatus: 'unavailable' },
+    { nrrPolicyReadStatus: 'unsupported' }, { nrrSecondaryPolicy: null },
+    { state: { ...settings, regionalEnabled: false } },
+    { state: { ...settings, regionalHostConsent: false } },
+    { state: { ...settings, profiles: [{ ...zone, languageMode: 'manual', language: 'ja' }] } },
+  ]) assert.equal(await hint(changes), false);
+  for (const siteRules of [
+    { ...known, omitted: 0 }, { ...known, revision: undefined }, { ...known, explicitDomains: true },
+    { ...known, secondaryDecisions: ['secondary'] }, { ...known, secondary: [] },
+    { ...known, primary: [{ kind: 'exact', host }] },
+  ]) assert.equal(await hint({ nrrSecondaryPolicy: { ...policy, siteRules } }), false);
+  assert.equal(await hint({ state: { ...settings, profiles: [zone] } }), true,
+    'a local time zone still leaves the inherited language dependent on the site check');
+  assert.equal(await hint({ state: { ...settings, global: { languageMode: 'route' }, profiles: [zone] } }), false,
+    'a browser-wide route language already has the configured value');
+});
+
 test('a language-only regional rule does not claim that the configured zone is registered', async () => {
   const summary = await summarize([], { siteDecision: 'secondary', regionalStatus: 'language_only' });
   assert.equal(summary.role, 'secondary');

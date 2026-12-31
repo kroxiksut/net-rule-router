@@ -1,12 +1,20 @@
 //! DNS authority belongs to one activation coordinator. Loading a selected
 //! owner from storage never creates a grant.
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nrr_domain::managed_policy::ManagedPolicySnapshot;
 use nrr_storage::managed_policy_transition::{ManagedTransitionManifest, MAX_SUBJECTS};
 
 #[derive(Default, Clone)]
-pub(crate) struct ManagedDnsAuthority(Arc<RwLock<State>>);
+pub(crate) struct ManagedDnsAuthority {
+    live: Arc<RwLock<State>>,
+    deferred: Option<Arc<Mutex<Option<DnsPublication>>>>,
+}
+
+struct DnsPublication {
+    target: ManagedPolicySnapshot,
+    state: State,
+}
 
 #[derive(Default)]
 enum State {
@@ -54,14 +62,35 @@ pub enum ManagedDnsScope {
 }
 
 impl ManagedDnsAuthority {
-    pub(super) fn independent(&self) {
-        if let Ok(mut state) = self.0.write() {
-            *state = State::Independent;
+    pub(crate) fn defer_publication(&self) -> Self {
+        Self {
+            live: Arc::clone(&self.live),
+            deferred: Some(Arc::default()),
         }
     }
 
-    pub(super) fn hold(&self) {
-        if let Ok(mut state) = self.0.write() {
+    pub(crate) fn publish_verified(&self, current: &ManagedPolicySnapshot) -> bool {
+        let publication = self
+            .deferred
+            .as_ref()
+            .and_then(|pending| pending.lock().ok()?.take());
+        let Some(publication) = publication.filter(|publication| &publication.target == current)
+        else {
+            return false;
+        };
+        let Ok(mut live) = self.live.write() else {
+            return false;
+        };
+        *live = publication.state;
+        true
+    }
+
+    pub(super) fn independent(&self, target: &ManagedPolicySnapshot) {
+        self.publish_or_defer(target, State::Independent);
+    }
+
+    pub(crate) fn hold(&self) {
+        if let Ok(mut state) = self.live.write() {
             *state = State::Held;
         }
     }
@@ -85,14 +114,25 @@ impl ManagedDnsAuthority {
         } else {
             State::Independent
         };
-        if let Ok(mut state) = self.0.write() {
+        self.publish_or_defer(target, next);
+    }
+
+    fn publish_or_defer(&self, target: &ManagedPolicySnapshot, next: State) {
+        if let Some(deferred) = self.deferred.as_ref() {
+            if let Ok(mut pending) = deferred.lock() {
+                *pending = Some(DnsPublication {
+                    target: target.clone(),
+                    state: next,
+                });
+            }
+        } else if let Ok(mut state) = self.live.write() {
             *state = next;
         }
     }
 
     pub(crate) fn scope(&self, users: impl FnOnce() -> Option<Vec<String>>) -> ManagedDnsScope {
         let applied = {
-            let Ok(state) = self.0.read() else {
+            let Ok(state) = self.live.read() else {
                 return ManagedDnsScope::Unavailable;
             };
             match &*state {
@@ -116,7 +156,7 @@ impl ManagedDnsAuthority {
         users.sort_unstable();
         users.dedup();
         if !self
-            .0
+            .live
             .read()
             .is_ok_and(|state| matches!(&*state, State::Applied(now) if Arc::ptr_eq(&applied, now)))
         {

@@ -12,6 +12,20 @@ Under **Sites → Import and export site exceptions**, download a JSON backup of
 
 Opening the extension does not opt the user into changes. Saving a language profile requests the necessary site permission and applies that selection. An interrupted, explicitly requested operation can resume when the background starts again.
 
+## Change one setting for one site
+
+Open **Sites** and edit the host, or add it before your first visit. Language and time zone have separate controls. For example, a site on the additional connection can keep its Japanese request language while using your browser’s time zone. Select the browser default for the zone. To follow the current connection again, choose **Inherit time zone**. The zone applies only to the exact host, even if you included subdomains for language.
+
+For a short change, open **Temporary exception** in the popup. Choose 15 minutes, 1 hour, 4 hours or 24 hours. To change only the language, select **Use saved time zone settings**. Use **End temporary exception** to finish early. Temporary exceptions stay on this device and are excluded from exports.
+
+The site stays linked to its saved profile. If you edit that profile during the exception, the site returns to the latest values when the exception ends. New pages check the temporary time zone's deadline as they open. If the browser was asleep, it may take a moment to restore the saved time zone and request language after waking. Reload pages that are already open. Ending an exception leaves the site's browser permission unchanged.
+
+If a site exception explicitly uses the browser time zone, the JSON backup uses format 2. Other exports still use format 1. This version reads both. Older builds may reject format 2. Keep the original file until you have checked the import preview.
+
+Connection settings distinguish a missing policy, an older component and incomplete coverage. When the regional profile is enabled and access is available, the extension periodically retries the connection. Otherwise use the manual connection check. A received profile does not mean the browser has applied it. If access is missing after an update, grant access only to the sites you want to configure and check a newly loaded page.
+
+If Chrome, Edge or Yandex Browser confirms permission but says the connection is not yet available, leave settings open for about a minute. Then select **Check local host** again. If the message persists, save any drafts before restarting the extension. You do not need to grant the same permission again while it remains active.
+
 ## Check the installed version
 
 The extension settings show the version loaded by the browser, even offline. In NRR, the browser list compares each available profile version with the extension version for that NRR release. An unpacked extension can have no version in the browser's profile metadata. If NRR shows an unknown version, check the extension settings. This check does not download updates.
@@ -39,7 +53,15 @@ The extension reads capabilities when the host advertises `capabilitiesVersion: 
 
 On Windows and Linux, a compatible host can return the caller's stored language and time zone preferences for the additional connection after an explicit connection check. If the service supplies domain rules, **Sites** shows exact domains and rules that include subdomains for both connections alongside local overrides. The list is informational and may omit rules. The open settings page marks the last received list as out of date if the connection ends.
 
-A returned language can be copied into a site draft and applied using **Save and apply**, which requests permission for that site. **Sites → Apply the NRR profile** opts in to future updates for the additional connection. It requests access to all HTTP(S) sites so it can follow new rules and the configured default. With mixed rules it sends the hostnames of open HTTP(S) tabs to the local NRR service after opt-in. The service uses its cached addresses and rule matcher. Unknown or conflicting decisions keep the local or browser settings. Reload the site after the decision arrives. Local site overrides take priority.
+A returned language can be copied into a site draft and applied using **Save and apply**, which requests permission for that site. **Sites → Apply the NRR profile** opts in to future updates for the additional connection. It requests access to all HTTP(S) sites so it can follow new rules and the configured default. Local site overrides take priority.
+
+Wait for the profile to finish enabling before opening a site. With mixed rules, NRR can confirm that omitted IP routes cannot change the connection selected for explicit domain matches. The extension then prepares the language and permitted time zone for those names, including subdomains covered by suffix rules. No default connection is inferred for unmatched sites.
+
+For more complex lists, updated NRR sends a decision for each name on the additional connection together with the rules from the same revision. The list can contain up to 512 rules across both connections. No browsing history is needed. A decision about a name alone never covers its subdomains. If an address or application could affect the outcome, the extension keeps the inherited settings until it gets a clear decision.
+
+Update NRR and its local component together. If either still lacks support for these decisions, advance checks cover only the first 16 distinct names after a fresh opt-in. To enable those limited checks on an older installation, turn the NRR profile off and back on. **Sites → Check an address** shows when a site still needs a decision. Wait for the check and reload the tab if needed.
+
+When a decision is still needed, the extension can send the hostnames of open HTTP(S) tabs to the local service with your consent. Paths and query strings stay in the browser. Unknown decisions keep local or browser settings. If a decision arrives after a page loads, reload it. The extension does not reload pages automatically.
 
 If NRR returns a language and time zone but the connection lists are unavailable under **Sites**, check the NRR service and native host versions. Update both from the same package and verify the host registration for your browser. Some older versions return the profile without site assignments. In that case the shared profile is unavailable and you can still set local overrides.
 
@@ -52,6 +74,22 @@ In all four browsers a manually entered or copied time zone takes priority for t
 Reload after saving or clearing the time zone. By default only `Intl.DateTimeFormat` in the main document uses the selected zone. Opt in to extended formatting separately in the additional connection profile and in a site's time zone settings. Save the choice and reload. An explicit site time zone uses its own formatting choice. Clearing it restores both settings from the shared profile when applicable.
 
 Extended formatting also covers `Date.toLocaleString()`, `toLocaleDateString()` and `toLocaleTimeString()` and HTTP(S) frames whose entire chain of parents shares the main document's origin. Other origins, opaque frames, blank documents and workers remain outside the scope. Explicit time zones, the system clock, date construction, arithmetic, offsets and `Date.toString()` keep their original behavior. A site may therefore show different times in different places. Country information describes the NRR profile. The extension cannot confirm a site's network route.
+
+## Regional profiles and sites
+
+1. In extension settings, open **Regional profiles → Create profile**. Name the profile and choose a language, a time zone, or both. You can store up to 32 profiles in this browser. Creating a profile leaves sites unchanged.
+2. Choose **Assign profile**. Enter hostnames in advance or select entries under **Sites**. Review existing settings and warnings before applying. Assignments match exact hosts. Replacing a rule that includes subdomains removes that exception from its subdomains. The browser can store up to 100 local site entries in total.
+3. Profile edits update linked sites. Save individual settings to detach a site. Deleting a profile preserves site values as individual exceptions. Restore inheritance on a site to follow the applicable connection rules or browser default again.
+
+In the popup, choose a profile for the current site and click **Apply**. To remove the entire exception, choose **Restore inheritance** and confirm with **Apply**. Reload the open page to check the new values.
+
+Under **Sites**, select multiple entries and choose an action. Paused exceptions keep their profile links while sites inherit the applicable connection or browser settings. Resuming checks access and applies the latest profile values. Deleting local exceptions leaves the NRR rules intact. A warning indicates when the browser may still be applying an earlier setting.
+
+### Move profiles to another browser
+
+Under **Regional profiles**, export the library to JSON. In the other browser, choose the file, review the entries and confirm the import. Identical entries are skipped. If a name conflicts, you can import a copy under the proposed free name. The file excludes site assignments, permissions and NRR data. Profiles take effect after assignment.
+
+The separate **Sites** export saves active local values without library links. Importing creates independent exceptions. Replacing a paused entry requires explicit selection and activates the new settings.
 
 ## Source and outputs
 
@@ -127,6 +165,6 @@ Local profiles retain the requested values even when application is interrupted.
 ## Integration work remaining
 
 - Confirm host identity and connection freshness, and distinguish the intended rule from the actual route.
-- Offer opt-in synchronization of selected local exceptions through NRR.
+- Offer opt-in synchronization of selected local exceptions through NRR. The [draft contract](tests/sync-v1/README.md) is for development only.
 - Verify upgrades, permission changes and time zone coverage across browsers.
 - Signed packaging and distribution.

@@ -552,6 +552,17 @@ pub fn clear_orphan_redirect<S: NrptRuleStore>(store: &S) -> Result<usize, Platf
     Ok(own + exemptions + kept + store.sweep_orphans(NRPT_MARKER, "")?)
 }
 
+/// Boot only. A general NRPT sweep can also run while the endpoint is live.
+#[cfg(target_os = "windows")]
+pub fn recover_local_doh_at_boot() {
+    #[cfg(feature = "lab-managed-doh")]
+    if std::env::var("COMPUTERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("W11-VB"))
+        && crate::lab_http_doh::recover_orphan().is_err()
+    {
+        tracing::error!("Local DoH boot recovery incomplete, preserving ownership journal");
+    }
+}
+
 /// What [`sweep_orphan_dns_state`] took back from a dead instance.
 #[derive(Debug)]
 pub struct OrphanDnsSweep {
@@ -809,8 +820,17 @@ fn release_logged(store: &dyn SearchListStore) {
 }
 
 impl<R: CommandRunner, S: NrptRuleStore> SystemDnsRedirectPort for NrptDnsRedirect<R, S> {
-    #[cfg(feature = "lab-http-sys-doh")]
+    #[cfg(all(feature = "lab-http-sys-doh", not(feature = "lab-system-doh")))]
     fn attach_local_https(
+        &self,
+        answer: nrr_platform_api::dns_redirect::DnsWireAnswer,
+    ) -> Result<Option<Box<dyn nrr_platform_api::dns_redirect::LocalDnsHttpsLease>>, PlatformError>
+    {
+        crate::lab_http_doh::attach(answer)
+    }
+
+    #[cfg(feature = "lab-system-doh")]
+    fn attach_system_https(
         &self,
         answer: nrr_platform_api::dns_redirect::DnsWireAnswer,
     ) -> Result<Option<Box<dyn nrr_platform_api::dns_redirect::LocalDnsHttpsLease>>, PlatformError>

@@ -670,7 +670,10 @@ fn tunnel_target() -> SecondaryRouteTarget {
 fn main_target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
         gateway: Ipv4Addr::new(192, 168, 1, 1),
-        gateway_v6: Some("fe80::1".parse().expect("v6")),
+        gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
+            "fe80::1".parse().expect("v6"),
+            12,
+        )),
         interface_index: 12,
     }
 }
@@ -886,7 +889,9 @@ fn the_neutral_plan_lowers_to_the_windows_routes() {
     ];
     let lowered_target = |t: &SecondaryRouteTarget| RouteTarget {
         gateway: t.gateway,
-        gateway_v6: t.gateway_v6.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED),
+        gateway_v6: t
+            .gateway_v6
+            .map_or(std::net::Ipv6Addr::UNSPECIFIED, |hop| hop.gateway),
         interface_index: t.interface_index,
     };
     let cache = MockFqdnCacheLookup::new();
@@ -966,7 +971,9 @@ fn a_main_zone_host_inside_a_tunnel_network_takes_the_tunnel_in_every_mode() {
     let apps = MockAppObservationLookup::new();
     let lowered = |t: &SecondaryRouteTarget| RouteTarget {
         gateway: t.gateway,
-        gateway_v6: t.gateway_v6.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED),
+        gateway_v6: t
+            .gateway_v6
+            .map_or(std::net::Ipv6Addr::UNSPECIFIED, |hop| hop.gateway),
         interface_index: t.interface_index,
     };
     // The interface the longest matching route sends `ip` out of.

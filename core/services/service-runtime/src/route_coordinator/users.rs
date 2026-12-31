@@ -239,7 +239,7 @@ impl SecondaryRouteCoordinator {
         let mut foreign: Vec<Vec<u32>> = Vec::with_capacity(served.len());
         let mut own_links: Vec<u32> = Vec::new();
         let mut plans: Vec<(String, Vec<RouteEntry>)> = Vec::with_capacity(served.len());
-        let mut links: Vec<(String, Option<u32>)> = Vec::with_capacity(served.len());
+        let mut links = Vec::with_capacity(served.len());
         let mut interiors: Vec<nrr_domain::ipv4_network::Ipv4Network> = Vec::new();
         let mut users = Vec::with_capacity(served.len());
         for sid in served {
@@ -291,7 +291,7 @@ impl SecondaryRouteCoordinator {
                                 }),
                         );
                     }
-                    links.push((sid.clone(), plan.secondary.map(|s| s.interface_index)));
+                    links.push((sid.clone(), plan.secondary));
                     if plan.hold {
                         self.contribution_of(sid)
                     } else {
@@ -408,7 +408,7 @@ impl SecondaryRouteCoordinator {
     /// contested, and an earlier conflict is over.
     pub(super) fn publish_served_alone(&self, sid: &str, plan: &UserRoutePlan) {
         let mut view = MergedRouteView::default();
-        view.set_link(sid, plan.secondary.map(|s| s.interface_index));
+        view.set_link(sid, plan.secondary);
         *self.merged_view.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(view);
         let mut contributions = self.contributions.lock().unwrap_or_else(|p| p.into_inner());
         contributions.clear();
@@ -559,7 +559,7 @@ impl SecondaryRouteCoordinator {
     pub(super) fn note_traffic_carried(
         &self,
         carried: &[(String, String)],
-        links: &[(String, Option<u32>)],
+        links: &[(String, Option<SecondaryRouteTarget>)],
     ) {
         // Read only while somebody is carried: the common pass pays nothing.
         let infos = if carried.is_empty() {
@@ -574,7 +574,11 @@ impl SecondaryRouteCoordinator {
                 .find(|(user, _)| user == holder)
                 .and_then(|(_, link)| *link);
             let live = link
-                .and_then(|index| infos.iter().find(|info| info.index == index))
+                .and_then(|target| {
+                    infos
+                        .iter()
+                        .find(|info| info.index == target.interface_index)
+                })
                 .map(|info| preferred_display_name(info).to_string());
             let name = live
                 .or_else(|| {

@@ -4,6 +4,7 @@
 
 use super::restricted_acl::Descriptor;
 use super::*;
+use std::num::NonZeroU64;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
 };
@@ -30,6 +31,7 @@ pub struct BoundBatch {
 }
 
 pub(super) struct BoundPair {
+    sid: String,
     pub(super) expected: ExpectedPairV1,
     pub(super) marker: [u8; 52],
 }
@@ -89,11 +91,21 @@ impl BoundBatch {
             && self.pairs.len() == other.pairs.len()
             && self.pairs.iter().zip(&other.pairs).all(|(a, b)| {
                 a.marker == b.marker
+                    && a.sid == b.sid
                     && a.expected.base == b.expected.base
                     && a.expected.descriptor == b.expected.descriptor
                     && a.expected.destination == b.expected.destination
                     && a.expected.approved_luid == b.expected.approved_luid
             })
+    }
+
+    /// Return the interface expected in both phases for this exact user and host.
+    /// This does not observe the interface or installed WFP filters.
+    pub fn expected_luid(&self, sid: &str, destination: IpAddr) -> Option<NonZeroU64> {
+        self.pairs
+            .iter()
+            .find(|pair| pair.sid == sid && pair.expected.destination == destination)
+            .and_then(|pair| NonZeroU64::new(pair.expected.approved_luid))
     }
 
     pub fn new(
@@ -132,6 +144,7 @@ impl BoundBatch {
             let mut pair_marker = marker;
             pair_marker[51] = index as u8;
             pairs.push(BoundPair {
+                sid: scope.sid.to_owned(),
                 expected,
                 marker: pair_marker,
             });
@@ -189,6 +202,43 @@ impl BoundBatch {
 #[cfg(test)]
 mod scope_validation_tests {
     use super::*;
+
+    #[test]
+    fn expected_luid_matches_the_bound_sid_and_address_family() {
+        let first = "S-1-5-21-1-2-3-1001";
+        let second = "S-1-5-21-1-2-3-1002";
+        let ipv4 = std::net::Ipv4Addr::new(192, 0, 2, 55);
+        let host = IpAddr::V4(ipv4);
+        let host_v6: IpAddr = "2001:db8::55".parse().expect("IPv6 destination");
+        let binding = |sid, destination, luid| BoundScope {
+            sid,
+            destination,
+            old_luid: Some(luid),
+            new_luid: Some(luid),
+        };
+        let batch = BoundBatch::new(
+            7,
+            1,
+            [5; 32],
+            vec![
+                binding(second, host_v6, 21),
+                binding(first, host, 19),
+                binding(second, host, 20),
+            ],
+        )
+        .expect("bound scope");
+
+        assert_eq!(batch.expected_luid(first, host_v6), None);
+        assert_eq!(batch.expected_luid("S-1-5-21-1-2-3-1003", host), None);
+        assert_eq!(batch.expected_luid("S-1-5-21-1-2-3-01001", host), None);
+        assert_eq!(
+            batch.expected_luid(first, IpAddr::V6(ipv4.to_ipv6_mapped())),
+            None
+        );
+        assert_eq!(batch.expected_luid(first, host), NonZeroU64::new(19));
+        assert_eq!(batch.expected_luid(second, host), NonZeroU64::new(20));
+        assert_eq!(batch.expected_luid(second, host_v6), NonZeroU64::new(21));
+    }
 
     #[test]
     fn native_scope_rejects_empty_excessive_duplicate_and_special_destinations() {

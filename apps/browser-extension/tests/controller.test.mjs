@@ -40,6 +40,104 @@ function harness(stored = undefined, overrides = {}, connection = null) {
 
 const getState = { type: 'getState' };
 
+test('reload and one re-grant restore permitted saved language rules without rewriting preferences', async () => {
+  const manual = { host: 'localhost', includeSubdomains: false, languageMode: 'manual', language: 'ja' };
+  const denied = { ...manual, host: 'denied.example.com', language: 'fr' };
+  const system = { host: 'system.example.com', includeSubdomains: false, languageMode: 'system', language: 'en' };
+  const unrelated = { id: 1, priority: 1, action: { type: 'block' }, condition: { urlFilter: 'example.invalid' } };
+  const grants = new Set([`*://${system.host}/*`]);
+  const rules = new Map([[unrelated.id, unrelated]]);
+  let updates = 0;
+  const state = { ...emptyState(), revision: 12, profiles: [manual, denied, system] };
+  const h = harness(state, {
+    permissions: { contains: async ({ origins }) => origins?.every(origin => grants.has(origin)) ?? false },
+    declarativeNetRequest: {
+      getDynamicRules: async () => [...rules.values()],
+      updateDynamicRules: async ({ removeRuleIds, addRules }) => {
+        updates++;
+        for (const id of removeRuleIds) rules.delete(id);
+        for (const rule of addRules) rules.set(rule.id, rule);
+      },
+    },
+  });
+  const current = hostname => [...rules.values()].find(rule => rule.condition.regexFilter?.includes(hostname));
+  const restarting = h.restart();
+  await restarting.recover();
+  assert.equal(current(manual.host), undefined);
+  assert.equal(current('denied'), undefined);
+  const origin = `*://${manual.host}/*`;
+  grants.add(origin);
+  await restarting.permissionsChanged({ origins: [origin] }, false);
+  assert.equal(current(manual.host)?.action.requestHeaders[0].value, 'ja');
+  assert.equal(current('system')?.action.type, 'allow');
+  assert.equal(current('denied'), undefined);
+  assert.equal(rules.get(unrelated.id), unrelated);
+  const afterGrant = updates;
+  await restarting.permissionsChanged({ origins: [origin] }, false);
+  await h.restart().recover();
+  assert.equal(updates, afterGrant);
+  grants.delete(origin);
+  await restarting.permissionsChanged({ origins: [origin] }, true);
+  assert.equal(current(manual.host), undefined);
+  assert.equal(current('system')?.action.type, 'allow');
+  assert.deepEqual(h.readStored(), state);
+});
+
+test('a broad site re-grant refreshes an approved regional connection immediately with native access intact', async () => {
+  for (const [consent, native, expected] of [[true, true, 1], [false, true, 0], [true, false, 0]]) {
+    let connects = 0;
+    const state = { ...emptyState(), regionalEnabled: true, regionalHostConsent: consent };
+    const h = harness(state, {
+      permissions: { contains: async ({ permissions }) => !permissions?.includes('nativeMessaging') || native },
+    }, {
+      connect: async () => { connects++; },
+      disconnect() {},
+      status: () => 'disconnected',
+      secondaryPolicy: () => null,
+    });
+    await h.controller.permissionsChanged({ origins: ['*://*/*'] }, false);
+    assert.equal(connects, expected, `consent=${consent}, native=${native}`);
+    assert.deepEqual(h.readStored(), state);
+  }
+});
+
+test('named exceptions survive NRR disconnect and independently return to the current connection', async () => {
+  let local = [];
+  let session = [];
+  const hosts = ['orders.example.com', 'forum.example.com'];
+  const rules = { revision: 'r1', defaultRoute: 'primary', omitted: 0,
+    primary: [{ kind: 'suffix', host: 'example.com' }], secondary: [{ kind: 'exact', host: hosts[0] }] };
+  let policy = { language: { state: 'configured', value: 'fr-CA' }, siteRules: rules };
+  const h = harness(undefined, {
+    declarativeNetRequest: {
+      getDynamicRules: async () => local,
+      updateDynamicRules: async ({ addRules }) => { local = addRules; },
+      getSessionRules: async () => session,
+      updateSessionRules: async ({ addRules }) => { session = addRules; },
+    },
+  }, { status: () => 'host-responded-unverified', secondaryPolicy: () => policy });
+  const send = (type, data) => h.controller.handle({ type, ...data, confirmed: true,
+    baseRevision: h.readStored()?.revision ?? 0 }, h.sender);
+  const languages = () => hosts.map(host => [...session, ...local]
+    .filter(rule => new RegExp(rule.condition.regexFilter).test(`https://${host}/`))
+    .sort((a, b) => b.priority - a.priority)[0]?.action.requestHeaders?.[0]?.value);
+  await send('setRegionalProfile', { enabled: true });
+  assert.deepEqual(languages(), ['fr-CA', undefined]);
+  const { id } = await send('saveNamedProfile', { profile: { name: 'Berlin', languageMode: 'manual', language: 'de' } });
+  await send('assignNamedProfile', { id, hosts });
+  assert.deepEqual(languages(), ['de', 'de']);
+  policy = null;
+  await h.controller.syncRegionalProfile();
+  assert.deepEqual(languages(), ['de', 'de']);
+  await send('deleteSiteOverrides', { host: hosts[0] });
+  assert.deepEqual(languages(), [undefined, 'de']);
+  policy = { language: { state: 'configured', value: 'it' }, siteRules: { ...rules, revision: 'r2' } };
+  await h.controller.syncRegionalProfile();
+  assert.deepEqual(languages(), ['it', 'de']);
+  await send('deleteSiteOverrides', { host: hosts[1] });
+  assert.deepEqual(languages(), ['it', undefined]);
+});
+
 test('one opt-in applies the additional default and respects more specific and local rules', async () => {
   const updates = [];
   let session = [];
@@ -119,6 +217,39 @@ test('mixed rules use only service-confirmed hosts after explicit consent', asyn
   mixedPolicy = null;
   await h.controller.resetSiteDecisions();
   assert.deepEqual(session, []);
+});
+
+test('disabling during background preparation stops later requests and late registration', async () => {
+  const policy = { language: { state: 'configured', value: 'fr-CA' },
+    siteRules: { revision: 'r1', primary: [], omitted: 1,
+      secondary: Array.from({ length: 10 }, (_, i) => ({ kind: 'exact', host: 'shop' + i + '.example' })) } };
+  const sent = [];
+  const started = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  const installed = [];
+  const h = harness({ ...emptyState(), regionalEnabled: true, regionalHostConsent: true, regionalPrepare: true }, {
+    declarativeNetRequest: {
+      getSessionRules: async () => [],
+      updateSessionRules: async ({ addRules }) => installed.push(...addRules),
+    },
+  }, {
+    status: () => 'host-responded-unverified',
+    secondaryPolicy: () => policy, connect: async () => {},
+    sitePolicy: async host => {
+      sent.push(host);
+      if (sent.length === 4) started.resolve();
+      await held.promise;
+      return { ...policy, siteDecision: 'secondary' };
+    },
+  });
+  const active = h.controller.refreshRegionalConnection();
+  await started.promise;
+  const stop = h.controller.handle({ type: 'setRegionalProfile', enabled: false, confirmed: true, baseRevision: 0 }, h.sender);
+  await new Promise(resolve => setImmediate(resolve));
+  held.resolve();
+  await Promise.all([stop, active]);
+  assert.equal(sent.length, 4);
+  assert.equal(installed.length, 0);
 });
 
 test('revoking site access while a mixed batch is in flight stops disclosure of later hosts', async () => {

@@ -1,0 +1,112 @@
+{
+  "start": {"revision":7,"minimum":4,"changed":{"language":7,"timezone":6},"fields":{"language":"fr","timezone":"route"},"receipts":[]},
+  "context": {"verified":true,"member":"personal","group":"work","epoch":2,"scope":"site:meet.example.test","writable":["language","timezone"],"approved":true},
+  "request": {"v":1,"group":"work","epoch":2,"scope":"site:meet.example.test","op":"e1","base":7,"patch":{"timezone":"system"}},
+  "copies": [
+    {"local":{"host":"meet.example.test","includeSubdomains":false,"languageMode":"manual","language":"fr","timezoneMode":"system","namedProfileId":"abc","access":true},"copy":{"host":"meet.example.test","includeSubdomains":false,"languageMode":"manual","language":"fr","timezoneMode":"system"}}
+  ],
+  "operations": [
+    { "name": "a named set can follow the recipient's exit independently of language", "steps": [
+      {"request":{"scope":"named:holiday","patch":{"language":"system","timezone":"route"}},"context":{"scope":"named:holiday"},"result":{"status":"accepted","revision":8},"fields":{"language":"system","timezone":"route"}}
+    ] },
+    { "name": "the Secondary default can remove one field without deleting the other", "steps": [
+      {"request":{"scope":"secondary","patch":{"language":"inherit"}},"context":{"scope":"secondary"},"result":{"status":"accepted","revision":8},"fields":{"timezone":"route"}}
+    ] },
+    { "name": "a patch older than the last change may still edit an independent field", "steps": [
+      {"request":{"base":6},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}}
+    ] },
+    { "name": "normalizing a hostname must never silently widen a selector", "steps": [
+      {"request":{"scope":"site:*.example.test"},"result":{"status":"invalid"}}
+    ] },
+    { "name": "a replay cannot disclose a receipt after permission revocation", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{},"context":{"writable":["language"]},"result":{"status":"forbidden"}}
+    ] },
+    { "name": "a partial event does not become an assignment of someone's regional facts", "steps": [
+      {"request":{"patch":{"timezone":{"mode":"route","resolved":"Asia/Tokyo"}}},"result":{"status":"invalid"}}
+    ] },
+    { "name": "one participant may merge an independently edited language after losing an acknowledgement", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{"op":"f1","patch":{"language":"de"}},"result":{"status":"accepted","revision":9},"fields":{"language":"de","timezone":"system"},"context":{"member":"office"}},
+      {"request":{},"result":{"status":"replay","revision":8}}
+    ] },
+    { "name": "a concurrent timezone conflict rejects the whole patch", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{"op":"e2","patch":{"language":"de","timezone":"Asia/Tokyo"}},"result":{"status":"conflict"}}
+    ] },
+    { "name": "an offline edit cannot resurrect a deletion", "steps": [
+      {"request":{"patch":{"timezone":"inherit","language":"inherit"}},"result":{"status":"accepted","revision":8},"fields":{}},
+      {"request":{"op":"e2","patch":{"language":"en"}},"result":{"status":"conflict"}},
+      {"request":{"op":"e3","base":8,"patch":{"language":"en"}},"result":{"status":"accepted","revision":9},"fields":{"language":"en"}}
+    ] },
+    { "name": "an operation key cannot be reused for a different change", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{"patch":{"timezone":"route"}},"result":{"status":"opMismatch"}}
+    ] },
+    { "name": "a read alone cannot confirm a write or replay an old acknowledgement", "steps": [
+      {"request":{},"result":{"status":"preview","revision":7},"context":{"approved":false}},
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{},"result":{"status":"forbidden"},"context":{"verified":false}}
+    ] },
+    { "name": "a delivery echo never writes back", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{"op":"delivery","base":8},"result":{"status":"unchanged","revision":8}}
+    ] },
+    { "name": "a new group grant invalidates the offline queue", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{},"result":{"status":"resnapshot"},"context":{"epoch":3}}
+    ] },
+    { "name": "IDs are scoped by member even for profiles in the same browser", "steps": [
+      {"request":{},"result":{"status":"accepted","revision":8},"fields":{"language":"fr","timezone":"system"}},
+      {"request":{"patch":{"language":"it"}},"result":{"status":"accepted","revision":9},"fields":{"language":"it","timezone":"system"},"context":{"member":"office"}}
+    ] },
+    { "name": "route is an intent, not another member’s observed region", "steps": [
+      {"request":{"patch":{"language":"route"}},"result":{"status":"accepted","revision":8},"fields":{"language":"route","timezone":"route"}}
+    ] },
+    { "name": "missing history requires a new snapshot", "steps": [
+      {"request":{"base":3},"result":{"status":"resnapshot"}}
+    ] },
+    { "name": "a future revision cannot pre-authorize an edit", "steps": [
+      {"request":{"base":8},"result":{"status":"resnapshot"}}
+    ] },
+    { "name": "a profile cannot add itself to a different group", "steps": [
+      {"request":{"group":"external"},"result":{"status":"forbidden"}}
+    ] },
+    { "name": "a participant cannot expand the agreed field set", "steps": [
+      {"request":{},"result":{"status":"forbidden"},"context":{"writable":["language"]}}
+    ] },
+    { "name": "a participant cannot widen a site to all of Secondary", "steps": [
+      {"request":{"scope":"secondary"},"result":{"status":"forbidden"}}
+    ] },
+    { "name": "unverified local diagnostics cannot write", "steps": [
+      {"request":{},"result":{"status":"forbidden"},"context":{"verified":false}}
+    ] },
+    { "name": "sender identity is not a request field", "steps": [
+      {"request":{"member":"admin"},"result":{"status":"invalid"}}
+    ] },
+    { "name": "a temporary interval must stay in the local browser", "steps": [
+      {"request":{"expiresAt":1700000000000},"result":{"status":"invalid"}}
+    ] },
+    { "name": "no browser or network controls belong in a regional change", "steps": [
+      {"request":{"patch":{"webRtc":true}},"result":{"status":"invalid"}}
+    ] },
+    { "name": "no passive observations may be sent", "steps": [
+      {"request":{"patch":{"timezone":"route","country":"CA"}},"result":{"status":"invalid"}}
+    ] },
+    { "name": "no grants travel with the change", "steps": [
+      {"request":{"grants":["<all_urls>"]},"result":{"status":"invalid"}}
+    ] },
+    { "name": "a change requires at least one field", "steps": [
+      {"request":{"patch":{}},"result":{"status":"invalid"}}
+    ] },
+    { "name": "unknown protocol versions cannot be guessed", "steps": [
+      {"request":{"v":2},"result":{"status":"unsupported"}}
+    ] },
+    { "name": "check manual timezone values", "steps": [
+      {"request":{"patch":{"timezone":"Europe/Unknown"}},"result":{"status":"invalid"}}
+    ] },
+    { "name": "validate the HTTP language value", "steps": [
+      {"request":{"patch":{"language":"en,*"}},"result":{"status":"invalid"}}
+    ] }
+  ]
+}

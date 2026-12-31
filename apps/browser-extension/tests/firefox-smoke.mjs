@@ -118,11 +118,20 @@ async function main() {
     && byId('site-profiles')?.hidden === false && byId('add-profile')?.textContent === text('add_site_profile')`);
   await verifyPage(manifest.action.default_popup, `byId('open-options')?.textContent === text('all_sites')
     && byId('current-host')?.textContent === text('unsupported_page') && byId('webrtc-state')?.textContent`);
+  const named = process.env.NRR_TEST_NAMED === '1';
+  if (named) {
+    const { namedSiteFlow } = await import('./named-site-flow.mjs');
+    await verifyPage(manifest.options_ui.page, "byId('named-add')?.textContent");
+    const result = await call('POST', session + '/execute/async', {
+      args: [], script: 'const done = arguments[arguments.length - 1]; (' + namedSiteFlow.toString() + ')().then(done);',
+    });
+    assert.equal(result, 'linked');
+  }
   // Uninstalling while the popup is the last tab can close Firefox before WebDriver ends.
   await call('POST', session + '/url', { url: 'about:blank' });
   await call('POST', session + '/moz/addon/uninstall', { id });
   return { ok: true, browser: 'Firefox/' + result.capabilities.browserVersion, extensionId: id, version,
-    options: true, popup: true, optionalPermissionsGranted: false };
+    options: true, popup: true, optionalPermissionsGranted: false, ...(named && { namedProfiles: true }) };
 }
 
 let report;

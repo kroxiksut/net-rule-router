@@ -176,6 +176,76 @@ fn a_refused_cleanup_keeps_the_crash_ledger_for_the_next_service_instance() {
     );
 }
 
+fn cold_start_with_incomplete_guards(skip_v6: bool) {
+    let sid = "S-1-5-21-cold-start";
+    let (api, orch, source, rules, _) = fixture();
+    source.set(sid, snap_full("Wi-Fi", "TAP"));
+    let mut book = rules_with_one_app("browser.exe").rule_book;
+    std::mem::swap(&mut book.primary, &mut book.secondary);
+    rules.set(ActiveRulesSnapshot { rule_book: book });
+    let resolver = nrr_platform_api::MockAppPathResolver::new().with(
+        "browser.exe",
+        vec![std::path::PathBuf::from(r"C:\Apps\browser.exe")],
+    );
+    let orch = Arc::try_unwrap(orch)
+        .unwrap_or_else(|_| panic!("sole owner"))
+        .with_enforced_sids(Arc::new(move || Ok(vec![sid.to_owned()])))
+        .with_app_resolver(Arc::new(resolver))
+        .with_ipv6_guard_resolver(Arc::new(|_, _| {
+            crate::enforcement_planner::Ipv6Guard::FiltersAndRoutes
+        }));
+    seeded_block_permit_block(&orch.session, &api);
+    orch.defer_orphans_to_first_pass();
+    let ComputedFilterSet::Install(plan) = orch
+        .compute_filters_for_sid(sid, false, None, ComputeIntent::Preview)
+        .unwrap()
+    else {
+        panic!("a protected app needs its guard");
+    };
+    let guard = plan
+        .filters
+        .iter()
+        .find(|f| {
+            f.layer == WfpLayerKey::AleAuthConnectV6
+                && f.action == WfpAction::Block
+                && f.app_pattern.is_some()
+        })
+        .expect("IPv6 app guard");
+    if skip_v6 {
+        api.set_fail_add_unmaterializable(&[guard.id.raw]);
+    } else {
+        api.set_incomplete_wfp_enumeration(true);
+    }
+    let result = orch.settle_at_start();
+    let live = |id| {
+        api.wfp_filters
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.id.raw == id)
+    };
+    assert!(
+        live(1) && live(3),
+        "unconfirmed pass retired inherited blocks"
+    );
+    assert!(result.is_err(), "incomplete startup reported success");
+    api.set_fail_add_unmaterializable(&[]);
+    api.set_incomplete_wfp_enumeration(false);
+    orch.settle_at_start().expect("retry with complete guards");
+    assert!(live(guard.id.raw));
+    assert!(!live(1) && !live(3));
+}
+
+#[test]
+fn cold_start_keeps_inherited_blocks_when_the_ipv6_app_guard_is_skipped() {
+    cold_start_with_incomplete_guards(true);
+}
+
+#[test]
+fn cold_start_keeps_inherited_blocks_when_filter_readback_is_incomplete() {
+    cold_start_with_incomplete_guards(false);
+}
+
 /// Leak protection on: a dead instance's blocks hold through the start, and
 /// the first pass over a present user deletes only what it did not claim.
 #[test]

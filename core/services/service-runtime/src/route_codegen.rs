@@ -194,6 +194,25 @@ pub fn tunnel_catch_all_prefixes(routes: &[RouteEntry], ifindex: u32) -> Vec<(Ip
     out
 }
 
+/// An IPv6 gateway and its scope travel together. A link-local next hop
+/// cannot be moved to another interface, even if its address is identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6RouteHop {
+    pub gateway: Ipv6Addr,
+    pub interface_index: u32,
+    pub link: Option<std::num::NonZeroU64>,
+}
+
+impl Ipv6RouteHop {
+    pub(crate) fn shared_index(gateway: Ipv6Addr, interface_index: u32) -> Self {
+        Self {
+            gateway,
+            interface_index,
+            link: None,
+        }
+    }
+}
+
 /// Where matched traffic is sent: an adapter's gateway + interface index,
 /// resolved by the caller from the active route binding. Used for the
 /// secondary (VPN) target and — in mode B — for the primary NIC too, when
@@ -206,9 +225,9 @@ pub struct SecondaryRouteTarget {
     /// `None` means this link carries no IPv6 forwarding path, and it is what
     /// keeps a `/128` out of the table: a host route through a link that
     /// cannot deliver the family is a black hole, which the user reads as a
-    /// hung site rather than as protection. `Some(::)` is the on-link form a
+    /// hung site rather than as protection. A gateway of `::` is the on-link form a
     /// peerless tunnel uses, exactly as `0.0.0.0` is on the IPv4 side.
-    pub gateway_v6: Option<Ipv6Addr>,
+    pub gateway_v6: Option<Ipv6RouteHop>,
     pub interface_index: u32,
 }
 
@@ -733,7 +752,8 @@ pub fn generate_routes_with(
     // it does not pull it into the tunnel. The same gate the neutral planner
     // applies (`NetworkRouteFacts::keeps_host_direct`).
     out.routes.retain(|r| {
-        !(r.interface_index == secondary_target.interface_index
+        !(next_hop_for(r.destination, secondary_target)
+            .is_some_and(|(_, index)| index == r.interface_index)
             && r.prefix_length == host_prefix_for(r.destination)
             && networks.keeps_host_direct(&rule_book.secondary, r.destination))
     });
@@ -761,41 +781,42 @@ fn push_network_plan(
         let Some(target) = target_of(link) else {
             continue;
         };
-        if is_non_routable(ip) || !hosts.insert((ip, target.interface_index)) {
+        let Some((next_hop, interface_index)) = next_hop_for(ip, target) else {
+            continue;
+        };
+        if is_non_routable(ip) || !hosts.insert((ip, interface_index)) {
             continue;
         }
-        if let Some(next_hop) = next_hop_for(ip, target) {
-            out.routes.push(RouteEntry {
-                destination: ip,
-                prefix_length: host_prefix_for(ip),
-                next_hop,
-                interface_index: target.interface_index,
-                metric: SECONDARY_ROUTE_METRIC,
-                is_ours: true,
-                table: nrr_platform_api::RouteTableRef::Main,
-            });
-        }
+        out.routes.push(RouteEntry {
+            destination: ip,
+            prefix_length: host_prefix_for(ip),
+            next_hop,
+            interface_index,
+            metric: SECONDARY_ROUTE_METRIC,
+            is_ours: true,
+            table: nrr_platform_api::RouteTableRef::Main,
+        });
     }
     for (link, block) in plan.networks {
         let Some(target) = target_of(link) else {
             continue;
         };
+        let Some((next_hop, interface_index)) = next_hop_for(block.network(), target) else {
+            continue;
+        };
         // A single-address piece already routed as a host is that route.
-        if block.is_single_address() && hosts.contains(&(block.network(), target.interface_index)) {
+        if block.is_single_address() && hosts.contains(&(block.network(), interface_index)) {
             continue;
         }
-        // No next hop for the family is no way out: a black hole, not a route.
-        if let Some(next_hop) = next_hop_for(block.network(), target) {
-            out.routes.push(RouteEntry {
-                destination: block.network(),
-                prefix_length: block.prefix_len(),
-                next_hop,
-                interface_index: target.interface_index,
-                metric: NETWORK_ROUTE_METRIC,
-                is_ours: true,
-                table: nrr_platform_api::RouteTableRef::Main,
-            });
-        }
+        out.routes.push(RouteEntry {
+            destination: block.network(),
+            prefix_length: block.prefix_len(),
+            next_hop,
+            interface_index,
+            metric: NETWORK_ROUTE_METRIC,
+            is_ours: true,
+            table: nrr_platform_api::RouteTableRef::Main,
+        });
     }
     out.diagnostics.extend(plan.diagnostics);
 }
@@ -874,7 +895,7 @@ fn push_route(
     // the link has no way out for it, and a host route through such a link is a
     // black hole: the user reads a hang, not protection. Not a cap hit — the
     // rule's other addresses may well be routable.
-    let Some(next_hop) = next_hop_for(ip, target) else {
+    let Some((next_hop, interface_index)) = next_hop_for(ip, target) else {
         return true;
     };
     // Already routed by an earlier rule → not a new route, but not a cap
@@ -886,7 +907,7 @@ fn push_route(
         destination: ip,
         prefix_length: host_prefix_for(ip),
         next_hop,
-        interface_index: target.interface_index,
+        interface_index,
         metric: SECONDARY_ROUTE_METRIC,
         is_ours: true,
         table: nrr_platform_api::RouteTableRef::Main,
@@ -896,10 +917,12 @@ fn push_route(
 }
 
 /// The next hop `target` offers for `ip`'s family, if it has one.
-fn next_hop_for(ip: IpAddr, target: &SecondaryRouteTarget) -> Option<IpAddr> {
+fn next_hop_for(ip: IpAddr, target: &SecondaryRouteTarget) -> Option<(IpAddr, u32)> {
     match ip {
-        IpAddr::V4(_) => Some(IpAddr::V4(target.gateway)),
-        IpAddr::V6(_) => target.gateway_v6.map(IpAddr::V6),
+        IpAddr::V4(_) => Some((IpAddr::V4(target.gateway), target.interface_index)),
+        IpAddr::V6(_) => target
+            .gateway_v6
+            .map(|hop| (IpAddr::V6(hop.gateway), hop.interface_index)),
     }
 }
 

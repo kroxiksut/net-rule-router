@@ -79,30 +79,44 @@ pub(super) fn base_ale_exemptions(
 /// Apply only after merging the per-app floor with any blanket. The same
 /// server permit can come from either. Forwarded traffic has no app identity
 /// and keeps its own policy even when it shares this destination.
-pub(crate) fn prioritize_app_cut(sid: &str, filters: &mut [WfpFilterSpec], servers: &[Ipv4Addr]) {
-    if servers.is_empty() {
+pub(crate) fn prioritize_app_cut(
+    sid: &str,
+    filters: &mut [WfpFilterSpec],
+    exemptions: &FailClosedExemptions,
+) {
+    let servers = &exemptions.bootstrap_server_ips;
+    let servers_v6 = &exemptions.bootstrap_server_ips_v6;
+    if servers.is_empty() && servers_v6.is_empty() {
         return;
     }
+    // The v6 floor represents a server as a /128. Its loopback permit is
+    // also a /128 and must keep its original priority even on a bad route.
+    let v6_ids = servers_v6
+        .iter()
+        .filter(|ip| !is_exempt_from_blocking(**ip))
+        .map(|ip| v6::exempt_subnet_id(sid, WfpLayerKey::AleAuthConnectV6, *ip, 128));
     let ids: std::collections::HashSet<_> = servers
         .iter()
         .filter(|ip| **ip != Ipv4Addr::BROADCAST)
         .map(|ip| bootstrap_host_id(sid, *ip))
+        .chain(v6_ids)
         .collect();
     for permit in filters {
-        if permit.layer != WfpLayerKey::AleAuthConnectV4 || !ids.contains(&permit.id) {
+        if permit.action != WfpAction::Permit || !ids.contains(&permit.id) {
             continue;
         }
-        if let Some(ip) = permit.remote_ip {
-            // A weight change needs a distinct immutable WFP key.
-            permit.weight = crate::wfp_bands::RECONNECT_HOST_WEIGHT;
-            permit.id = filter_id_for(
-                sid,
-                KILLSWITCH_ROLE,
-                "",
-                "ks-reconnect-host",
-                &ip.to_string(),
-            );
-        }
+        let (kind, ip) = match (permit.layer, permit.remote_ip, permit.remote_subnet_v6) {
+            (WfpLayerKey::AleAuthConnectV4, Some(ip), None) => {
+                ("ks-reconnect-host", IpAddr::V4(ip))
+            }
+            (WfpLayerKey::AleAuthConnectV6, None, Some((ip, 128))) => {
+                ("ks-reconnect-host-v6", IpAddr::V6(ip))
+            }
+            _ => continue,
+        };
+        // A weight change needs a distinct immutable WFP key.
+        permit.weight = crate::wfp_bands::RECONNECT_HOST_WEIGHT;
+        permit.id = filter_id_for(sid, KILLSWITCH_ROLE, "", kind, &ip.to_string());
     }
 }
 

@@ -142,6 +142,7 @@ pub type RouteSyncHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub type ScopedRouteSyncHook = Arc<dyn Fn(&str, &[std::net::IpAddr]) -> bool + Send + Sync>;
 
 pub struct PerSidApplyOrchestrator {
+    pub(super) enforcement_writes: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
     /// One lock per SID, held across COMPUTE AND APPLY.
     ///
     /// Deriving a filter set reads the policy, the rules and the live FQDN

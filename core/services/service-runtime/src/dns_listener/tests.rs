@@ -123,6 +123,44 @@ fn listener(
     )
 }
 
+#[test]
+fn system_https_must_apply_the_tcp_rule_and_refuse_ambiguous_questions() {
+    let l = listener(
+        &["protected.example"],
+        Err(ResolveError::Unavailable("offline".into())),
+    );
+    let q = query("protected.example", QTYPE_A);
+    let reply = l
+        .answer_system_https_wire(&q)
+        .expect("DNS error over HTTPS");
+    assert_eq!(reply[3] & 15, RCODE_SERVFAIL);
+    assert_eq!(Some(reply), l.answer_bytes(&q, Transport::Tcp));
+    assert!(
+        l.answer_https_wire(&q).is_none(),
+        "fixture stays restricted"
+    );
+    let mut invalid = query("example.net", QTYPE_A);
+    invalid[5] = 2;
+    assert!(l.answer_system_https_wire(&invalid).is_none());
+    invalid[5] = 1;
+    invalid[2] |= 0x80;
+    assert!(l.answer_system_https_wire(&invalid).is_none());
+}
+
+#[test]
+fn system_https_aaaa_preserves_ipv4_only_rule_policy() {
+    let l = listener(
+        &["protected.example"],
+        Ok(resolved(&[Ipv4Addr::new(100, 64, 1, 4)])),
+    )
+    .with_fake_ip(Arc::new(CarriesOnV4(true)));
+    let q = query("protected.example", QTYPE_AAAA);
+    let reply = l.answer_system_https_wire(&q).expect("NODATA over HTTPS");
+    assert_eq!(reply[3] & 15, RCODE_NOERROR);
+    assert_eq!(&reply[6..8], &[0, 0]);
+    assert_eq!(Some(reply), l.answer_bytes(&q, Transport::Tcp));
+}
+
 /// Stands in for the fake-IP layer: says whether IPv4 can carry a name,
 /// without allocating anything.
 struct CarriesOnV4(bool);
@@ -2360,7 +2398,7 @@ fn a_query_without_a_readable_question_accepts_only_an_error_reply() {
 /// them. Hyper-V reserves 100-port windows per protocol, and the OS hands out
 /// ephemeral ports in sequence, so asking it again lands in the same window.
 /// Explicit ports below the ephemeral range, spread by a large stride, do not.
-fn udp_and_tcp_on_one_port() -> (UdpSocket, TcpListener) {
+pub(crate) fn udp_and_tcp_on_one_port() -> (UdpSocket, TcpListener) {
     const LOW: u32 = 20_000;
     const SPAN: u32 = 28_000;
     let seed = std::process::id()

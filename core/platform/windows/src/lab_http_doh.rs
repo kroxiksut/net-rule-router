@@ -1,5 +1,5 @@
-//! Win11test-only HTTP.sys DoH ingress. OS bindings and DNS-client policy
-//! are supplied by the temporary laboratory runner.
+//! Win11test-only HTTP.sys DoH ingress. Only the explicit managed lab
+//! feature owns a certificate and the Windows resolver template.
 
 #![allow(unsafe_code)]
 // SAFETY: HTTP.sys receives fixed-size, aligned memory and synchronous
@@ -15,7 +15,14 @@ use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA, HANDLE};
 use windows::Win32::Networking::HttpServer::*;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
 
-const PREFIX: PCWSTR = w!("https://127.0.0.2:443/");
+// The two lab modes are exclusive. Keep HTTP.sys registration and the
+// destination check paired, even when both features are selected.
+const ENDPOINT: (PCWSTR, [u8; 4]) = if cfg!(feature = "lab-system-doh") {
+    (w!("https://127.0.0.1:443/"), [127, 0, 0, 1])
+} else {
+    (w!("https://127.0.0.2:443/"), [127, 0, 0, 2])
+};
+const PREFIX: PCWSTR = ENDPOINT.0;
 const DNS_PATH: &str = "/dns-query";
 const DNS_MEDIA_TYPE: &[u8] = b"application/dns-message";
 const MAX_DNS: usize = 4096;
@@ -34,14 +41,51 @@ pub(crate) fn attach(
     if !std::env::var("COMPUTERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("W11-VB")) {
         return Ok(None);
     }
-    let mut lease = HttpLease::open().map_err(platform_io)?;
+    #[cfg(feature = "lab-managed-doh")]
+    let (mut lease, owner, path) = {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| platform_io(io::Error::other("lease id")))?;
+        let owner = format!("{:032x}", u128::from_be_bytes(bytes));
+        let path = format!("{DNS_PATH}/{owner}");
+        let lease =
+            open_after_recovery(|_| recover_orphan(), HttpLease::open).map_err(platform_io)?;
+        (lease, owner, path)
+    };
+    #[cfg(not(feature = "lab-managed-doh"))]
+    let (mut lease, path) = (HttpLease::open().map_err(platform_io)?, DNS_PATH.to_owned());
     let queue = lease.queue;
     lease.worker = Some(
         thread::Builder::new()
             .name("nrr-lab-https-dns".into())
-            .spawn(move || serve(HANDLE(queue as *mut _), &answer))
+            .spawn(move || serve(HANDLE(queue as *mut _), &answer, &path))
             .map_err(platform_io)?,
     );
+    #[cfg(feature = "lab-managed-doh")]
+    {
+        install(|op| manage(op, &owner)).map_err(platform_io)?;
+        lease.owner = Some(owner.clone());
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("nrr-doh-renewal".into())
+            .spawn(move || {
+                let seconds = if cfg!(feature = "lab-doh-rehearsal") {
+                    60
+                } else {
+                    300
+                };
+                maintain(
+                    || {
+                        matches!(
+                            receiver.recv_timeout(std::time::Duration::from_secs(seconds)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    },
+                    |op| manage(op, &owner),
+                );
+            })
+            .map_err(platform_io)?;
+        lease.renewal = Some((stop, worker));
+    }
     tracing::info!(target: "nrr::dns-resolver", "Win11test local HTTPS DNS ingress is ready");
     Ok(Some(Box::new(lease)))
 }
@@ -62,6 +106,10 @@ fn check(code: u32) -> io::Result<()> {
 }
 
 struct HttpLease {
+    #[cfg(feature = "lab-managed-doh")]
+    owner: Option<String>,
+    #[cfg(feature = "lab-managed-doh")]
+    renewal: Option<(std::sync::mpsc::Sender<()>, thread::JoinHandle<()>)>,
     queue: usize,
     session: u64,
     group: u64,
@@ -76,6 +124,10 @@ impl HttpLease {
         unsafe {
             check(HttpInitialize(VERSION, HTTP_INITIALIZE_SERVER, None))?;
             let mut lease = Self {
+                #[cfg(feature = "lab-managed-doh")]
+                owner: None,
+                #[cfg(feature = "lab-managed-doh")]
+                renewal: None,
                 queue: 0,
                 session: 0,
                 group: 0,
@@ -134,6 +186,19 @@ impl HttpLease {
 
 impl Drop for HttpLease {
     fn drop(&mut self) {
+        #[cfg(feature = "lab-managed-doh")]
+        if let Some((stop, worker)) = self.renewal.take() {
+            drop(stop);
+            let _ = worker.join();
+        }
+        #[cfg(feature = "lab-managed-doh")]
+        if self
+            .owner
+            .as_deref()
+            .is_some_and(|id| manage("recover", id).is_err())
+        {
+            tracing::error!("Local DoH rollback incomplete, retaining the recovery journal");
+        }
         let queue = HANDLE(self.queue as *mut _);
         // SAFETY: this is the lease's queue and shutdown cancels the worker's
         // outstanding receive. The handle is closed only after the join.
@@ -158,7 +223,7 @@ impl Drop for HttpLease {
     }
 }
 
-fn serve(queue: HANDLE, answer: &DnsWireAnswer) {
+fn serve(queue: HANDLE, answer: &DnsWireAnswer, path: &str) {
     let mut buffer = [0u64; REQUEST_WORDS];
     loop {
         buffer.fill(0);
@@ -197,7 +262,7 @@ fn serve(queue: HANDLE, answer: &DnsWireAnswer) {
         };
         // SAFETY: successfully filled by HTTP.sys and borrowed until next iteration.
         let request = unsafe { &(*ptr).Base };
-        let query = read_query(queue, request, view);
+        let query = read_query(queue, request, view, path);
         let reply = query.as_deref().and_then(|query| answer(query));
         if let Some(reply) = reply {
             tracing::debug!(target: "nrr::dns-resolver", "Win11test HTTPS request reached the DNS wire handler");
@@ -254,11 +319,16 @@ impl RequestBuffer {
     }
 }
 
-fn read_query(queue: HANDLE, request: &HTTP_REQUEST_V1, view: RequestBuffer) -> Option<Vec<u8>> {
-    if view.ipv4(request.Address.pLocalAddress)? != [127, 0, 0, 2]
+fn read_query(
+    queue: HANDLE,
+    request: &HTTP_REQUEST_V1,
+    view: RequestBuffer,
+    path: &str,
+) -> Option<Vec<u8>> {
+    if view.ipv4(request.Address.pLocalAddress)? != ENDPOINT.1
         || view.ipv4(request.Address.pRemoteAddress)?[0] != 127
         || request.pSslInfo.is_null()
-        || view.url(request.CookedUrl.pAbsPath, request.CookedUrl.AbsPathLength)? != DNS_PATH
+        || view.url(request.CookedUrl.pAbsPath, request.CookedUrl.AbsPathLength)? != path
     {
         return None;
     }
@@ -380,9 +450,222 @@ fn send(queue: HANDLE, id: u64, status: u16, mut bytes: Vec<u8>) {
     }
 }
 
+#[cfg(any(test, feature = "lab-managed-doh"))]
+fn install(run: impl Fn(&'static str) -> io::Result<()>) -> io::Result<()> {
+    if let Err(error) = run("install") {
+        run("recover")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lab-managed-doh")]
+pub(crate) fn recover_orphan() -> io::Result<()> {
+    manage("recover", "")
+}
+
+#[cfg(feature = "lab-managed-doh")]
+fn manage(operation: &'static str, owner: &str) -> io::Result<()> {
+    use crate::dns_redirect::{CommandRunner, PowerShellRunner};
+    if !matches!(operation, "recover" | "install" | "renew")
+        || !(owner.is_empty() && operation == "recover"
+            || owner.len() == 32 && owner.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(io::Error::other("invalid DoH operation"));
+    }
+    let minutes = if cfg!(feature = "lab-doh-rehearsal") {
+        9
+    } else {
+        120
+    };
+    // Both fragments are compiled in. No path, name or argument is supplied
+    // by the IPC client, and no executable code is loaded from the journal.
+    let script = format!(
+        "$operation='{operation}'; $owner='{owner}'; $minutes={minutes}\n{}\n{}",
+        include_str!("lab_http_doh/renew.ps1"),
+        include_str!("lab_http_doh/lease.ps1")
+    );
+    let out = PowerShellRunner
+        .run_powershell(&script)
+        .map_err(|_| io::Error::other("DoH setup command failed"))?;
+    if !out.success || out.stdout.trim() != "lease-ok" {
+        return Err(io::Error::other("DoH ownership or readiness check failed"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "lab-managed-doh"))]
+fn maintain(mut tick: impl FnMut() -> bool, run: impl Fn(&'static str) -> io::Result<()>) {
+    while tick() {
+        if run("renew").is_err() {
+            tracing::warn!("Local DoH certificate maintenance failed, will retry");
+        }
+    }
+}
+
+#[cfg(any(test, feature = "lab-managed-doh"))]
+fn open_after_recovery<T>(
+    run: impl Fn(&'static str) -> io::Result<()>,
+    open: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    run("recover")?;
+    open()
+}
+
+#[cfg(test)]
+fn configure(run: impl Fn(&'static str) -> io::Result<()>) -> io::Result<()> {
+    open_after_recovery(&run, || install(&run))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lab-managed-doh")]
+    #[test]
+    fn interrupted_switch_with_bad_tls_restores_the_still_valid_leaf() {
+        use crate::dns_redirect::{CommandRunner, PowerShellRunner};
+        // Run only the renewal decision with in-memory stores. The fixture
+        // has neither an install entry point nor an OS binding operation.
+        let script = [
+            r#"$ErrorActionPreference = 'Stop'
+$state = [pscustomobject]@{Active=@{Hash='old'}; Next=@{Hash='new'}; Retired=$null}
+$bound = 'new'
+function Check-Template { $true }
+function Read-Leaf($part) { @{NotAfter=[datetime]::Now.AddMinutes(5)} }
+function Read-Binding { $script:bound }
+function Assert-Binding($text,$hash,$id) { if ($text -ne $hash) { throw 'foreign' } }
+function Verify-Tls($part) { if ($part.Hash -eq 'new') { throw 'TLS mismatch' } }
+function Set-Binding($verb,$part) { $script:bound=$part.Hash }
+"#,
+            include_str!("lab_http_doh/renew.ps1"),
+            r#"
+try { Renew-Lease } catch { if ($_.Exception.Message -ne 'TLS mismatch') { throw } }
+$bound"#,
+        ]
+        .concat();
+        let out = PowerShellRunner
+            .run_powershell(&script)
+            .expect("PowerShell");
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), "old");
+    }
+
+    #[test]
+    fn a_failed_renewal_must_retry_without_tearing_down_the_live_endpoint() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut ticks = [true, true, false].into_iter();
+        maintain(
+            || ticks.next().expect("stop must end the loop"),
+            |op| {
+                let mut log = calls.borrow_mut();
+                log.push(op);
+                if log.len() == 1 {
+                    return Err(io::Error::other("temporary certificate store failure"));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(*calls.borrow(), ["renew", "renew"]);
+    }
+
+    #[test]
+    fn an_interrupted_lease_must_be_recovered_even_when_http_sys_cannot_open() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = open_after_recovery(
+            |op| {
+                calls.borrow_mut().push(op);
+                Ok(())
+            },
+            || Err::<(), _>(io::Error::other("URL occupied")),
+        );
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["recover"]);
+    }
+
+    #[test]
+    fn a_failed_install_rolls_back_even_when_no_lease_was_returned() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = configure(|operation| {
+            calls.borrow_mut().push(operation);
+            if operation == "install" {
+                Err(io::Error::other("TLS probe failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["recover", "install", "recover"]);
+    }
+
+    #[test]
+    fn a_foreign_binding_stops_setup_before_issuing_a_certificate() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = configure(|operation| {
+            calls.borrow_mut().push(operation);
+            Err(io::Error::other("unresolved prior lease"))
+        });
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["recover"]);
+    }
+
+    #[test]
+    fn https_ingress_rejects_the_neighbouring_loopback_destination() {
+        let (expected, neighbour, prefix) = if cfg!(feature = "lab-system-doh") {
+            (1, 2, "https://127.0.0.1:443/")
+        } else {
+            (2, 1, "https://127.0.0.2:443/")
+        };
+        #[repr(C)]
+        struct Buffer {
+            local: SOCKADDR_IN,
+            remote: SOCKADDR_IN,
+            path: [u16; 10],
+            query: [u16; 21],
+        }
+        let address = |octet| {
+            let mut addr = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 443_u16.to_be(),
+                ..Default::default()
+            };
+            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([127, 0, 0, octet]);
+            addr
+        };
+        let accepts = |octet| {
+            let mut buffer = Buffer {
+                local: address(octet),
+                remote: address(1),
+                path: (*b"/dns-query").map(u16::from),
+                query: (*b"?dns=AAAAAAAAAAAAAAAA").map(u16::from),
+            };
+            let start = std::ptr::from_ref(&buffer).addr();
+            let view = RequestBuffer {
+                start,
+                end: start + mem::size_of::<Buffer>(),
+            };
+            let mut tls = HTTP_SSL_INFO::default();
+            let mut request = HTTP_REQUEST_V1 {
+                Verb: HTTP_VERB_GET,
+                pSslInfo: &mut tls,
+                ..Default::default()
+            };
+            request.Address.pLocalAddress = std::ptr::from_mut(&mut buffer.local).cast();
+            request.Address.pRemoteAddress = std::ptr::from_mut(&mut buffer.remote).cast();
+            request.CookedUrl.pAbsPath = PCWSTR(buffer.path.as_ptr());
+            request.CookedUrl.AbsPathLength = 20;
+            request.CookedUrl.pQueryString = PCWSTR(buffer.query.as_ptr());
+            request.CookedUrl.QueryStringLength = 42;
+            read_query(HANDLE::default(), &request, view, DNS_PATH).is_some()
+        };
+        assert!(!accepts(neighbour), "neighbouring destination accepted");
+        assert!(accepts(expected), "configured destination rejected");
+        // SAFETY: PREFIX is a static, null-terminated wide string literal.
+        assert_eq!(
+            unsafe { PREFIX.as_wide() },
+            prefix.encode_utf16().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn malformed_or_oversized_get_never_reaches_the_dns_handler() {

@@ -48,7 +48,8 @@ fn exact_hosts(
     rows: &[(RouteEntry, Option<bool>)],
     tables: &HashSet<RouteTableRef>,
     addresses: &[IpAddr],
-    index: u32,
+    ipv4_index: u32,
+    ipv6_index: u32,
 ) -> bool {
     let mut seen = HashSet::new();
     for (row, owned) in rows {
@@ -58,6 +59,11 @@ fn exact_hosts(
         {
             continue;
         }
+        let index = if row.destination.is_ipv4() {
+            ipv4_index
+        } else {
+            ipv6_index
+        };
         if *owned != Some(true)
             || row.interface_index != index
             || !seen.insert((&row.table, row.destination))
@@ -77,6 +83,7 @@ impl SecondaryRouteCoordinator {
         users: &[String],
         addresses: &[IpAddr],
         source: SecondarySource,
+        filters_match: impl FnOnce(NonZeroU64) -> bool,
     ) -> Option<NonZeroU64> {
         if addresses.is_empty()
             || addresses.len() > MAX_RULE_ANSWER_IPS
@@ -87,10 +94,18 @@ impl SecondaryRouteCoordinator {
             return None;
         }
         let tables = required_tables(users)?;
+        // A cutover can retain perfectly matching host routes while replacing
+        // the subjects' filters. Never wait behind it or attest during recovery.
+        let _writer = self
+            .enforcement_writes
+            .ordinary_within(Duration::ZERO)
+            .ok()?;
         let _pass = self.pass_lock.try_lock().ok()?;
         let started = Instant::now();
         let in_time = || started.elapsed() < Duration::from_millis(250);
         let index = source.interface_index.get();
+        let check_v6 =
+            tables.contains(&RouteTableRef::Main) && addresses.iter().any(IpAddr::is_ipv6);
         let current_link = || {
             for sid in users {
                 if !in_time() || self.resolve_secondary_dns_source(sid)? != source {
@@ -98,16 +113,37 @@ impl SecondaryRouteCoordinator {
                 }
             }
             in_time().then_some(())?;
-            NonZeroU64::new(self.api.interface_luid_for_index(index).ok()?)
+            let luid = NonZeroU64::new(self.api.interface_luid_for_index(index).ok()?)?;
+            // The upstream DNS socket uses IPv4 even for an AAAA question.
+            // Principal tables use one link index for both families.
+            let ipv6_index = if check_v6 {
+                in_time().then_some(())?;
+                let v6 = self
+                    .api
+                    .ipv6_index_for_ipv4_link(source.interface_index)
+                    .ok()?;
+                if !in_time() || self.api.interface_luid_for_index(v6.get()).ok()? != luid.get() {
+                    return None;
+                }
+                v6.get()
+            } else {
+                index
+            };
+            Some((luid, ipv6_index))
         };
         let snapshot = || {
             in_time().then_some(())?;
             let rows = self.api.get_ip_forward_table().ok()?;
             self.managed_route_ownership(&rows).ok()
         };
-        let luid = current_link()?;
+        let (luid, ipv6_index) = current_link()?;
         let before = snapshot()?;
-        if !exact_hosts(before.rows(), &tables, addresses, index) {
+        // Check every subject's filter publication inside the same admission
+        // and bracket that read with the route snapshots and link checks.
+        if !exact_hosts(before.rows(), &tables, addresses, index, ipv6_index)
+            || !in_time()
+            || !filters_match(luid)
+        {
             return None;
         }
         for table in &tables {
@@ -125,6 +161,7 @@ impl SecondaryRouteCoordinator {
                 }
             }
         }
-        (snapshot()? == before && current_link()? == luid && in_time()).then_some(luid)
+        (snapshot()? == before && current_link()? == (luid, ipv6_index) && in_time())
+            .then_some(luid)
     }
 }

@@ -131,7 +131,7 @@ The separate `nrr-ctl` client provides a versioned JSON interface for a matching
 | `nrr-ctl build-info` | Client version and source revision, branch and dirty status when available. |
 | `nrr-ctl connections list` | Observed adapter states, assigned roles and reported Fail-Closed state. |
 | `nrr-ctl rules list` | The current user's visible rules, revision and `book_source`. Application paths and comments are omitted. |
-| `nrr-ctl dns check` | A fresh DNS diagnostic for the current user, with a bounded wait of up to 30 seconds. |
+| `nrr-ctl dns check` | A DNS diagnostic for the current user. The 50-second limit includes all retries. |
 | `nrr-ctl events list [--cursor <cursor>]` | A bounded page of fixed DNS and network diagnostic summaries. Use the returned `next-cursor` for the next page; a page can contain no matching summaries. |
 | `nrr-ctl connections preview <primary\|secondary> <adapter-id> [--expect-fingerprint <fingerprint>]` | Read-only preview of an adapter assignment against the current user's stored policy and cached live adapter snapshot. |
 | `nrr-ctl connections propose <primary\|secondary> <adapter-id> --expect-fingerprint <fingerprint>` | Prepare an assignment against the previewed policy fingerprint. |
@@ -156,13 +156,15 @@ For example, `nrr-ctl status` can return the following JSON when the service is 
 {"schema_version":1,"command":"status","ok":true,"result":{"registered":true,"run_state":"running","start_mode":"with-windows","source":"service-manager"}}
 ```
 
-A completed DNS response includes the service-issued `ticket` with `instance-id` and `check-id` for correlation. It does not authorize changes. An invalidated DNS observation returns an error without a readiness snapshot.
+A completed DNS response includes the service-issued `ticket` with `instance-id` and `check-id` for correlation. It does not authorize changes. The service can issue a new ticket for an automatic check already running for the same user and network generation. This does not restore resolver settings.
+
+If the service is busy or the interval between checks has not elapsed, the client retries the start request once a second. If an observation becomes stale, the client can request a new check up to twice. It accepts only a newer ticket from the same service instance. If the service stays busy before issuing a ticket, the client returns `observation-busy`. If a check is still pending at the deadline, it returns `observation-timeout`. An invalidated observation that cannot be renewed in time returns `observation-invalidated` without the stale readiness snapshot.
 
 ```json
 {"schema_version":1,"command":"dns.check","ok":false,"error":{"code":"observation-invalidated"}}
 ```
 
-A snapshot beyond 4096 rows, or a JSON result beyond 4 MiB, returns `snapshot-too-large` instead of a partial list. A busy DNS check returns `observation-busy`; allow the existing check to finish before making another request. A valid commit and dirty status supplied at build time can be embedded in the client's response. Missing or invalid provenance is reported as `null`.
+A snapshot beyond 4096 rows, or a JSON result beyond 4 MiB, returns `snapshot-too-large` instead of a partial list. A valid commit and dirty status supplied at build time can be embedded in the client's response. Missing or invalid provenance is reported as `null`.
 
 A direct Cargo build reads the checkout revision when Git is available. A valid `NRR_BUILD_COMMIT` and its accompanying `NRR_BUILD_REF` and `NRR_BUILD_DIRTY` values take precedence. An archive without `.git` can supply `packaging/source-revision.txt`; unavailable fields remain `null`.
 

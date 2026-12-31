@@ -2419,7 +2419,6 @@ fn heard_a_query(sock: &UdpSocket) -> bool {
 #[test]
 fn secondary_tcp_retry_refuses_a_changed_binding() {
     use crate::dns_egress::{SecondaryPreferredEgress, SecondarySource};
-    use std::net::TcpListener;
     use std::num::NonZeroU32;
     use std::sync::Mutex;
 
@@ -2435,26 +2434,8 @@ fn secondary_tcp_retry_refuses_a_changed_binding() {
         }),
     ] {
         let (primary, primary_addr) = listening_dns();
-        // Windows can reserve a UDP port that the TCP allocator considers free.
-        let mut last_error = None;
-        let mut pair = None;
-        for _ in 0..64 {
-            let attempt = || -> std::io::Result<_> {
-                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-                let server = udp.local_addr()?;
-                let tcp = TcpListener::bind(server)?;
-                Ok((tcp, udp, server))
-            };
-            match attempt() {
-                Ok(value) => {
-                    pair = Some(value);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        let (tcp, udp, server) =
-            pair.unwrap_or_else(|| panic!("loopback TCP/UDP bind: {last_error:?}"));
+        let (udp, tcp) = crate::dns_listener::udp_and_tcp_on_one_port();
+        let server = udp.local_addr().expect("secondary DNS server");
         tcp.set_nonblocking(true).expect("nonblocking");
         udp.set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -2654,6 +2635,46 @@ fn secondary_ptr_does_not_send_or_retry_after_binding_disappears() {
     );
     assert!(!heard_a_query(&primary), "PTR fell back to primary");
     assert_eq!(reads.load(Ordering::Relaxed), 1, "revocation retried");
+}
+
+#[test]
+fn secondary_dns_cannot_hand_cleartext_to_a_tun_forwarder() {
+    use crate::dns_egress::{DnsEgressPolicy, SecondaryPreferredEgress, SecondarySource};
+
+    let rules = Arc::new(FakeRules {
+        primary: CanonicalRuleSet::from_rules(Vec::new()),
+        secondary: CanonicalRuleSet::from_rules(vec![exact_rule("r-s", "routed.example")]),
+    });
+    let policy = SecondaryPreferredEgress::new(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Arc::new(|| {
+            Some(SecondarySource {
+                address: Ipv4Addr::LOCALHOST,
+                interface_index: NonZeroU32::MIN,
+            })
+        }),
+    )
+    .with_rule_hosts(Arc::new(
+        ActiveRuleHostOracle::new(rules, Arc::new(|| Some("S-1-5-21-1".into())))
+            .with_served(Arc::new(|| vec!["S-1-5-21-1".into()])),
+    ));
+    let mut resolver = DirectUdpUpstreamResolver::new(
+        (Ipv4Addr::LOCALHOST, 53).into(),
+        Duration::from_millis(100),
+        1,
+    );
+    resolver.pin_interface = |_, _, _| Ok(());
+    for attempt in 0..3 {
+        let mut path = policy.decide(attempt).expect("live secondary");
+        assert_eq!(
+            path.server.port(),
+            443,
+            "secondary needs HTTPS when DoT is unavailable"
+        );
+        // A stale port-53 decision cannot reopen plaintext, even on retry.
+        path.server.set_port(53);
+        assert!(resolver.open_socket(&path).is_err());
+    }
 }
 
 struct FixedTunnel(Option<crate::dns_egress::DnsEgress>);

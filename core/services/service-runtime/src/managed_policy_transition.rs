@@ -521,7 +521,7 @@ impl<'a, P: ManagedTransitionPort> ManagedTransitionCoordinator<'a, P> {
             })?;
         let (attempt, target, restore) = match recovery {
             ManagedPolicyRecoveryState::Stable(snapshot) if !snapshot.enabled() => {
-                self.dns.independent();
+                self.dns.independent(&snapshot);
                 return Ok(TransitionOutcome::Stable);
             }
             ManagedPolicyRecoveryState::Stable(snapshot) => return self.recover_stable(&snapshot),
@@ -1622,8 +1622,96 @@ mod tests {
     }
 
     #[test]
+    fn managed_restart_readback_failure_keeps_ordinary_enforcement_frozen() {
+        use crate::activation_coordinator::{
+            ActivationCoordinator, ApplyFailurePolicy, CounterIds, FixedClock, InMemoryMarkerStore,
+            NoopActivationAudit, ScriptedDispatcher,
+        };
+        use crate::active_sid_registry::ActiveSidRegistry;
+        use crate::enforcement_write_gate::{EnforcementWriteGate, WriteAdmissionError};
+        use crate::ipc::IpcRequestContext;
+        use crate::routing_pause::{
+            NoopRoutingPauseAudit, RoutingPauseCoordinator, ScriptedPauseDispatcher,
+        };
+        use nrr_shared::ipc::IpcClientProfile;
+        use std::time::Duration;
+
+        let conn = Arc::new(state());
+        let owner = native_principal(1001);
+        let before = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("initial mode");
+        let config = policy();
+        assert_eq!(
+            ManagedTransitionCoordinator::new(&conn, &mut Port::default())
+                .change(&owner, &before, &config, 10),
+            Ok(TransitionOutcome::Applied)
+        );
+
+        let registry = Arc::new(ActiveSidRegistry::new());
+        let clock = FixedClock::new(1_700_000_000);
+        let gate = Arc::new(EnforcementWriteGate::default());
+        let pause = RoutingPauseCoordinator::new(
+            Arc::clone(&conn),
+            Arc::clone(&registry),
+            Arc::new(ScriptedPauseDispatcher::new()),
+            Arc::new(NoopRoutingPauseAudit),
+            clock.clone(),
+        );
+        let activation = ActivationCoordinator::new(
+            Arc::clone(&conn),
+            registry,
+            Arc::new(ScriptedDispatcher::new()),
+            Arc::new(InMemoryMarkerStore::new()),
+            Arc::new(NoopActivationAudit),
+            clock,
+            Arc::new(CounterIds::new()),
+            ApplyFailurePolicy::AllOrNothing,
+        )
+        .with_enforcement_write_gate(Arc::clone(&gate));
+
+        let mut port = Port::default();
+        assert!(matches!(
+            activation.recover_managed_policy(&pause, &mut port, 20),
+            Err(TransitionError::Platform {
+                step: "verify restart",
+                ..
+            })
+        ));
+        assert!(matches!(
+            gate.ordinary_within(Duration::ZERO),
+            Err(WriteAdmissionError::RecoveryRequired)
+        ));
+
+        let caller = IpcRequestContext {
+            client_profile: IpcClientProfile::GuiInteractive,
+            caller_is_elevated: true,
+            caller_principal: Some(owner),
+            caller_pid: None,
+        };
+        let current = ManagedPolicyRepository::new(&crate::state_lock::lock_state(&conn))
+            .get()
+            .expect("stored selection");
+        assert_eq!(
+            activation.change_managed_policy(&caller, &current, &config, &pause, &mut port, 21),
+            Ok(TransitionOutcome::Unchanged)
+        );
+        assert!(matches!(
+            gate.ordinary_within(Duration::ZERO),
+            Err(WriteAdmissionError::RecoveryRequired)
+        ));
+
+        port.restart_attested = true;
+        assert_eq!(
+            activation.recover_managed_policy(&pause, &mut port, 22),
+            Ok(TransitionOutcome::Recovered)
+        );
+        assert!(gate.ordinary_within(Duration::ZERO).is_ok());
+    }
+
+    #[test]
     fn stable_enabled_policy_without_pinned_plan_must_not_report_recovered() {
-        let conn = state();
+        let conn = Arc::new(state());
         {
             let guard = crate::state_lock::lock_state(&conn);
             let repo = ManagedPolicyRepository::new(&guard);

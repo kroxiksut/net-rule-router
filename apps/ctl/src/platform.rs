@@ -251,7 +251,7 @@ pub fn preview_connection(
 
 #[cfg(target_os = "linux")]
 pub fn check_dns() -> Result<DnsObservationGetResponse, DnsObservationError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + nrr_ipc_client::ctl_probe::DNS_OBSERVATION_TIMEOUT;
     let (stream, lease) = nrr_platform_linux::browser_peer::connect_verified(deadline)
         .map_err(|_| DnsObservationError::Unavailable)?
         .into_parts();

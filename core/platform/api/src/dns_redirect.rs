@@ -72,6 +72,17 @@ pub trait SystemDnsRedirectPort: Send + Sync {
         Ok(None)
     }
 
+    /// Optional system HTTPS transport on the existing resolver address.
+    /// Separate from the fixture endpoint. The platform must confine it to
+    /// loopback and own the endpoint for the lifetime of the returned lease.
+    /// This does not install trust, change DNS settings or enable fallback.
+    fn attach_system_https(
+        &self,
+        _answer: DnsWireAnswer,
+    ) -> Result<Option<Box<dyn LocalDnsHttpsLease>>, PlatformError> {
+        Ok(None)
+    }
+
     /// Point the OS resolver at `listener`. Idempotent: re-calling replaces any
     /// prior redirect of ours. Returns a handle to persist and later `restore`.
     fn redirect_to(&self, listener: SocketAddr) -> Result<RedirectHandle, PlatformError>;

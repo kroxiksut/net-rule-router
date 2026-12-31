@@ -310,6 +310,7 @@ pub(super) fn build_conn_trace_pair(
     if let Some(forget) = app_destination_forget {
         consumer_builder = consumer_builder.with_app_destination_forget(forget);
     }
+    let tracks_route_owners = routed_apps.is_some();
     if let Some(routed) = routed_apps {
         consumer_builder = consumer_builder.with_routed_apps(routed);
     }
@@ -633,7 +634,7 @@ pub(super) fn build_conn_trace_pair(
         consumer_builder = consumer_builder.with_flow_reset_census(census);
     }
     let consumer = Arc::new(consumer_builder);
-    let backend = conn_trace_backend();
+    let backend = conn_trace_backend(tracks_route_owners);
     type DynSource = Arc<dyn nrr_platform_windows::conn_observe::ConnectionObservationSource>;
     // Local starters so the merged path can attempt both backends without
     // duplicating the Arc-coercion boilerplate.
@@ -652,9 +653,9 @@ pub(super) fn build_conn_trace_pair(
         };
         Ok((obs as DynSource, stop))
     };
-    // The opt-in identity backend and WFP-only mode ask BFE for allows. The
-    // allow half costs one machine-wide event per PERMITTED classify of every
-    // process on the host. The default combination uses ETW connects and WFP drops.
+    // WFP allows cost one machine-wide event per permitted classify. When
+    // routing apps, a short process may have exited before ETW resolves its
+    // owner. Keep its event-time identity available for the TCP join.
     use nrr_platform_windows::conn_observe::wfp_events::NetEventScope;
     let start_wfp =
         |scope: NetEventScope| -> Result<(DynSource, StopFn), nrr_platform_windows::PlatformError> {
@@ -797,9 +798,9 @@ pub(super) fn build_conn_trace_pair(
     }
 }
 
-/// Which connection-observation backend(s) to start. `Both` (the default)
-/// runs ETW + WFP merged: ETW captures every TCP connect, WFP adds the
-/// allow/block verdict. `Wfp` / `Etw` force a single backend for diagnostics.
+/// Which connection-observation backend(s) to start. Both merged modes
+/// keep ETW as the TCP source. Only BothWithIdentity requests allows to
+/// recover missing identities when ETW is available.
 #[derive(Clone, Copy)]
 enum ConnTraceBackend {
     Wfp,
@@ -819,14 +820,27 @@ impl ConnTraceBackend {
     }
 }
 
-/// Select the backend. `NRR_CONN_TRACE=both-with-identity` opts into WFP
-/// allow collection alongside ETW; `wfp|etw|both` chooses the existing modes. The
-/// `conn-trace-etw.enabled` sentinel forces ETW-only (back-compat). Otherwise
-/// the default is BOTH (merged): WFP alone produces a near-empty trace
-/// because it rarely emits CLASSIFY_ALLOW without a permit observe-filter,
-/// which is deliberately omitted.
-fn conn_trace_backend() -> ConnTraceBackend {
-    if let Ok(v) = std::env::var("NRR_CONN_TRACE") {
+/// Explicit diagnostic modes take precedence over the legacy ETW sentinel.
+fn conn_trace_backend(tracks_route_owners: bool) -> ConnTraceBackend {
+    let legacy_etw = std::env::var_os("ProgramData").is_some_and(|root| {
+        PathBuf::from(root)
+            .join("NetRuleRouter")
+            .join("conn-trace-etw.enabled")
+            .exists()
+    });
+    select_backend(
+        std::env::var("NRR_CONN_TRACE").ok().as_deref(),
+        legacy_etw,
+        tracks_route_owners,
+    )
+}
+
+fn select_backend(
+    value: Option<&str>,
+    legacy_etw: bool,
+    tracks_route_owners: bool,
+) -> ConnTraceBackend {
+    if let Some(v) = value {
         if v.eq_ignore_ascii_case("etw") {
             return ConnTraceBackend::Etw;
         }
@@ -840,14 +854,39 @@ fn conn_trace_backend() -> ConnTraceBackend {
             return ConnTraceBackend::Both;
         }
     }
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        if PathBuf::from(program_data)
-            .join("NetRuleRouter")
-            .join("conn-trace-etw.enabled")
-            .exists()
-        {
-            return ConnTraceBackend::Etw;
-        }
+    if legacy_etw {
+        ConnTraceBackend::Etw
+    } else if tracks_route_owners {
+        ConnTraceBackend::BothWithIdentity
+    } else {
+        ConnTraceBackend::Both
     }
-    ConnTraceBackend::Both
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_tcp_owner_can_exit_before_the_default_etw_consumer_runs() {
+        assert!(
+            matches!(
+                select_backend(None, false, true),
+                ConnTraceBackend::BothWithIdentity
+            ),
+            "a live ETW subscriber alone cannot recover the AppID and SID of an exited owner"
+        );
+        assert!(matches!(
+            select_backend(None, false, false),
+            ConnTraceBackend::Both
+        ));
+        assert!(matches!(
+            select_backend(None, true, true),
+            ConnTraceBackend::Etw
+        ));
+        assert!(matches!(
+            select_backend(Some("both"), true, true),
+            ConnTraceBackend::Both
+        ));
+    }
 }

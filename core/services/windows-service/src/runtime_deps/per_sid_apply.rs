@@ -19,6 +19,7 @@ pub(super) struct PerSidApplyInputs<'a> {
     pub artifacts: &'a BootstrapArtifacts,
     pub cache_refresh_secs: u32,
     pub cache_store: Option<Arc<Mutex<dyn nrr_storage::repository::CacheRepository + Send>>>,
+    pub enforcement_writes: Arc<nrr_service_runtime::enforcement_write_gate::EnforcementWriteGate>,
     pub event_bus: Arc<EventBus>,
     pub fake_ip_controller: Arc<nrr_service_runtime::fake_ip::FakeIpController>,
     pub health_agg: Arc<HealthAggregator>,
@@ -141,6 +142,7 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
         artifacts,
         cache_refresh_secs,
         cache_store,
+        enforcement_writes,
         event_bus,
         fake_ip_controller,
         health_agg,
@@ -458,6 +460,8 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
                     Arc::clone(&fqdn_cache),
                     rule_scope_provider,
                 )
+                .with_enforcement_write_gate(Arc::clone(&enforcement_writes))
+                .with_tray_registry(&sid_registry)
                 .with_binding_heal_persist(binding_heal_persist)
                 .with_binding_anchor_persist(binding_anchor_persist)
                 // Tells "the adapter was removed" apart from "the adapter
@@ -1014,6 +1018,7 @@ pub(super) fn build(inputs: PerSidApplyInputs<'_>) -> PerSidApplyStack {
                         // arms a cut the WFP packet layers cannot scope to one
                         // user — their ICMP and IPv6 go with it.
                         .with_events(Arc::clone(&event_bus))
+                        .with_enforcement_write_gate(Arc::clone(&enforcement_writes))
                         .with_filter_ledger(Arc::clone(&filter_ledger))
                         // Flush the OS resolver cache
                         // on the fail-closed block-all arming edge so names the

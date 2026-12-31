@@ -207,9 +207,15 @@ async function main() {
     const popup = await openPage(cdp, origin + '/ui/popup.html', 'popup',
       'Boolean(document.querySelector("#open-options")?.textContent && document.querySelector("#webrtc-state")?.textContent)');
     await checkPage(cdp, popup, expectedId, pkg.version, 'Popup');
+    const named = process.env.NRR_TEST_NAMED === '1';
+    if (named) {
+      const { namedSiteFlow } = await import('./named-site-flow.mjs');
+      const result = await evaluate(cdp, options, '(' + namedSiteFlow.toString() + ')()');
+      requireSmoke(result === 'linked', 'Named profiles: ' + result);
+    }
     requireSmoke(/^[A-Za-z][A-Za-z ._-]*\/\d+(?:\.\d+){0,4}$/u.test(product), 'Browser did not report a product/version.');
     report = { ok: true, browser: product, extensionId: expectedId, version: pkg.version,
-      options: true, popup: true, optionalPermissionsGranted: false };
+      options: true, popup: true, optionalPermissionsGranted: false, ...(named && { namedProfiles: true }) };
   } finally {
     if (cdp) await cdp.stop();
     if (await realpath(profile) === profile && dirname(profile) === parent) {

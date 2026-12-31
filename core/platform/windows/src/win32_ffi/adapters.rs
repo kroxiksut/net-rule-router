@@ -107,6 +107,33 @@ pub fn enumerate_adapter_details() -> Result<Vec<AdapterDetails>, PlatformError>
     enumerate(BASE_FLAGS, read_details)
 }
 
+/// Read both indices from the same complete enumeration. A truncated
+/// inventory cannot establish that the mapping is unique.
+pub(crate) fn ipv6_index_for_ipv4_link(
+    ipv4_index: std::num::NonZeroU32,
+) -> Result<std::num::NonZeroU32, PlatformError> {
+    let (rows, complete) = enumerate_with_quality(ADAPTER_FLAGS, read_details)?;
+    let unavailable = || PlatformError::Transient {
+        operation: OPERATION,
+        detail: "IPv6 interface mapping is unavailable or ambiguous".into(),
+    };
+    let mut matching = rows.iter().filter(|row| row.info.index == ipv4_index.get());
+    let link = matching.next().ok_or_else(unavailable)?;
+    if !complete || matching.next().is_some() || !link.info.oper_status.is_up() {
+        return Err(unavailable());
+    }
+    let index = std::num::NonZeroU32::new(link.ipv6_if_index).ok_or_else(unavailable)?;
+    if rows
+        .iter()
+        .filter(|row| row.ipv6_if_index == index.get())
+        .count()
+        != 1
+    {
+        return Err(unavailable());
+    }
+    Ok(index)
+}
+
 /// Read adapter membership in the IP Helper source's NDIS scope.
 pub fn enumerate_adapter_inventory() -> AdapterInventory {
     classify_inventory(enumerate_with_quality(INVENTORY_FLAGS, read_info))

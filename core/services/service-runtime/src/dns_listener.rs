@@ -848,6 +848,7 @@ impl DnsInterceptListener {
         qname: &str,
         lane_wait: Duration,
         budget: Duration,
+        upstream: &dyn UpstreamResolver,
     ) -> ListenerAction {
         use crate::enforcement_planner::Ipv6Guard;
         if !self.oracle.is_rule_host(qname) {
@@ -868,7 +869,9 @@ impl DnsInterceptListener {
             // link. Its IPv4 is answered and routed meanwhile.
             None => build_negative_response(query, RCODE_NOERROR, UNPLANNED_AAAA_TTL_SECS)
                 .map_or(ListenerAction::Forward, ListenerAction::Respond),
-            Some(Ipv6Guard::FiltersAndRoutes) => self.route_aaaa(query, qname, lane_wait, budget),
+            Some(Ipv6Guard::FiltersAndRoutes) => {
+                self.route_aaaa(query, qname, lane_wait, budget, upstream)
+            }
             // The tunnel cannot carry the family, so the host's v6 addresses
             // are pinned to it and blocked. Handing one out would only make the
             // client wait on it; its IPv4 rides the tunnel.
@@ -963,6 +966,7 @@ impl DnsInterceptListener {
         qname: &str,
         lane_wait: Duration,
         budget: Duration,
+        upstream: &dyn UpstreamResolver,
     ) -> ListenerAction {
         let waited_from = Instant::now();
         let Some(_lane) = self.enter_rule_host_lane(lane_wait) else {
@@ -981,7 +985,7 @@ impl DnsInterceptListener {
         match crate::dns_resolver::handle_aaaa_query(
             qname,
             hold,
-            self.upstream.as_ref(),
+            upstream,
             self.sink.as_ref(),
             self.reconciler.as_ref(),
             self.leak_guard.as_ref(),
@@ -1141,7 +1145,14 @@ impl DnsInterceptListener {
                         let Some(source) = (self.managed_source)(grant) else {
                             return self.managed_path_unavailable(query, q.qtype);
                         };
-                        let answer = self.answer_classified(query, q, lane_wait, budget, scope);
+                        let answer = self.answer_classified(
+                            query,
+                            q,
+                            lane_wait,
+                            budget,
+                            scope,
+                            Some(source),
+                        );
                         let answer = self.verify_managed_answer(query, q, grant, source, answer);
                         if (self.managed_source)(grant) != Some(source) {
                             return self.managed_path_unavailable(query, q.qtype);
@@ -1152,7 +1163,7 @@ impl DnsInterceptListener {
                 }
             }
         }
-        self.answer_classified(query, q, lane_wait, budget, scope)
+        self.answer_classified(query, q, lane_wait, budget, scope, None)
     }
 
     fn answer_classified(
@@ -1162,9 +1173,20 @@ impl DnsInterceptListener {
         lane_wait: Duration,
         budget: Duration,
         scope: &ManagedDnsScope,
+        source: Option<SecondarySource>,
     ) -> ListenerAction {
+        let guarded = ManagedRuleLookup {
+            listener: self,
+            scope,
+            source,
+        };
+        let upstream: &dyn UpstreamResolver = if matches!(scope, ManagedDnsScope::Shared(_)) {
+            &guarded
+        } else {
+            self.upstream.as_ref()
+        };
         if q.qtype == QTYPE_AAAA {
-            return self.aaaa_action(query, &q.qname, lane_wait, budget);
+            return self.aaaa_action(query, &q.qname, lane_wait, budget, upstream);
         }
         if q.qtype != QTYPE_A {
             // An HTTPS record carries address hints; while the guard holds, a
@@ -1191,15 +1213,6 @@ impl DnsInterceptListener {
         let waited_from = Instant::now();
         let Some(_lane) = self.enter_rule_host_lane(lane_wait) else {
             return self.rule_host_answer_without_upstream(query, &q.qname);
-        };
-        let guarded = ManagedRuleLookup {
-            listener: self,
-            scope,
-        };
-        let upstream: &dyn UpstreamResolver = if matches!(scope, ManagedDnsScope::Shared(_)) {
-            &guarded
-        } else {
-            self.upstream.as_ref()
         };
         match handle_a_query(
             &q.qname,
@@ -1530,6 +1543,29 @@ impl DnsInterceptListener {
         self.claimed_namespaces = Some(namespaces);
     }
 
+    /// The system endpoint carries ordinary resolver questions. Enforce
+    /// the same policy and scope checks as TCP, including the nonce probe.
+    pub(crate) fn answer_system_https_wire(&self, query: &[u8]) -> Option<Vec<u8>> {
+        Self::system_https_question(query)?;
+        self.answer_https_message(query)
+    }
+
+    fn system_https_question(query: &[u8]) -> Option<ParsedQuestion> {
+        if query.len() > TCP_MAX_QUERY_BYTES || query.get(4..6)? != [0, 1] || query[2] & 0xf8 != 0 {
+            return None;
+        }
+        let question = parse_question(query)?;
+        if query.get(question.question_end - 2..question.question_end)? != [0, 1] {
+            return None;
+        }
+        Some(question)
+    }
+
+    #[cfg(feature = "fuzzing")]
+    pub fn fuzz_system_https_question(query: &[u8]) {
+        let _ = Self::system_https_question(query);
+    }
+
     /// A loopback HTTPS ingress has no UDP size limit. Keep the
     /// complete-message policy, parsing and response gate used by DNS/TCP.
     pub(crate) fn answer_https_wire(&self, query: &[u8]) -> Option<Vec<u8>> {
@@ -1543,6 +1579,10 @@ impl DnsInterceptListener {
         {
             return None;
         }
+        self.answer_https_message(query)
+    }
+
+    fn answer_https_message(&self, query: &[u8]) -> Option<Vec<u8>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.answer_bytes(query, Transport::Tcp)
         }))
@@ -2195,9 +2235,19 @@ impl DnsInterceptListener {
 struct ManagedRuleLookup<'a> {
     listener: &'a DnsInterceptListener,
     scope: &'a ManagedDnsScope,
+    source: Option<SecondarySource>,
 }
 
 impl UpstreamResolver for ManagedRuleLookup<'_> {
+    fn answer_context_current(&self) -> bool {
+        let ManagedDnsScope::Shared(grant) = self.scope else {
+            return false;
+        };
+        self.source
+            .is_none_or(|expected| (self.listener.managed_source)(grant) == Some(expected))
+            && self.listener.same_dns_scope(self.scope)
+    }
+
     fn resolve_within(
         &self,
         hostname: &str,
@@ -2213,7 +2263,7 @@ impl UpstreamResolver for ManagedRuleLookup<'_> {
         family: nrr_platform_api::dns::AddressFamily,
         budget: Duration,
     ) -> Result<crate::dns_resolver::ResolvedAddresses, ResolveError> {
-        if !self.listener.same_dns_scope(self.scope) {
+        if !self.answer_context_current() {
             return Err(ResolveError::Unavailable(
                 "managed DNS policy changed".into(),
             ));
@@ -2335,6 +2385,9 @@ fn v4_addresses(v4: &[Ipv4Addr]) -> Vec<IpAddr> {
 }
 
 mod query_notes;
+
+#[cfg(test)]
+pub(crate) use tests::udp_and_tcp_on_one_port;
 
 #[cfg(test)]
 mod tests;

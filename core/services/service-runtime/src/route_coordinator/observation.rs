@@ -141,8 +141,14 @@ impl SecondaryRouteCoordinator {
     /// Report the last clean route operation while its observed inputs match.
     /// This does not test packet delivery or re-apply policy.
     pub fn application_recovery_for_sid(&self, sid: &str) -> ApplicationRecoveryComponentOutcome {
+        use crate::enforcement_write_gate::WriteAdmissionError;
         use ApplicationRecoveryComponentOutcome::{Applied, InProgress, Stale, Unknown};
 
+        let _writer = match self.enforcement_writes.ordinary_within(Duration::ZERO) {
+            Ok(writer) => writer,
+            Err(WriteAdmissionError::Busy) => return InProgress,
+            Err(WriteAdmissionError::RecoveryRequired) => return Unknown,
+        };
         let _pass = match self.pass_lock.try_lock() {
             Ok(pass) => pass,
             Err(std::sync::TryLockError::WouldBlock) => return InProgress,
@@ -158,7 +164,9 @@ impl SecondaryRouteCoordinator {
         let Some(last) = last else {
             return Unknown;
         };
-        if last.stale.load(Ordering::Relaxed) {
+        if last.stale.load(Ordering::Relaxed)
+            || last.inputs.generation != self.enforcement_writes.generation()
+        {
             return Stale;
         }
         let policy_matches = || {
@@ -289,6 +297,7 @@ impl SecondaryRouteCoordinator {
         sid: &str,
         resolution: &RouteResolution,
     ) -> Result<RouteCoordinatorReport, PlatformError> {
+        let _writer = self.enforcement_writes.ordinary()?;
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_route_application();
         self.drop_machine_memo();

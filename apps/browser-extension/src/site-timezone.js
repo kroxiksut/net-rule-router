@@ -1,4 +1,4 @@
-import { registerRegionalZone } from './regional-timezone.js';
+import { leaseFile, registerRegionalZone } from './regional-timezone.js';
 
 // An allFrames URL match alone would include a selected site embedded by a
 // different top-level site. Require an unbroken chain of same-origin web pages.
@@ -71,6 +71,23 @@ export function normalizeTimezone(value) {
   }
 }
 
+export function hasTimezoneOverride(profile) {
+  return Boolean(profile?.timezone || profile?.timezoneMode === 'system');
+}
+
+export function timezoneFields({ timezone, timezoneMode, extendedTimezone }) {
+  if (extendedTimezone !== undefined && typeof extendedTimezone !== 'boolean') throw new Error('invalid_request');
+  if (timezoneMode !== undefined) {
+    if (timezoneMode !== 'system' || timezone != null || extendedTimezone) throw new Error('invalid_request');
+    return { timezoneMode };
+  }
+  if (timezone == null) {
+    if (extendedTimezone) throw new Error('invalid_request');
+    return {};
+  }
+  return { timezone: normalizeTimezone(timezone), ...(extendedTimezone && { extendedTimezone: true }) };
+}
+
 export function usesPackagedTimezones(api) {
   return api.runtime?.getManifest?.().permissions?.includes('scripting') === true;
 }
@@ -114,12 +131,19 @@ async function timezoneScriptId(host) {
   return 'nrr-timezone-' + Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, '0')).join('');
 }
 
-function timezoneScript(id, host, timezone, extended = false) {
+function siteFiles(timezone, extended, expiresAt) {
+  const file = timezoneFile(timezone, extended);
+  if (expiresAt === undefined) return [file];
+  if (extended || !Number.isSafeInteger(expiresAt) || expiresAt < 0 || expiresAt >= 1e13) throw new Error('invalid_request');
+  const digits = [...String(expiresAt).padStart(13, '0')].map((digit, position) => leaseFile(position, digit));
+  return [...digits, 'temporary/' + file];
+}
+
+function timezoneScript(id, host, timezone, extended = false, expiresAt) {
   return {
     id, matches: [siteMatch(host)], allFrames: extended, world: 'MAIN', runAt: 'document_start',
-    // Chromium can drop the persistence flag when updating an existing script.
-    persistAcrossSessions: true,
-    js: [timezoneFile(timezone, extended)],
+    persistAcrossSessions: expiresAt === undefined,
+    js: siteFiles(timezone, extended, expiresAt),
   };
 }
 
@@ -127,8 +151,8 @@ function sameTimezoneScript(current, expected) {
   return current?.matches?.length === 1 && current.matches[0] === expected.matches[0]
     && Boolean(current.allFrames) === expected.allFrames && !current.matchOriginAsFallback
     && current.world === expected.world && current.runAt === expected.runAt
-    && !current.excludeMatches?.length && current.persistAcrossSessions !== false
-    && current.js?.length === 1 && current.js[0] === expected.js[0];
+    && !current.excludeMatches?.length && (current.persistAcrossSessions !== false) === expected.persistAcrossSessions
+    && current.js?.length === expected.js.length && expected.js.every((file, i) => file === current.js[i]);
 }
 
 async function findTimezoneScripts(api) {
@@ -173,10 +197,10 @@ export async function inspectTimezoneImport(api, profiles) {
   return missing.filter(Boolean);
 }
 
-export async function checkSiteTimezonePermission(api, host, timezone, extended) {
+export async function checkSiteTimezonePermission(api, host, timezone, extended, expiresAt) {
   await findTimezoneScripts(api);
   if (!await sitePermission(api, host)) throw new Error('permission_required');
-  await checkTimezoneFile(api, timezone, extended);
+  await Promise.all(siteFiles(timezone, extended, expiresAt).map(file => checkPackageFile(api, file)));
 }
 
 export async function siteTimezoneStatus(api, profiles) {
@@ -187,17 +211,23 @@ export async function siteTimezoneStatus(api, profiles) {
   } catch {
     return { available: false, registeredHosts: [], siteOnly: true };
   }
-  const matches = await Promise.all(profiles.filter(profile => profile.timezone).map(async ({ host, timezone, extendedTimezone }) => {
+  const matches = await Promise.all(profiles.filter(profile => profile.timezone).map(async ({ host, timezone, extendedTimezone, expiresAt }) => {
     const id = await timezoneScriptId(host);
-    const matches = sameTimezoneScript(registrations.get(id), timezoneScript(id, host, timezone, extendedTimezone));
+    const expected = timezoneScript(id, host, timezone, extendedTimezone, expiresAt);
     try {
-      if (!matches || !await sitePermission(api, host)) return null;
-      await checkTimezoneFile(api, timezone, extendedTimezone);
+      if (!sameTimezoneScript(registrations.get(id), expected) || !await sitePermission(api, host)) return null;
+      await Promise.all(expected.js.map(file => checkPackageFile(api, file)));
       return host;
     }
     catch { return null; }
   }));
-  return { available: true, registeredHosts: matches.filter(Boolean) };
+  const system = profiles.filter(profile => profile.timezoneMode === 'system');
+  const regional = [...registrations.values()].filter(script => script.id.startsWith('nrr-regional-timezone-'));
+  const systemHosts = await Promise.all(system.map(async ({ host }) =>
+    !registrations.has(await timezoneScriptId(host)) && regional.every(script => script.excludeMatches?.includes(siteMatch(host)))
+      ? host : null));
+  return { available: true, registeredHosts: matches.filter(Boolean),
+    ...(system.length && { systemHosts: systemHosts.filter(Boolean) }) };
 }
 
 export async function siteTimezoneEditor(api) {
@@ -210,7 +240,7 @@ export async function siteTimezoneEditor(api) {
     if (await readBack(id)) throw new Error('timezone_registration_failed');
     owned.delete(id);
   }
-  return async (host, value, extended = false) => {
+  return async (host, value, extended = false, expiresAt) => {
     const id = await timezoneScriptId(host);
     const current = owned.get(id);
     if (value === null) {
@@ -223,11 +253,14 @@ export async function siteTimezoneEditor(api) {
       if (current) await remove(id);
       throw new Error('permission_required');
     }
-    const script = timezoneScript(id, host, timezone, extended);
+    const script = timezoneScript(id, host, timezone, extended, expiresAt);
     // Narrowing is a revocation. A failed replacement must not leave the
     // previous persistent frame registration running on future navigations.
-    if (current?.allFrames && !script.allFrames) await remove(id);
-    await checkTimezoneFile(api, timezone, extended);
+    // Chromium may retain the prior lifetime on update. Recreate on a
+    // switch between permanent and temporary rules and verify readback.
+    if (current && ((current.allFrames && !script.allFrames)
+        || (current.persistAcrossSessions !== false) !== script.persistAcrossSessions)) await remove(id);
+    await Promise.all(script.js.map(file => checkPackageFile(api, file)));
     if (sameTimezoneScript(current, script)) return;
     if (owned.has(id)) await scripts.update([script]);
     else await scripts.register([script]);

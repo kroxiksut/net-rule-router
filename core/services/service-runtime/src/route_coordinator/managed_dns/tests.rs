@@ -26,7 +26,8 @@ fn managed_dns_one_missing_host_or_a_competing_route_denies_the_whole_answer() {
         (entry(v4, RouteTableRef::Main), Some(true)),
         (entry(v6, RouteTableRef::Main), Some(true)),
     ];
-    let matches = |rows: &[(RouteEntry, Option<bool>)]| exact_hosts(rows, &tables, &addresses, 42);
+    let matches =
+        |rows: &[(RouteEntry, Option<bool>)]| exact_hosts(rows, &tables, &addresses, 42, 42);
     assert!(matches(&rows));
     assert!(!matches(&rows[..1]));
     rows[1].0.prefix_length = 127;
@@ -51,9 +52,9 @@ fn managed_dns_account_tables_must_cover_every_uid_without_falling_back_to_main(
         (entry(host, first), Some(true)),
         (entry(host, RouteTableRef::Main), Some(true)),
     ];
-    assert!(!exact_hosts(&rows, &tables, &[host], 42));
+    assert!(!exact_hosts(&rows, &tables, &[host], 42, 42));
     rows[1].0.table = second;
-    assert!(exact_hosts(&rows, &tables, &[host], 42));
+    assert!(exact_hosts(&rows, &tables, &[host], 42, 42));
 }
 
 #[test]

@@ -18,6 +18,7 @@ impl PerSidApplyOrchestrator {
         audit: Arc<dyn PerSidApplyAudit>,
     ) -> Self {
         Self {
+            enforcement_writes: Arc::default(),
             apply_locks: Mutex::new(std::collections::HashMap::new()),
             filter_state_lock: Mutex::new(()),
             membership_lock: Mutex::new(()),
@@ -188,6 +189,15 @@ impl PerSidApplyOrchestrator {
     #[cfg(test)]
     pub fn with_teardown_gate(mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.teardown_gate = gate;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enforcement_write_gate(
+        mut self,
+        gate: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
+    ) -> Self {
+        self.enforcement_writes = gate;
         self
     }
 

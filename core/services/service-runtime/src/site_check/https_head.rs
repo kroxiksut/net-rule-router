@@ -34,7 +34,7 @@ fn config_with_provider(
     )
 }
 
-fn site_tls_config() -> Option<rustls::ClientConfig> {
+pub(crate) fn site_tls_config() -> Option<rustls::ClientConfig> {
     // Honor an explicitly installed provider without changing process-wide
     // state. Otherwise select AWS-LC for this client, even if other crates
     // enable a different provider through Cargo feature unification.

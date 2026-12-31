@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use nrr_platform_api::RouteEntry;
 use nrr_shared::ip_block::IpBlock;
 
-use crate::route_codegen::is_overlay_route;
+use crate::route_codegen::{is_overlay_route, SecondaryRouteTarget};
 
 /// One destination a later user asked for and an earlier user holds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -190,7 +190,7 @@ pub(crate) struct MergedRouteView {
     hosts: HashMap<IpAddr, (String, u32)>,
     networks: Vec<(IpBlock, String, u32)>,
     /// Each served user's own additional link, as the merge saw it.
-    links: HashMap<String, u32>,
+    links: HashMap<String, SecondaryRouteTarget>,
 }
 
 impl MergedRouteView {
@@ -214,7 +214,7 @@ impl MergedRouteView {
             .map(|(_, holder)| holder.as_str())
     }
 
-    pub(crate) fn set_link(&mut self, sid: &str, link: Option<u32>) {
+    pub(crate) fn set_link(&mut self, sid: &str, link: Option<SecondaryRouteTarget>) {
         match link {
             Some(link) => self.links.insert(sid.to_string(), link),
             None => self.links.remove(sid),
@@ -224,7 +224,13 @@ impl MergedRouteView {
     /// Does the table send `block` through a link other than `sid`'s own for
     /// another user? `false` where nobody routes it, or `sid` itself does.
     pub(crate) fn claimed_elsewhere(&self, sid: &str, block: IpBlock) -> bool {
-        let own_link = self.links.get(sid).copied();
+        let own_link = self
+            .links
+            .get(sid)
+            .and_then(|target| match block.network() {
+                IpAddr::V4(_) => Some(target.interface_index),
+                IpAddr::V6(_) => target.gateway_v6.map(|hop| hop.interface_index),
+            });
         let foreign = |owner: &str, link: u32| owner != sid && Some(link) != own_link;
         if block.is_single_address() {
             if let Some((owner, link)) = self.hosts.get(&block.network()) {
@@ -438,8 +444,13 @@ mod tests {
             vec![host(1, 9), network, overlay(0, 9)],
             vec![host(1, 11), host(2, 11)],
         ));
-        merged.view.set_link(A, Some(9));
-        merged.view.set_link(B, Some(11));
+        let target = |interface_index| SecondaryRouteTarget {
+            gateway: Ipv4Addr::UNSPECIFIED,
+            gateway_v6: None,
+            interface_index,
+        };
+        merged.view.set_link(A, Some(target(9)));
+        merged.view.set_link(B, Some(target(11)));
         let view = &merged.view;
         assert!(!view.claimed_elsewhere(A, block("198.51.100.1/32")));
         assert!(view.claimed_elsewhere(B, block("198.51.100.1/32")));

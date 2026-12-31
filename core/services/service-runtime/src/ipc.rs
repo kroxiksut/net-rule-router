@@ -651,6 +651,7 @@ pub struct IpcRouter {
     audit: Arc<dyn IpcAuditEmitter>,
     queue: MutationQueue,
     managed_policy_state: Option<Arc<Mutex<rusqlite::Connection>>>,
+    enforcement_writes: Option<Arc<crate::enforcement_write_gate::EnforcementWriteGate>>,
     /// Consulted when an UNELEVATED caller asks for something that needs
     /// elevation. Absent on a platform where the caller elevates itself before
     /// connecting — there the answer is already in `caller_is_elevated`.
@@ -679,6 +680,7 @@ impl IpcRouter {
             authority: None,
             queue: MutationQueue::new(mutation_queue_capacity),
             managed_policy_state: None,
+            enforcement_writes: None,
             refusal_log: RefusalLogBudget::default(),
         }
     }
@@ -689,6 +691,15 @@ impl IpcRouter {
         state: Option<Arc<Mutex<rusqlite::Connection>>>,
     ) -> Self {
         self.managed_policy_state = state;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enforcement_write_gate(
+        mut self,
+        gate: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
+    ) -> Self {
+        self.enforcement_writes = Some(gate);
         self
     }
 
@@ -1118,6 +1129,34 @@ impl IpcRouter {
             None
         };
 
+        // Keep the owner check current through the synchronous policy write.
+        let _policy_write = match self.enforcement_writes.as_ref().filter(|_| {
+            self.managed_policy_state.is_some()
+                && crate::managed_policy_authority::guards_storage_write(&request, &ctx)
+        }) {
+            Some(gate) => match gate.ordinary_within(std::time::Duration::ZERO) {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    use crate::enforcement_write_gate::WriteAdmissionError;
+
+                    *disposition = Disposition::RefusedByPrecheck;
+                    return IpcResponseEnvelope::err(
+                        &request,
+                        IpcError {
+                            code: match error {
+                                WriteAdmissionError::Busy => IpcErrorCode::BusyConflict,
+                                WriteAdmissionError::RecoveryRequired => {
+                                    IpcErrorCode::RecoveryRequired
+                                }
+                            },
+                            message: error.to_string(),
+                            diagnostics_id: None,
+                        },
+                    );
+                }
+            },
+            None => None,
+        };
         if let Some(state) = self.managed_policy_state.as_ref() {
             if let Err(error) = crate::managed_policy_authority::check_ipc(state, &request, &ctx) {
                 *disposition = Disposition::RefusedByPrecheck;

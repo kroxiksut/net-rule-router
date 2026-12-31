@@ -9,7 +9,8 @@ const nodes = new Map();
 const node = id => {
   if (!nodes.has(id)) nodes.set(id, {
     id, dataset: {}, hidden: true, textContent: '', value: '', events: {}, focus() {}, setAttribute() {},
-    querySelectorAll: () => [], addEventListener(type, fn) { this.events[type] = fn; },
+    querySelectorAll: () => [], replaceChildren(...items) { this.items = items; },
+    addEventListener(type, fn) { this.events[type] = fn; },
   });
   return nodes.get(id);
 };
@@ -18,6 +19,8 @@ let allows;
 let refresh;
 let dynamic;
 let session;
+let grantChanged;
+let grantRemoved;
 
 test.before(async () => {
   const form = node('site-form');
@@ -34,7 +37,9 @@ test.before(async () => {
   globalThis.browser = {
     i18n: { getUILanguage: () => 'en', getMessage: (key, value) => [key, value].filter(Boolean).join(' ') },
     tabs: { query: async () => [{ id: 17, url: 'https://' + host }] },
-    permissions: { contains: async scope => allows(scope) },
+    permissions: { contains: async scope => allows(scope),
+      onAdded: { addListener: fn => { grantChanged = fn; } },
+      onRemoved: { addListener: fn => { grantRemoved = fn; } } },
     declarativeNetRequest: {
       getDynamicRules: async () => dynamic(),
       getSessionRules: async () => session,
@@ -71,6 +76,196 @@ async function update() {
 }
 
 test.beforeEach(reset);
+
+test('popup reuses its rules notice while an eligible site is awaiting an individual check', async () => {
+  Object.assign(reply.state, { regionalEnabled: true, regionalHostConsent: true });
+  Object.assign(reply, {
+    integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated', nrrPolicyReadStatus: 'partial',
+    nrrSecondaryPolicy: { language: { state: 'configured', value: 'ja' },
+      siteRules: { revision: 'rules-7', omitted: 1, primary: [], secondary: [{ kind: 'exact', host }] } },
+  });
+  await update();
+  assert.equal(node('popup-missing-rules').hidden, false);
+  assert.equal(node('popup-rules-hint').textContent, 'regional_site_check_update');
+
+  allows = () => false;
+  await update();
+  assert.equal(node('popup-missing-rules').hidden, true);
+  assert.equal(node('popup-regional-access').hidden, false);
+
+  allows = () => true;
+  reply.siteDecision = 'primary';
+  await update();
+  assert.equal(node('popup-missing-rules').hidden, true);
+});
+
+test('a pause awaiting removal never claims that inheritance is already restored', async () => {
+  reply.state = { ...reply.state, revision: 6, pausedProfiles: [ownZone], pendingTimezones: [host] };
+  await update();
+  assert.match(node('quick-summary').textContent, /bulk_paused_pending/);
+  reply.state.pendingTimezones = [];
+  await update();
+  assert.doesNotMatch(node('quick-summary').textContent, /bulk_paused_pending/);
+});
+
+test('a quick switch waits for confirmation and only requests this exact host on apply', async t => {
+  const select = node('quick-profile');
+  const apply = node('quick-apply');
+  const messages = [];
+  const prompts = [];
+  const send = browser.runtime.sendMessage;
+  t.after(() => {
+    browser.runtime.sendMessage = send;
+    delete browser.permissions.request;
+    allows = () => true;
+    grantChanged({ origins: ['*://*/*'] });
+    delete browser.tabs.reload;
+  });
+  reply.state.revision = 8;
+  reply.state.namedProfiles = [{ id: 'to', name: 'Toronto', languageMode: 'manual', language: 'fr-CA', timezone: 'America/Toronto' }];
+  reply.state.pausedProfiles = [{ host, languageMode: 'system' }];
+  allows = () => false;
+  grantRemoved({ origins: ['*://*/*'] });
+  browser.runtime.sendMessage = async message => {
+    if (message.type !== 'getState') messages.push(message);
+    return reply;
+  };
+  browser.permissions.request = async scope => { prompts.push(scope); return false; };
+  await update();
+  assert.equal(node('quick-panel').hidden, false);
+  select.value = 'to';
+  select.events.change();
+  assert.match(node('quick-summary').textContent, /America\/Toronto/);
+  assert.match(node('quick-summary').textContent, /bulk_paused_replace/);
+  assert.equal(prompts.length, 0);
+  await apply.events.click();
+  assert.deepEqual(prompts, [{ origins: ['*://' + host + '/*'] }]);
+  assert.equal(messages.length, 0);
+  browser.permissions.request = async () => true;
+  await apply.events.click();
+  assert.deepEqual(messages, [{ type: 'assignNamedProfile', hosts: [host], id: 'to', confirmed: true, baseRevision: 8 }]);
+  assert.equal(node('reload-tab').hidden, false);
+  browser.tabs.reload = async () => {};
+  await node('reload-tab').events.click();
+});
+
+test('quick restore removes the whole site exception and reports both settings instead of language alone', async t => {
+  const send = browser.runtime.sendMessage;
+  t.after(() => {
+    browser.runtime.sendMessage = send;
+    delete browser.tabs.reload;
+  });
+  reply.state = { ...reply.state, revision: 10, profiles: [{ ...ownZone, namedProfileId: 'paris' }],
+    namedProfiles: [{ id: 'paris', name: 'France', languageMode: 'inherit', timezone: 'Europe/Paris' }] };
+  await update();
+  const writes = [];
+  browser.runtime.sendMessage = async message => {
+    if (message.type !== 'getState') {
+      writes.push(message);
+      reply.state = { ...reply.state, revision: 11, profiles: [] };
+    }
+    return reply;
+  };
+  node('quick-profile').value = ':inherit';
+  node('quick-profile').events.change();
+  await node('quick-apply').events.click();
+  assert.deepEqual(writes, [{ type: 'bulkSiteProfiles', action: 'delete', hosts: [host], baseRevision: 10, confirmed: true }]);
+  browser.tabs.reload = async () => {};
+  await node('reload-tab').events.click();
+  assert.equal(node('notice').dataset.key, 'editor_restored');
+});
+
+test('an open quick switch cannot apply a changed template from another window', async t => {
+  const select = node('quick-profile');
+  reply.state = { ...reply.state, revision: 1, namedProfiles: [{ id: 'sys', name: 'Default', languageMode: 'system' }] };
+  await update();
+  select.value = 'sys';
+  select.events.change();
+  const send = browser.runtime.sendMessage;
+  t.after(() => { browser.runtime.sendMessage = send; });
+  const writes = [];
+  browser.runtime.sendMessage = async message => {
+    if (message.type !== 'getState') writes.push(message);
+    return reply;
+  };
+  reply.state = { ...reply.state, revision: 2,
+    namedProfiles: [{ ...reply.state.namedProfiles[0], name: 'Updated elsewhere' }] };
+  await update();
+  assert.equal(node('quick-apply').disabled, true);
+  await node('quick-apply').events.click();
+  assert.deepEqual(writes, []);
+});
+
+test('expiry at a different site keeps the quick draft and applies it with the current revision', async t => {
+  const startedAt = 1_800_000_000_000;
+  const expiresAt = startedAt + 900_000;
+  let now = expiresAt - 1000;
+  t.mock.method(Date, 'now', () => now);
+  const select = node('quick-profile');
+  const send = browser.runtime.sendMessage;
+  const writes = [];
+  t.after(() => { browser.runtime.sendMessage = send; });
+  browser.runtime.sendMessage = async message => {
+    if (message.type !== 'getState') writes.push(message);
+    return reply;
+  };
+  reply.state = { ...reply.state, revision: 3,
+    namedProfiles: [{ id: 'sys', name: 'Default', languageMode: 'system' }],
+    temporarySiteExceptions: [{ host: 'different.example.org', languageMode: 'system', startedAt, expiresAt }] };
+  await update();
+  select.value = 'sys';
+  select.events.change();
+  now = expiresAt;
+  const { temporarySiteExceptions, ...expired } = reply.state;
+  reply.state = { ...expired, revision: 4 };
+  await update();
+  assert.equal(select.value, 'sys');
+  assert.notEqual(node('notice').dataset.key, 'error_conflict');
+  assert.equal(node('quick-apply').disabled, false);
+  assert.deepEqual(writes, []);
+  await node('quick-apply').events.click();
+  assert.deepEqual(writes, [{ type: 'assignNamedProfile', hosts: [host], id: 'sys', baseRevision: 4, confirmed: true }]);
+});
+
+test('expiry cannot rebase a quick draft after an early removal, a change to this site, or a concurrent edit', async t => {
+  const startedAt = 1_800_000_000_000;
+  const expiresAt = startedAt + 900_000;
+  let now = expiresAt - 1000;
+  t.mock.method(Date, 'now', () => now);
+  const select = node('quick-profile');
+  for (const [site, removedAt, change] of [
+    ['different.example.org', expiresAt - 1, {}],
+    [host, expiresAt, {}],
+    ['different.example.org', expiresAt, { namedProfiles: [{ id: 'sys', name: 'Updated', languageMode: 'system' }] }],
+    ['different.example.org', expiresAt, { pendingTimezones: [host] }],
+  ]) {
+    now = expiresAt - 1000;
+    reply.state = { ...reply.state, revision: 5,
+      namedProfiles: [{ id: 'sys', name: 'Default', languageMode: 'system' }],
+      temporarySiteExceptions: [{ host: site, languageMode: 'system', startedAt, expiresAt }] };
+    await update();
+    select.value = 'sys';
+    select.events.change();
+    now = removedAt;
+    const { temporarySiteExceptions, ...previous } = reply.state;
+    reply.state = { ...previous, revision: 6, ...change };
+    await update();
+    assert.equal(select.value, '');
+    assert.equal(node('notice').dataset.key, 'error_conflict');
+    assert.equal(node('quick-apply').disabled, true);
+  }
+});
+
+test('the popup explains which named profile supplies this host and warns before detaching', async () => {
+  reply.state.namedProfiles = [{ id: 'ca', name: 'Canada', languageMode: 'manual', language: 'fr-CA', timezone: 'Europe/Paris' }];
+  reply.state.profiles = [{ ...ownZone, languageMode: 'manual', language: 'fr-CA', namedProfileId: 'ca' }];
+  await update();
+  for (const key of ['timezone-source', 'language-source']) assert.match(node(key).textContent, /Canada/);
+  assert.match(node('scope').textContent, /named_detach_hint/);
+  reply.state.profiles = [];
+  await update();
+  assert.doesNotMatch(node('language-source').textContent, /Canada/);
+});
 
 test('a popup with access to all sites saves an exception without a second origin prompt', async t => {
   const prompts = [];

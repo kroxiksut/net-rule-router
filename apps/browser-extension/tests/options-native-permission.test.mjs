@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { attachLanguageControls } from './options-dom.mjs';
 
-test('allowing Native Messaging replaces only the denial from the previous connection attempt', async t => {
+function setup(t) {
   const nodes = new Map();
   const listeners = new Map();
   function node(id) {
@@ -24,13 +24,23 @@ test('allowing Native Messaging replaces only the denial from the previous conne
     addEventListener() {},
   };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
-  t.mock.method(globalThis, 'setInterval', () => 1);
+  let tick;
+  t.mock.method(globalThis, 'setInterval', callback => { tick = callback; return 1; });
   t.after(() => {
     delete globalThis.browser;
     delete globalThis.document;
     delete globalThis.localStorage;
   });
 
+  return { listeners, node, tick: () => tick() };
+}
+
+test('grant clears its denial and pauses worker polls while waiting for the native API', async t => {
+  const { listeners, node, tick } = setup(t);
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const messages = [];
+  let reason;
   let allowed = false;
   let connectError;
   let integration = 'disconnected';
@@ -47,10 +57,11 @@ test('allowing Native Messaging replaces only the denial from the previous conne
       },
     },
     runtime: { getManifest: () => ({ version: '0.1.2' }), sendMessage: async message => {
+      messages.push(message.type);
       if (message.type === 'getState') return { ok: true, integration, capabilities: { webRtc: true },
         state: { revision: 0, pending: false, global: { languageMode: 'system', language: 'en' },
           profiles: [], webRtc: { enabled: false, owned: false } } };
-      if (message.type === 'getIntegration') return { ok: true, integration };
+      if (message.type === 'getIntegration') return { ok: true, integration, nrrConnectionFailure: reason };
       if (message.type === 'beginConnectNrr') return { ok: true, intent: ++nextIntent };
       assert.equal(message.type, 'connectNrr');
       assert.equal(message.intent, nextIntent);
@@ -81,4 +92,25 @@ test('allowing Native Messaging replaces only the denial from the previous conne
   connectError = 'apply_failed';
   await connect();
   assert.equal(visibleNotice(), 'error_apply_failed', 'preserve a new connection error after permission succeeds');
+
+  connectError = undefined;
+  reason = 'api-unavailable';
+  await connect();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(node('connection').textContent, 'connection_api_unavailable');
+  assert.equal(node('connect-nrr').disabled, false);
+  messages.length = 0;
+  for (let i = 0; i < 19; i++) {
+    now += 3000;
+    await tick();
+  }
+  assert.deepEqual(messages, []);
+  reason = 'not-found';
+  await connect();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(messages.filter(type => type === 'connectNrr').length, 1);
+  assert.equal(node('nrr-connection-failure').textContent, 'nrr_connection_failure_not_found');
+  messages.length = 0;
+  await tick();
+  assert.deepEqual(messages, ['getIntegration']);
 });

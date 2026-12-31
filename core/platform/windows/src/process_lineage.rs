@@ -364,6 +364,23 @@ impl ProcessTable for ToolhelpTable {
     }
 }
 
+/// Restrict the pre-dispatch path to LocalSystem started by the service
+/// manager. No authority is granted by the process name: the token must
+/// already be SYSTEM, and the actual dispatch is still mandatory.
+pub fn system_service_launch() -> bool {
+    let pid = std::process::id();
+    if crate::win32_ffi::console_session::process_user_sid(pid).as_deref() != Some("S-1-5-18") {
+        return false;
+    }
+    let entries = snapshot_processes();
+    let Some(child) = entries.iter().find(|p| p.pid == pid) else {
+        return false;
+    };
+    entries.iter().any(|parent| {
+        parent.pid == child.parent_pid && parent.image_name.eq_ignore_ascii_case("services.exe")
+    })
+}
+
 /// Every running process: pid, parent pid, image name. Empty on failure.
 fn snapshot_processes() -> Vec<LiveProcess> {
     let mut out = Vec::new();

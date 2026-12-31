@@ -2,6 +2,10 @@
 
 Working rules for any coding agent in this repository. Agent-specific additions live in that agent's own file, which imports this one; narrower rules live in the `AGENTS.md` of the directory they govern.
 
+## Version Changes
+
+**HARD RULE — change project versions only on the owner's explicit instruction.** This applies to NetRuleRouter, the browser extension and all other project components, including test builds. Keep the current version when implementing features, fixing bugs, building, testing, preparing commits or preparing releases. Only the owner may authorize a version change or assign a version to a future milestone. When authorized, update only the specified component and keep its version declarations consistent.
+
 ## Delegating Work
 
 When assigning work to another agent, provide a clear, self-contained task: the desired outcome and scope, relevant current state and prior findings, exact inputs and locations or how to discover them, applicable user authorizations and constraints, dependencies and concurrent work, and the expected evidence and completion criteria. Do not assume the agent inherited the necessary conversation context. Explain the approved access method and fallback where relevant, including the location of existing SSH configuration and keys without disclosing secret contents. Distinguish user authorization from tool or sandbox permissions; tell the agent to use the proper access request when needed and never bypass an actual access rejection. Give enough information for independent progress and have the agent report concrete results, remaining blockers and any changes made.

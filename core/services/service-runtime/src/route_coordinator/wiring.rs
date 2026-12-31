@@ -15,6 +15,8 @@ impl SecondaryRouteCoordinator {
         rule_scope_service_driven: RuleScopeProvider,
     ) -> Self {
         Self {
+            enforcement_writes: Arc::default(),
+            tray_registry: None,
             reconciler: SecondaryRouteReconciler::new(Arc::clone(&api)),
             pass_lock: Mutex::new(()),
             last_route_application: Mutex::new(None),
@@ -70,6 +72,21 @@ impl SecondaryRouteCoordinator {
             machine_memo: Mutex::new(super::resolve::MachineMemo::Off),
             adapter_cache: std::sync::OnceLock::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_enforcement_write_gate(
+        mut self,
+        gate: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
+    ) -> Self {
+        self.enforcement_writes = gate;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tray_registry(mut self, registry: &Arc<ActiveSidRegistry>) -> Self {
+        self.tray_registry = Some(Arc::downgrade(registry));
+        self
     }
 
     /// Share the DNS-over-secondary toggle so the reconcile emits the resolver

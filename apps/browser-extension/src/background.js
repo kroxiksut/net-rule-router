@@ -1,5 +1,6 @@
 import { createController } from './controller.js';
 import { createNativeConnection } from './native-connection.js';
+import { SITE_EXCEPTION_ALARM } from './temporary-sites.js';
 
 const api = globalThis.browser || globalThis.chrome;
 const controller = (async () => {
@@ -18,9 +19,6 @@ const controller = (async () => {
   await result.recover().catch(() => {});
   const tabs = await api.tabs.query({});
   for (const tab of tabs) if (!tab.incognito) result.trackSite(tab.id, tab.url, false);
-  if (!await api.alarms.get('regional-profile')) {
-    await api.alarms.create('regional-profile', { periodInMinutes: 0.5 });
-  }
   void result.refreshRegionalConnection().catch(() => {});
   return result;
 })();
@@ -32,6 +30,8 @@ api.runtime.onInstalled.addListener(() => { void controller.catch(() => {}); });
 api.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'regional-profile') {
     void controller.then(value => value.refreshRegionalConnection()).catch(() => {});
+  } else if (alarm.name === SITE_EXCEPTION_ALARM) {
+    void controller.then(value => value.expireSiteExceptions()).catch(() => {});
   }
 });
 function permissionsChanged(change, removed) {

@@ -26,6 +26,7 @@ impl SecondaryRouteCoordinator {
         &self,
         active_sids: &[String],
     ) -> Result<RouteCoordinatorReport, PlatformError> {
+        let _writer = self.enforcement_writes.ordinary()?;
         self.drop_machine_memo();
         let result = self.recompute_active_pass(active_sids);
         self.arm_machine_memo();
@@ -37,6 +38,21 @@ impl SecondaryRouteCoordinator {
         active_sids: &[String],
     ) -> Result<RouteCoordinatorReport, PlatformError> {
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // A tray notification may have waited while another writer held the gate.
+        let current_trays = self
+            .tray_registry
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .upgrade()
+                    .map(|registry| registry.active_sids())
+                    .ok_or_else(|| PlatformError::Transient {
+                        operation: "read tray membership",
+                        detail: "the active SID registry is unavailable".into(),
+                    })
+            })
+            .transpose()?;
+        let active_sids = current_trays.as_deref().unwrap_or(active_sids);
         self.forget_route_application();
         // A user this pass does not plan leaves no book for first contacts.
         let inputs = self.pass_inputs.pass();
@@ -229,6 +245,7 @@ impl SecondaryRouteCoordinator {
     /// falls back to the console user under service-driven scope: stopping the
     /// service must restore pristine networking in BOTH scopes.
     pub fn teardown(&self) -> Result<RouteReconcileDelta, PlatformError> {
+        let _writer = self.enforcement_writes.ordinary()?;
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_route_application();
         self.drop_machine_memo();
@@ -239,6 +256,7 @@ impl SecondaryRouteCoordinator {
     /// routes the rest to the primary or the VPN's own default. See
     /// [`SecondaryRouteReconciler::retain_rule_routes`].
     pub fn teardown_keep_rule_routes(&self) -> Result<RouteReconcileDelta, PlatformError> {
+        let _writer = self.enforcement_writes.ordinary()?;
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_route_application();
         self.drop_machine_memo();
@@ -268,6 +286,9 @@ impl SecondaryRouteCoordinator {
         wait: Duration,
         keep_rules: bool,
     ) -> Result<RouteCoordinatorReport, PlatformError> {
+        let started = std::time::Instant::now();
+        let _writer = self.enforcement_writes.ordinary_within(wait)?;
+        let wait = wait.saturating_sub(started.elapsed());
         match crate::lifecycle_matrix::lock_within(&self.pass_lock, wait) {
             Some(_pass) => {
                 self.forget_route_application();

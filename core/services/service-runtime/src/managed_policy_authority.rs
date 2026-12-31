@@ -125,16 +125,13 @@ fn rule_mutation(request: &IpcRequestEnvelope) -> Option<MutationKind> {
         .and_then(|kind| serde_json::from_value(kind.clone()).ok())
 }
 
-/// A policy-changing operation is checked before handler validation or audit.
-/// Evidence-only and administrative recovery operations retain their own gates.
-pub(crate) fn check_ipc(
-    state: &std::sync::Mutex<Connection>,
+pub(crate) fn guards_storage_write(
     request: &IpcRequestEnvelope,
     context: &IpcRequestContext,
-) -> Result<(), IpcError> {
+) -> bool {
     use IpcOperationName::*;
 
-    let restricted = match request.operation {
+    match request.operation {
         MutationSubmit => rule_mutation(request).is_some_and(|kind| {
             kind.changes_rules()
                 || (matches!(
@@ -253,8 +250,18 @@ pub(crate) fn check_ipc(
         | SiteCheckResultGet
         | RulesAppPathCoverageGet
         | RulesOverridePreview => false,
-    };
-    if !restricted {
+    }
+}
+
+/// A policy-changing operation is checked before handler validation or audit.
+pub(crate) fn check_ipc(
+    state: &std::sync::Mutex<Connection>,
+    request: &IpcRequestEnvelope,
+    context: &IpcRequestContext,
+) -> Result<(), IpcError> {
+    use IpcOperationName::*;
+
+    if !guards_storage_write(request, context) {
         return Ok(());
     }
     let configuration =

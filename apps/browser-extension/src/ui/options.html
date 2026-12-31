@@ -17,6 +17,7 @@
   <div class="settings-shell">
     <nav class="settings-nav" data-i18n-label="settings">
       <a href="#site-profiles" aria-current="page" data-i18n="sites_title"></a>
+      <a href="#named-profiles" data-i18n="named_title"></a>
       <a href="#browser-defaults" data-i18n="global_profile"></a>
       <a href="#connection-settings" data-i18n="connection_title"></a>
       <a href="#browser-controls" data-i18n="capabilities"></a>
@@ -31,6 +32,7 @@
       <p id="nrr-connection-failure" class="help" role="status" aria-live="polite" hidden></p>
       <button id="restart-extension" type="button" data-i18n="connection_restart" hidden></button>
       <p role="status" aria-live="polite"><span id="nrr-service-status"></span> <span id="nrr-service-checked-at"></span></p>
+      <p class="help" id="nrr-policy-read-status" role="status" hidden></p>
       <div id="nrr-capabilities" hidden>
         <p data-i18n="nrr_capabilities_title"></p>
         <dl>
@@ -80,6 +82,74 @@
           <button class="primary" type="submit" data-i18n="save_apply"></button>
         </form>
       </section>
+      <section class="settings-page" id="named-profiles" hidden>
+        <div class="section-heading">
+          <div><h1 data-i18n="named_title"></h1><p class="muted" data-i18n="named_intro"></p></div>
+          <button type="button" class="primary" id="named-add" aria-controls="named-form" aria-expanded="false" data-i18n="named_add"></button>
+        </div>
+        <form class="panel site-editor" id="named-form" aria-labelledby="named-heading" hidden>
+          <h2 id="named-heading"></h2>
+          <label for="named-name" data-i18n="named_name"></label>
+          <input type="text" id="named-name" maxlength="64" required autocomplete="off">
+          <div class="editor-fields">
+            <div class="editor-column">
+              <label for="named-mode" data-i18n="language_mode"></label>
+              <select id="named-mode" name="languageMode">
+                <option value="inherit" data-i18n="mode_inherit"></option>
+                <option value="system" data-i18n="mode_system"></option>
+                <option value="manual" data-i18n="mode_manual"></option>
+              </select>
+              <div class="language-field" data-language-field hidden>
+                <label for="named-choice" data-i18n="language_choice"></label>
+                <select id="named-choice" name="languageChoice">
+                  <option value="" data-i18n="language_placeholder"></option>
+                  <option value="custom" data-i18n="language_custom"></option>
+                </select>
+                <div class="language-field" data-custom-language hidden>
+                  <label for="named-code" data-i18n="language_tag"></label>
+                  <input type="text" id="named-code" name="language" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
+                  <p class="help" data-i18n="language_tag_help"></p>
+                </div>
+              </div>
+              <p class="help" data-i18n="system_override_help"></p>
+            </div>
+            <div class="editor-column">
+              <label for="named-zone" data-i18n="timezone"></label>
+              <input type="text" id="named-zone" list="named-zones" autocomplete="off" maxlength="127" spellcheck="false" aria-describedby="named-zone-help">
+              <datalist id="named-zones"></datalist>
+              <p class="zone-clock" id="named-clock"></p>
+              <p class="help" id="named-zone-help" data-i18n="site_timezone_input_help"></p>
+              <label class="check" id="named-extended-choice" hidden><input type="checkbox" id="named-extended" aria-describedby="named-extended-help"><span data-i18n="timezone_extended"></span></label>
+              <p class="help" id="named-extended-help" data-i18n="timezone_extended_help" hidden></p>
+            </div>
+          </div>
+          <p id="named-impact" class="scope" role="status"></p>
+          <div class="actions editor-actions">
+            <button type="submit" class="primary" id="named-save"></button>
+            <button type="button" id="named-cancel" data-i18n="cancel_site_profile"></button>
+          </div>
+        </form>
+        <div class="panel site-list-panel" id="named-card">
+          <p class="empty-state" id="named-empty" data-i18n="named_empty"></p>
+          <ul class="profile-list" id="named-list"></ul>
+        </div>
+        <details class="panel site-list-panel address-check" id="named-transfer">
+          <summary data-i18n="transfer_named_title"></summary>
+          <p class="help" data-i18n="transfer_named_help"></p>
+          <button type="button" id="named-export" data-i18n="transfer_named_export"></button>
+          <div class="transfer-input">
+            <label for="named-import-file" data-i18n="transfer_file"></label>
+            <input id="named-import-file" type="file" accept=".json,application/json">
+          </div>
+          <p id="named-transfer-status" class="notice" role="status" hidden></p>
+          <p id="named-import-summary" aria-live="polite"></p>
+          <ul id="named-import-rows" class="transfer-rows"></ul>
+          <div id="named-import-actions" class="actions" hidden>
+            <button type="button" class="primary" id="named-import-apply" data-i18n="transfer_named_apply" disabled></button>
+            <button type="button" id="named-import-cancel" data-i18n="cancel_site_profile"></button>
+          </div>
+        </details>
+      </section>
       <section class="settings-page" id="site-profiles">
         <div class="section-heading">
           <div><h1 data-i18n="sites_title"></h1><p class="muted" data-i18n="sites_intro"></p></div>
@@ -93,6 +163,22 @@
           <label for="site-host" data-i18n="hostname"></label>
           <input id="site-host" name="host" type="text" maxlength="253" required spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="host-help">
           <p id="host-help" class="help" data-i18n="hostname_help"></p>
+          <label for="site-duration" data-i18n="temporary_site_duration"></label>
+          <select id="site-duration" aria-describedby="site-duration-help">
+            <option value="" data-i18n="temporary_site_permanent"></option>
+            <option value="15" data-i18n="temporary_site_15"></option>
+            <option value="60" data-i18n="temporary_site_60"></option>
+            <option value="240" data-i18n="temporary_site_240"></option>
+            <option value="1440" data-i18n="temporary_site_1440"></option>
+          </select>
+          <p id="site-duration-help" class="help" data-i18n="temporary_site_help" hidden></p>
+          <p id="editor-temporary-status" class="scope" role="status" hidden></p>
+          <div class="profile-choice" id="site-named-group" hidden>
+            <label for="site-named" data-i18n="named_choice"></label>
+            <select id="site-named" aria-describedby="site-named-hint"></select>
+            <p class="help" id="site-named-hint" role="status"></p>
+            <p class="notice" data-tone="warning" id="named-narrow" role="status" hidden></p>
+          </div>
           <div class="editor-fields">
             <div class="editor-column">
               <label for="site-mode" data-i18n="language_mode"></label>
@@ -114,12 +200,18 @@
                   <p id="site-language-help" class="help" data-i18n="language_tag_help"></p>
                 </div>
               </div>
-              <label class="check"><input name="includeSubdomains" type="checkbox"><span data-i18n="site_language_subdomains"></span></label>
+              <label class="check" id="site-subdomain-choice"><input name="includeSubdomains" type="checkbox"><span data-i18n="site_language_subdomains"></span></label>
               <p class="help" data-i18n="system_override_help"></p>
               <p id="language-inheritance" class="scope" hidden></p>
             </div>
             <div class="editor-column" id="site-timezone-panel">
-              <label for="site-timezone-value" data-i18n="site_timezone_title"></label>
+              <label for="site-timezone-mode" data-i18n="site_timezone_title"></label>
+              <select id="site-timezone-mode">
+                <option value="inherit" id="site-timezone-inherit" data-i18n="editor_reset_timezone"></option>
+                <option value="system" data-i18n="mode_system"></option>
+                <option value="manual" data-i18n="editor_choose_timezone"></option>
+              </select>
+              <label for="site-timezone-value" id="site-timezone-value-label" data-i18n="editor_timezone_city"></label>
               <input id="site-timezone-value" name="timezone" type="text" list="timezone-choices" maxlength="127" aria-describedby="site-timezone-input-help" spellcheck="false" autocomplete="off">
               <datalist id="timezone-choices"></datalist>
               <p id="timezone-clock" class="zone-clock" hidden></p>
@@ -206,6 +298,42 @@
           </div>
         </details>
         <div class="panel site-list-panel" id="sites-card">
+        <div class="section-heading">
+          <a class="profile-link" href="#named-profiles" data-i18n="named_title"></a>
+          <div class="actions" id="assign-actions" hidden>
+            <span id="selected-count" class="muted" role="status"></span>
+            <button id="clear-selected" type="button" data-i18n="named_clear" hidden></button>
+            <button id="assign-sites" type="button" data-i18n="named_assign" aria-controls="assign-form" aria-expanded="false"></button>
+            <button id="bulk-pause" type="button" data-i18n="bulk_pause" aria-controls="bulk-form" hidden></button>
+            <button id="bulk-resume" type="button" data-i18n="bulk_resume" aria-controls="bulk-form" hidden></button>
+            <button id="bulk-delete" type="button" data-i18n="bulk_delete" aria-controls="bulk-form" hidden></button>
+          </div>
+        </div>
+        <form class="site-editor profile-choice" id="bulk-form" aria-labelledby="bulk-heading" hidden>
+          <h2 id="bulk-heading" tabindex="-1"></h2>
+          <p id="bulk-impact" class="scope" role="status"></p>
+          <p id="bulk-skip" class="help" hidden></p>
+          <ul id="bulk-preview" class="transfer-rows"></ul>
+          <div class="actions">
+            <button type="submit" id="bulk-apply" class="primary"></button>
+            <button type="button" id="bulk-cancel" data-i18n="cancel_site_profile"></button>
+          </div>
+        </form>
+        <form class="site-editor profile-choice" id="assign-form" aria-labelledby="assign-heading" hidden>
+          <h2 id="assign-heading" data-i18n="named_assign"></h2>
+          <label for="assign-choice" data-i18n="named_choice"></label>
+          <select id="assign-choice" required></select>
+          <p id="assign-values" class="help"></p>
+          <label for="assign-hosts" data-i18n="named_hosts"></label>
+          <textarea id="assign-hosts" rows="3" maxlength="25500" required autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="assign-help"></textarea>
+          <p id="assign-help" class="help" data-i18n="named_hosts_help"></p>
+          <p id="assign-impact" class="scope" role="status"></p>
+          <ul id="assign-preview" class="transfer-rows"></ul>
+          <div class="actions">
+            <button type="submit" id="assign-apply" class="primary" data-i18n="named_apply" disabled></button>
+            <button type="button" id="assign-cancel" data-i18n="cancel_site_profile"></button>
+          </div>
+        </form>
         <div class="site-toolbar">
           <label for="profile-search" data-i18n="search_site_profiles"></label>
           <input id="profile-search" type="search" maxlength="253" autocomplete="off">
@@ -213,6 +341,7 @@
           <select id="profile-filter">
             <option value="all" data-i18n="all_sites"></option>
             <option value="local" data-i18n="sites_local"></option>
+            <option value="paused" data-i18n="bulk_paused_filter"></option>
             <option value="primary" data-i18n="sites_primary"></option>
             <option value="secondary" data-i18n="sites_secondary"></option>
           </select>

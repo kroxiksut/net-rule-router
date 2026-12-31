@@ -224,6 +224,7 @@ impl SecondaryRouteCoordinator {
 
     /// Tear down every owned route — no active user, or service stopping.
     pub fn clear(&self) -> Result<RouteReconcileDelta, PlatformError> {
+        let _writer = self.enforcement_writes.ordinary()?;
         let _pass = self.pass_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_route_application();
         self.drop_machine_memo();
@@ -234,6 +235,9 @@ impl SecondaryRouteCoordinator {
     /// already in the OS table from a previous run). The next
     /// `recompute_for` deletes the ones the active user no longer wants.
     pub fn adopt_owned(&self, routes: Vec<RouteEntry>) {
+        let Ok(_writer) = self.enforcement_writes.ordinary() else {
+            return;
+        };
         self.reconciler.adopt_owned(routes);
     }
 
@@ -256,6 +260,9 @@ impl SecondaryRouteCoordinator {
     /// nothing (the next reconcile still installs the desired set; a stale
     /// route would linger until then).
     pub fn adopt_orphans_from_table(&self) {
+        let Ok(_writer) = self.enforcement_writes.ordinary() else {
+            return;
+        };
         let table = match self.api.get_ip_forward_table() {
             Ok(t) => t,
             Err(e) => {

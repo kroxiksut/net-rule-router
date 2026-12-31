@@ -21,7 +21,7 @@ use std::ffi::c_void;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0,
+    FwpmEngineClose0, FwpmEngineOpen0, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -42,19 +42,33 @@ const CLOSE_OP: &str = "FwpmEngineClose0";
 /// [`engine_close`] — leaking it leaves an FWP session attached to the
 /// process until termination.
 pub fn engine_open() -> Result<WfpEngineToken, PlatformError> {
+    open_session(None)
+}
+
+/// A pre-dispatch guard must disappear on a failed dispatch or a dead process,
+/// even if the ordinary service cleanup never ran.
+pub(super) fn open_startup_session() -> Result<WfpEngineToken, PlatformError> {
+    let session = FWPM_SESSION0 {
+        flags: FWPM_SESSION_FLAG_DYNAMIC,
+        txnWaitTimeoutInMSec: 2_000,
+        ..Default::default()
+    };
+    open_session(Some(&session))
+}
+
+fn open_session(session: Option<&FWPM_SESSION0>) -> Result<WfpEngineToken, PlatformError> {
     let mut handle = HANDLE::default();
     // SAFETY: `FwpmEngineOpen0` writes a valid HANDLE into `handle` on
     // success; on error the handle stays default. `RPC_C_AUTHN_WINNT`
     // is a documented constant. `PCWSTR::null()` for `servername`
-    // selects the local machine. `None` for `authidentity` and
-    // `session` selects defaults (current process token, default
-    // session flags).
+    // selects the local machine. The optional session lives through the
+    // synchronous call and has no borrowed display strings.
     let code = unsafe {
         FwpmEngineOpen0(
             PCWSTR(std::ptr::null()),
             RPC_C_AUTHN_WINNT,
             None,
-            None,
+            session.map(std::ptr::from_ref),
             &mut handle,
         )
     };

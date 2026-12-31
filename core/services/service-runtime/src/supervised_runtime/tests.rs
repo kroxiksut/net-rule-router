@@ -104,6 +104,7 @@ fn fresh_deps() -> SupervisedRuntimeDeps {
         audit_retention: AuditRetentionPolicy::default(),
         state_db_conn: None,
         principal_enforcement: None,
+        startup_filter_pass: None,
         traffic_tick: None,
         activation_coordinator: None,
         revision_watch: None,
@@ -168,6 +169,113 @@ fn happy_path_emits_full_state_sequence() {
         .position(|s| matches!(s, ServiceRuntimeState::Stopping))
         .expect("Stopping observed");
     assert!(stopping_idx > 0);
+}
+
+/// At a cold start with the additional link down, a protected browser may
+/// send its first IPv6 datagram as soon as the service reports Running.
+/// Starting a worker is insufficient while its first filter pass is pending.
+#[test]
+fn cold_start_finishes_the_first_filter_pass_before_reporting_running() {
+    use std::sync::atomic::AtomicBool;
+
+    struct StartupProbe {
+        stop: StopToken,
+        applied: Arc<AtomicBool>,
+        ready_at_running: AtomicBool,
+    }
+    impl ServiceController for StartupProbe {
+        fn report(&self, state: ServiceRuntimeState) {
+            if state == ServiceRuntimeState::Running {
+                self.ready_at_running
+                    .store(self.applied.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            if state != ServiceRuntimeState::Starting {
+                self.stop.request_stop();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = BootstrapConfig::new(StorageProfile::TestTemp(dir.path().to_path_buf()));
+    let artifacts = bootstrap(&cfg);
+    let probe = StartupProbe {
+        stop: StopToken::new(),
+        applied: Arc::new(AtomicBool::new(false)),
+        ready_at_running: AtomicBool::new(false),
+    };
+    let mut deps = fresh_deps();
+    deps.startup_filter_pass = Some({
+        let applied = Arc::clone(&probe.applied);
+        let stop = probe.stop.clone();
+        Box::new(move || {
+            // Model a slow policy pass. An early Running wakes it immediately
+            // after the probe has recorded the missing protection.
+            if !stop.wait_for(Duration::from_secs(1)) {
+                applied.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+    });
+    run_supervised_runtime(&probe, &probe.stop, artifacts, deps);
+    assert!(
+        probe.ready_at_running.load(Ordering::SeqCst),
+        "Running exposed the first browser connection before the filter pass finished"
+    );
+}
+
+#[test]
+fn cold_start_refuses_running_without_stripping_guards_when_filters_fail() {
+    struct Probe {
+        stop: StopToken,
+        states: RecordingController,
+    }
+    impl ServiceController for Probe {
+        fn report(&self, state: ServiceRuntimeState) {
+            self.states.report(state);
+            if state != ServiceRuntimeState::Starting {
+                self.stop.request_stop();
+            }
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = BootstrapConfig::new(StorageProfile::TestTemp(dir.path().to_path_buf()));
+    let artifacts = bootstrap(&cfg);
+    let probe = Probe {
+        stop: StopToken::new(),
+        states: RecordingController::default(),
+    };
+    let mut deps = fresh_deps();
+    let server = Arc::new(InertServer::default());
+    deps.ipc_server = server.clone();
+    deps.startup_filter_pass = Some(Box::new(|| Err("filter transaction failed".into())));
+    let stripped = Arc::new(AtomicBool::new(false));
+    deps.route_teardown_hook = Some({
+        let stripped = Arc::clone(&stripped);
+        Arc::new(move || stripped.store(true, Ordering::SeqCst))
+    });
+    let released = Arc::new(AtomicBool::new(false));
+    deps.dns_redirect_release = Some({
+        let released = Arc::clone(&released);
+        Arc::new(move || {
+            released.store(true, Ordering::SeqCst);
+            true
+        })
+    });
+    run_supervised_runtime(&probe, &probe.stop, artifacts, deps);
+    let states = probe.states.states();
+    assert!(
+        states.iter().all(|s| matches!(
+            s,
+            ServiceRuntimeState::Starting
+                | ServiceRuntimeState::Stopping
+                | ServiceRuntimeState::Stopped
+        )),
+        "failed filter pass advertised readiness: {states:?}"
+    );
+    assert_eq!(states.last(), Some(&ServiceRuntimeState::Stopped));
+    assert_eq!(server.binds.load(Ordering::SeqCst), 0);
+    assert!(!stripped.load(Ordering::SeqCst));
+    assert!(released.load(Ordering::SeqCst));
 }
 
 /// Programmable mock IPC server for failure-policy tests. Yields

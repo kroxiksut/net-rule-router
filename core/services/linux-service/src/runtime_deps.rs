@@ -446,6 +446,7 @@ pub(crate) fn build_runtime_deps(
         // Revision pruning and the state journal checkpoint run on it.
         state_db_conn: state_conn.clone(),
         principal_enforcement: enforcement,
+        startup_filter_pass: None,
         // Counting octets per interface: the mechanism has existed since the
         // adapter port landed and was simply never called here, so the traffic
         // page had nothing to show on Linux.

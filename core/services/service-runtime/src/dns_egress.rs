@@ -53,18 +53,33 @@ use std::time::{Duration, Instant};
 
 /// Public resolvers used when DNS-over-secondary is on, in preference order.
 ///
-/// Two independent operators, both anycast and reachable worldwide, so a single
-/// operator outage does not take name resolution with it. They are queried over
-/// plain UDP/53 through the tunnel — the tunnel is what provides confidentiality
-/// here, so no DoH/DoT dependency is introduced.
+/// Independent operators are queried over authenticated HTTPS. A TUN
+/// forwarder can reissue plaintext DNS on another
+/// interface even when the original socket is pinned to the correct link.
 pub const PUBLIC_DNS_SERVERS: &[Ipv4Addr] = &[
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(8, 8, 8, 8),
     Ipv4Addr::new(9, 9, 9, 9),
 ];
 
-/// The DNS port every entry in [`PUBLIC_DNS_SERVERS`] is asked on.
-pub const DNS_PORT: u16 = 53;
+/// The service authenticates the upstream before disclosing a secondary name.
+pub const DNS_PORT: u16 = 443;
+
+/// Never resolve the TLS name through the system resolver.
+pub(super) fn tls_name(server: SocketAddr) -> Option<&'static str> {
+    if server.port() != DNS_PORT {
+        return None;
+    }
+    match server.ip() {
+        IpAddr::V4(ip) => match ip.octets() {
+            [149, 112, 112, 112] | [9, 9, 9, 9] => Some("dns.quad9.net"),
+            [1, 1, 1, 1] => Some("cloudflare-dns.com"),
+            [8, 8, 8, 8] => Some("dns.google"),
+            _ => None,
+        },
+        IpAddr::V6(_) => None,
+    }
+}
 
 /// Asked about the additional link's rule hosts while "DNS through the tunnel"
 /// is off: Quad9's second address, which programs configured for a public

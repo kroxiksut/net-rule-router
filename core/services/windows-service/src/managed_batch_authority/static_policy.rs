@@ -1,13 +1,16 @@
 //! Windows execution for a bounded, static outbound ALE policy.
 
 use super::{validate_native_scope, BatchEvidence};
+use crate::runtime_deps::managed_readback::{self, LivePaths};
 use nrr_domain::{managed_policy::ManagedPolicySnapshot, user_principal::UserPrincipal};
 use nrr_platform_api::enforcement::{
-    AppScope, Coverage, DstMatch, EgressConstraint, EnforcementPlan, FlowRule, PrecedenceClass,
-    PrincipalScope, Verdict,
+    AppScope, Coverage, DstMatch, EgressConstraint, EgressRef, EnforcementPlan, FlowRule,
+    PrecedenceClass, PrincipalScope, Verdict,
 };
-use nrr_platform_api::types::WfpFilterSpec;
-use nrr_platform_windows::lower_windows::lower_route_rules;
+use nrr_platform_api::types::{WfpAction, WfpFilterSpec};
+use nrr_platform_windows::lower_windows::{
+    lower_kill_switch, lower_route_rules, lower_startup_pin_blocks,
+};
 use nrr_platform_windows::managed_owner::verify_managed_owner_identity;
 use nrr_platform_windows::win32_ffi::wfp_filter::{
     validate_static_policy_set, StartupBootGuardReadback,
@@ -23,6 +26,8 @@ use nrr_storage::managed_policy_transition::{
 use rusqlite::Connection;
 use std::{
     cell::RefCell,
+    net::IpAddr,
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
@@ -106,15 +111,17 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
     }
 
     fn validate_new_change(&mut self, manifest: &ManagedTransitionManifest) -> Result<(), String> {
+        let paths = managed_readback::check_shared(&self.journal, manifest, false)?;
         preflight_activation(
             manifest,
+            |user, ip| paths.secondary_luid(user, ip),
             crate::runtime_deps::read_managed_startup_filters,
             || {
-                crate::runtime_deps::managed_readback::check_live_mode_b(
+                paths.require_same(&managed_readback::check_live_mode_b(
                     &self.journal,
                     manifest,
                     false,
-                )
+                )?)
             },
         )?;
         // A matching live snapshot can preflight the cutover. It does not
@@ -127,16 +134,15 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
         snapshot: &ManagedPolicySnapshot,
         manifest: &ManagedTransitionManifest,
     ) -> Result<(), String> {
-        let filters = startup_stable_static_filters(manifest)?;
+        let paths = managed_readback::check_shared(&self.journal, manifest, true)?;
+        let filters = startup_stable_static_filters(manifest, &paths)?;
         verify_restart_readback(
             filters,
             crate::runtime_deps::read_managed_startup_filters,
             || {
-                crate::runtime_deps::managed_readback::check_live_mode_b(
-                    &self.journal,
-                    manifest,
-                    true,
-                )
+                let fresh = managed_readback::check_live_mode_b(&self.journal, manifest, true)?;
+                paths.require_same(&fresh)?;
+                Ok(fresh)
             },
             || {
                 self.observations
@@ -155,12 +161,37 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
         attempt: &ManagedPolicyTransition,
         scope: &[GuardDestination],
     ) -> Result<(), String> {
-        let pinned = PinnedStaticPolicy::new(manifest(attempt)?)?;
-        if pinned.scope != scope {
+        let manifest = manifest(attempt)?;
+        if compile_manifest(manifest)? != scope {
             return Err("managed Windows hold scope differs from the journal".into());
         }
-        self.evidence(attempt, scope)
-            .ensure_hold_configuration()
+        let mut evidence = self.evidence(attempt, scope);
+        let needs_binding = managed_policy_manifest::decode(manifest)?
+            .iter()
+            .flat_map(|pair| pair.previous.flows.iter().chain(&pair.proposed.flows))
+            .any(|flow| flow.precedence.class == PrecedenceClass::KillSwitchPermit);
+        if !needs_binding {
+            let pinned = PinnedStaticPolicy::new(manifest)?;
+            pinned.require_restart_pins()?;
+            return evidence
+                .ensure_hold_configuration()
+                .map_err(|error| error.to_string());
+        }
+
+        // A live route alone must never recreate a missing interface binding.
+        // Resume only an exact, existing hold for this journal attempt.
+        let batch = evidence
+            .expected_batch()
+            .map_err(|error| error.to_string())?;
+        evidence
+            .verify_hold_configuration(&batch)
+            .map_err(|error| error.to_string())?;
+        let paths = managed_readback::check_shared(&self.journal, manifest, false)?;
+        PinnedStaticPolicy::for_bound_paths(manifest, &batch, |user, ip| {
+            paths.secondary_luid(user, ip)
+        })?;
+        evidence
+            .verify_hold_configuration(&batch)
             .map_err(|error| error.to_string())
     }
 
@@ -190,9 +221,9 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
         target: &ManagedPolicySnapshot,
         plans: &[EnforcementPlan],
     ) -> Result<(), String> {
-        let pinned = PinnedStaticPolicy::new(manifest(attempt)?)?;
-        let (source, target_filters) = pinned.filters_for(attempt, target, plans)?;
-        let mut evidence = self.evidence(attempt, &pinned.scope);
+        let manifest = manifest(attempt)?;
+        let scope = compile_manifest(manifest)?;
+        let mut evidence = self.evidence(attempt, &scope);
         let batch = evidence
             .expected_batch()
             .map_err(|error| error.to_string())?;
@@ -201,15 +232,23 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
             .map_err(|error| error.to_string())?;
         self.observations
             .borrow_mut()
-            .verify_live_hold(attempt, &pinned.scope)?;
-        crate::runtime_deps::managed_readback::check_shared(
-            &self.journal,
-            manifest(attempt)?,
-            target == &attempt.proposed,
-        )?;
+            .verify_live_hold(attempt, &scope)?;
+        let read_paths = || {
+            managed_readback::check_live_mode_b(
+                &self.journal,
+                manifest,
+                target == &attempt.proposed,
+            )
+        };
+        let paths = read_paths()?;
+        let pinned = PinnedStaticPolicy::for_bound_paths(manifest, &batch, |user, ip| {
+            paths.secondary_luid(user, ip)
+        })?;
+        let (source, target_filters) = pinned.filters_for(attempt, target, plans)?;
         batch
             .replace_native_static_policy(source, target_filters, &mut evidence)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        paths.require_same(&read_paths()?)
     }
 
     fn verify_plans(
@@ -218,23 +257,34 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
         target: &ManagedPolicySnapshot,
         plans: &[EnforcementPlan],
     ) -> Result<(), String> {
-        let pinned = PinnedStaticPolicy::new(manifest(attempt)?)?;
-        let (_, target_filters) = pinned.filters_for(attempt, target, plans)?;
-        let mut evidence = self.evidence(attempt, &pinned.scope);
+        let manifest = manifest(attempt)?;
+        let scope = compile_manifest(manifest)?;
+        let mut evidence = self.evidence(attempt, &scope);
         let batch = evidence
             .expected_batch()
             .map_err(|error| error.to_string())?;
         evidence
+            .verify_hold_configuration(&batch)
+            .map_err(|error| error.to_string())?;
+        let read_paths = || {
+            managed_readback::check_live_mode_b(
+                &self.journal,
+                manifest,
+                target == &attempt.proposed,
+            )
+        };
+        let paths = read_paths()?;
+        let pinned = PinnedStaticPolicy::for_bound_paths(manifest, &batch, |user, ip| {
+            paths.secondary_luid(user, ip)
+        })?;
+        let (_, target_filters) = pinned.filters_for(attempt, target, plans)?;
+        evidence
             .verify_static_configuration(&batch, target_filters)
             .map_err(|error| error.to_string())?;
-        crate::runtime_deps::managed_readback::check_live_mode_b(
-            &self.journal,
-            manifest(attempt)?,
-            target == &attempt.proposed,
-        )?;
         self.observations
             .borrow_mut()
             .verify_live_policy(attempt, target)?;
+        paths.require_same(&read_paths()?)?;
         evidence
             .verify_static_configuration(&batch, target_filters)
             .map_err(|error| error.to_string())
@@ -251,27 +301,64 @@ impl<O: StaticPolicyObservations> ManagedExecutionBackend for StaticPolicyExecut
 
 fn preflight_activation(
     manifest: &ManagedTransitionManifest,
+    secondary: impl Fn(&UserPrincipal, IpAddr) -> Option<NonZeroU64>,
     read_inventory: impl FnMut(Vec<WfpFilterSpec>) -> Result<StartupBootGuardReadback, String>,
     read_paths: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let pinned = PinnedStaticPolicy::new(manifest)?;
+    let pinned = PinnedStaticPolicy::for_readback(manifest, secondary)?;
+    // Reading an existing permit is useful even when it cannot be restored
+    // safely. Before a change, require its own blocking half for both the
+    // proposed policy and the rollback target. Never share pins across users.
+    pinned.require_restart_pins()?;
     // Both phases have identical routes for this static executor. The live
     // WFP inventory must still match the previous plan before mutation.
     verify_protected_inventory_around(pinned.previous, read_inventory, read_paths)
 }
 
-fn verify_restart_readback(
+fn require_restart_pins(plan: &EnforcementPlan, scope: &[GuardDestination]) -> Result<(), String> {
+    // for_readback has already checked principal, host, coverage, verdict and
+    // the exact egress constraints. Compare family and address together.
+    let pins: std::collections::HashSet<_> = plan
+        .flows
+        .iter()
+        .filter(|flow| flow.precedence.class == PrecedenceClass::KillSwitchPermit)
+        .map(|flow| flow.flow.dst)
+        .collect();
+    // The hold covers changed destinations, but the writer replaces both
+    // complete plans. A pin outside the hold has no recoverable binding.
+    for pin in &pins {
+        let host = exact_pin_host(*pin)?;
+        if !scope
+            .iter()
+            .any(|entry| entry.principal == plan.principal && entry.destination == host)
+        {
+            return Err("managed secondary pin is outside the recoverable hold scope".into());
+        }
+    }
+    if plan.flows.iter().any(|flow| {
+        flow.precedence.class == PrecedenceClass::RouteRule(nrr_shared::RouteRole::Secondary)
+            && !pins.contains(&flow.flow.dst)
+    }) {
+        return Err("managed secondary permit lacks a restart block for this user and host".into());
+    }
+    Ok(())
+}
+
+fn verify_restart_readback<P: Eq>(
     filters: Vec<WfpFilterSpec>,
     read_inventory: impl FnMut(Vec<WfpFilterSpec>) -> Result<StartupBootGuardReadback, String>,
-    mut read_paths: impl FnMut() -> Result<(), String>,
+    mut read_paths: impl FnMut() -> Result<P, String>,
     verify_continuity: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     verify_protected_inventory_around(filters, read_inventory, || {
-        read_paths()?;
+        let before = read_paths()?;
         verify_continuity()?;
         // The independent continuity check may outlive the session, route,
         // or DNS configuration that was visible when it started.
-        read_paths()
+        if read_paths()? != before {
+            return Err("Windows managed paths changed during continuity verification".into());
+        }
+        Ok(())
     })
 }
 
@@ -302,11 +389,29 @@ fn manifest(attempt: &ManagedPolicyTransition) -> Result<&ManagedTransitionManif
 pub(crate) fn startup_static_filters(
     attempt: &ManagedPolicyTransition,
 ) -> Result<Vec<WfpFilterSpec>, String> {
+    startup_pending_filters(attempt, PinnedStaticPolicy::new)
+}
+
+/// Build an expected inventory from freshly observed routes for diagnostics.
+/// Live interfaces cannot authorize a native replacement or release.
+pub(crate) fn startup_pending_readback_filters(
+    attempt: &ManagedPolicyTransition,
+    paths: &LivePaths,
+) -> Result<Vec<WfpFilterSpec>, String> {
+    startup_pending_filters(attempt, |manifest| {
+        PinnedStaticPolicy::for_readback(manifest, |user, ip| paths.secondary_luid(user, ip))
+    })
+}
+
+fn startup_pending_filters(
+    attempt: &ManagedPolicyTransition,
+    derive: impl FnOnce(&ManagedTransitionManifest) -> Result<PinnedStaticPolicy, String>,
+) -> Result<Vec<WfpFilterSpec>, String> {
     attempt
         .require_guard_binding()
         .and_then(|binding| binding.require_platform_context())
         .map_err(|error| error.to_string())?;
-    let pinned = PinnedStaticPolicy::new(manifest(attempt)?)?;
+    let pinned = derive(manifest(attempt)?)?;
     Ok(
         if attempt.phase == ManagedPolicyTransitionPhase::Committed {
             pinned.proposed
@@ -316,16 +421,44 @@ pub(crate) fn startup_static_filters(
     )
 }
 
-/// A retained restart manifest represents one durable configuration and has
-/// no transition scope or native hold binding.
-pub(crate) fn startup_stable_static_filters(
-    manifest: &ManagedTransitionManifest,
-) -> Result<Vec<WfpFilterSpec>, String> {
+fn stable_plans(manifest: &ManagedTransitionManifest) -> Result<Vec<DecodedSubjectPlans>, String> {
     let plans = managed_policy_manifest::decode(manifest)?;
     if plans.iter().any(|pair| pair.previous != pair.proposed) {
         return Err("managed restart manifest contains different policies".into());
     }
-    lower_static_policy(plans.iter().map(|plan| &plan.proposed))
+    Ok(plans)
+}
+
+/// Reconstruct only explicit blocks and the blocking half of secondary pins.
+/// A stored route or an old interface identity never authorizes a permit.
+pub(crate) fn startup_stable_blocks(
+    manifest: &ManagedTransitionManifest,
+) -> Result<Vec<WfpFilterSpec>, String> {
+    let mut blocks = Vec::new();
+    for pair in stable_plans(manifest)? {
+        let plan = &pair.proposed;
+        let hosts = static_pin_hosts(plan)?;
+        blocks.extend(
+            lower_route_rules(plan)
+                .into_iter()
+                .filter(|row| row.action == WfpAction::Block),
+        );
+        blocks.extend(lower_startup_pin_blocks(&plan.principal, &hosts));
+    }
+    validate_static_policy_set(&blocks).map_err(|error| error.to_string())?;
+    Ok(blocks)
+}
+
+/// A retained restart manifest represents one durable configuration and has
+/// no transition scope or native hold binding.
+pub(crate) fn startup_stable_static_filters(
+    manifest: &ManagedTransitionManifest,
+    paths: &LivePaths,
+) -> Result<Vec<WfpFilterSpec>, String> {
+    let plans = stable_plans(manifest)?;
+    lower_static_policy_with_paths(plans.iter().map(|plan| &plan.proposed), |user, ip| {
+        paths.secondary_luid(user, ip)
+    })
 }
 
 struct PinnedStaticPolicy {
@@ -336,12 +469,46 @@ struct PinnedStaticPolicy {
 }
 
 impl PinnedStaticPolicy {
+    fn require_restart_pins(&self) -> Result<(), String> {
+        for pair in &self.plans {
+            require_restart_pins(&pair.previous, &self.scope)?;
+            require_restart_pins(&pair.proposed, &self.scope)?;
+        }
+        Ok(())
+    }
+
+    // The caller must check the same batch against native WFP. Unchanged
+    // destinations outside the hold cannot inherit another host's interface.
+    fn for_bound_paths(
+        manifest: &ManagedTransitionManifest,
+        batch: &super::BoundBatch,
+        secondary: impl Fn(&UserPrincipal, IpAddr) -> Option<NonZeroU64>,
+    ) -> Result<Self, String> {
+        let pinned = Self::for_readback(manifest, |principal, ip| {
+            let bound = batch.expected_luid(principal.as_stored(), ip)?;
+            secondary(principal, ip).filter(|live| *live == bound)
+        })?;
+        pinned.require_restart_pins()?;
+        Ok(pinned)
+    }
+
     fn new(manifest: &ManagedTransitionManifest) -> Result<Self, String> {
+        // A live read is not a durable interface binding. Never infer one
+        // for the writer or rollback from the adapter that happens to be up.
+        Self::for_readback(manifest, |_, _| None)
+    }
+
+    fn for_readback(
+        manifest: &ManagedTransitionManifest,
+        secondary: impl Fn(&UserPrincipal, IpAddr) -> Option<NonZeroU64>,
+    ) -> Result<Self, String> {
         let scope = compile_manifest(manifest)?;
         validate_native_scope(&scope)?;
         let plans = managed_policy_manifest::decode(manifest)?;
-        let previous = lower_static_policy(plans.iter().map(|plan| &plan.previous))?;
-        let proposed = lower_static_policy(plans.iter().map(|plan| &plan.proposed))?;
+        let previous =
+            lower_static_policy_with_paths(plans.iter().map(|plan| &plan.previous), &secondary)?;
+        let proposed =
+            lower_static_policy_with_paths(plans.iter().map(|plan| &plan.proposed), secondary)?;
         Ok(Self {
             scope,
             plans,
@@ -384,25 +551,71 @@ impl PinnedStaticPolicy {
     }
 }
 
+#[cfg(test)]
 fn lower_static_policy<'a>(
     plans: impl Iterator<Item = &'a EnforcementPlan>,
 ) -> Result<Vec<WfpFilterSpec>, String> {
-    let mut filters = Vec::new();
-    for plan in plans {
-        if !crate::runtime_deps::managed_readback::supported_routes(plan) {
-            return Err(
-                "Windows managed policy requires a matching main-table host route for each permit"
-                    .into(),
-            );
-        }
-        if !plan
-            .flows
-            .iter()
-            .all(|flow| supports_flow(flow, &plan.principal))
-        {
+    lower_static_policy_with_paths(plans, |_, _| None)
+}
+
+fn exact_pin_host(destination: DstMatch) -> Result<IpAddr, String> {
+    match destination {
+        DstMatch::HostV4(ip) => Ok(IpAddr::V4(ip)),
+        DstMatch::HostV6(ip) => Ok(IpAddr::V6(ip)),
+        _ => Err("Windows managed pin requires an exact host".into()),
+    }
+}
+
+fn static_pin_hosts(plan: &EnforcementPlan) -> Result<Vec<IpAddr>, String> {
+    if !managed_readback::supported_routes(plan) {
+        return Err(
+            "Windows managed policy requires a matching main-table host route for each permit"
+                .into(),
+        );
+    }
+    let mut hosts = Vec::new();
+    for flow in &plan.flows {
+        if !supports_flow(flow, &plan.principal) {
             return Err("Windows managed policy requires static per-SID ALE host rules".into());
         }
+        if flow.precedence.class == PrecedenceClass::KillSwitchPermit {
+            hosts.push(exact_pin_host(flow.flow.dst)?);
+        }
+    }
+    Ok(hosts)
+}
+
+fn lower_static_policy_with_paths<'a>(
+    plans: impl Iterator<Item = &'a EnforcementPlan>,
+    secondary: impl Fn(&UserPrincipal, IpAddr) -> Option<NonZeroU64>,
+) -> Result<Vec<WfpFilterSpec>, String> {
+    let mut filters = Vec::new();
+    // The main route table is shared. Reject an interface change between
+    // observations of the same host even when each SID is internally stable.
+    let mut host_links = std::collections::HashMap::new();
+    for plan in plans {
+        let mut link = None;
+        for ip in static_pin_hosts(plan)? {
+            let luid = secondary(&plan.principal, ip)
+                .ok_or("Windows managed pin lacks a verified secondary route")?;
+            if host_links
+                .insert(ip, luid)
+                .is_some_and(|prior| prior != luid)
+            {
+                return Err("Windows managed users disagree on a shared host route".into());
+            }
+            if link.replace(luid).is_some_and(|previous| previous != luid) {
+                return Err("Windows managed pins disagree on the secondary interface".into());
+            }
+        }
         filters.extend(lower_route_rules(plan));
+        if let Some(luid) = link {
+            let pairs = lower_kill_switch(plan, luid.get());
+            if pairs.is_empty() {
+                return Err("Windows managed pins produced no WFP filters".into());
+            }
+            filters.extend(pairs);
+        }
     }
     validate_static_policy_set(&filters).map_err(|error| error.to_string())?;
     Ok(filters)
@@ -414,13 +627,23 @@ fn supports_flow(flow: &FlowRule, principal: &UserPrincipal) -> bool {
         && matches!(flow.flow.dst, DstMatch::HostV4(_) | DstMatch::HostV6(_))
         && flow.flow.dst_port.is_none()
         && flow.flow.protocol.is_none()
-        && flow.egress == EgressConstraint::Any
         && flow.coverage == Coverage::ConnectOnly
         && !flow.observed_by_program
         && matches!(
-            (flow.precedence.class, flow.verdict),
-            (PrecedenceClass::RouteRule(_), Verdict::Permit)
-                | (PrecedenceClass::HardBlock, Verdict::Block)
+            (flow.precedence.class, flow.verdict, &flow.egress),
+            (
+                PrecedenceClass::RouteRule(_),
+                Verdict::Permit,
+                EgressConstraint::Any
+            ) | (
+                PrecedenceClass::HardBlock,
+                Verdict::Block,
+                EgressConstraint::Any
+            ) | (
+                PrecedenceClass::KillSwitchPermit,
+                Verdict::Permit,
+                EgressConstraint::OnlyVia(EgressRef::Secondary)
+            )
         )
 }
 
@@ -428,6 +651,194 @@ fn supports_flow(flow: &FlowRule, principal: &UserPrincipal) -> bool {
 mod tests {
     use super::*;
     use nrr_platform_api::enforcement::{FlowMatch, Precedence};
+
+    #[test]
+    fn managed_pending_secondary_needs_the_same_bound_interface_for_each_sid_and_host() {
+        use super::super::{BoundBatch, BoundScope};
+        use nrr_platform_api::enforcement::{managed_plan, RouteIntent, RouteTableRef};
+        use nrr_service_runtime::enforcement_planner::plan_kill_switch_destinations;
+        use nrr_service_runtime::killswitch_codegen::KillSwitchProtocols;
+        use nrr_storage::managed_policy_transition::ManagedTransitionSubject;
+
+        let ips: [IpAddr; 2] = [
+            "203.0.113.55".parse().expect("IPv4"),
+            "2001:db8::55".parse().expect("IPv6"),
+        ];
+        let users = [plan(1001).principal, plan(1002).principal];
+        let subjects = users
+            .iter()
+            .map(|user| {
+                let mut next = plan(1001);
+                next.principal = user.clone();
+                next.flows = plan_kill_switch_destinations(
+                    user.as_stored(),
+                    &ips,
+                    KillSwitchProtocols::from_bits(3),
+                );
+                next.routes = next
+                    .flows
+                    .iter()
+                    .map(|pin| RouteIntent {
+                        dst: pin.flow.dst,
+                        egress: EgressRef::Secondary,
+                        metric: 1,
+                        table: RouteTableRef::Main,
+                    })
+                    .collect();
+                let mut old = next.clone();
+                old.flows.clear();
+                ManagedTransitionSubject {
+                    principal: user.clone(),
+                    previous_plan: managed_plan::encode(&old).expect("old"),
+                    proposed_plan: managed_plan::encode(&next).expect("new"),
+                }
+            })
+            .collect();
+        let manifest = ManagedTransitionManifest::new("neutral-enforcement-v1".into(), subjects)
+            .expect("manifest");
+        let scope = compile_manifest(&manifest).expect("scope");
+        assert_eq!(scope.len(), 4);
+        let batch = |skip_last: bool| {
+            BoundBatch::new(
+                1,
+                1,
+                [7; 32],
+                scope
+                    .iter()
+                    .take(if skip_last { 3 } else { 4 })
+                    .map(|entry| BoundScope {
+                        sid: entry.principal.as_stored(),
+                        destination: entry.destination,
+                        old_luid: Some(72),
+                        new_luid: Some(72),
+                    })
+                    .collect(),
+            )
+            .expect("bound")
+        };
+        assert!(PinnedStaticPolicy::new(&manifest).is_err());
+        let bound = batch(false);
+        let pinned =
+            PinnedStaticPolicy::for_bound_paths(&manifest, &bound, |_, _| NonZeroU64::new(72))
+                .expect("the existing guard and live routes agree for both users and families");
+        assert!(pinned.previous.is_empty());
+        assert_eq!(pinned.proposed.len(), 8);
+        assert_eq!(
+            pinned
+                .proposed
+                .iter()
+                .filter(
+                    |row| row.action == WfpAction::Permit && row.local_interface_luid == Some(72)
+                )
+                .count(),
+            4
+        );
+        assert!(
+            PinnedStaticPolicy::for_bound_paths(&manifest, &batch(true), |_, _| NonZeroU64::new(
+                72
+            ))
+            .is_err()
+        );
+        assert!(
+            PinnedStaticPolicy::for_bound_paths(&manifest, &bound, |_, _| NonZeroU64::new(73))
+                .is_err()
+        );
+        assert!(
+            PinnedStaticPolicy::for_bound_paths(&manifest, &bound, |user, ip| {
+                if user == &users[1] && ip == ips[1] {
+                    None
+                } else {
+                    NonZeroU64::new(72)
+                }
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn managed_activation_cannot_borrow_a_secondary_pin_from_the_other_sid_or_family() {
+        use nrr_platform_api::enforcement::{RouteIntent, RouteTableRef};
+        use nrr_service_runtime::enforcement_planner::plan_kill_switch_destinations;
+        use nrr_service_runtime::killswitch_codegen::KillSwitchProtocols;
+        use nrr_service_runtime::managed_policy_manifest::SubjectPlans;
+        use nrr_service_runtime::principal_enforcement::PlannedPolicy;
+        let hosts: [IpAddr; 2] = [
+            "203.0.113.55".parse().expect("IPv4"),
+            "2001:db8::55".parse().expect("IPv6"),
+        ];
+        let planned = |plan| PlannedPolicy {
+            plan,
+            book_input: None,
+            protection_complete: true,
+            fail_closed_blocks: 0,
+            guard_holding: false,
+        };
+        for (missing, unchanged_member) in [
+            (None, false),
+            (Some(0), false),
+            (Some(1), false),
+            (None, true),
+        ] {
+            let inputs = [1001, 1002].map(|rid| {
+                let mut proposed = plan(rid);
+                let principal = proposed.principal.clone();
+                let pins = plan_kill_switch_destinations(
+                    principal.as_stored(),
+                    &hosts,
+                    KillSwitchProtocols::from_bits(3),
+                );
+                assert_eq!(pins.len(), 2);
+                proposed.flows.clear();
+                for (index, pin) in pins.into_iter().enumerate() {
+                    proposed.routes.push(RouteIntent {
+                        dst: pin.flow.dst,
+                        egress: EgressRef::Secondary,
+                        metric: 1,
+                        table: RouteTableRef::Main,
+                    });
+                    let mut permit = pin.clone();
+                    permit.precedence.class =
+                        PrecedenceClass::RouteRule(nrr_shared::RouteRole::Secondary);
+                    permit.egress = EgressConstraint::Any;
+                    proposed.flows.push(permit);
+                    if rid != 1002 || missing != Some(index) {
+                        proposed.flows.push(pin);
+                    }
+                }
+                let mut previous = proposed.clone();
+                if rid != 1002 || !unchanged_member {
+                    previous.flows.clear();
+                }
+                SubjectPlans {
+                    principal,
+                    previous: planned(previous),
+                    proposed: planned(proposed),
+                }
+            });
+            let users = inputs.each_ref().map(|input| input.principal.clone());
+            let manifest =
+                managed_policy_manifest::build_for_subjects(&users, &inputs).expect("manifest");
+            let observed = preflight_activation(
+                &manifest,
+                |_, _| NonZeroU64::new(72),
+                |expected| {
+                    assert_eq!(expected.is_empty(), !unchanged_member);
+                    Ok(StartupBootGuardReadback::Complete)
+                },
+                || Ok(()),
+            );
+            if unchanged_member {
+                assert!(
+                    observed.is_err(),
+                    "activation accepted a secondary pin outside the recoverable hold scope"
+                );
+            } else if missing.is_none() {
+                observed.expect("both users have both family pins");
+            } else {
+                assert!(observed.is_err(), "activation accepted a secondary permit missing its own restart block: {missing:?}");
+            }
+        }
+    }
 
     #[test]
     fn managed_activation_preflight_rejects_an_absent_boot_guard() {
@@ -458,6 +869,7 @@ mod tests {
         .expect("supported static manifest");
         let observed = preflight_activation(
             &manifest,
+            |_, _| None,
             |expected| {
                 assert!(
                     expected.is_empty(),
@@ -468,6 +880,29 @@ mod tests {
             || panic!("a missing boot guard must stop preflight before checking paths"),
         );
         assert_eq!(observed, Err("Windows startup protection is absent".into()));
+    }
+
+    #[test]
+    fn managed_restart_readback_rejects_individually_valid_but_different_paths() {
+        let current = std::cell::Cell::new((1001, 8));
+        verify_restart_readback(
+            Vec::new(),
+            |_| Ok(StartupBootGuardReadback::Complete),
+            || Ok(current.get()),
+            || Ok(()),
+        )
+        .expect("an unchanged observation must survive the continuity check");
+        let observed = verify_restart_readback(
+            Vec::new(),
+            |_| Ok(StartupBootGuardReadback::Complete),
+            || Ok(current.get()),
+            || {
+                // Another covered user is now active on a replacement adapter.
+                current.set((1002, 17));
+                Ok(())
+            },
+        );
+        assert!(observed.is_err(), "restart accepted a different live path");
     }
 
     #[test]
@@ -597,6 +1032,81 @@ mod tests {
             routes: Vec::new(),
             policy_rules: Vec::new(),
         }
+    }
+
+    #[test]
+    fn managed_static_readback_requires_both_halves_for_each_users_secondary_hosts() {
+        use nrr_platform_api::enforcement::{EgressRef, RouteIntent, RouteTableRef};
+        use nrr_platform_api::types::{WfpAction, WfpLayerKey};
+        use nrr_service_runtime::enforcement_planner::plan_kill_switch_destinations;
+        use nrr_service_runtime::killswitch_codegen::KillSwitchProtocols;
+        use std::{net::IpAddr, num::NonZeroU64};
+
+        let hosts: [IpAddr; 2] = [
+            "203.0.113.55".parse().expect("IPv4"),
+            "2001:db8::55".parse().expect("IPv6"),
+        ];
+        let mut users = [plan(1001), plan(1002)];
+        for user in &mut users {
+            user.flows = plan_kill_switch_destinations(
+                user.principal.as_stored(),
+                &hosts,
+                KillSwitchProtocols::from_bits(3),
+            );
+            assert_eq!(user.flows.len(), 2);
+            user.routes = user
+                .flows
+                .iter()
+                .map(|flow| RouteIntent {
+                    dst: flow.flow.dst,
+                    egress: EgressRef::Secondary,
+                    metric: 1,
+                    table: RouteTableRef::Main,
+                })
+                .collect();
+        }
+        let filters = lower_static_policy_with_paths(users.iter(), |_, _| NonZeroU64::new(72))
+            .expect("exact host pins with confirmed routes must be representable");
+        assert_eq!(filters.len(), 8);
+        for user in &users {
+            for layer in [WfpLayerKey::AleAuthConnectV4, WfpLayerKey::AleAuthConnectV6] {
+                let pair: Vec<_> = filters
+                    .iter()
+                    .filter(|row| {
+                        row.user_sid.as_deref() == Some(user.principal.as_stored())
+                            && row.layer == layer
+                    })
+                    .collect();
+                assert_eq!(pair.len(), 2);
+                assert!(pair
+                    .iter()
+                    .any(|row| row.action == WfpAction::Permit
+                        && row.local_interface_luid == Some(72)));
+                assert!(pair.iter().any(
+                    |row| row.action == WfpAction::Block && row.local_interface_luid.is_none()
+                ));
+            }
+        }
+        assert!(lower_static_policy_with_paths(users.iter(), |user, ip| {
+            if user == &users[1].principal && ip.is_ipv6() {
+                None
+            } else {
+                NonZeroU64::new(72)
+            }
+        })
+        .is_err());
+        assert!(lower_static_policy_with_paths(users.iter(), |_, ip| {
+            NonZeroU64::new(if ip.is_ipv4() { 72 } else { 73 })
+        })
+        .is_err());
+        assert!(lower_static_policy(users.iter()).is_err());
+        assert!(
+            lower_static_policy_with_paths(users.iter(), |user, _| {
+                NonZeroU64::new(if user == &users[0].principal { 72 } else { 73 })
+            })
+            .is_err(),
+            "the same exact host cannot use two different machine routes"
+        );
     }
 
     #[test]

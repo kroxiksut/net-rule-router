@@ -16,8 +16,9 @@
 use super::*;
 use crate::win32_ffi::{wfp_engine, wfp_transaction};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWPM_FILTER0_0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SUBLAYER_UNIVERSAL,
+    FWPM_FILTER0_0, FWPM_FILTER_FLAG_INDEXED, FWPM_FILTER_FLAG_PERSISTENT,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    FWPM_SUBLAYER_UNIVERSAL,
 };
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{LookupAccountSidW, SidTypeUser, PSID, SID_NAME_USE};
@@ -127,38 +128,88 @@ impl GuardSpec {
     }
 
     fn matches(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> bool {
-        matches_weight(&row.effectiveWeight) && self.matches_configuration(row, descriptor)
+        self.classify(row, descriptor).0 == Readback::Exact
     }
 
     fn matches_configuration(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> bool {
-        if row.filterKey != self.key
-            || row.layerKey != self.layer
-            || row.subLayerKey != FWPM_SUBLAYER_UNIVERSAL
-            || !row.providerKey.is_null()
-            || row.providerData.size != 0
-            || row.flags != guard_flags()
-            || row.action.r#type != FWP_ACTION_BLOCK
-            || !matches_weight(&row.weight)
-            || row.numFilterConditions != 2
-            || row.filterCondition.is_null()
-        {
-            return false;
+        self.check_configuration(row, descriptor).is_ok()
+    }
+
+    fn classify(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> (Readback, String) {
+        match self.check_configuration(row, descriptor) {
+            Err(field) => (Readback::Mismatched, field),
+            Ok(()) if !matches_weight(&row.effectiveWeight) => (
+                Readback::OwnedWrongEffectiveWeight,
+                "effective_weight".into(),
+            ),
+            Ok(()) => (Readback::Exact, "exact".into()),
+        }
+    }
+
+    fn check_configuration(&self, row: &FWPM_FILTER0, descriptor: &[u8]) -> Result<(), String> {
+        if row.filterKey != self.key {
+            return Err("key".into());
+        }
+        if row.layerKey != self.layer {
+            return Err("layer".into());
+        }
+        if row.subLayerKey != FWPM_SUBLAYER_UNIVERSAL {
+            return Err("sublayer".into());
+        }
+        if !row.providerKey.is_null() || row.providerData.size != 0 {
+            return Err("provider".into());
+        }
+        // BFE may index a filter on insertion. Only that addition is allowed:
+        // neither persistence nor CLEAR_ACTION_RIGHT may disappear on readback.
+        let requested = guard_flags().0;
+        if row.flags.0 != requested && row.flags.0 != (requested | FWPM_FILTER_FLAG_INDEXED.0) {
+            return Err("flags".into());
+        }
+        if row.action.r#type != FWP_ACTION_BLOCK {
+            return Err("action".into());
+        }
+        if !matches_weight(&row.weight) {
+            return Err("weight".into());
+        }
+        if row.numFilterConditions != 2 || row.filterCondition.is_null() {
+            return Err("conditions".into());
         }
         // SAFETY: the exact flags above exclude HAS_PROVIDER_CONTEXT, so
         // Windows defines rawContext as the active value of the union.
         if unsafe { row.Anonymous.rawContext } != 0 {
-            return false;
+            return Err("context".into());
         }
         // SAFETY: the caller keeps the row and its two condition buffers live.
         let conditions = unsafe { std::slice::from_raw_parts(row.filterCondition, 2) };
-        conditions.iter().all(|c| c.matchType == FWP_MATCH_EQUAL)
-            && conditions.iter().any(|c| {
-                c.fieldKey == FWPM_CONDITION_ALE_USER_ID
-                    && c.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE
-                    // SAFETY: the value type selects the live descriptor blob.
-                    && condition_blob_matches(unsafe { c.conditionValue.Anonymous.sd }, descriptor)
-            })
-            && conditions.iter().any(|c| self.matches_address(c))
+        if conditions.iter().any(|c| c.matchType != FWP_MATCH_EQUAL) {
+            return Err("match_type".into());
+        }
+        let Some(user) = conditions
+            .iter()
+            .find(|c| c.fieldKey == FWPM_CONDITION_ALE_USER_ID)
+        else {
+            return Err("user".into());
+        };
+        if user.conditionValue.r#type != FWP_SECURITY_DESCRIPTOR_TYPE {
+            return Err("user_type".into());
+        }
+        // SAFETY: the value type selects the live descriptor blob.
+        let blob = unsafe { user.conditionValue.Anonymous.sd };
+        if !condition_blob_matches(blob, descriptor) {
+            // SAFETY: non-null blobs belong to the live condition. Log sizes only.
+            let size = unsafe { blob.as_ref() }.map_or(0, |sd| sd.size);
+            return Err(format!("sd_bytes_{}_{size}", descriptor.len()));
+        }
+        let Some(address) = conditions
+            .iter()
+            .find(|c| c.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS)
+        else {
+            return Err("address".into());
+        };
+        if !self.matches_address(address) {
+            return Err(format!("address_type_{}", address.conditionValue.r#type.0));
+        }
+        Ok(())
     }
 
     fn matches_address(&self, c: &FWPM_FILTER_CONDITION0) -> bool {
@@ -244,16 +295,19 @@ fn read_one(
     }
     // SAFETY: the successful call owns a filter row until the matching free.
     let row_ref = unsafe { &*row };
-    let state = match expected {
-        Some(spec) if spec.matches(row_ref, descriptor) => Readback::Exact,
-        Some(spec) if spec.matches_configuration(row_ref, descriptor) => {
-            Readback::OwnedWrongEffectiveWeight
-        }
-        _ => Readback::Mismatched,
+    let flags = row_ref.flags.0;
+    let (state, field) = match expected {
+        Some(spec) => spec.classify(row_ref, descriptor),
+        None => (Readback::Mismatched, "reserved".into()),
     };
     let mut allocation: *mut c_void = row.cast();
     // SAFETY: this pointer came from FwpmFilterGetByKey0.
     unsafe { FwpmFreeMemory0(&mut allocation) };
+    eprintln!(
+        "NRR_GUARD slot={} requested=0x{:X} actual=0x{flags:X} field={field}",
+        key.to_u128() & ((1 << ROW_BITS) - 1),
+        guard_flags().0
+    );
     Ok(state)
 }
 
@@ -467,7 +521,7 @@ fn resolve_ordinary_test_user(sid: &str) -> Result<(), PlatformError> {
     }
 }
 
-fn test_descriptor(sid: &str) -> Result<Vec<u8>, PlatformError> {
+pub(super) fn test_descriptor(sid: &str) -> Result<Vec<u8>, PlatformError> {
     if !ordinary_test_sid(sid) {
         return Err(unconfirmed(
             "an ordinary dedicated test account SID is required",
@@ -572,6 +626,32 @@ fn transition_guard_experiment_rejects_an_extra_attempt_slot() {
             })
         })
         .is_err());
+    }
+}
+
+#[test]
+fn transition_guard_experiment_accepts_only_the_bfe_index_bit_on_an_otherwise_exact_row() {
+    let descriptor = test_descriptor("S-1-5-21-1-2-3-1001").expect("synthetic SID");
+    let other = test_descriptor("S-1-5-21-1-2-3-1002").expect("other SID");
+    for spec in specs_for_attempt(42).expect("fixture attempt") {
+        spec.with_row(&descriptor, |row| {
+            row.effectiveWeight = row.weight;
+            assert!(spec.matches(row, &descriptor));
+            let indexed = guard_flags().0 | FWPM_FILTER_FLAG_INDEXED.0;
+            row.flags = FWPM_FILTER_FLAGS(indexed);
+            assert!(spec.matches(row, &descriptor), "only BFE indexing changed");
+            assert!(!spec.matches_configuration(row, &other));
+            for bit in 0..32 {
+                let changed = indexed ^ (1 << bit);
+                if changed != guard_flags().0 {
+                    row.flags = FWPM_FILTER_FLAGS(changed);
+                    assert!(!spec.matches_configuration(row, &descriptor), "bit {bit}");
+                }
+            }
+            row.flags = FWPM_FILTER_FLAGS(indexed);
+            row.action.r#type = FWP_ACTION_PERMIT;
+            assert!(!spec.matches_configuration(row, &descriptor));
+        });
     }
 }
 

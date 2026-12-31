@@ -18,7 +18,10 @@ use nrr_storage::managed_policy_transition::{
 use rusqlite::Connection;
 
 mod static_policy;
-pub(crate) use static_policy::{startup_stable_static_filters, startup_static_filters};
+pub(crate) use static_policy::{
+    startup_pending_readback_filters, startup_stable_blocks, startup_stable_static_filters,
+    startup_static_filters,
+};
 pub use static_policy::{StaticPolicyExecution, StaticPolicyObservations};
 
 fn refused(detail: impl Into<String>) -> PlatformError {

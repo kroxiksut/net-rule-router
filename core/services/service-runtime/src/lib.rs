@@ -106,6 +106,7 @@ pub mod doh_lockdown_policy;
 pub mod doh_seed;
 pub mod enforced_addresses;
 pub mod enforcement_planner;
+pub mod enforcement_write_gate;
 pub mod fake_ip;
 pub mod fcrdns_learner;
 pub mod flow_reset_log;

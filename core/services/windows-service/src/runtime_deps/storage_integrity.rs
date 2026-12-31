@@ -12,6 +12,7 @@ pub(super) struct StorageIntegrityInputs<'a> {
     pub artifacts: &'a BootstrapArtifacts,
     pub settings_conn: Option<Arc<Mutex<Connection>>>,
     pub cache_store: Option<Arc<Mutex<dyn nrr_storage::repository::CacheRepository + Send>>>,
+    pub enforcement_writes: Arc<nrr_service_runtime::enforcement_write_gate::EnforcementWriteGate>,
     pub event_bus: Arc<EventBus>,
     pub health_agg: Arc<HealthAggregator>,
     pub sid_registry: Arc<ActiveSidRegistry>,
@@ -38,6 +39,7 @@ pub(super) fn build(inputs: StorageIntegrityInputs<'_>) -> StorageIntegrity {
         artifacts,
         settings_conn,
         cache_store,
+        enforcement_writes,
         event_bus,
         health_agg,
         sid_registry,
@@ -125,7 +127,8 @@ pub(super) fn build(inputs: StorageIntegrityInputs<'_>) -> StorageIntegrity {
                 Arc::clone(&id_generator)
                     as Arc<dyn nrr_service_runtime::activation_coordinator::IdGenerator>,
                 startup_failure_policy,
-            );
+            )
+            .with_enforcement_write_gate(enforcement_writes);
             // Without a key the coordinator runs unsigned (already reported).
             if let Some(signing) = revision_signing.as_ref() {
                 coordinator = signing.sign(coordinator);

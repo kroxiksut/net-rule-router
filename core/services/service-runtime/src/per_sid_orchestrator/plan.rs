@@ -1283,7 +1283,7 @@ impl PerSidApplyOrchestrator {
                 crate::killswitch_codegen::prioritize_app_cut(
                     sid,
                     &mut filters,
-                    &fail_closed_base().bootstrap_server_ips,
+                    fail_closed_base(),
                 );
             }
         }

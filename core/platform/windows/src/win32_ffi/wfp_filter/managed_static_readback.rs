@@ -2,6 +2,11 @@
 
 include!("managed_static_impl.rs");
 
+mod startup_restore;
+pub use startup_restore::{
+    inspect_managed_startup_blocks, restore_managed_startup_blocks, StartupBlockInventory,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +405,114 @@ mod tests {
             remote_subnet_v6: Some((first, 64)),
             ..spec
         }));
+    }
+
+    fn check_indexed_host_rows(verify_projection: bool) {
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLAG_INDEXED;
+
+        let base = static_spec();
+        let sid = base.user_sid.as_deref().expect("synthetic SID");
+        let mut bytes = transition_guard_experiment::test_descriptor(sid).expect("SID descriptor");
+        let mut user = FWP_BYTE_BLOB {
+            size: bytes.len() as u32,
+            data: bytes.as_mut_ptr(),
+        };
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        for ipv6 in [false, true] {
+            for permit in [false, true] {
+                let mut spec = base.clone();
+                let mut mask = FWP_V6_ADDR_AND_MASK {
+                    addr: v6.octets(),
+                    prefixLength: 128,
+                };
+                let (layer, address) = if ipv6 {
+                    spec.layer = WfpLayerKey::AleAuthConnectV6;
+                    spec.remote_ip = None;
+                    spec.remote_subnet_v6 = Some((v6, 128));
+                    (
+                        FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                        condition_remote_subnet_v6(&mut mask),
+                    )
+                } else {
+                    (
+                        FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                        condition_remote_ip_v4(spec.remote_ip.expect("host")),
+                    )
+                };
+                let mut luid = 19;
+                let (action, flags) = if permit {
+                    spec.action = WfpAction::Permit;
+                    spec.local_interface_luid = Some(luid);
+                    (FWP_ACTION_PERMIT, FWPM_FILTER_FLAGS(0))
+                } else {
+                    (FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT)
+                };
+                let mut conditions = [
+                    address,
+                    condition_user_id(&mut user),
+                    condition_local_interface(&mut luid),
+                ];
+                let mut weight = spec.weight;
+                let value = FWP_VALUE0 {
+                    r#type: FWP_UINT64,
+                    Anonymous: FWP_VALUE0_0 {
+                        uint64: &mut weight,
+                    },
+                };
+                let mut row = FWPM_FILTER0 {
+                    filterKey: filter_id_to_guid(spec.id),
+                    layerKey: layer,
+                    subLayerKey: NRR_SUBLAYER_GUID,
+                    action: FWPM_ACTION0 {
+                        r#type: action,
+                        ..Default::default()
+                    },
+                    flags,
+                    weight: value,
+                    effectiveWeight: value,
+                    numFilterConditions: if permit { 3 } else { 2 },
+                    filterCondition: conditions.as_mut_ptr(),
+                    ..Default::default()
+                };
+                let accepts = |row: &FWPM_FILTER0, expected: &WfpFilterSpec| {
+                    if verify_projection {
+                        let record = decode_filter_row(row).expect("visible NRR row");
+                        complete_set_matches(std::slice::from_ref(expected), &[record])
+                    } else {
+                        // SAFETY: all native buffers are held by this fixture.
+                        unsafe { row_matches(row, expected, &bytes) }
+                    }
+                };
+                assert!(accepts(&row, &spec), "original host row");
+                let indexed = flags.0 | FWPM_FILTER_FLAG_INDEXED.0;
+                row.flags = FWPM_FILTER_FLAGS(indexed);
+                assert!(
+                    accepts(&row, &spec),
+                    "BFE indexing alone, v6={ipv6} permit={permit}"
+                );
+                if permit {
+                    let mut wrong = spec.clone();
+                    wrong.local_interface_luid = Some(luid + 1);
+                    assert!(!accepts(&row, &wrong));
+                }
+                for bit in 0..32 {
+                    row.flags = FWPM_FILTER_FLAGS(indexed ^ (1 << bit));
+                    if row.flags != flags {
+                        assert!(!accepts(&row, &spec), "changed bit {bit}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bfe_indexing_must_not_erase_a_managed_host_from_the_complete_set() {
+        check_indexed_host_rows(true);
+    }
+
+    #[test]
+    fn bfe_indexing_must_not_invalidate_the_second_native_host_check() {
+        check_indexed_host_rows(false);
     }
 
     #[test]

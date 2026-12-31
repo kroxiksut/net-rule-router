@@ -211,39 +211,99 @@ pub enum DnsObservationError {
     Invalidated,
 }
 
-const DNS_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// One budget for authentication, a possible 30 s service cooldown and the check.
+pub const DNS_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(50);
+
+fn dns_exchange<T: DeserializeOwned>(
+    io: &mut (impl Read + Write),
+    deadline: Instant,
+    operation: IpcOperationName,
+    id: &str,
+    payload: Value,
+) -> Result<T, DnsObservationError> {
+    if Instant::now() >= deadline {
+        return Err(DnsObservationError::Timeout);
+    }
+    let reply = exchange_reply(io, operation, id, payload);
+    if Instant::now() >= deadline {
+        return Err(DnsObservationError::Timeout);
+    }
+    reply
+}
 
 fn observe_dns(
     io: &mut (impl Read + Write),
     deadline: Instant,
 ) -> Result<DnsObservationGetResponse, DnsObservationError> {
     negotiate(io).ok_or(DnsObservationError::Unavailable)?;
-    let ticket: DnsObservationTicket = exchange_reply(
-        io,
-        IpcOperationName::DnsObservationStart,
-        "ctl-dns-start",
-        serde_json::to_value(DnsObservationStartRequest {})
-            .map_err(|_| DnsObservationError::Unavailable)?,
-    )?;
-    let payload = serde_json::to_value(&ticket).map_err(|_| DnsObservationError::Unavailable)?;
-    for poll in 0..60_u32 {
-        if Instant::now() >= deadline {
-            return Err(DnsObservationError::Timeout);
-        }
-        let response: DnsObservationGetResponse = exchange_reply(
+    let start = serde_json::to_value(DnsObservationStartRequest {})
+        .map_err(|_| DnsObservationError::Unavailable)?;
+    let mut invalidated: Option<DnsObservationTicket> = None;
+    let mut restarts = 0_u8;
+    let mut poll = 0_u32;
+    let mut attempt = 0_u32;
+    loop {
+        let id = if attempt == 0 {
+            "ctl-dns-start".to_owned()
+        } else {
+            format!("ctl-dns-start-{attempt}")
+        };
+        attempt += 1;
+        // A busy service has not issued us a ticket. Never join another check.
+        let ticket: DnsObservationTicket = match dns_exchange(
             io,
+            deadline,
+            IpcOperationName::DnsObservationStart,
+            &id,
+            start.clone(),
+        ) {
+            Err(DnsObservationError::Busy) => {
+                let reason = if invalidated.is_some() {
+                    DnsObservationError::Invalidated
+                } else {
+                    DnsObservationError::Busy
+                };
+                wait_dns_retry(deadline, reason)?;
+                continue;
+            }
+            result => result?,
+        };
+        if ticket.instance_id.is_empty()
+            || ticket.check_id == 0
+            || invalidated.as_ref().is_some_and(|old| {
+                old.instance_id != ticket.instance_id || old.check_id >= ticket.check_id
+            })
+        {
+            return Err(DnsObservationError::Unavailable);
+        }
+        match poll_dns(io, deadline, &ticket, &mut poll) {
+            Err(DnsObservationError::Invalidated) if restarts < 2 => {
+                invalidated = Some(ticket);
+                restarts += 1;
+                wait_dns_retry(deadline, DnsObservationError::Invalidated)?;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn poll_dns(
+    io: &mut (impl Read + Write),
+    deadline: Instant,
+    ticket: &DnsObservationTicket,
+    poll: &mut u32,
+) -> Result<DnsObservationGetResponse, DnsObservationError> {
+    let payload = serde_json::to_value(ticket).map_err(|_| DnsObservationError::Unavailable)?;
+    loop {
+        let response: DnsObservationGetResponse = dns_exchange(
+            io,
+            deadline,
             IpcOperationName::DnsObservationGet,
             &format!("ctl-dns-poll-{poll}"),
             payload.clone(),
-        )
-        .map_err(|error| {
-            if Instant::now() >= deadline {
-                DnsObservationError::Timeout
-            } else {
-                error
-            }
-        })?;
-        if response.ticket != ticket {
+        )?;
+        *poll += 1;
+        if response.ticket != *ticket {
             return Err(DnsObservationError::Unavailable);
         }
         match response.status {
@@ -258,7 +318,21 @@ fn observe_dns(
             }
         }
     }
-    Err(DnsObservationError::Timeout)
+}
+
+fn wait_dns_retry(
+    deadline: Instant,
+    reason: DnsObservationError,
+) -> Result<(), DnsObservationError> {
+    let delay = Duration::from_secs(1);
+    if deadline.saturating_duration_since(Instant::now()) <= delay {
+        return Err(reason);
+    }
+    std::thread::sleep(delay);
+    if Instant::now() >= deadline {
+        return Err(reason);
+    }
+    Ok(())
 }
 
 fn interfaces(io: &mut (impl Read + Write)) -> Option<CtlSnapshotInterfacesResponse> {
@@ -1589,8 +1663,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn dns_start_reports_busy_without_exposing_service_error_details() {
+    fn busy_dns_start() -> Exchange {
         let mut io = exchange(IPC_CONTRACT_REVISION, "ctl-dns-start", Value::Null);
         let bytes = io.incoming.get_mut();
         let mut cursor = Cursor::new(bytes.as_slice());
@@ -1605,10 +1678,87 @@ mod tests {
             }),
         )
         .expect("busy response");
+        io
+    }
+
+    #[test]
+    fn dns_start_reports_busy_without_exposing_service_error_details() {
+        let mut io = busy_dns_start();
         assert_eq!(
-            observe_dns(&mut io, Instant::now() + Duration::from_secs(2)).err(),
+            observe_dns(&mut io, Instant::now() + Duration::from_millis(100)).err(),
             Some(DnsObservationError::Busy)
         );
+    }
+
+    fn dns_reply(io: &mut Exchange, id: &str, payload: Value) {
+        write_frame(
+            io.incoming.get_mut(),
+            &serde_json::json!({
+                "request-id": id, "ok": true, "payload": payload
+            }),
+        )
+        .expect("DNS reply");
+    }
+
+    #[test]
+    fn dns_busy_then_invalidated_requires_a_fresh_completed_ticket() {
+        let mut io = busy_dns_start();
+        let old = serde_json::json!({"instance-id":"instance","check-id":7});
+        let new = serde_json::json!({"instance-id":"instance","check-id":9});
+        dns_reply(&mut io, "ctl-dns-start-1", old.clone());
+        dns_reply(
+            &mut io,
+            "ctl-dns-poll-0",
+            serde_json::json!({
+                "ticket":old, "status":"invalidated", "readiness":null, "secondary-readiness":null
+            }),
+        );
+        dns_reply(&mut io, "ctl-dns-start-2", new.clone());
+        dns_reply(
+            &mut io,
+            "ctl-dns-poll-1",
+            serde_json::json!({
+                "ticket":new, "status":"complete", "readiness":{"listener":"ready","redirect":"ready","upstream":"ready"}, "secondary-readiness":true
+            }),
+        );
+        let result =
+            observe_dns(&mut io, Instant::now() + Duration::from_secs(5)).expect("fresh check");
+        assert_eq!(result.ticket.check_id, 9);
+        let mut sent = Cursor::new(io.outgoing);
+        let frames: Vec<Value> = (0..6)
+            .map(|_| read_frame(&mut sent).expect("sent frame"))
+            .collect();
+        assert_eq!(frames[3]["payload"], old);
+        assert_eq!(frames[5]["payload"], new);
+    }
+
+    #[test]
+    fn dns_invalidated_rejects_replayed_or_replaced_service_ticket_before_polling() {
+        for ticket in [
+            serde_json::json!({"instance-id":"instance","check-id":7}),
+            serde_json::json!({"instance-id":"instance","check-id":6}),
+            serde_json::json!({"instance-id":"other","check-id":9}),
+        ] {
+            let old = serde_json::json!({"instance-id":"instance","check-id":7});
+            let mut io = exchange(IPC_CONTRACT_REVISION, "ctl-dns-start", old.clone());
+            dns_reply(
+                &mut io,
+                "ctl-dns-poll-0",
+                serde_json::json!({
+                    "ticket":old, "status":"invalidated", "readiness":null, "secondary-readiness":null
+                }),
+            );
+            dns_reply(&mut io, "ctl-dns-start-1", ticket);
+            assert_eq!(
+                observe_dns(&mut io, Instant::now() + Duration::from_secs(3)).err(),
+                Some(DnsObservationError::Unavailable)
+            );
+            let mut sent = Cursor::new(io.outgoing);
+            for _ in 0..4 {
+                let _: Value = read_frame(&mut sent).expect("expected frame");
+            }
+            assert_eq!(sent.position() as usize, sent.get_ref().len());
+        }
     }
 
     #[test]

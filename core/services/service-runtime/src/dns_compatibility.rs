@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::dns_resolver_service::DnsReadinessObservation;
 use nrr_domain::dns_compatibility::{Ledger, Observation};
 use nrr_platform_api::dns::{AddressFamily, DnsResolverError, DnsResolverPort};
 use nrr_shared::ipc_payloads::{
@@ -25,6 +26,34 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(crate::timed_window::now_ms()).unwrap_or(0)
 }
 
+fn system_probe_result(
+    before: DnsReadinessObservation,
+    after: DnsReadinessObservation,
+    path: SystemDnsPathStatus,
+) -> DnsResolverReadinessDto {
+    use crate::dns_resolver_service::DnsReadinessStatus::Ready;
+    use DnsReadinessObservation::Current;
+
+    let mut result = after.into_dto();
+    let (Current(start), Current(end)) = (before, after) else {
+        return result;
+    };
+    // The local nonce response does not use the external upstream or the
+    // direct UDP canary. Neither can replace proof of a stable redirect.
+    if start.instance_id.is_some()
+        && start.instance_id == end.instance_id
+        && start.redirect == Ready
+        && end.redirect == Ready
+        && (start == end || path == SystemDnsPathStatus::Reachable)
+    {
+        result.system_path = path;
+        if path == SystemDnsPathStatus::Reachable && start.listener == end.listener {
+            result.listener = "ready".to_owned();
+        }
+    }
+    result
+}
+
 #[derive(Debug, Default)]
 struct PrincipalState {
     observation: Option<ObservationRecord>,
@@ -41,6 +70,8 @@ struct PrincipalState {
     network_invalidated: bool,
     recovery_pending: bool,
     recheck_active: bool,
+    /// Only a live, unclaimed, read-only automatic worker can take a waiter.
+    joinable_generation: Option<u64>,
     resolver: DnsResolverReadinessDto,
     foreign_dns_drop_at: Option<u64>,
     last_push_ms: Option<u64>,
@@ -52,12 +83,47 @@ struct PrincipalState {
     confirmation_started: Option<Instant>,
 }
 
+impl PrincipalState {
+    /// A machine-wide drop does not identify which loopback request failed.
+    /// Keep it as a conflict even when this check proved its own round trip.
+    fn resolver_with_conflict(&self, now: u64) -> (DnsResolverReadinessDto, bool) {
+        let mut resolver = self.resolver.clone();
+        let Some(drop_at) = self.foreign_dns_drop_at.filter(|at| {
+            resolver.redirect == "ready"
+                && now
+                    .checked_sub(*at)
+                    .is_some_and(|age| age <= DNS_DROP_FRESH_MS)
+        }) else {
+            return (resolver, false);
+        };
+        let confirmed = resolver.system_path == SystemDnsPathStatus::Reachable
+            && self.last_checked_ms.is_some_and(|end| drop_at <= end);
+        if !confirmed && resolver.system_path != SystemDnsPathStatus::ReplyUnconfirmed {
+            resolver.system_path = SystemDnsPathStatus::FilterBlock;
+            if resolver.listener == "unavailable" {
+                resolver.listener = "unchecked".to_owned();
+            }
+        }
+        (resolver, true)
+    }
+
+    fn needs_automatic_recheck(&self) -> bool {
+        // The first explicit read can lose its generation before it ever
+        // produces a last_checked_ms. Retry it without reviving its ticket.
+        self.network_invalidated
+            && !self.recheck_active
+            && self.last_recheck.is_some()
+            && (self.last_checked_ms.is_some() || self.observation.is_some())
+    }
+}
+
 #[derive(Debug)]
 struct ObservationRecord {
     check_id: u64,
     generation: u64,
     started: Instant,
     completed_sequence: Option<u64>,
+    clock_invalidated: bool,
 }
 
 pub type SecondaryStatus = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
@@ -103,11 +169,7 @@ impl DnsCompatibilityCenter {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .filter(|state| {
-                state.network_invalidated
-                    && !state.recheck_active
-                    && state.last_checked_ms.is_some()
-            })
+            .filter(|state| state.needs_automatic_recheck())
             .filter_map(|state| state.last_recheck)
             .map(|at| RECHECK_COOLDOWN.saturating_sub(at.elapsed()))
             .min();
@@ -131,9 +193,7 @@ impl DnsCompatibilityCenter {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .iter()
-                    .filter(|(_, state)| {
-                        state.network_invalidated && state.last_checked_ms.is_some()
-                    })
+                    .filter(|(_, state)| state.needs_automatic_recheck())
                     .map(|(owner, _)| owner.clone())
                     .collect();
                 for owner in owners {
@@ -805,7 +865,7 @@ impl DnsCompatibilityCenter {
         *self.events.write().unwrap_or_else(|p| p.into_inner()) = Some(events);
     }
 
-    fn publish(&self, principal: &str, now_ms: u64) {
+    fn publish(&self, principal: &str, at: u64) {
         let events = self
             .events
             .read()
@@ -816,7 +876,15 @@ impl DnsCompatibilityCenter {
                 principal,
                 StatusUpdateEvent::DnsCompatibilityChanged {
                     sid: principal.to_owned(),
-                    state: self.snapshot(Some(principal), now_ms),
+                    // A delayed push can carry an older event than the most
+                    // recent observation. Sample time under the state lock.
+                    state: self.snapshot_with_clock(Some(principal), |last_seen| {
+                        if at < last_seen {
+                            now_ms()
+                        } else {
+                            at
+                        }
+                    }),
                 },
             );
         }
@@ -854,11 +922,12 @@ impl DnsCompatibilityCenter {
         }
         let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.get_mut(principal)?;
+        let at = now_ms();
+        self.invalidate_reversed_clock(state, at);
         let record = state.observation.as_ref()?;
         if record.check_id != ticket.check_id || record.started.elapsed() > OBSERVATION_TTL {
             return None;
         }
-        let at = now_ms();
         let stale_check = state.last_checked_ms.is_none_or(|checked| {
             at.checked_sub(checked)
                 .is_none_or(|age| age > nrr_domain::dns_compatibility::RECHECK_AFTER_MS)
@@ -866,8 +935,7 @@ impl DnsCompatibilityCenter {
         let invalid = record.generation != self.network_generation.load(Ordering::Relaxed)
             || !self.network_watch_available.load(Ordering::Relaxed)
             || state.sequence >= MAX_SEQUENCE
-            || state.clock_invalidated
-            || at < state.last_seen_ms
+            || record.clock_invalidated
             || record.completed_sequence.is_some_and(|seq| {
                 seq != state.sequence || state.network_invalidated || stale_check
             });
@@ -878,26 +946,8 @@ impl DnsCompatibilityCenter {
         } else {
             DnsObservationStatus::Pending
         };
-        // A clock reversal must not turn a later poll into a valid observation.
-        if at < state.last_seen_ms {
-            state.observation = None;
-        }
         let complete = status == DnsObservationStatus::Complete;
-        let mut readiness = complete.then(|| state.resolver.clone());
-        if let Some(resolver) = readiness.as_mut() {
-            if resolver.redirect == "ready"
-                && resolver.system_path != SystemDnsPathStatus::ReplyUnconfirmed
-                && state.foreign_dns_drop_at.is_some_and(|drop_at| {
-                    at.checked_sub(drop_at)
-                        .is_some_and(|age| age <= DNS_DROP_FRESH_MS)
-                })
-            {
-                resolver.system_path = SystemDnsPathStatus::FilterBlock;
-                if resolver.listener == "unavailable" {
-                    resolver.listener = "unchecked".to_owned();
-                }
-            }
-        }
+        let readiness = complete.then(|| state.resolver_with_conflict(at).0);
         Some(DnsObservationGetResponse {
             ticket: ticket.clone(),
             status,
@@ -926,16 +976,41 @@ impl DnsCompatibilityCenter {
             if !allow_recovery
                 && !explicit_observation
                 && (!self.network_watch_available.load(Ordering::Relaxed)
-                    || !states.get(&principal).is_some_and(|state| {
-                        state.network_invalidated
-                            && state.last_checked_ms.is_some()
-                            && state.last_recheck.is_some()
-                    }))
+                    || !states
+                        .get(&principal)
+                        .is_some_and(PrincipalState::needs_automatic_recheck))
             {
                 return None;
             }
             let state = states.entry(principal.clone()).or_default();
+            let started = now_ms();
+            self.invalidate_reversed_clock(state, started);
             generation = self.network_generation.load(Ordering::Relaxed);
+            if explicit_observation
+                && !allow_recovery
+                && state.recheck_active
+                && state.joinable_generation == Some(generation)
+                && self.network_watch_available.load(Ordering::Relaxed)
+                && state
+                    .last_recheck
+                    .is_some_and(|at| at.elapsed() <= OBSERVATION_TTL)
+            {
+                let id = self.next_sequence();
+                if id >= MAX_SEQUENCE {
+                    return None;
+                }
+                // Claim once under the principal lock. Neither reset the
+                // cooldown nor launch another probe or recovery operation.
+                state.joinable_generation = None;
+                state.observation = Some(ObservationRecord {
+                    check_id: id,
+                    generation,
+                    started: Instant::now(),
+                    completed_sequence: None,
+                    clock_invalidated: false,
+                });
+                return Some(id);
+            }
             if state.recheck_active
                 || state
                     .last_recheck
@@ -950,7 +1025,10 @@ impl DnsCompatibilityCenter {
             state.last_recheck = Some(Instant::now());
             state.recovery_pending = true;
             state.recheck_active = true;
-            state.check_started_ms = Some(now_ms());
+            state.joinable_generation =
+                (!allow_recovery && !explicit_observation).then_some(generation);
+            state.check_started_ms = Some(started);
+            state.last_seen_ms = started;
             state.sequence = check_id;
             if explicit_observation {
                 state.observation = Some(ObservationRecord {
@@ -958,6 +1036,7 @@ impl DnsCompatibilityCenter {
                     generation,
                     started: Instant::now(),
                     completed_sequence: None,
+                    clock_invalidated: false,
                 });
             } else if allow_recovery {
                 state.observation = None;
@@ -1018,13 +1097,7 @@ impl DnsCompatibilityCenter {
                             if center.system_dns.get().is_some() && result.redirect == "ready" {
                                 let path = center.check_system_dns();
                                 let after = controller.inspect_readiness_observed();
-                                result = after.into_dto();
-                                if before == after {
-                                    result.system_path = path;
-                                    if path == SystemDnsPathStatus::Reachable {
-                                        result.listener = "ready".to_owned();
-                                    }
-                                }
+                                result = system_probe_result(before, after, path);
                             }
                             result
                         }
@@ -1070,11 +1143,19 @@ impl DnsCompatibilityCenter {
         browser_settings: Vec<nrr_shared::browser_dns_settings::BrowserDnsSettingsDto>,
         secondary: Option<bool>,
     ) {
-        let now_ms = now_ms();
         {
             let mut states = self.principals.lock().unwrap_or_else(|p| p.into_inner());
+            let now_ms = now_ms();
+            let mut discarded = false;
             if let Some(state) = states.get_mut(principal) {
+                if state.recheck_active {
+                    self.invalidate_reversed_clock(state, now_ms);
+                }
+                // There is only one worker per principal. A rollback clears
+                // its start marker but retains its permit until this point.
+                discarded = state.recheck_active && state.check_started_ms.is_none();
                 state.recheck_active = false;
+                state.joinable_generation = None;
             }
             if self.network_generation.load(Ordering::Relaxed) != generation {
                 tracing::info!(
@@ -1085,6 +1166,11 @@ impl DnsCompatibilityCenter {
                 );
                 drop(states);
                 self.schedule_automatic_recheck();
+                return;
+            }
+            if discarded {
+                drop(states);
+                self.publish(principal, now_ms);
                 return;
             }
             let watched = self.network_watch_available.load(Ordering::Relaxed);
@@ -1133,6 +1219,9 @@ impl DnsCompatibilityCenter {
                     state.foreign_dns_drop_at = None;
                 }
                 state.resolver = result;
+                if watched && state.check_started_ms.is_some() {
+                    state.clock_invalidated = false;
+                }
                 state.network_invalidated = !watched;
                 state.browser_settings = browser_settings;
                 state.secondary_ready = secondary;
@@ -1143,17 +1232,55 @@ impl DnsCompatibilityCenter {
                 if let Some(observation) = state
                     .observation
                     .as_mut()
-                    .filter(|record| record.generation == generation)
+                    .filter(|record| !record.clock_invalidated && record.generation == generation)
                 {
                     observation.completed_sequence = Some(state.sequence);
                 }
             }
         }
-        self.publish(principal, now_ms);
+        self.publish(principal, now_ms());
+    }
+
+    fn invalidate_reversed_clock(&self, state: &mut PrincipalState, at: u64) {
+        if at >= state.last_seen_ms {
+            return;
+        }
+        state.last_seen_ms = at;
+        state.clock_invalidated = true;
+        state.check_started_ms = None;
+        state.joinable_generation = None;
+        state.recovery_pending = false;
+        state.resolver = DnsResolverReadinessDto::default();
+        state.secondary_ready = None;
+        state.last_checked_ms = None;
+        state.verified_at = None;
+        state.verified_program = None;
+        state.verified_route = None;
+        state.confirmation_started = None;
+        state.ledger.invalidate_path_proofs();
+        // A denial dated in the future must not disappear on a reversal.
+        state.foreign_dns_drop_at = state.foreign_dns_drop_at.map(|drop| drop.min(at));
+        if let Some(record) = state.observation.as_mut() {
+            record.clock_invalidated = true;
+        }
+        state.sequence = self.next_sequence();
+        tracing::info!(
+            target: "nrr::dns-compatibility",
+            msg_key = "dns-readiness-clock-invalidated",
+            "DNS readiness invalidated because the clock predates the last observation",
+        );
     }
 
     #[must_use]
     pub fn snapshot(&self, principal: Option<&str>, now_ms: u64) -> DnsCompatibilityDto {
+        self.snapshot_with_clock(principal, |_| now_ms)
+    }
+
+    fn snapshot_with_clock(
+        &self,
+        principal: Option<&str>,
+        clock: impl FnOnce(u64) -> u64,
+    ) -> DnsCompatibilityDto {
         let isolation = self.system_dns_isolation_for(principal);
         let mut principals = self.principals.lock().unwrap_or_else(|p| p.into_inner());
         if isolation == SystemDnsIsolationStatus::SharedUnverified {
@@ -1173,15 +1300,8 @@ impl DnsCompatibilityCenter {
             state.system_dns_isolation = isolation;
             state.sequence = self.next_sequence();
         }
-        if now_ms < state.last_seen_ms && !state.clock_invalidated {
-            state.clock_invalidated = true;
-            state.sequence = self.next_sequence();
-            tracing::info!(
-                target: "nrr::dns-compatibility",
-                msg_key = "dns-readiness-clock-invalidated",
-                "DNS readiness invalidated because the snapshot predates the last observation",
-            );
-        }
+        let now_ms = clock(state.last_seen_ms);
+        self.invalidate_reversed_clock(state, now_ms);
         let programs = state.ledger.snapshot(now_ms);
         let mut issues = Vec::new();
         for row in programs {
@@ -1223,27 +1343,16 @@ impl DnsCompatibilityCenter {
                 .checked_sub(at)
                 .is_none_or(|age| age > nrr_domain::dns_compatibility::RECHECK_AFTER_MS)
         });
-        let mut resolver = if stale_check || state.clock_invalidated || network_unchecked {
-            DnsResolverReadinessDto::default()
-        } else {
-            state.resolver.clone()
-        };
-        if resolver.redirect == "ready"
-            && resolver.system_path != SystemDnsPathStatus::ReplyUnconfirmed
-            && state.foreign_dns_drop_at.is_some_and(|at| {
-                now_ms
-                    .checked_sub(at)
-                    .is_some_and(|age| age <= DNS_DROP_FRESH_MS)
-            })
-        {
-            resolver.system_path = SystemDnsPathStatus::FilterBlock;
-            if resolver.listener == "unavailable" {
-                resolver.listener = "unchecked".to_owned();
-            }
-        }
+        let (resolver, foreign_conflict) =
+            if stale_check || state.clock_invalidated || network_unchecked {
+                (DnsResolverReadinessDto::default(), false)
+            } else {
+                state.resolver_with_conflict(now_ms)
+            };
         let status = if stale_check || state.clock_invalidated || network_unchecked {
             DnsCompatibilityStatus::NeedsRecheck
-        } else if state.resolver.listener == "unavailable"
+        } else if foreign_conflict
+            || state.resolver.listener == "unavailable"
             || state.resolver.redirect == "unavailable"
             || state.resolver.upstream == "unavailable"
             || matches!(
@@ -2117,6 +2226,136 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_first_observation_schedules_a_fresh_read_without_reviving_the_ticket() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        center.attach_secondary_status(Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(5));
+            Some(true)
+        }));
+        let ticket = center
+            .request_observation("owner")
+            .expect("first diagnostic");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first read");
+        network.fire();
+        assert!(center.request_observation("owner").is_none());
+        {
+            let mut states = center.principals.lock().expect("owners");
+            let state = states.get_mut("owner").expect("owner");
+            assert!(state.last_checked_ms.is_none());
+            state.last_recheck = Some(Instant::now() - RECHECK_COOLDOWN);
+        }
+        release_tx.send(()).expect("release first read");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("automatic retry");
+        let previous = center
+            .observation_status("owner", &ticket)
+            .expect("old ticket");
+        assert_eq!(previous.status, DnsObservationStatus::Invalidated);
+        assert!(previous.readiness.is_none());
+        release_tx.send(()).expect("release automatic read");
+    }
+
+    #[test]
+    fn one_observation_can_join_only_the_current_automatic_dns_read() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (network, _watch) = watch_network(&center);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        center.attach_secondary_status(Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(5));
+            Some(false)
+        }));
+        {
+            let mut states = center.principals.lock().expect("owners");
+            let state = states.entry("owner".into()).or_default();
+            state.last_checked_ms = Some(now_ms());
+            state.last_recheck = Some(Instant::now() - RECHECK_COOLDOWN);
+            state.network_invalidated = true;
+        }
+        let first = center
+            .request_recheck_mode("owner", false, false)
+            .expect("automatic");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("automatic read");
+        network.fire();
+        assert!(
+            center.request_observation("owner").is_none(),
+            "old generation"
+        );
+        center
+            .principals
+            .lock()
+            .expect("owners")
+            .get_mut("owner")
+            .expect("owner")
+            .last_recheck = Some(Instant::now() - RECHECK_COOLDOWN);
+        release_tx.send(()).expect("release old read");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("fresh read");
+        let (worker_id, cooldown) = {
+            let states = center.principals.lock().expect("owners");
+            let state = states.get("owner").expect("owner");
+            (state.sequence, state.last_recheck)
+        };
+        let ticket = center
+            .request_observation("owner")
+            .expect("join automatic read");
+        assert_ne!(ticket.check_id, first);
+        assert_ne!(ticket.check_id, worker_id);
+        assert_eq!(
+            center
+                .principals
+                .lock()
+                .expect("owners")
+                .get("owner")
+                .expect("owner")
+                .last_recheck,
+            cooldown
+        );
+        assert!(center.observation_status("other", &ticket).is_none());
+        assert!(
+            center.request_observation("owner").is_none(),
+            "second waiter"
+        );
+        assert!(!center.request_recheck("owner"));
+        release_tx.send(()).expect("finish read");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let response = center
+                .observation_status("owner", &ticket)
+                .expect("joined ticket");
+            if response.status != DnsObservationStatus::Pending {
+                assert_eq!(response.status, DnsObservationStatus::Complete);
+                assert_eq!(response.secondary_readiness, Some(false));
+                break;
+            }
+            assert!(Instant::now() < deadline, "joined read did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(center.request_observation("owner").is_none(), "cooldown");
+        assert!(entered_rx.try_recv().is_err(), "unexpected extra worker");
+        assert!(center.last_recovery.lock().expect("recovery").is_none());
+    }
+
+    #[test]
     fn a_network_notice_rechecks_previous_dns_diagnostics_without_another_click() {
         let center = Arc::new(DnsCompatibilityCenter::default());
         let (network, _watch) = watch_network(&center);
@@ -2198,6 +2437,10 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("first worker entered the blocked port");
+        assert!(
+            center.request_observation("owner").is_none(),
+            "manual recovery"
+        );
         network.fire();
         {
             let mut states = center.principals.lock().expect("principals");
@@ -2694,6 +2937,53 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_system_probe_survives_only_independent_readiness_changes() {
+        use crate::dns_resolver_service::{DnsReadinessSnapshot, DnsReadinessStatus::*};
+        use DnsReadinessObservation::{Current, Superseded};
+
+        let initial = DnsReadinessSnapshot {
+            instance_id: Some(11),
+            listener: Ready,
+            redirect: Ready,
+            upstream: Ready,
+        };
+        let before = Current(initial);
+        for changed in [
+            Current(DnsReadinessSnapshot {
+                instance_id: Some(12),
+                ..initial
+            }),
+            Current(DnsReadinessSnapshot {
+                redirect: Unavailable,
+                ..initial
+            }),
+            Superseded { instance_id: 11 },
+        ] {
+            assert_eq!(
+                system_probe_result(before, changed, SystemDnsPathStatus::Reachable).system_path,
+                SystemDnsPathStatus::Unchecked
+            );
+        }
+
+        // Losing the secondary upstream cannot undo a nonce returned locally.
+        let disconnected = Current(DnsReadinessSnapshot {
+            upstream: Unavailable,
+            ..initial
+        });
+        let result = system_probe_result(before, disconnected, SystemDnsPathStatus::Reachable);
+        assert_eq!(result.upstream, "unavailable");
+        assert_eq!(result.system_path, SystemDnsPathStatus::Reachable);
+        let udp_blocked = Current(DnsReadinessSnapshot {
+            listener: Unavailable,
+            ..initial
+        });
+        assert_eq!(
+            system_probe_result(udp_blocked, before, SystemDnsPathStatus::Reachable).system_path,
+            SystemDnsPathStatus::Reachable
+        );
+    }
+
+    #[test]
     fn a_dns_answer_only_proves_the_system_path_if_the_listener_saw_the_request() {
         use nrr_platform_api::dns::ResolvedRecord;
 
@@ -2743,6 +3033,70 @@ mod tests {
             assert_eq!(center.check_system_dns(), expected);
             assert!(center.system_probe.lock().expect("probe").is_none());
         }
+    }
+
+    #[test]
+    fn a_parallel_dns_drop_limits_compatibility_without_erasing_the_confirmed_system_reply() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        let generation = center.network_generation.load(Ordering::Relaxed);
+        let at = now_ms();
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::OurDnsBlock),
+            at - 2,
+        );
+        center.observe("owner", "browser", Observation::BrowserPathVerified, at - 1);
+        assert_eq!(
+            center.snapshot(Some("owner"), at).status,
+            DnsCompatibilityStatus::Verified
+        );
+
+        let ticket = DnsObservationTicket {
+            instance_id: center.instance_id().to_owned(),
+            check_id: center.next_sequence(),
+        };
+        {
+            let mut states = center.principals.lock().expect("principals");
+            let state = states.get_mut("owner").expect("owner");
+            state.recheck_active = true;
+            state.check_started_ms = Some(at);
+            state.observation = Some(ObservationRecord {
+                check_id: ticket.check_id,
+                generation,
+                started: Instant::now(),
+                completed_sequence: None,
+                clock_invalidated: false,
+            });
+        }
+        center.observe_system_dns_drop(at, at);
+        let mut confirmed = ready_dns();
+        confirmed.system_path = SystemDnsPathStatus::Reachable;
+        center.finish_recheck("owner", generation, confirmed, Vec::new(), Some(true));
+
+        let snapshot = center.snapshot(Some("owner"), now_ms());
+        let reply = center
+            .observation_status("owner", &ticket)
+            .expect("current ticket");
+        assert_eq!(reply.status, DnsObservationStatus::Complete);
+        assert_eq!(snapshot.status, DnsCompatibilityStatus::Limited);
+        assert!(snapshot.verified_program.is_none());
+        assert_eq!(
+            reply.readiness.expect("completed check").system_path,
+            SystemDnsPathStatus::Reachable
+        );
+        assert_eq!(
+            snapshot.resolver.system_path,
+            SystemDnsPathStatus::Reachable
+        );
+
+        let later = snapshot.last_checked_ms.expect("completion time") + 1;
+        center.observe_system_dns_drop(later, later);
+        assert_eq!(
+            center.snapshot(Some("owner"), later).resolver.system_path,
+            SystemDnsPathStatus::FilterBlock
+        );
     }
 
     #[test]
@@ -2923,6 +3277,132 @@ mod tests {
             DnsCompatibilityStatus::Verified,
             "a queued block older than the successful browser connection cannot revoke that proof"
         );
+    }
+
+    #[test]
+    fn a_delayed_problem_push_does_not_invent_a_clock_rollback() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        center.attach_events(Arc::new(crate::ipc_handlers::event_bus::EventBus::new()));
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::OurDnsBlock),
+            now_ms(),
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        let at = center
+            .snapshot(Some("owner"), now_ms())
+            .last_checked_ms
+            .expect("ready");
+        center.observe(
+            "owner",
+            "another",
+            Observation::Problem(Reason::OurDnsBlock),
+            at - 5_000,
+        );
+        assert_eq!(
+            center.snapshot(Some("owner"), now_ms()).resolver.listener,
+            "ready"
+        );
+    }
+
+    #[test]
+    fn a_fresh_dns_ticket_after_clock_rollback_cannot_revive_old_browser_proof() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::OurDnsBlock),
+            now_ms(),
+        );
+        center.finish_recheck(
+            "owner",
+            center.network_generation.load(Ordering::Relaxed),
+            ready_dns(),
+            Vec::new(),
+            Some(true),
+        );
+        let at = now_ms();
+        center.observe("owner", "browser", Observation::BrowserPathVerified, at);
+        let before = center.snapshot(Some("owner"), at);
+        assert_eq!(before.status, DnsCompatibilityStatus::Verified);
+        assert_eq!(before.resolver.listener, "ready");
+        assert_eq!(
+            center.snapshot(Some("owner"), at - 1).status,
+            DnsCompatibilityStatus::NeedsRecheck
+        );
+        center.attach_secondary_status(Arc::new(|_| Some(false)));
+        let ticket = center.request_observation("owner").expect("fresh read");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let reply = center.observation_status("owner", &ticket).expect("ticket");
+            if reply.status != DnsObservationStatus::Pending {
+                assert_eq!(reply.status, DnsObservationStatus::Complete);
+                assert_eq!(reply.secondary_readiness, Some(false));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = center.snapshot(Some("owner"), now_ms());
+        assert_ne!(after.status, DnsCompatibilityStatus::Verified);
+        assert!(after.verified_program.is_none());
+        assert!(center.last_recovery.lock().expect("recovery").is_none());
+    }
+
+    #[test]
+    fn a_clock_rollback_during_a_dns_read_discards_the_in_flight_result() {
+        let center = Arc::new(DnsCompatibilityCenter::default());
+        let (_network, _watch) = watch_network(&center);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        center.attach_secondary_status(Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(3));
+            Some(true)
+        }));
+        let ticket = center.request_observation("owner").expect("read");
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("probe");
+        let at = now_ms();
+        center.observe(
+            "owner",
+            "browser",
+            Observation::Problem(Reason::OurDnsBlock),
+            at,
+        );
+        assert_eq!(
+            center.snapshot(Some("owner"), at - 1).status,
+            DnsCompatibilityStatus::NeedsRecheck
+        );
+        release_tx.send(()).expect("release");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while center.principals.lock().expect("owners")["owner"].recheck_active {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reply = center
+            .observation_status("owner", &ticket)
+            .expect("old ticket");
+        assert_eq!(reply.status, DnsObservationStatus::Invalidated);
+        assert!(reply.readiness.is_none());
+        assert!(center
+            .snapshot(Some("owner"), now_ms())
+            .last_checked_ms
+            .is_none());
     }
 
     #[test]

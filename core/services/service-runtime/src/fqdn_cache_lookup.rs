@@ -107,11 +107,12 @@ pub(crate) fn usable_cached_address(addr: IpAddr, source: &StorageResolutionSour
 /// in-memory index; that one can be short because it is rebuilt from the first
 /// resolution after a restart, this one must survive restarts and outages.
 ///
-/// Blast radius is bounded in the safe direction: an address that falls out of
-/// the window loses only its own `/32` — the mode-B catch-all block-all still
-/// covers everything, and the very next resolution of that hostname (the
-/// seeder now re-seeds it, since it reads through this same window) puts the
-/// address back with a current timestamp.
+/// An expired association no longer supplies a host route or a filter for
+/// that address. Mode B redirects DNS. Whether a separate blanket block is
+/// active depends on the protection posture. With site-only protection and
+/// Primary as the default, a connection to a previously learned IP needs
+/// independent coverage until a fresh answer confirms the address again.
+/// The seeder reads through this window too, so it can retry an expired name.
 pub const ENFORCEMENT_CONFIRMATION_WINDOW: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Narrow read-only port the codegen consumes.

@@ -49,7 +49,11 @@ impl BrowserPolicyGet {
         Self { state, rules, fqdn }
     }
 
-    fn site_rules(&self, principal: &UserPrincipal) -> Option<BrowserSiteRulesDto> {
+    fn site_rules(
+        &self,
+        principal: &UserPrincipal,
+        routes: Option<(nrr_domain::RouteBehaviorMode, ZonePriorityPolicy)>,
+    ) -> Option<BrowserSiteRulesDto> {
         match self
             .rules
             .as_ref()?
@@ -59,7 +63,11 @@ impl BrowserPolicyGet {
                 let BookSource::Stored { revision_id, .. } = rules.source else {
                     return None;
                 };
-                Some(project_site_rules(&rules.snapshot.rule_book, revision_id))
+                Some(project_site_rules(
+                    &rules.snapshot.rule_book,
+                    revision_id,
+                    routes,
+                ))
             }
             RulesRead::NoPolicy => Some(BrowserSiteRulesDto::default()),
             RulesRead::Unreadable(_) => None,
@@ -366,9 +374,11 @@ impl IpcHandler for BrowserPolicyGet {
         };
         let site_rules =
             if ctx.client_profile == IpcClientProfile::BrowserNative && query.hostname.is_none() {
-                self.site_rules(principal).map(|mut list| {
+                self.site_rules(principal, routes).map(|mut list| {
                     if list.omitted == 0 {
                         list.default_route = routes.map(|(mode, _)| mode.default_route_role());
+                    } else if routes.is_none() {
+                        list.explicit_domains = None;
                     }
                     list
                 })
@@ -531,12 +541,87 @@ fn decide_browser_site(
     }
 }
 
-fn project_site_rules(book: &CanonicalRuleBook, revision: String) -> BrowserSiteRulesDto {
+// Each projected secondary name has an unconditional exact or apex route.
+// Only an exact match or the same longest suffix can compete there. A zone
+// excludes its own apex, and an explicit suffix supersedes an any-zone rule.
+// Check the two global vetoes first, then reuse the actual matcher per name.
+// Group the entire book once, including rows beyond the presentation limit.
+fn secondary_decisions(
+    book: &CanonicalRuleBook,
+    entries: &[BrowserSiteRuleDto],
+    mode: nrr_domain::RouteBehaviorMode,
+    zones: ZonePriorityPolicy,
+) -> Vec<BrowserSiteDecision> {
+    use nrr_domain::canonical::CanonicalRule;
+    use std::collections::BTreeMap;
+
+    let unknown = || vec![BrowserSiteDecision::Unknown; entries.len()];
+    if book.total_enabled_count() > 4096 {
+        return unknown();
+    }
+    let mut groups = BTreeMap::<&str, [Vec<CanonicalRule>; 2]>::new();
+    for (index, set) in [&book.primary, &book.secondary].into_iter().enumerate() {
+        for rule in set.rules().iter().filter(|rule| rule.enabled) {
+            match &rule.address_match {
+                Some(CanonicalAddressMatch::ExactIp(_)) | None
+                    if rule.action == RuleAction::Block =>
+                {
+                    return unknown();
+                }
+                Some(
+                    CanonicalAddressMatch::ExactFqdn(host)
+                    | CanonicalAddressMatch::SuffixDomain(host),
+                ) => {
+                    groups.entry(host).or_default()[index].push(rule.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut decisions = BTreeMap::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let (BrowserSiteRuleDto::Exact { host } | BrowserSiteRuleDto::Suffix { host }) = entry;
+            *decisions.entry(host).or_insert_with(|| {
+                let Some([primary, secondary]) = groups.remove(host.as_str()) else {
+                    return BrowserSiteDecision::Unknown;
+                };
+                if !valid_browser_hostname(host)
+                    || !host
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|label| label.bytes().any(|byte| byte.is_ascii_alphabetic()))
+                    || primary
+                        .iter()
+                        .chain(&secondary)
+                        .any(|rule| rule.app_match.is_some())
+                {
+                    return BrowserSiteDecision::Unknown;
+                }
+                let candidates = CanonicalRuleBook {
+                    primary: CanonicalRuleSet::from_rules(primary),
+                    secondary: CanonicalRuleSet::from_rules(secondary),
+                };
+                decide_browser_site(&candidates, host, &[], mode, zones)
+            })
+        })
+        .collect()
+}
+
+fn project_site_rules(
+    book: &CanonicalRuleBook,
+    revision: String,
+    routes: Option<(nrr_domain::RouteBehaviorMode, ZonePriorityPolicy)>,
+) -> BrowserSiteRulesDto {
     let mut list = BrowserSiteRulesDto {
         revision: Some(revision),
         ..Default::default()
     };
     let mut remaining = BROWSER_SITE_RULE_LIMIT;
+    // Name matches outrank plain address routes. A block, an application
+    // condition, a zone or a truncated projection invalidates this proof.
+    let mut complete_names = book.total_enabled_count() <= 4096;
     for (set, output) in [
         (&book.primary, &mut list.primary),
         (&book.secondary, &mut list.secondary),
@@ -552,14 +637,43 @@ fn project_site_rules(book: &CanonicalRuleBook, revision: String) -> BrowserSite
                 }
                 _ => None,
             };
-            if let Some(selector) = selector.filter(|_| remaining > 0) {
-                if seen.insert(selector.clone()) {
+            if let Some(selector) = selector {
+                if remaining > 0 {
+                    if !seen.insert(selector.clone()) {
+                        continue;
+                    }
+                    let (BrowserSiteRuleDto::Exact { host } | BrowserSiteRuleDto::Suffix { host }) =
+                        &selector;
+                    complete_names &= valid_browser_hostname(host)
+                        && host.rsplit('.').next().is_some_and(|label| {
+                            label.bytes().any(|byte| byte.is_ascii_alphabetic())
+                        });
                     output.push(selector);
                     remaining -= 1;
+                    continue;
                 }
-                continue;
+                complete_names = false;
+            } else {
+                complete_names &= rule.action == RuleAction::Route
+                    && rule.app_match.is_none()
+                    && matches!(
+                        rule.address_match,
+                        Some(
+                            CanonicalAddressMatch::ExactIp(_)
+                                | CanonicalAddressMatch::Subnet(_)
+                                | CanonicalAddressMatch::IpRange(_)
+                        )
+                    );
             }
             list.omitted = list.omitted.saturating_add(1);
+        }
+    }
+    if list.omitted > 0 && !list.secondary.is_empty() {
+        if complete_names {
+            list.explicit_domains = Some(true);
+        } else if let Some((mode, zones)) = routes {
+            list.secondary_decisions =
+                Some(secondary_decisions(book, &list.secondary, mode, zones));
         }
     }
     list
@@ -692,6 +806,118 @@ mod tests {
     }
 
     #[test]
+    fn mixed_ip_routes_can_prepare_domains_but_an_ip_block_or_truncation_cannot() {
+        use nrr_domain::canonical::CanonicalRule;
+        let rule = |name: &str, address_match, action| CanonicalRule {
+            id: nrr_domain::RuleId(name.into()),
+            enabled: true,
+            address_match: Some(address_match),
+            app_match: None,
+            comment: String::new(),
+            action,
+            origin: None,
+        };
+        let project = |action, count: usize| {
+            let book = CanonicalRuleBook {
+                primary: CanonicalRuleSet::from_rules(vec![rule(
+                    "ip",
+                    CanonicalAddressMatch::ExactIp(Ipv4Addr::LOCALHOST.into()),
+                    action,
+                )]),
+                secondary: CanonicalRuleSet::from_rules(
+                    (0..count)
+                        .map(|i| {
+                            let name = format!("s{i}.example");
+                            rule(
+                                &name,
+                                CanonicalAddressMatch::SuffixDomain(name.clone()),
+                                RuleAction::Route,
+                            )
+                        })
+                        .collect(),
+                ),
+            };
+            serde_json::to_value(project_site_rules(&book, "mixed".into(), None))
+                .expect("projection")
+        };
+        let safe = project(RuleAction::Route, 1);
+        assert_eq!(safe["omitted"], 1);
+        assert!(safe.get("default_route").is_none());
+        assert_eq!(safe["explicit_domains"], true);
+        assert!(project(RuleAction::Block, 1)
+            .get("explicit_domains")
+            .is_none());
+        assert!(project(RuleAction::Route, BROWSER_SITE_RULE_LIMIT + 1)
+            .get("explicit_domains")
+            .is_none());
+    }
+
+    #[test]
+    fn mixed_list_prepares_every_apex_without_crossing_app_or_block_boundaries() {
+        use nrr_domain::canonical::{CanonicalAppMatch, CanonicalAppPattern, CanonicalRule};
+        let rule = |index: usize, action| CanonicalRule {
+            id: nrr_domain::RuleId(format!("r{index}")),
+            enabled: true,
+            address_match: Some(CanonicalAddressMatch::ExactFqdn(format!(
+                "shop{index:03}.example"
+            ))),
+            app_match: None,
+            comment: String::new(),
+            action,
+            origin: None,
+        };
+        let mut conditional = rule(2, RuleAction::Route);
+        conditional.app_match = Some(CanonicalAppMatch {
+            pattern: CanonicalAppPattern::Exact("browser".into()),
+            include_child_processes: false,
+            override_requested: false,
+        });
+        let mut book = CanonicalRuleBook {
+            primary: CanonicalRuleSet::from_rules(vec![
+                rule(0, RuleAction::Route),
+                rule(1, RuleAction::Block),
+                conditional.clone(),
+            ]),
+            secondary: CanonicalRuleSet::from_rules(
+                (0..BROWSER_SITE_RULE_LIMIT - 1)
+                    .map(|index| {
+                        let mut item = rule(index, RuleAction::Route);
+                        item.address_match = Some(CanonicalAddressMatch::SuffixDomain(format!(
+                            "shop{index:03}.example"
+                        )));
+                        item
+                    })
+                    .collect(),
+            ),
+        };
+        let report = |book: &CanonicalRuleBook| {
+            let routes = (
+                nrr_domain::RouteBehaviorMode::PreferPrimary,
+                ZonePriorityPolicy::default(),
+            );
+            serde_json::to_value(project_site_rules(book, "batch-1".into(), Some(routes)))
+                .expect("projection")
+        };
+        let list = report(&book);
+        assert_eq!(list["revision"], "batch-1");
+        let batch = &list["secondary_decisions"];
+        assert_eq!(batch[16], "secondary");
+        assert_eq!(batch[0], "primary");
+        assert_eq!(batch[1], "unknown");
+        assert_eq!(batch[2], "unknown");
+        assert_eq!(batch[BROWSER_SITE_RULE_LIMIT - 2], "secondary");
+        assert!(list.get("explicit_domains").is_none());
+        conditional.address_match = None;
+        conditional.action = RuleAction::Block;
+        book.primary = CanonicalRuleSet::from_rules(vec![conditional]);
+        assert_eq!(report(&book)["secondary_decisions"][16], "unknown");
+        let mut veto = rule(3, RuleAction::Block);
+        veto.address_match = Some(CanonicalAddressMatch::ExactIp(Ipv4Addr::LOCALHOST.into()));
+        book.primary = CanonicalRuleSet::from_rules(vec![veto]);
+        assert_eq!(report(&book)["secondary_decisions"][16], "unknown");
+    }
+
+    #[test]
     fn browser_rule_projection_keeps_both_roles_and_omits_non_site_rules() {
         use nrr_domain::canonical::{CanonicalRule, CanonicalRuleSet};
 
@@ -728,7 +954,7 @@ mod tests {
             ]),
         };
         assert_eq!(
-            serde_json::to_value(project_site_rules(&book, "revision-7".into()))
+            serde_json::to_value(project_site_rules(&book, "revision-7".into(), None))
                 .expect("encode rule summary"),
             json!({
                 "revision":"revision-7",

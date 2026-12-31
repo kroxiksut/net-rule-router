@@ -1,6 +1,8 @@
 import { assignedChannel } from './site-list.js';
 import { policyTimezone } from '../site-region.js';
 import { normalizeHost } from '../controller.js';
+import { activeTemporarySites } from '../temporary-sites.js';
+import { hasTimezoneOverride } from '../site-timezone.js';
 
 export function previewHostname(value) {
   const input = value.trim();
@@ -17,12 +19,14 @@ export function previewHostname(value) {
 
 export function previewSite(host, reply) {
   const current = siteSummary(host, reply);
-  const state = { ...reply.state, profiles: reply.state.profiles.filter(profile => profile.host !== host) };
+  const state = { ...reply.state, profiles: reply.state.profiles.filter(profile => profile.host !== host),
+    temporarySiteExceptions: reply.state.temporarySiteExceptions?.filter(site => site.host !== host) };
   const rules = reply.nrrSecondaryPolicy?.siteRules;
   return {
     current,
     inherited: siteSummary(host, { ...reply, state }),
-    hasException: state.profiles.length !== reply.state.profiles.length,
+    hasException: state.profiles.length !== reply.state.profiles.length
+      || activeTemporarySites(reply.state).some(site => site.host === host),
     needsDecision: current.role === 'unknown' && Boolean(rules)
       && (rules.omitted > 0 || !rules.defaultRoute),
   };
@@ -30,7 +34,8 @@ export function previewSite(host, reply) {
 
 // Projection of saved choices and browser registrations, never a page observation.
 export function siteSummary(host, reply) {
-  const { state, localTimezones, regionalStatus } = reply;
+  const { state, localTimezones, regionalStatus, temporarySyncPending } = reply;
+  const temporary = activeTemporarySites(state).find(site => site.host === host);
   const connected = reply.integration === 'host-responded-unverified' && reply.nrrServiceStatus === 'negotiated';
   const policy = connected ? reply.nrrSecondaryPolicy : null;
   const role = policy ? assignedChannel(host, reply) : 'unknown';
@@ -63,16 +68,36 @@ export function siteSummary(host, reply) {
     return { value: null, source: 'browser', status: 'pending' };
   }
 
-  const zone = exact?.timezone || (secondary && !localTimezones?.siteOnly ? policyTimezone(policy) : null);
-  const registered = exact?.timezone ? localTimezones?.registeredHosts.includes(host)
+  const temporaryZone = hasTimezoneOverride(temporary);
+  const zoneProfile = temporaryZone ? temporary : exact;
+  const localZone = hasTimezoneOverride(zoneProfile);
+  const systemZone = zoneProfile?.timezoneMode === 'system';
+  const zone = systemZone ? null : zoneProfile?.timezone
+    || (secondary && !localTimezones?.siteOnly ? policyTimezone(policy) : null);
+  const registered = localZone ? localTimezones?.registeredHosts.includes(host)
     : ['timezone_only', 'language_timezone'].includes(regionalStatus);
   const pending = state.pendingTimezones?.includes(host);
   const timezone = {
     value: zone,
-    source: exact?.timezone ? 'site' : zone ? 'regional' : 'browser',
-    sourceHost: exact?.timezone ? host : undefined,
+    source: temporaryZone ? 'temporary' : localZone ? 'site' : zone ? 'regional' : 'browser',
+    sourceHost: localZone ? host : undefined,
     status: !localTimezones?.available ? 'unavailable'
-      : pending ? 'pending' : !zone ? 'default' : registered ? 'registered' : 'pending',
+      : pending || (systemZone && !localTimezones?.systemHosts?.includes(host)) ? 'pending'
+        : !zone ? 'default' : registered ? 'registered' : 'pending',
   };
-  return { role, timezone, language: resolveLanguage(false), inherited: resolveLanguage(true), routeLanguage };
+  const language = temporary?.languageMode ? {
+    value: temporary.languageMode === 'manual' ? temporary.language : null,
+    source: 'temporary', sourceHost: host, status: temporarySyncPending ? 'pending' : 'configured',
+  } : resolveLanguage(false);
+  const rules = policy?.siteRules;
+  const matches = rule => rule.host === host || (rule.kind === 'suffix' && host.endsWith(`.${rule.host}`));
+  const inheritsRegionalLanguage = Boolean(routeLanguage && !language.sourceHost && language.source !== 'route');
+  const inheritsRegionalTimezone = !localZone && localTimezones?.available && !localTimezones.siteOnly
+    && Boolean(policyTimezone(policy));
+  const needsRegionalNameCheck = Boolean(state.regionalEnabled && state.regionalHostConsent
+    && !state.pendingLanguage && role === 'unknown' && reply.nrrPolicyReadStatus === 'partial'
+    && rules?.revision && rules.omitted > 0 && !rules.explicitDomains && !rules.secondaryDecisions
+    && rules.secondary.some(matches) && !rules.primary.some(matches)
+    && (inheritsRegionalLanguage || inheritsRegionalTimezone));
+  return { role, timezone, language, inherited: resolveLanguage(true), routeLanguage, needsRegionalNameCheck };
 }

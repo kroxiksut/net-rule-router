@@ -13,6 +13,10 @@
 //! The listener constructs these and hands them to
 //! [`crate::dns_resolver::handle_a_query`].
 
+mod doh;
+#[cfg(feature = "fuzzing")]
+pub use doh::fuzz_doh_headers;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -720,7 +724,8 @@ impl DnsResolverPort for UpstreamResolverPort {
 }
 
 /// [`UpstreamResolver`] that speaks RFC 1035 wire format straight to
-/// ONE upstream server over a raw UDP socket ([`crate::dns_wire`] client codec).
+/// one upstream server. Secondary uses a pinned HTTPS socket, primary uses
+/// UDP with TCP retry on truncation ([`crate::dns_wire`] client codec).
 ///
 /// This is the Mode-B upstream PIN: the OS resolver (`DnsQuery_W`) honours the
 /// very NRPT catch-all Mode B installs, so resolving a rule host through it
@@ -946,6 +951,15 @@ impl DirectUdpUpstreamResolver {
         }
     }
 
+    fn needs_tls(egress: &crate::dns_egress::DnsEgress) -> bool {
+        // Existing UDP fixtures inject an ephemeral loopback responder.
+        #[cfg(test)]
+        if egress.server.ip().is_loopback() && egress.server.port() > 1023 {
+            return false;
+        }
+        egress.via_secondary
+    }
+
     /// Open the query socket for one attempt: bound to the egress policy's
     /// local address when it names one, else to the unspecified address.
     ///
@@ -958,6 +972,11 @@ impl DirectUdpUpstreamResolver {
         &self,
         egress: &crate::dns_egress::DnsEgress,
     ) -> Result<std::net::UdpSocket, ResolveError> {
+        if Self::needs_tls(egress) {
+            return Err(ResolveError::Unavailable(
+                "secondary DNS requires TLS".into(),
+            ));
+        }
         if egress.via_secondary && egress.bind.is_none() {
             return Err(ResolveError::Unavailable(
                 "secondary source address unavailable".into(),
@@ -1016,6 +1035,9 @@ impl DirectUdpUpstreamResolver {
         egress: &BoundDnsEgress,
         window: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
+        if Self::needs_tls(egress) {
+            return self.attempt_tcp(query, id, hostname, qtype, egress, window);
+        }
         let key = crate::dns_upstream_sockets::UpstreamKey {
             bind: egress.bind,
             server: egress.server,
@@ -1130,6 +1152,27 @@ impl DirectUdpUpstreamResolver {
         egress: &BoundDnsEgress,
         window: Duration,
     ) -> Result<ResolvedAddresses, ResolveError> {
+        let reply = self.tcp_reply(query, egress, window)?;
+        Self::interpret(id, hostname, qtype, &reply).unwrap_or_else(|| {
+            Err(ResolveError::Unavailable(
+                "tcp: reply to another question".into(),
+            ))
+        })
+    }
+
+    fn tcp_reply(
+        &self,
+        query: &[u8],
+        egress: &BoundDnsEgress,
+        window: Duration,
+    ) -> Result<Vec<u8>, ResolveError> {
+        let tls_name = if Self::needs_tls(egress) {
+            Some(crate::dns_egress::tls_name(egress.server).ok_or_else(|| {
+                ResolveError::Unavailable("unknown secondary TLS endpoint".into())
+            })?)
+        } else {
+            None
+        };
         if window.is_zero() {
             return Err(ResolveError::Unavailable("timeout".into()));
         }
@@ -1181,6 +1224,9 @@ impl DirectUdpUpstreamResolver {
         };
         nrr_platform_api::own_traffic::mark_own_socket(&stream);
         self.check_binding(egress)?;
+        if let Some(name) = tls_name {
+            return doh::exchange(stream, name, query, deadline, || self.check_binding(egress));
+        }
         let reply =
             crate::dns_tcp_io::exchange_tcp_frame(&mut stream, query, deadline, Instant::now)
                 .map_err(|(stage, error)| match stage {
@@ -1188,12 +1234,7 @@ impl DirectUdpUpstreamResolver {
                     None => ResolveError::Unavailable("timeout".into()),
                 })?
                 .ok_or_else(|| ResolveError::Unavailable("tcp: closed without a reply".into()))?;
-        match Self::interpret(id, hostname, qtype, &reply) {
-            Some(outcome) => outcome,
-            None => Err(ResolveError::Unavailable(
-                "tcp: reply to another question".into(),
-            )),
-        }
+        Ok(reply)
     }
 }
 
@@ -1257,6 +1298,16 @@ impl DirectUdpUpstreamResolver {
         egress: &BoundDnsEgress,
     ) -> Result<Vec<String>, ResolveError> {
         use crate::dns_wire::{parse_ptr_response, PtrResponseOutcome};
+        if Self::needs_tls(egress) {
+            let reply = self.tcp_reply(query, egress, self.timeout)?;
+            return match parse_ptr_response(id, ip, &reply) {
+                PtrResponseOutcome::Names(names) => Ok(names),
+                PtrResponseOutcome::NoRecords => Err(ResolveError::NoRecords),
+                _ => Err(ResolveError::Unavailable(
+                    "invalid PTR reply over TLS".into(),
+                )),
+            };
+        }
         let sock = self.open_socket(egress)?;
         self.check_binding(egress)?;
         sock.send(query)
@@ -1677,7 +1728,7 @@ impl PoisonFallbackUpstreamResolver {
             .iter()
             .map(|ip| {
                 let mut resolver = DirectUdpUpstreamResolver::new(
-                    std::net::SocketAddr::from((*ip, crate::dns_egress::DNS_PORT)),
+                    std::net::SocketAddr::from((*ip, 53)),
                     Self::FALLBACK_TIMEOUT,
                     1,
                 );
@@ -2039,10 +2090,8 @@ impl UpstreamResolver for PoisonFallbackUpstreamResolver {
 /// mapping it to `127.0.0.1`) never yields a routable public IP and the
 /// rule never enforces. When the per-SID `resolve_hosts_bypass` posture is ON
 /// (the default), this decorator resolves rule hosts DIRECTLY against the
-/// captured upstream server over raw UDP instead, skipping the hosts file by
-/// construction. Degrades gracefully: bypass off, no captured upstream, or a
-/// transient direct failure all fall back to the system resolver (whose
-/// loopback answers the downstream `is_non_routable_v4` filter already drops).
+/// selected upstream instead. Protected names require HTTPS on Secondary.
+/// Only ordinary names may fall back to the system resolver.
 ///
 /// OS-neutral: the *mechanism* for capturing the upstream address and reading
 /// the per-SID posture is injected as closures by the per-OS composition root.

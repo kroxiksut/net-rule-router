@@ -86,6 +86,13 @@ smoltcp = { version = "0.14", default-features = false, features = [
 # an untrusted one is itself a finding.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
+# HTTP/2 on a socket already pinned by the DNS resolver. No HTTP client
+# connector, redirect handler, environment proxy or system name lookup.
+h2 = "0.4"
+http = "1"
+bytes = "1"
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Fake-IP relay dialer: `std` cannot bind a TCP socket's source address before
 # connecting; `socket2` can, and that bind is how a relayed flow is steered
 # onto the adapter its route policy chose.

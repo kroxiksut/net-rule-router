@@ -1154,16 +1154,27 @@ impl DnsResolverService {
         };
         let _https_lease = self.local_https_principal.as_ref().and_then(|principal| {
             let expected = principal()?;
-            let principal = Arc::clone(principal);
-            let listener = Arc::clone(&self.listener);
-            let answer: nrr_platform_api::dns_redirect::DnsWireAnswer = Arc::new(move |query| {
-                if principal().as_deref() != Some(expected.as_str()) {
-                    return None;
-                }
-                let reply = listener.answer_https_wire(query)?;
-                (principal().as_deref() == Some(expected.as_str())).then_some(reply)
-            });
-            match self.redirect.attach_local_https(answer) {
+            let answer = |system: bool| -> nrr_platform_api::dns_redirect::DnsWireAnswer {
+                let principal = Arc::clone(principal);
+                let expected = expected.clone();
+                let listener = Arc::clone(&self.listener);
+                Arc::new(move |query| {
+                    if principal().as_deref() != Some(expected.as_str()) {
+                        return None;
+                    }
+                    let reply = if system {
+                        listener.answer_system_https_wire(query)?
+                    } else {
+                        listener.answer_https_wire(query)?
+                    };
+                    (principal().as_deref() == Some(expected.as_str())).then_some(reply)
+                })
+            };
+            let lease = match self.redirect.attach_system_https(answer(true)) {
+                Ok(None) => self.redirect.attach_local_https(answer(false)),
+                other => other,
+            };
+            match lease {
                 Ok(lease) => lease,
                 Err(error) => {
                     tracing::warn!(target: "nrr::dns-resolver", %error, "Local HTTPS DNS ingress did not start");

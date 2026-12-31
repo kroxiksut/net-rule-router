@@ -91,6 +91,15 @@ test('a lost host clears reported capabilities without overwriting an unsaved ed
     assert.equal(node('nrr-capability-webrtc').textContent, 'nrr_capability_applied');
     assert.equal(node('site-assignments-status').textContent, 'sites_assignments_partial: 1', node('notice').textContent);
     const { renderConnection } = await import('../src/ui/common.js');
+    for (const status of ['unsupported', 'unavailable', 'partial', 'ready']) {
+      renderConnection({ integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated',
+        nrrPolicyReadStatus: status, state: { pending: false } });
+      assert.equal(node('nrr-policy-read-status').textContent, `nrr_policy_read_${status}`);
+      assert.equal(node('nrr-policy-read-status').hidden, false);
+    }
+    renderConnection({ integration: 'unavailable', nrrConnectionFailure: 'ended', state: { pending: false } });
+    assert.equal(node('nrr-policy-read-status').textContent, '');
+    assert.equal(node('nrr-policy-read-status').hidden, true);
     renderConnection({ integration: 'host-responded-unverified', nrrServiceStatus: 'negotiated',
       nrrCapabilityStates: { language: 'unknown', timezone: 'unknown', webrtc: 'unknown' },
       state: { pending: false } });

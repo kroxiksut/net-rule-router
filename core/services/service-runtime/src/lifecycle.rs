@@ -258,6 +258,9 @@ pub fn clear_recovery_required() {
 /// it with `eprintln!` so dev builds get the same observability without
 /// the SCM glue. The runtime body never knows which side it talks to.
 pub trait ServiceController: Send + Sync {
+    /// Mark the upcoming stop as an enforcement failure.
+    fn startup_failed(&self) {}
+
     /// Report a runtime state to the controller. Maps internally to
     /// the SCM `ServiceState` enum.
     /// `Degraded` and `RecoveryRequired` map to `Running` at the SCM

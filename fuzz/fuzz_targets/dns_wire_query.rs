@@ -14,6 +14,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let _ = dns_wire::parse_question(data);
+    nrr_service_runtime::dns_listener::DnsInterceptListener::fuzz_system_https_question(data);
     let _ = dns_wire::question_key(data);
     let _ = dns_wire::is_truncated(data);
     let v4 = [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];

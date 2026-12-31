@@ -382,6 +382,14 @@ impl Default for MockWindowsApi {
 // Test-only mock: lock-poisoning `unwrap()` is acceptable scaffolding.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 impl RouteTablePort for MockWindowsApi {
+    fn ipv6_index_for_ipv4_link(
+        &self,
+        ipv4_index: std::num::NonZeroU32,
+    ) -> Result<std::num::NonZeroU32, PlatformError> {
+        self.check_error()?;
+        Ok(ipv4_index)
+    }
+
     fn get_ip_forward_table(&self) -> Result<Vec<RouteEntry>, PlatformError> {
         if let Some(detail) = &*self.fail_route_table_read.lock().unwrap() {
             return Err(PlatformError::Transient {

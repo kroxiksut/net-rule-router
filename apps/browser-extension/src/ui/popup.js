@@ -3,6 +3,10 @@ import { languageName, setupLanguagePicker } from './language-picker.js';
 import { siteSummary } from './site-summary.js';
 import { hostRegex } from '../controller.js';
 import { inspectOpenSite, openNrrDiagnostics } from './site-diagnostics.js';
+import { describe } from './profile-transfer.js';
+import { pausePending } from './site-list.js';
+import { activeTemporarySites } from '../temporary-sites.js';
+import { onlyTemporaryExpiry } from './expiry-refresh.js';
 
 localize();
 const requestSites = siteAccess();
@@ -19,8 +23,110 @@ let busy = false;
 let reloadRequired = false;
 let diagnosticRead = 0;
 let diagnosticSummary;
+let displayedTemporary;
 
 const byId = id => document.getElementById(id);
+const quick = byId('quick-profile');
+const applyQuick = byId('quick-apply');
+let quickState;
+let quickDirty = false;
+let quickChoices;
+
+function previewQuick() {
+  const active = quickState.profiles.find(site => site.host === currentHost);
+  const paused = quickState.pausedProfiles?.find(site => site.host === currentHost);
+  const profile = quickState.namedProfiles?.find(item => item.id === quick.value);
+  const restore = quick.value === ':inherit';
+  const lines = [];
+  if (paused && pausePending(quickState, currentHost)) lines.push(tr('bulk_paused_pending'));
+  if (restore) lines.push(tr('quick_restore_help'));
+  else {
+    if (profile) lines.push(describe(profile));
+    if (paused) lines.push(tr('bulk_paused_replace'));
+    if (active && !active.namedProfileId && profile) lines.push(tr('quick_replace'));
+  }
+  if ((restore || profile) && (active ?? paused)?.includeSubdomains) lines.push(tr('named_narrow'));
+  byId('quick-summary').textContent = lines.join(' ');
+  applyQuick.disabled = busy || !form.hidden || (restore ? !active && !paused : !profile || profile.id === active?.namedProfileId);
+}
+
+function renderQuick(state, reset, temporarySyncPending) {
+  const profiles = state.namedProfiles ?? [];
+  const active = state.profiles.find(site => site.host === currentHost);
+  const paused = state.pausedProfiles?.find(site => site.host === currentHost);
+  byId('quick-panel').hidden = !profiles.length && !paused;
+  const next = { ...state, temporarySyncPending: Boolean(temporarySyncPending) };
+  const now = Date.now();
+  const currentSiteExpired = quickState?.temporarySiteExceptions?.some(site =>
+    site.host === currentHost && site.expiresAt <= now);
+  const keepDraft = !reset && quickState && (state.revision === quickState.revision
+    || (quickDirty && !currentSiteExpired && onlyTemporaryExpiry(quickState, next, now)));
+  if (keepDraft) {
+    quickState = next;
+    previewQuick();
+    return;
+  }
+  const stale = !reset && quickDirty;
+  quickState = next;
+  quickDirty = false;
+  const choices = [['', tr('quick_choose')], ...profiles.map(item => [item.id, item.name])];
+  if (active || paused) choices.push([':inherit', tr('restore_inheritance')]);
+  const signature = JSON.stringify(choices);
+  if (signature !== quickChoices) {
+    quick.replaceChildren(...choices.map(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      return option;
+    }));
+    quickChoices = signature;
+  }
+  quick.value = active?.namedProfileId ?? '';
+  previewQuick();
+  if (stale) setNotice('error_conflict', 'warning');
+}
+
+quick.addEventListener('change', () => {
+  quickDirty = true;
+  previewQuick();
+});
+applyQuick.addEventListener('click', async () => {
+  if (busy || !quickState || !form.hidden || applyQuick.disabled) return;
+  const profile = quickState.namedProfiles?.find(item => item.id === quick.value);
+  const restore = quick.value === ':inherit';
+  if (!profile && !restore) return;
+  const baseRevision = quickState.revision;
+  busy = true;
+  sequence++;
+  quick.disabled = applyQuick.disabled = editorButton.disabled = true;
+  try {
+    if (profile && (profile.languageMode === 'manual' || profile.timezone)
+        && !await requestSites(originsFor({ host: currentHost }))) throw new Error('permission_denied');
+    const [active] = await api.tabs.query({ active: true, currentWindow: true });
+    if (!active || active.id !== currentTab.id || active.url !== currentTab.url) {
+      setNotice('popup_reload_page_changed', 'warning');
+      return;
+    }
+    const action = restore ? { type: 'bulkSiteProfiles', action: 'delete' }
+      : { type: 'assignNamedProfile', id: profile.id };
+    const result = await request({ ...action, hosts: [currentHost], baseRevision, confirmed: true });
+    reloadRequired = true;
+    invalidateDiagnostics();
+    await refresh();
+    if (result.pending) setNotice('pending_changes', 'warning');
+    else {
+      setNotice(restore ? 'editor_restored' : 'editor_saved', 'success');
+      byId('reload-hint').hidden = true;
+    }
+  } catch (error) {
+    await refresh(false).catch(() => {});
+    reportError(error);
+  } finally {
+    busy = false;
+    quick.disabled = editorButton.disabled = false;
+    previewQuick();
+  }
+});
 function openOptions(section) {
   return api.tabs.create({ url: api.runtime.getURL(`ui/options.html#${section}`) }).catch(reportError);
 }
@@ -31,6 +137,7 @@ function valueText(value) {
 }
 
 function sourceText(field) {
+  if (field.source === 'temporary') return tr('temporary_site_create');
   if (field.source === 'regional') return tr('popup_summary_regional');
   if (field.source === 'browser') return '';
   const place = field.sourceHost === currentHost ? tr('site_local_override')
@@ -63,13 +170,14 @@ async function checkRegistrations({ language, timezone }, state) {
   }
   const missing = { site: null, broad: false, native: false };
   async function checkAccess(field) {
-    if (!field.value) return;
+    if (!field.value && !(field === language && field.source === 'temporary')) return;
     const regional = field.source === 'regional';
     const route = field.source === 'route';
     const profile = state.profiles.find(item => item.host === field.sourceHost);
     const broad = regional || !field.sourceHost;
     // Language can inherit from a suffix. Local time-zone registrations are exact.
-    const target = field === timezone ? { host: currentHost } : profile ?? { host: currentHost };
+    const target = field === timezone || field.source === 'temporary' ? { host: currentHost }
+      : profile ?? { host: currentHost };
     const origins = broad ? ['*://*/*'] : originsFor(target);
     const [site, native] = await Promise.all([
       contains({ origins }),
@@ -87,8 +195,15 @@ async function checkRegistrations({ language, timezone }, state) {
   await checkAccess(timezone);
   const savedRoute = state.global.languageMode === 'route' || state.profiles.some(profile => profile.languageMode === 'route'
     && (profile.host === currentHost || (profile.includeSubdomains && currentHost.endsWith(`.${profile.host}`))));
-  if (state.regionalEnabled || savedRoute) missing.native ||= await contains({ permissions: ['nativeMessaging'] }) === false;
-  if (state.regionalEnabled) missing.broad ||= await contains({ origins: ['*://*/*'] }) === false;
+  if (state.regionalEnabled || savedRoute) {
+    const native = await contains({ permissions: ['nativeMessaging'] });
+    missing.native ||= native === false;
+    if (state.regionalEnabled) {
+      const broad = await contains({ origins: ['*://*/*'] });
+      missing.broad ||= broad === false;
+      missing.regionalAccess = native === true && broad === true;
+    }
+  }
   if (language.status === 'configured' && (language.value || language.sourceHost)) {
     const confirmed = await headerRuleMatches(language).catch(() => false);
     if (!confirmed) language.status = 'unconfirmed';
@@ -98,8 +213,13 @@ async function checkRegistrations({ language, timezone }, state) {
 }
 
 function showNextSteps(reply, summary, missing) {
-  byId('popup-missing-rules').hidden = !(reply.nrrServiceStatus === 'negotiated'
-    && reply.nrrSecondaryPolicy && !reply.nrrSecondaryPolicy.siteRules);
+  const needsCheck = summary?.needsRegionalNameCheck && missing?.regionalAccess;
+  const missingRules = reply.nrrServiceStatus === 'negotiated'
+    && reply.nrrSecondaryPolicy && !reply.nrrSecondaryPolicy.siteRules;
+  byId('popup-missing-rules').hidden = !(needsCheck || missingRules);
+  if (needsCheck || missingRules) {
+    byId('popup-rules-hint').textContent = tr(needsCheck ? 'regional_site_check_update' : 'regional_profile_missing_rules');
+  }
   if (!summary) return;
   byId('popup-site-access').hidden = !missing.site;
   if (missing.site) {
@@ -119,7 +239,9 @@ function showNextSteps(reply, summary, missing) {
 
 function showReload(summary) {
   const available = summary.language.status === 'headers' || summary.timezone.status === 'registered';
-  const saved = ['saved_reload', 'inherited_reload'].includes(byId('notice').dataset.key) && !byId('notice').hidden;
+  const saved = ['saved_reload', 'inherited_reload', 'editor_saved', 'editor_restored', 'temporary_site_ended']
+    .includes(byId('notice').dataset.key)
+    && !byId('notice').hidden;
   byId('reload-hint').hidden = saved || !available;
   byId('reload-tab').hidden = !Number.isInteger(currentTab?.id) || !(reloadRequired || available);
 }
@@ -139,14 +261,17 @@ function updateDiagnosticSummary(summary, state) {
   invalidateDiagnostics('site_diag_profile_changed');
 }
 
-function showField(name, field) {
+function showField(name, field, state) {
   const value = document.getElementById(`summary-${name}`);
   value.textContent = name === 'language' ? valueText(field.value) : field.value || tr('mode_system');
   const detail = document.getElementById(`${name}-source`);
   const status = ['registered', 'unavailable', 'pending', 'permission', 'headers', 'unconfirmed'].includes(field.status)
     ? tr(`popup_summary_${field.status}`) : '';
   const coverage = field.status === 'registered' ? tr('popup_summary_partial') : '';
-  detail.textContent = [sourceText(field), status, coverage].filter(Boolean).join(' · ');
+  const id = state.profiles.find(item => item.host === field.sourceHost)?.namedProfileId;
+  const linked = field.source !== 'temporary' && id && state.namedProfiles?.find(item => item.id === id);
+  detail.textContent = [linked ? tr('named_profile_link', linked.name) : sourceText(field), status, coverage]
+    .filter(Boolean).join(' · ');
   detail.dataset.status = field.status;
 }
 
@@ -156,6 +281,9 @@ function updateScope() {
   document.getElementById('scope').textContent = form.elements.languageMode.value === 'inherit'
     ? tr('popup_summary_preview', [valueText(inheritedLanguage.value), sourceText(inheritedLanguage) || tr('mode_system')])
     : tr(form.elements.includeSubdomains.checked ? 'scope_subdomains' : 'scope_exact', currentHost);
+  if (snapshot?.profiles.some(site => site.host === currentHost && site.namedProfileId)) {
+    document.getElementById('scope').textContent += ' ' + tr('named_detach_hint');
+  }
 }
 
 async function refresh(reset = true) {
@@ -169,19 +297,30 @@ async function refresh(reset = true) {
   if (ticket !== sequence) return;
   renderConnection(reply);
   renderWebRtc(reply);
+  byId('pending').hidden = !(reply.state.pending || reply.temporarySyncPending);
   showNextSteps(reply, summary, missing);
   if (!currentHost) return;
   updateDiagnosticSummary(summary, reply.state);
   document.getElementById('assigned-channel').textContent = tr(summary.role === 'unknown'
     ? 'popup_summary_unknown' : `sites_${summary.role}`);
-  showField('language', summary.language);
-  showField('timezone', summary.timezone);
+  showField('language', summary.language, reply.state);
+  showField('timezone', summary.timezone, reply.state);
+  const temporary = activeTemporarySites(reply.state).find(site => site.host === currentHost);
+  if (displayedTemporary && displayedTemporary !== temporary?.expiresAt) reloadRequired = true;
+  displayedTemporary = temporary?.expiresAt;
   showReload(summary);
   for (const id of ['assignment', 'language-row', 'timezone-row']) document.getElementById(id).hidden = false;
   const routeOption = form.elements.languageMode.querySelector('option[value="route"]');
   routeOption.disabled = !summary.routeLanguage;
   routeOption.textContent = tr(summary.routeLanguage ? 'mode_route' : 'mode_route_unavailable');
   inheritedLanguage = summary.inherited;
+  renderQuick(reply.state, reset, reply.temporarySyncPending);
+  const temporaryStatus = byId('temporary-site-state');
+  temporaryStatus.hidden = !temporary;
+  temporaryStatus.textContent = temporary
+    ? tr('temporary_site_until', new Date(temporary.expiresAt).toLocaleString(api.i18n.getUILanguage())) : '';
+  byId('temporary-site-end').hidden = !temporary;
+  byId('temporary-site-edit').textContent = tr(temporary ? 'temporary_site_edit' : 'temporary_site_create');
   // Keep the editor's original revision when another window changes the profile.
   if (reset || form.hidden) {
     snapshot = reply.state;
@@ -193,7 +332,10 @@ async function refresh(reset = true) {
 }
 
 editorButton.addEventListener('click', () => {
+  if (quickState?.pausedProfiles?.some(site => site.host === currentHost)) return editCurrentSite(currentHost);
   form.hidden = !form.hidden;
+  quick.disabled = !form.hidden;
+  previewQuick();
   editorButton.setAttribute('aria-expanded', String(!form.hidden));
   if (!form.hidden) {
     form.elements.languageMode.focus();
@@ -202,6 +344,36 @@ editorButton.addEventListener('click', () => {
 });
 document.getElementById('edit-timezone').addEventListener('click', () => {
   if (currentHost) return editCurrentSite(currentHost);
+});
+byId('temporary-site-edit').addEventListener('click', () => {
+  if (currentHost && !busy) openOptions(`site-profiles?host=${encodeURIComponent(currentHost)}&temporary=1`);
+});
+byId('temporary-site-end').addEventListener('click', async () => {
+  if (!currentHost || busy || !quickState || byId('temporary-site-end').hidden) return;
+  const host = currentHost;
+  const baseRevision = quickState.revision;
+  const button = byId('temporary-site-end');
+  busy = button.disabled = true;
+  try {
+    const [active] = await api.tabs.query({ active: true, currentWindow: true });
+    if (!active || active.id !== currentTab.id || active.url !== currentTab.url) {
+      setNotice('popup_reload_page_changed', 'warning');
+      return;
+    }
+    const result = await request({ type: 'endTemporarySiteException', host, baseRevision, confirmed: true });
+    reloadRequired = true;
+    invalidateDiagnostics();
+    await refresh(false);
+    setNotice(result.pending ? 'pending_changes' : 'temporary_site_ended', result.pending ? 'warning' : 'success');
+    if (!result.pending) byId('reload-hint').hidden = true;
+  } catch (error) {
+    await refresh(false).catch(() => {});
+    reportError(error);
+  } finally {
+    busy = button.disabled = false;
+    previewQuick();
+    updateScope();
+  }
 });
 byId('open-options').addEventListener('click', () => openOptions('site-profiles'));
 byId('popup-check-address').addEventListener('click', () =>
@@ -333,6 +505,7 @@ async function saveLanguage(inherit) {
     invalidateDiagnostics();
     await refresh();
     form.hidden = true;
+    quick.disabled = false;
     editorButton.setAttribute('aria-expanded', 'false');
     editorButton.focus();
     setNotice(inherit ? 'inherited_reload' : 'saved_reload', 'success');
@@ -343,6 +516,7 @@ async function saveLanguage(inherit) {
   } finally {
     busy = false;
     setBusy(form, false);
+    previewQuick();
     updateScope();
   }
 }

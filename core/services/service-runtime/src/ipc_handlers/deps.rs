@@ -562,9 +562,21 @@ impl IpcHandlerDeps {
     /// This capability may store an inactive owner only. It cannot change
     /// enforcement, and the status reader must observe the same database.
     pub fn with_managed_owner_selection(
+        self,
+        coordinator: Option<Arc<crate::activation_coordinator::ActivationCoordinator>>,
+        verifier: Arc<dyn nrr_platform_api::managed_owner::ManagedOwnerVerifier>,
+    ) -> Self {
+        self.with_managed_owner_selection_and_preflight(coordinator, verifier, None)
+    }
+
+    /// Schedule diagnostics after saving a new inactive owner or refusing
+    /// activation. The observer must return immediately and cannot change the
+    /// IPC verdict.
+    pub fn with_managed_owner_selection_and_preflight(
         mut self,
         coordinator: Option<Arc<crate::activation_coordinator::ActivationCoordinator>>,
         verifier: Arc<dyn nrr_platform_api::managed_owner::ManagedOwnerVerifier>,
+        activation_preflight: Option<Arc<managed_policy_change::ActivationPreflight>>,
     ) -> Self {
         if let (Some(coordinator), Some(state)) = (coordinator, &self.managed_policy_requests) {
             if self.managed_policy_change.is_none() && coordinator.uses_managed_policy_state(state)
@@ -573,6 +585,7 @@ impl IpcHandlerDeps {
                     Some(Arc::new(managed_policy_change::OwnerSelection {
                         coordinator,
                         verifier,
+                        activation_preflight,
                     }));
             }
         }

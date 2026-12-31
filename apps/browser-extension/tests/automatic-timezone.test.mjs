@@ -69,13 +69,178 @@ function harness(t, initial) {
     }
     return vm.runInContext('Intl.DateTimeFormat().resolvedOptions().timeZone', context);
   }
-  return { api, controller, entries, send, render, enable: enabled => send({ type: 'setRegionalProfile', enabled }),
+  return { api, connection, controller, entries, send, render, enable: enabled => send({ type: 'setRegionalProfile', enabled }),
     loseTimestamp: () => { checkedAt = null; },
     now: value => { now = value; }, revoke: () => { allowed = false; },
     policy: value => { policy = value; checkedAt = now; } };
 }
 
 const system = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+test('mixed rules prepare only authoritative domains before the first navigation', async t => {
+  const h = harness(t);
+  const queried = [];
+  h.connection.sitePolicy = async host => { queried.push(host); return null; };
+  h.policy({ timezone: { state: 'configured', value: zone }, siteRules: {
+    revision: 'r1', omitted: 1, explicitDomains: true, primary: [exact('skip.a.example')],
+    secondary: [suffix('a.example'), exact(target)],
+  } });
+  await h.enable(true);
+  assert.equal(await h.render(target), zone);
+  assert.equal(await h.render('new.a.example'), zone);
+  assert.equal(await h.render('skip.a.example'), system);
+  assert.equal(await h.render('unlisted.example'), system);
+  await h.controller.trackSite(1, 'https://new.a.example/');
+  assert.deepEqual(queried, []);
+  await h.controller.trackSite(2, 'https://unlisted.example/');
+  assert.deepEqual(queried, ['unlisted.example']);
+  h.revoke();
+  await h.controller.permissionsChanged({ origins: ['*://*/*'] }, true);
+  assert.equal(await h.render(target), system);
+});
+
+test('a short site decision cannot shorten the lease for confirmed domains', async t => {
+  const h = harness(t);
+  h.policy({ timezone: { state: 'configured', value: zone }, siteRules: {
+    revision: 'r1', omitted: 1, explicitDomains: true, primary: [], secondary: [exact(target)],
+  } });
+  await h.enable(true);
+  await h.controller.trackSite(1, 'https://other.example/');
+  assert.equal(await h.render('other.example'), zone);
+  assert.equal(await h.render('other.example', start + 46000), system);
+  assert.equal(await h.render(target, start + 46000), zone);
+  assert.equal(await h.render(target, start + 71000), system);
+});
+
+test('a full explicit list cannot evict separate service decisions for open sites or leave them after disable', async t => {
+  const h = harness(t);
+  const policy = { language: { state: 'configured', value: 'fr-CA' }, timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'large', omitted: 1, explicitDomains: true, primary: [exact('skip.example')],
+      secondary: Array.from({ length: 511 }, (_, index) => exact('shop' + index + '.example')) } };
+  h.policy(policy);
+  let rules = [];
+  h.api.declarativeNetRequest.getSessionRules = async () => rules;
+  h.api.declarativeNetRequest.updateSessionRules = async ({ removeRuleIds, addRules }) => {
+    rules = [...rules.filter(rule => !removeRuleIds.includes(rule.id)), ...addRules];
+  };
+  await h.enable(true);
+  await h.controller.trackSite(1, 'https://other.example/');
+  await h.controller.trackSite(2, 'https://' + target + '/');
+  assert.equal(await h.render(target), zone);
+  assert.equal(await h.render('other.example'), zone);
+  assert.equal(await h.render('skip.example'), system);
+  assert.equal(rules.length, 514);
+  await h.enable(false);
+  assert.deepEqual(rules, []);
+});
+
+test('a failed preparation cannot suppress the first real navigation decision', async t => {
+  const h = harness(t);
+  const policy = { timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'r2', omitted: 1, primary: [], secondary: [exact(target)] } };
+  h.policy(policy);
+  let calls = 0;
+  h.connection.sitePolicy = async () => ++calls === 1 ? null : { ...policy, siteDecision: 'secondary' };
+  await h.enable(true);
+  assert.equal(await h.render(target), system);
+  await h.controller.trackSite(1, 'https://' + target + '/');
+  assert.equal(calls, 2);
+  assert.equal(await h.render(target), zone);
+});
+
+test('one mixed snapshot prepares the last apex without sending names or widening a suffix', async t => {
+  const h = harness(t);
+  const sent = [];
+  h.connection.sitePolicy = async host => { sent.push(host); return null; };
+  const secondary = Array.from({ length: 512 }, (_, index) => suffix('shop' + index + '.example'));
+  const secondaryDecisions = secondary.map(() => 'secondary');
+  secondaryDecisions[0] = 'primary';
+  secondaryDecisions[1] = 'unknown';
+  const policy = { language: { state: 'configured', value: 'ja' }, timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'batch', omitted: 2, primary: [], secondary, secondaryDecisions } };
+  h.policy(policy);
+  let session = [];
+  h.api.declarativeNetRequest.getSessionRules = async () => session;
+  h.api.declarativeNetRequest.updateSessionRules = async change => { session = change.addRules; };
+  await h.enable(true);
+  assert.equal(await h.render('shop16.example'), zone);
+  assert.equal(await h.render('shop511.example'), zone);
+  assert.equal(await h.render('child.shop511.example'), system);
+  assert.equal(await h.render('shop0.example'), system);
+  assert.equal(await h.render('shop1.example'), system);
+  assert.equal(session.length, 510);
+  assert.ok(session.every(rule => rule.action.requestHeaders[0].value === 'ja'));
+  await h.controller.trackSite(1, 'https://shop511.example/');
+  assert.deepEqual(sent, []);
+  h.policy({ ...policy, siteRules: { ...policy.siteRules, revision: 'next',
+    secondaryDecisions: secondary.map(() => 'primary') } });
+  await h.controller.refreshSites();
+  assert.equal(await h.render('shop511.example'), system);
+  assert.deepEqual(session, []);
+  assert.deepEqual(sent, []);
+});
+
+test('a replaced batch cannot install its header or script after awaiting the browser', async t => {
+  const h = harness(t);
+  const policy = { language: { state: 'configured', value: 'ja' }, timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'r1', omitted: 1, primary: [], secondary: [exact(target)], secondaryDecisions: ['secondary'] } };
+  h.policy(policy);
+  const installed = [];
+  h.api.declarativeNetRequest.getSessionRules = async () => {
+    h.policy({ ...policy, siteRules: { ...policy.siteRules, revision: 'r2', secondaryDecisions: ['primary'] } });
+    return [];
+  };
+  h.api.declarativeNetRequest.updateSessionRules = async change => installed.push(...change.addRules);
+  await h.enable(true);
+  assert.deepEqual(installed, []);
+  assert.equal(await h.render(target), system);
+});
+
+test('switching from a suffix list to a mixed primary decision during a write removes both overrides', async t => {
+  const h = harness(t);
+  const policy = { language: { state: 'configured', value: 'ja' }, timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'r1', omitted: 1, primary: [], secondary: [suffix(target)], explicitDomains: true } };
+  h.policy(policy);
+  let session = [];
+  h.api.declarativeNetRequest.getSessionRules = async () => session;
+  h.api.declarativeNetRequest.updateSessionRules = async change => {
+    session = change.addRules;
+    h.policy({ ...policy, siteRules: { revision: 'r2', omitted: 2, primary: [],
+      secondary: [suffix(target)], secondaryDecisions: ['primary'] } });
+  };
+  await h.enable(true);
+  assert.deepEqual(session, []);
+  assert.equal(await h.render(target), system);
+});
+
+test('a mixed list without authority needs a fresh decision for each exact name before first load', async t => {
+  const h = harness(t);
+  const queried = [];
+  const policy = { language: { state: 'configured', value: 'fr-CA' }, timezone: { state: 'configured', value: zone },
+    siteRules: { revision: 'old', omitted: 3, primary: [], secondary: [suffix('a.example'), exact(target), exact('unknown.example')] } };
+  h.policy(policy);
+  h.connection.sitePolicy = async host => {
+    queried.push(host);
+    return { ...policy, siteDecision: host === target ? 'secondary' : 'unknown' };
+  };
+  let rules = [];
+  h.api.declarativeNetRequest.getSessionRules = async () => rules;
+  h.api.declarativeNetRequest.updateSessionRules = async change => { rules = change.addRules; };
+  await h.controller.recover();
+  assert.deepEqual(queried, []);
+  await h.enable(true);
+  assert.ok(queried.includes(target));
+  assert.equal(await h.render(target), zone);
+  assert.equal(await h.render('unknown.example'), system);
+  assert.equal(await h.render('new.a.example'), system);
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].action.requestHeaders[0].value, 'fr-CA');
+  await h.controller.trackSite(1, 'https://elsewhere.example/');
+  assert.equal(await h.render(target), zone);
+  await h.enable(false);
+  assert.equal(await h.render(target), system);
+  assert.deepEqual(rules, []);
+});
 
 test('extended formatting needs opt-in for each scope and local overrides remain independent', async t => {
   const h = harness(t);

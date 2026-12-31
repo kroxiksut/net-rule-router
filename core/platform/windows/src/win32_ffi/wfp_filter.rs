@@ -118,9 +118,9 @@ use crate::error::PlatformError;
 mod managed_static_readback;
 mod readback_coverage;
 pub use managed_static_readback::{
-    validate_static_policy_set, verify_managed_static_filter_set,
-    verify_managed_static_filter_set_at_startup, verify_managed_static_filters,
-    StartupBootGuardReadback,
+    inspect_managed_startup_blocks, restore_managed_startup_blocks, validate_static_policy_set,
+    verify_managed_static_filter_set, verify_managed_static_filter_set_at_startup,
+    verify_managed_static_filters, StartupBlockInventory, StartupBootGuardReadback,
 };
 #[cfg(test)]
 mod transition_guard_experiment;
@@ -256,6 +256,14 @@ pub fn add_filter(
     token: &WfpEngineToken,
     spec: &WfpFilterSpec,
 ) -> Result<WfpFilterId, PlatformError> {
+    add_filter_inner(token, spec, false)
+}
+
+fn add_filter_inner(
+    token: &WfpEngineToken,
+    spec: &WfpFilterSpec,
+    temporary: bool,
+) -> Result<WfpFilterId, PlatformError> {
     // --- 1. Read-only input validation BEFORE any privileged Win32
     // call. `app_id_from_path` and `sddl_for_sid` need only process-
     // local privileges; running them first means callers see
@@ -290,14 +298,20 @@ pub fn add_filter(
     }
 
     // --- 2. Privileged step: ensure the sub-layer. -----------------
-    if let Err(e) = ensure_sublayer_once(token) {
-        free_sd_if_owned(sd_handle);
-        return Err(e);
+    if !temporary {
+        if let Err(e) = ensure_sublayer_once(token) {
+            free_sd_if_owned(sd_handle);
+            return Err(e);
+        }
     }
     let handle = token_to_handle(token);
 
     // --- 3. Display strings (PWSTR-backed UTF-16). -------------------
-    let display_name = format!("NetRuleRouter:filter:{:016x}", spec.id.raw);
+    let display_name = if temporary {
+        format!("NetRuleRouter:startup:{:016x}", spec.id.raw)
+    } else {
+        format!("NetRuleRouter:filter:{:016x}", spec.id.raw)
+    };
     let display_desc = format!("NetRuleRouter WFP filter (action={:?})", spec.action);
     let mut name_w: Vec<u16> = display_name.encode_utf16().chain([0]).collect();
     let mut desc_w: Vec<u16> = display_desc.encode_utf16().chain([0]).collect();
@@ -464,7 +478,9 @@ pub fn add_filter(
     // before setting required fields). The `Anonymous` union accepts
     // the all-zero pattern as "no rawContext / no providerContextKey".
     let mut filter: FWPM_FILTER0 = unsafe { MaybeUninit::zeroed().assume_init() };
-    filter.filterKey = filter_id_to_guid(spec.id);
+    if !temporary {
+        filter.filterKey = filter_id_to_guid(spec.id);
+    }
     filter.displayData = FWPM_DISPLAY_DATA0 {
         name: PWSTR(name_w.as_mut_ptr()),
         description: PWSTR(desc_w.as_mut_ptr()),
@@ -483,7 +499,13 @@ pub fn add_filter(
     };
     filter.providerKey = std::ptr::null_mut();
     filter.layerKey = layer_key;
-    filter.subLayerKey = NRR_SUBLAYER_GUID;
+    // BFE assigns a fresh key to the dynamic copy. It cannot collide with,
+    // be adopted as, or get swept in place of its ordinary counterpart.
+    filter.subLayerKey = if temporary {
+        windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL
+    } else {
+        NRR_SUBLAYER_GUID
+    };
     filter.weight = FWP_VALUE0 {
         r#type: FWP_UINT64,
         Anonymous: FWP_VALUE0_0 {
@@ -533,6 +555,66 @@ pub fn add_filter(
         });
     }
     Ok(spec.id)
+}
+
+/// Blocks scoped to one startup. Only the handle owns them. The dispatcher
+/// hands off to the normal NRR filters before releasing this session.
+pub struct StartupBlocks(Option<WfpEngineToken>);
+
+impl StartupBlocks {
+    /// The signed-in user's pinned applications only. Never accept permits,
+    /// machine-wide rules or an unconstrained fallback on this path.
+    pub fn install(actions: &[crate::types::WfpFilterAction]) -> Result<Self, PlatformError> {
+        use crate::types::WfpFilterAction;
+        if actions.is_empty() {
+            return Ok(Self(None));
+        }
+        let session = Self(Some(wfp_engine::open_startup_session()?));
+        let Some(token) = session.0.as_ref() else {
+            unreachable!("session just opened")
+        };
+        wfp_transaction::transaction_begin(token)?;
+        for action in actions {
+            match action {
+                WfpFilterAction::AddFilter(spec)
+                    if spec.action == WfpAction::Block
+                        && matches!(
+                            spec.layer,
+                            WfpLayerKey::AleAuthConnectV4 | WfpLayerKey::AleAuthConnectV6
+                        )
+                        && matches!(spec.principal(), WfpPrincipal::User(_))
+                        && spec.app_pattern.as_ref().is_some_and(|p| !p.is_empty()) =>
+                {
+                    add_filter_inner(token, spec, true)?;
+                }
+                _ => {
+                    return Err(PlatformError::Win32 {
+                        operation: ADD_OP,
+                        code: 87,
+                        message: "expected a user-scoped application startup block".into(),
+                    })
+                }
+            }
+        }
+        wfp_transaction::transaction_commit(token)?;
+        Ok(session)
+    }
+
+    pub fn release(mut self) -> Result<(), PlatformError> {
+        if let Some(token) = self.0.take() {
+            wfp_engine::engine_close(token)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StartupBlocks {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            // Closing a dynamic session also aborts an unfinished transaction.
+            let _ = wfp_engine::engine_close(token);
+        }
+    }
 }
 
 /// Ids of the boot guard, in our namespace: the first pass over somebody
@@ -951,6 +1033,18 @@ fn condition_ip_protocol(protocol: u8) -> FWPM_FILTER_CONDITION0 {
     }
 }
 
+/// BFE can index ordinary ALE filters after insertion. Only that addition is
+/// allowed. In particular a disabled filter or a soft block is never evidence.
+/// Persistent guards and app-specific checks have separate readback contracts.
+fn ordinary_flags_match(row: &FWPM_FILTER0, expected: FWPM_FILTER_FLAGS) -> bool {
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_FLAG_INDEXED;
+
+    row.flags == expected
+        || ((row.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4
+            || row.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6)
+            && row.flags.0 == (expected.0 | FWPM_FILTER_FLAG_INDEXED.0))
+}
+
 /// Project one live `FWPM_FILTER0` into a [`WfpFilterRecord`] when its
 /// `filterKey` matches our namespace signature.
 fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
@@ -1032,7 +1126,7 @@ fn decode_filter_row(row: &FWPM_FILTER0) -> Option<WfpFilterRecord> {
     // evidence of the expected arbitration order.
     let address_projection_complete = represented == row.numFilterConditions as usize
         && row.subLayerKey == NRR_SUBLAYER_GUID
-        && row.flags == expected_flags
+        && ordinary_flags_match(row, expected_flags)
         && row.providerKey.is_null()
         && weight.is_some()
         && read_weight(&row.effectiveWeight) == weight;

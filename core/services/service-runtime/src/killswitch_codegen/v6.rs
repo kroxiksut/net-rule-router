@@ -12,7 +12,7 @@
 
 use std::net::Ipv6Addr;
 
-use nrr_platform_api::types::{WfpAction, WfpFilterSpec, WfpLayerKey};
+use nrr_platform_api::types::{WfpAction, WfpFilterId, WfpFilterSpec, WfpLayerKey};
 
 use super::{
     permit_luid_seg, KillSwitchProtocols, CATCHALL_BLOCK_WEIGHT, CATCHALL_EXEMPT_BASE,
@@ -193,6 +193,29 @@ fn egress_permit_v6(sid: &str, layer: WfpLayerKey, secondary_luid: u64) -> WfpFi
     }
 }
 
+pub(super) fn exempt_subnet_id(
+    sid: &str,
+    layer: WfpLayerKey,
+    net: Ipv6Addr,
+    prefix_len: u8,
+) -> WfpFilterId {
+    // The filter id seed excludes the layer, so the ALE and transport twins
+    // MUST use distinct kind tags or their UUIDs collide (add-only install
+    // would swallow one as a duplicate).
+    let kind = if layer == TRANSPORT {
+        "ks-ca-subnet-v6-tr"
+    } else {
+        "ks-ca-subnet-v6-ale"
+    };
+    filter_id_for(
+        sid,
+        KILLSWITCH_ROLE,
+        "",
+        kind,
+        &format!("{net}/{prefix_len}"),
+    )
+}
+
 /// IPv6 exemption permit for a remote subnet (loopback / link-local) at the
 /// given V6 layer. Transport-layer filters carry `user_sid = None`.
 fn exempt_subnet_v6(
@@ -203,14 +226,6 @@ fn exempt_subnet_v6(
     weight: u64,
 ) -> WfpFilterSpec {
     let below_ale = layer == TRANSPORT;
-    // The filter id seed excludes the layer, so the ALE and transport twins
-    // MUST use distinct kind tags or their UUIDs collide (add-only install
-    // would swallow one as a duplicate).
-    let kind = if below_ale {
-        "ks-ca-subnet-v6-tr"
-    } else {
-        "ks-ca-subnet-v6-ale"
-    };
     WfpFilterSpec {
         layer,
         action: WfpAction::Permit,
@@ -219,13 +234,7 @@ fn exempt_subnet_v6(
         remote_ip_set_v6: Vec::new(),
         remote_port: None,
         weight,
-        id: filter_id_for(
-            sid,
-            KILLSWITCH_ROLE,
-            "",
-            kind,
-            &format!("{net}/{prefix_len}"),
-        ),
+        id: exempt_subnet_id(sid, layer, net, prefix_len),
         user_sid: if below_ale {
             None
         } else {

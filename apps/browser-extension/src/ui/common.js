@@ -145,6 +145,13 @@ export function renderConnection(reply) {
     checkedAt.textContent = typeof reply.nrrServiceCheckedAt === 'number' && Number.isFinite(date.getTime())
       ? tr('nrr_service_checked_at', date.toLocaleString(api.i18n.getUILanguage())) : '';
   }
+  const policyRead = document.getElementById('nrr-policy-read-status');
+  if (policyRead) {
+    const status = reply.nrrPolicyReadStatus;
+    policyRead.hidden = reply.integration !== 'host-responded-unverified'
+      || !['unsupported', 'unavailable', 'partial', 'ready'].includes(status);
+    policyRead.textContent = policyRead.hidden ? '' : tr(`nrr_policy_read_${status}`);
+  }
   const report = document.getElementById('nrr-capabilities');
   if (report) {
     const states = reply.nrrCapabilityStates;

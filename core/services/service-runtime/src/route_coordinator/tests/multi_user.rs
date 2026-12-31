@@ -110,6 +110,50 @@ fn a_second_user_adds_their_routes_and_removes_nothing_of_the_first() {
 }
 
 #[test]
+fn queued_route_recompute_does_not_restore_a_disconnected_tray_users_routes() {
+    use crate::active_sid_registry::ActiveSidRegistry;
+    use nrr_shared::ipc::IpcClientProfile::TrayLightweight;
+    use std::sync::mpsc;
+
+    let registry = Arc::new(ActiveSidRegistry::new());
+    let mut m = machine();
+    m.coord = m.coord.with_tray_registry(&registry);
+    m.coord.rule_scope_service_driven = Arc::new(|| false);
+    m.user(VASYA, &m.vpn_a, &[1]);
+    m.user(PETYA, &m.vpn_b, &[2]);
+    registry.on_connect(VASYA, TrayLightweight);
+    let stale = registry.active_sids();
+    m.coord
+        .recompute_active(&stale)
+        .expect("initial route pass");
+    assert_eq!(m.links_to(1), vec![9]);
+
+    let gate = Arc::clone(&m.coord.enforcement_writes);
+    let managed = gate.try_managed().expect("managed write admitted");
+    let (begin, awaiting) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let coord = &m.coord;
+        let worker = scope.spawn(move || {
+            begin.send(()).expect("old route trigger queued");
+            coord.recompute_active(&stale).expect("queued route pass");
+        });
+        awaiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("route worker started");
+        registry.on_disconnect(VASYA, TrayLightweight);
+        registry.on_connect(PETYA, TrayLightweight);
+        managed.complete(true, true);
+        worker.join().expect("route worker finished");
+    });
+
+    assert!(
+        m.links_to(1).is_empty(),
+        "the departed user's route is gone"
+    );
+    assert_eq!(m.links_to(2), vec![11], "the new tray user's route is live");
+}
+
+#[test]
 fn coordinator_merged_result_reports_a_conflict_without_claiming_both_paths() {
     let m = machine();
     m.user(VASYA, &m.vpn_a, &[1]);

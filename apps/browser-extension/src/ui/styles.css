@@ -63,14 +63,14 @@ form { display: grid; gap: 8px; }
 label { display: grid; gap: 4px; }
 label.check { display: flex; align-items: flex-start; gap: 8px; }
 input[type="checkbox"] { margin: 4px 0 0; flex: 0 0 auto; }
-button, select, input { font: inherit; color: var(--text); }
-button, select, input[type="text"], input[type="search"] { border: 1px solid var(--border); border-radius: 4px; background: var(--panel); min-height: 32px; padding: 5px 12px; }
-select, input[type="text"], input[type="search"] { min-width: 0; width: 100%; }
+button, select, input, textarea { font: inherit; color: var(--text); }
+button, select, input[type="text"], input[type="search"], textarea { border: 1px solid var(--border); border-radius: 4px; background: var(--panel); min-height: 32px; padding: 5px 12px; }
+select, input[type="text"], input[type="search"], textarea { min-width: 0; width: 100%; }
 button { cursor: pointer; overflow-wrap: anywhere; }
 button:hover { background: var(--base); }
 button.primary { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
 button:disabled, select:disabled, input:disabled { opacity: .6; cursor: default; }
-button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, .profile-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .badge { display: inline-block; background: var(--base); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; margin: 0; }
 .notice { padding: 12px; border: 1px solid var(--accent); border-left: 4px solid var(--accent); border-radius: 4px; background: var(--panel); }
@@ -89,6 +89,17 @@ dd { margin: 0; }
 .profile-list li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 0; border-top: 1px solid var(--border); }
 .profile-list li > div { display: grid; gap: 2px; flex: 1 1 220px; overflow-wrap: anywhere; }
 .profile-list li span { color: var(--muted); }
+.profile-list li input[type="checkbox"] { order: -1; margin: 0 6px 0 0; width: 18px; height: 18px; accent-color: var(--accent); }
+.profile-list li:has(> input:checked) { background: var(--base); }
+.profile-link { color: var(--text); font-weight: 650; text-underline-offset: 4px; text-decoration-color: var(--accent); }
+.profile-choice { display: grid; gap: 6px; background: var(--base); padding: 16px; border-radius: 8px; margin-block: 14px; }
+.profile-choice > :is(p, h2) { margin: 0; }
+.profile-choice textarea { resize: vertical; }
+#assign-preview, #bulk-preview { max-height: 15rem; overflow: auto; margin: 0; }
+#assign-preview li, #bulk-preview li { padding: 5px 0; }
+#bulk-preview span { display: block; color: var(--muted); }
+#assign-actions { margin: 0; align-items: center; }
+#named-impact { max-height: 12rem; overflow: auto; }
 .settings-nav { display: grid; gap: 4px; padding: 6px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); position: sticky; top: 16px; }
 .settings-nav a { color: var(--text); padding: 10px 12px; border: 1px solid transparent; border-radius: 8px; text-decoration: none; }
 .settings-nav a:hover, .settings-nav a[aria-current="page"] { background: var(--base); }

@@ -503,7 +503,10 @@ fn a_v6_first_contact_gets_its_slash_128_only_through_a_v6_capable_link() {
     );
 
     let v6_link = SecondaryRouteTarget {
-        gateway_v6: Some("fe80::1".parse().expect("literal")),
+        gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
+            "fe80::1".parse().expect("literal"),
+            7,
+        )),
         ..target()
     };
     coord

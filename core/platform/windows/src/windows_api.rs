@@ -101,6 +101,14 @@ impl RouteTablePort for ProductionWindowsApi {
     }
 
     #[cfg(windows)]
+    fn ipv6_index_for_ipv4_link(
+        &self,
+        ipv4_index: std::num::NonZeroU32,
+    ) -> Result<std::num::NonZeroU32, PlatformError> {
+        crate::win32_ffi::adapters::ipv6_index_for_ipv4_link(ipv4_index)
+    }
+
+    #[cfg(windows)]
     fn observe_unbound_egress(
         &self,
         destination: std::net::IpAddr,

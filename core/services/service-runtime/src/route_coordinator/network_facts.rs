@@ -58,6 +58,8 @@ impl SecondaryRouteCoordinator {
         remembered: bool,
     ) -> (NetworkRouteFacts, Vec<u32>) {
         let tunnel = resolution.secondary.map(|s| s.interface_index);
+        let aligned = self.routes_for_adapter_facts(routes, adapters);
+        let routes = aligned.as_ref();
         let servers = self.known_tunnel_servers(resolution, routes, remembered);
         let foreign =
             self.foreign_tunnel_interfaces(resolution, policy, Some(routes), Some(adapters));
@@ -65,6 +67,47 @@ impl SecondaryRouteCoordinator {
             .with_foreign_tunnels(routes, &foreign);
         crate::kept_direct::publish(sid, &facts);
         (facts, foreign)
+    }
+
+    /// LAN and foreign-link classification join routes to AdapterInfo by
+    /// its IPv4 index. Only this read-only view uses that key. The writer
+    /// and ownership ledger must keep the actual index of the route.
+    fn routes_for_adapter_facts<'a>(
+        &self,
+        routes: &'a [RouteEntry],
+        adapters: &[AdapterInfo],
+    ) -> std::borrow::Cow<'a, [RouteEntry]> {
+        use std::collections::HashSet;
+        let known: HashSet<_> = adapters.iter().map(|a| a.index).collect();
+        let unmatched: HashSet<_> = routes
+            .iter()
+            .filter(|r| r.destination.is_ipv6() && !known.contains(&r.interface_index))
+            .map(|r| r.interface_index)
+            .collect();
+        if unmatched.is_empty() {
+            return std::borrow::Cow::Borrowed(routes);
+        }
+        let mut aliases = HashMap::new();
+        for index in known {
+            if let Some((v6, _)) = self.ipv6_route_link(index) {
+                if unmatched.contains(&v6) {
+                    aliases
+                        .entry(v6)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(index));
+                }
+            }
+        }
+        if aliases.is_empty() {
+            return std::borrow::Cow::Borrowed(routes);
+        }
+        let mut aligned = routes.to_vec();
+        for route in aligned.iter_mut().filter(|r| r.destination.is_ipv6()) {
+            if let Some(Some(index)) = aliases.get(&route.interface_index) {
+                route.interface_index = *index;
+            }
+        }
+        std::borrow::Cow::Owned(aligned)
     }
 
     /// The links for [`Self::network_facts_from`]. Unreadable, they are none:

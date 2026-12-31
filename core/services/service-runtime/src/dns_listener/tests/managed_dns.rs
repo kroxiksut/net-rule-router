@@ -82,6 +82,170 @@ fn assert_managed_servfail(response: &[u8]) {
     assert_eq!(&response[6..8], &[0, 0], "no stale DNS records");
 }
 
+struct RotatingAnswer {
+    authority: ManagedDnsAuthority,
+    change_owner: bool,
+    changed: Arc<AtomicBool>,
+}
+
+impl UpstreamResolver for RotatingAnswer {
+    fn resolve_within(
+        &self,
+        _: &str,
+        _: AddressFamily,
+        _: Duration,
+    ) -> Result<ResolvedAddresses, ResolveError> {
+        panic!("managed rule lookup cannot use an ordinary upstream");
+    }
+
+    fn resolve_tunnel_only_within(
+        &self,
+        _: &str,
+        family: AddressFamily,
+        _: Duration,
+    ) -> Result<ResolvedAddresses, ResolveError> {
+        if self.change_owner {
+            self.authority.publish_for_test(BOB, &[ALICE, BOB]);
+        }
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(match family {
+            AddressFamily::Ipv4 => resolved(&[Ipv4Addr::new(100, 64, 0, 160)]),
+            AddressFamily::Ipv6 => resolved6(&["2001:4860::2".parse().expect("AAAA")]),
+        })
+    }
+}
+
+fn check_rotation_before_recording(qtype: u16, change_owner: bool) {
+    use crate::dns_egress::SecondarySource;
+    use std::num::NonZeroU32;
+
+    let authority = applied();
+    let changed = Arc::new(AtomicBool::new(false));
+    let link_changed = Arc::clone(&changed);
+    let called = Arc::new(AtomicBool::new(false));
+    let cache = Arc::new(RecordingSink::default());
+    let mut listener = managed_listener(
+        ManagedOracle {
+            authority: authority.clone(),
+            users: &[ALICE, BOB],
+            rule_host: true,
+            replace_on_classification: false,
+        },
+        Arc::new(ManagedReconcile {
+            replacement: None,
+            called: Arc::clone(&called),
+        }),
+        "192.0.2.1:53".parse().expect("unused primary"),
+    )
+    .with_ipv6_disposition(Arc::new(|| {
+        Some(crate::enforcement_planner::Ipv6Guard::FiltersAndRoutes)
+    }))
+    .with_managed_source(move |_| {
+        Some(SecondarySource {
+            address: Ipv4Addr::LOCALHOST,
+            interface_index: if !change_owner && link_changed.load(Ordering::SeqCst) {
+                NonZeroU32::new(2).expect("replacement link")
+            } else {
+                NonZeroU32::MIN
+            },
+        })
+    });
+    listener.upstream = Arc::new(RotatingAnswer {
+        authority,
+        change_owner,
+        changed: Arc::clone(&changed),
+    });
+    listener.sink = cache.clone();
+    let request = query("managed-rotation.example", qtype);
+    let response = listener
+        .answer_bytes(&request, Transport::Udp)
+        .expect("DNS response");
+    assert!(changed.load(Ordering::SeqCst), "upstream answered");
+    assert_eq!(&response[6..8], &[0, 0], "no address from an old path");
+    assert!(
+        cache.0.lock().expect("cache").is_empty(),
+        "old answer was recorded"
+    );
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "old answer triggered enforcement"
+    );
+
+    listener.upstream = Arc::new(Upstream(Ok(if qtype == QTYPE_A {
+        resolved(&[Ipv4Addr::new(100, 64, 0, 161)])
+    } else {
+        resolved6(&["2001:4860::3".parse().expect("new AAAA")])
+    })));
+    let retry = listener
+        .answer_bytes(&request, Transport::Tcp)
+        .expect("current answer");
+    assert_eq!(&retry[6..8], &[0, 1], "the fresh request can proceed");
+    assert_eq!(cache.0.lock().expect("cache").len(), 1);
+    assert!(called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn managed_rotation_a_owner_changed_before_cache() {
+    check_rotation_before_recording(QTYPE_A, true);
+}
+
+#[test]
+fn managed_rotation_aaaa_owner_changed_before_cache() {
+    check_rotation_before_recording(QTYPE_AAAA, true);
+}
+
+#[test]
+fn managed_rotation_a_secondary_changed_before_cache() {
+    check_rotation_before_recording(QTYPE_A, false);
+}
+
+#[test]
+fn managed_rotation_aaaa_secondary_changed_before_cache() {
+    check_rotation_before_recording(QTYPE_AAAA, false);
+}
+
+#[test]
+fn managed_rotation_owner_changed_while_reading_cached_candidates() {
+    struct SwitchingCache(ManagedDnsAuthority, RecordingSink);
+    impl FactSink for SwitchingCache {
+        fn cached_routable_ips(&self, _: &str) -> Vec<Ipv4Addr> {
+            self.0.publish_for_test(BOB, &[ALICE, BOB]);
+            Vec::new()
+        }
+
+        fn record(&self, hostname: &str, resolved: &ResolvedAddresses) {
+            self.1.record(hostname, resolved);
+        }
+    }
+
+    let authority = applied();
+    let called = Arc::new(AtomicBool::new(false));
+    let cache = Arc::new(SwitchingCache(authority.clone(), RecordingSink::default()));
+    let mut listener = managed_listener(
+        ManagedOracle {
+            authority,
+            users: &[ALICE, BOB],
+            rule_host: true,
+            replace_on_classification: false,
+        },
+        Arc::new(ManagedReconcile {
+            replacement: None,
+            called: Arc::clone(&called),
+        }),
+        "192.0.2.1:53".parse().expect("unused primary"),
+    );
+    listener.sink = cache.clone();
+    let response = listener
+        .answer_bytes(&query("managed-rotation.example", QTYPE_A), Transport::Udp)
+        .expect("DNS response");
+    assert_managed_servfail(&response);
+    assert!(
+        cache.1 .0.lock().expect("cache").is_empty(),
+        "old answer was recorded after the cache lookup"
+    );
+    assert!(!called.load(Ordering::SeqCst));
+}
+
 #[test]
 fn managed_listener_never_returns_an_unparseable_positive_a() {
     let listener = managed_listener(

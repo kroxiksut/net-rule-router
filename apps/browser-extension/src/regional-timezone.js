@@ -4,8 +4,8 @@ const prefix = 'nrr-regional-timezone-';
 const owned = script => script.id.startsWith(prefix);
 export const MAX_ZONE_AGE = 70000;
 
-// Scripting accepts file paths only. Ten ordered, position-specific files
-// carry an absolute expiry in seconds, even if the background is asleep.
+// Scripting accepts file paths only. Regional decisions carry ten digits
+// (seconds), temporary site overrides thirteen (milliseconds).
 export function leaseFile(position, digit) {
   return `regional/expiry-${position}-${digit}.js`;
 }
@@ -13,20 +13,20 @@ export function leaseFile(position, digit) {
 export function appendExpiryDigit(position, digit) {
   const key = Symbol.for('netrulerouter.timezone.expiry');
   if (position === 0) {
-    Object.defineProperty(globalThis, key, { value: { count: 0, seconds: 0 }, configurable: true });
+    Object.defineProperty(globalThis, key, { value: { count: 0, value: 0 }, configurable: true });
   }
   const lease = globalThis[key];
   if (lease?.count !== position) return;
-  lease.seconds = lease.seconds * 10 + digit;
+  lease.value = lease.value * 10 + digit;
   lease.count++;
 }
 
-export function applyBeforeExpiry(apply, timezone, maxAge, extended = false) {
+export function applyBeforeExpiry(apply, timezone, maxAge, extended = false, milliseconds = false) {
   const key = Symbol.for('netrulerouter.timezone.expiry');
   const lease = globalThis[key];
   delete globalThis[key];
-  if (lease?.count !== 10 || location.hostname.endsWith('.')) return;
-  const remaining = lease.seconds * 1000 - Date.now();
+  if (lease?.count !== (milliseconds ? 13 : 10) || location.hostname.endsWith('.')) return;
+  const remaining = lease.value * (milliseconds ? 1 : 1000) - Date.now();
   if (remaining > 0 && remaining <= maxAge) apply(timezone, extended);
 }
 
@@ -43,11 +43,16 @@ function groupsFor(assignments, exceptions) {
     if (!levels.has(level)) levels.set(level, []);
     levels.get(level).push(rule);
   }
-  function add(level, matches) {
-    if (matches.length) groups.push({ id: prefix + level, matches, excludeMatches: [...excluded] });
+  function add(level, matches, decisionUntil) {
+    if (matches.length) groups.push({ id: prefix + level, matches, excludeMatches: [...excluded], decisionUntil });
   }
   for (const [level, rules] of [...levels].sort(([a], [b]) => b - a)) {
-    add(level, rules.filter(rule => rule.role === 'secondary').map(pattern));
+    const secondary = rules.filter(rule => rule.role === 'secondary');
+    add(level, secondary.filter(rule => !rule.decisionUntil).map(pattern));
+    const temporary = secondary.filter(rule => rule.decisionUntil);
+    if (temporary.length) {
+      add('decisions', temporary.map(pattern), Math.min(...temporary.map(rule => rule.decisionUntil)));
+    }
     for (const rule of rules) excluded.add(pattern(rule));
   }
   if (assignments.defaultRoute === 'secondary' && !assignments.exactOnly) add(0, ['*://*/*']);
@@ -93,17 +98,21 @@ export async function registerRegionalZone(scripts, registrations, plan, file, c
   const exceptions = registrations.filter(script => script.id.startsWith('nrr-timezone-'))
     .flatMap(script => script.matches ?? []);
   for (const host of plan.exceptions ?? []) exceptions.push(`*://${host}/*`);
-  const js = [...expiry].map((digit, position) => leaseFile(position, digit));
-  js.push('regional/' + file);
-  const desired = groupsFor(plan.assignments, exceptions).map(scope => ({
-    ...scope, js, allFrames: plan.extendedTimezone === true, world: 'MAIN', runAt: 'document_start', persistAcrossSessions: false,
-  }));
+  const desired = [];
+  for (const { decisionUntil, ...scope } of groupsFor(plan.assignments, exceptions)) {
+    const end = decisionUntil ? Math.min(until, Math.floor(decisionUntil / 1000)) : until;
+    if (end * 1000 <= Date.now()) continue;
+    const js = [...String(end).padStart(10, '0')].map((digit, position) => leaseFile(position, digit));
+    js.push('regional/' + file);
+    desired.push({ ...scope, js, allFrames: plan.extendedTimezone === true, world: 'MAIN',
+      runAt: 'document_start', persistAcrossSessions: false });
+  }
   if (!desired.length) {
     await remove(scripts, registrations);
     return false;
   }
   try {
-    await Promise.all(js.map(checkFile));
+    await Promise.all([...new Set(desired.flatMap(script => script.js))].map(checkFile));
     if (desired.length === current.size && desired.every(item => sameScope(current.get(item.id), item))) {
       if (desired.every(item => sameScript(current.get(item.id), item))) return true;
       await scripts.update(desired);

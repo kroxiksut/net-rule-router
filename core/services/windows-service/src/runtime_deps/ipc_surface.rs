@@ -9,6 +9,8 @@
 
 use super::*;
 
+mod managed_activation_preflight;
+
 /// Everything the handler surface reads.
 pub(super) struct IpcSurfaceInputs<'a> {
     pub artifacts: &'a BootstrapArtifacts,
@@ -577,9 +579,12 @@ pub(super) fn build(inputs: IpcSurfaceInputs<'_>) -> IpcSurface {
         .with_state_schema_version(state_schema_version)
         .with_browser_policy_state(Arc::clone(conn))
         .with_managed_policy_requests(Arc::clone(conn))
-        .with_managed_owner_selection(
+        .with_managed_owner_selection_and_preflight(
             activation_coordinator.clone(),
             Arc::new(nrr_platform_windows::managed_owner::WindowsManagedOwnerVerifier),
+            Some(managed_activation_preflight::observer(
+                per_sid_orchestrator.as_ref().map(Arc::downgrade),
+            )),
         )
         // Hand a finished archive to the user who asked for it. The service
         // tree is closed to ordinary accounts, so without this the export is a

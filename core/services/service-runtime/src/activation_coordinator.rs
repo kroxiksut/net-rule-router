@@ -125,6 +125,7 @@ pub struct ActivationCoordinator {
     served_sids: Option<crate::per_sid_orchestrator::ServedSidsFn>,
     activation_gate: gate::ActivationGate,
     managed_policy_gate: gate::ActivationGate,
+    enforcement_writes: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
     managed_dns: crate::managed_policy_transition::ManagedDnsAuthority,
     activation_wait: std::time::Duration,
 }
@@ -198,6 +199,7 @@ impl ActivationCoordinator {
             served_sids: None,
             activation_gate: gate::ActivationGate::default(),
             managed_policy_gate: gate::ActivationGate::default(),
+            enforcement_writes: Arc::default(),
             managed_dns: crate::managed_policy_transition::ManagedDnsAuthority::default(),
             activation_wait: gate::ACTIVATION_GATE_WAIT,
         }
@@ -209,6 +211,15 @@ impl ActivationCoordinator {
     ) -> Option<crate::managed_policy_transition::ManagedDnsAuthority> {
         self.uses_managed_policy_state(connection)
             .then(|| self.managed_dns.clone())
+    }
+
+    #[must_use]
+    pub fn with_enforcement_write_gate(
+        mut self,
+        gate: Arc<crate::enforcement_write_gate::EnforcementWriteGate>,
+    ) -> Self {
+        self.enforcement_writes = gate;
+        self
     }
 
     pub(crate) fn uses_managed_policy_state(&self, connection: &Arc<Mutex<Connection>>) -> bool {
@@ -303,12 +314,11 @@ impl ActivationCoordinator {
         let Some(_activation) = self.activation_gate.enter(self.activation_wait) else {
             return Ok(TransitionOutcome::Busy);
         };
-        let _pause = pause
-            .guard_managed_mode_readiness()
-            .map_err(|error| TransitionError::Precondition(error.to_string()))?;
-        crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
-            .with_dns(self.managed_dns.clone())
-            .change(administrator, expected, next, now_ms)
+        self.with_managed_enforcement(Some((expected, next)), pause, |dns| {
+            crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+                .with_dns(dns)
+                .change(administrator, expected, next, now_ms)
+        })
     }
 
     /// Startup recovery uses the same writer gates. A pending journal alone
@@ -322,19 +332,95 @@ impl ActivationCoordinator {
         crate::managed_policy_transition::TransitionOutcome,
         crate::managed_policy_transition::TransitionError,
     > {
-        use crate::managed_policy_transition::{TransitionError, TransitionOutcome};
+        use crate::managed_policy_transition::TransitionOutcome;
         let Ok(_policy_write) = self.begin_managed_policy_write() else {
             return Ok(TransitionOutcome::Busy);
         };
         let Some(_activation) = self.activation_gate.enter(self.activation_wait) else {
             return Ok(TransitionOutcome::Busy);
         };
-        let _pause = pause
-            .guard_managed_mode_readiness()
-            .map_err(|error| TransitionError::Precondition(error.to_string()))?;
-        crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
-            .with_dns(self.managed_dns.clone())
-            .recover(now_ms)
+        self.with_managed_enforcement(None, pause, |dns| {
+            crate::managed_policy_transition::ManagedTransitionCoordinator::new(&self.conn, port)
+                .with_dns(dns)
+                .recover(now_ms)
+        })
+    }
+
+    fn with_managed_enforcement(
+        &self,
+        requested_change: Option<(&ManagedPolicySnapshot, &ManagedPolicyConfiguration)>,
+        pause: &crate::routing_pause::RoutingPauseCoordinator,
+        execute: impl FnOnce(
+            crate::managed_policy_transition::ManagedDnsAuthority,
+        ) -> Result<
+            crate::managed_policy_transition::TransitionOutcome,
+            crate::managed_policy_transition::TransitionError,
+        >,
+    ) -> Result<
+        crate::managed_policy_transition::TransitionOutcome,
+        crate::managed_policy_transition::TransitionError,
+    > {
+        use crate::enforcement_write_gate::WriteAdmissionError;
+        use crate::managed_policy_transition::{TransitionError, TransitionOutcome};
+
+        let writer = match self.enforcement_writes.try_managed() {
+            Ok(writer) => writer,
+            Err(WriteAdmissionError::Busy) => return Ok(TransitionOutcome::Busy),
+            Err(error) => return Err(TransitionError::Precondition(error.to_string())),
+        };
+        let was_held = writer.was_held();
+        let readiness = pause.guard_managed_mode_readiness();
+        if let (Ok(_), Some((expected, next))) = (&readiness, requested_change.filter(|_| was_held))
+        {
+            self.managed_dns.hold();
+            let (current, pending) =
+                crate::managed_policy_authority::load_for_status(&lock_state(&self.conn))
+                    .map_err(TransitionError::Journal)?;
+            return if pending.is_none() && &current == expected && current.configuration() == next {
+                Ok(TransitionOutcome::Unchanged)
+            } else {
+                Err(TransitionError::Precondition(
+                    WriteAdmissionError::RecoveryRequired.to_string(),
+                ))
+            };
+        }
+        let staged_dns = self.managed_dns.defer_publication();
+        let outcome = match &readiness {
+            Ok(_) => execute(staged_dns.clone()),
+            Err(error) => Err(TransitionError::Precondition(error.to_string())),
+        };
+        let changed = matches!(
+            &outcome,
+            Ok(TransitionOutcome::Applied | TransitionOutcome::Recovered)
+        ) || (was_held && matches!(&outcome, Ok(TransitionOutcome::Stable)));
+        let confirmed = changed || matches!(&outcome, Ok(TransitionOutcome::Stable));
+        let conn = lock_state(&self.conn);
+        let final_check = crate::managed_policy_authority::load_for_status(&conn)
+            .map_err(TransitionError::Journal)
+            .and_then(|(current, pending)| {
+                if pending.is_some() {
+                    return Err(TransitionError::JournalChanged);
+                }
+                if confirmed {
+                    if !staged_dns.publish_verified(&current) {
+                        return Err(TransitionError::JournalChanged);
+                    }
+                } else if was_held || (requested_change.is_none() && current.enabled()) {
+                    // A stable journal cannot replace failed restart attestation.
+                    return Err(TransitionError::Precondition(
+                        WriteAdmissionError::RecoveryRequired.to_string(),
+                    ));
+                }
+                Ok(())
+            });
+        if final_check.is_err() {
+            self.managed_dns.hold();
+        }
+        writer.complete(final_check.is_ok(), changed);
+        if confirmed || matches!(&outcome, Ok(TransitionOutcome::Unchanged)) {
+            final_check?;
+        }
+        outcome
     }
 
     pub(crate) fn managed_policy_configuration(

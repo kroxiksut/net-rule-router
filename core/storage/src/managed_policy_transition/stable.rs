@@ -100,6 +100,32 @@ pub(super) fn persist(conn: &Connection, attempt: &ManagedPolicyTransition) -> S
 }
 
 impl ManagedPolicyTransitionRepository<'_> {
+    /// Pin the exact enabled generation while a short, synchronous restore runs.
+    /// The callback must not re-enter this connection or start another writer.
+    pub fn with_stable_restart_pin<T>(
+        &self,
+        expected: &ManagedPolicySnapshot,
+        manifest: &ManagedTransitionManifest,
+        restore: impl FnOnce() -> T,
+    ) -> StorageResult<T> {
+        if !expected.enabled() {
+            return Err(invalid("managed restart target does not match"));
+        }
+        let tx = self.begin_write()?;
+        if Self::read_stable_manifest(&tx, expected)?.as_ref() != Some(manifest) {
+            return Err(invalid("managed restart target does not match"));
+        }
+        let result = restore();
+        if tx.is_autocommit()
+            || Self::read_stable_manifest(&tx, expected)?.as_ref() != Some(manifest)
+        {
+            return Err(invalid("managed restart target changed during restore"));
+        }
+        // The pin never persists writes, including accidental writes by the callback.
+        tx.rollback().map_err(sql_error)?;
+        Ok(result)
+    }
+
     /// Return the comparison target for this exact stable pointer. A legacy
     /// installation can lack a plan. Never synthesize one from current settings.
     pub fn stable_manifest(
@@ -108,12 +134,21 @@ impl ManagedPolicyTransitionRepository<'_> {
     ) -> StorageResult<Option<ManagedTransitionManifest>> {
         let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Deferred)
             .map_err(sql_error)?;
-        if Self::read(&tx)?.is_some() || ManagedPolicyRepository::new(&tx).get()? != *expected {
+        let manifest = Self::read_stable_manifest(&tx, expected)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(manifest)
+    }
+
+    fn read_stable_manifest(
+        conn: &Connection,
+        expected: &ManagedPolicySnapshot,
+    ) -> StorageResult<Option<ManagedTransitionManifest>> {
+        if Self::read(conn)?.is_some() || ManagedPolicyRepository::new(conn).get()? != *expected {
             return Err(invalid(
                 "managed policy is no longer stable at the requested revision",
             ));
         }
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT stable_manifest, stable_hash FROM managed_policy_configuration WHERE id = 1"
         ).map_err(sql_error)?;
         let mut rows = stmt.query([]).map_err(sql_error)?;

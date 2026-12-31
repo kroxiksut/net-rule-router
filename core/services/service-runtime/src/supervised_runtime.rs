@@ -320,6 +320,9 @@ pub struct SupervisedRuntimeDeps {
     /// honest state for a host where no enforcement path is wired — the daemon
     /// then serves IPC and diagnostics without pretending to enforce.
     pub principal_enforcement: Option<Arc<crate::principal_enforcement::PrincipalEnforcementCycle>>,
+    /// Where filter enforcement is separate from the principal cycle, the
+    /// first pass must answer before this service can advertise readiness.
+    pub startup_filter_pass: Option<StartupFilterPass>,
     /// Traffic counter — sampler + role/settings resolvers driving the
     /// `traffic-sample-tick`. `None` skips the task (traffic DB unavailable /
     /// degraded boot).
@@ -503,6 +506,46 @@ pub struct SupervisedRuntimeDeps {
 
 /// A cheap, idempotent "recompute the active user's routes now" callback.
 pub type RouteRecomputeHook = Arc<dyn Fn() + Send + Sync>;
+
+/// One first pass, with an explicit failure independent of periodic retries.
+pub type StartupFilterPass = Box<dyn FnOnce() -> Result<(), String> + Send + Sync>;
+
+/// Keep the writer on the service thread. An abandoned writer can rearm
+/// filters during teardown. Only the progress reporter runs alongside it.
+fn finish_startup_filters(
+    controller: &dyn ServiceController,
+    liveness: &Arc<crate::task_liveness::TaskLiveness>,
+    pass: StartupFilterPass,
+) -> Result<(), String> {
+    const LIMIT: Duration = crate::task_liveness::DEFAULT_TICK_DEADLINE;
+    let watch = liveness.tick_watch(ServiceTaskKind::RouteReconcileSafety, "startup", LIMIT);
+    let _tick = watch.tick();
+    let start = Instant::now();
+    std::thread::scope(|scope| -> Result<(), String> {
+        let (done, receiver) = std::sync::mpsc::channel::<()>();
+        let reporter = std::thread::Builder::new()
+            .name("nrr-start-progress".into())
+            .spawn_scoped(scope, move || {
+                while matches!(
+                    receiver.recv_timeout(Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) && start.elapsed() < LIMIT
+                {
+                    controller.report(ServiceRuntimeState::Starting);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass));
+        drop(done);
+        reporter
+            .join()
+            .map_err(|_| "startup progress reporter panicked")?;
+        if start.elapsed() >= LIMIT {
+            return Err("startup filter pass exceeded its deadline".into());
+        }
+        result.map_err(|_| "startup filter pass panicked")?
+    })
+}
 
 /// Told the interface indexes of adapters that stopped carrying traffic.
 pub type LinkGoneHook = Arc<dyn Fn(&[u32]) + Send + Sync>;
@@ -785,6 +828,22 @@ pub fn run_supervised_runtime(
             Arc::clone(&health),
             Arc::clone(&liveness),
         );
+    } else if let Some(reason) = deps
+        .startup_filter_pass
+        .take()
+        .and_then(|pass| finish_startup_filters(controller, &liveness, pass).err())
+    {
+        // The failed start owns its observers and DNS redirect, but must
+        // leave inherited routes and guards for recovery by the next pass.
+        tracing::error!(target: "nrr::lifecycle", %reason, "startup filter pass failed");
+        health.record(
+            HealthComponent::Apply,
+            ServiceHealthSeverity::Blocking,
+            reason,
+        );
+        deps.route_teardown_hook = None;
+        controller.startup_failed();
+        stop.request_stop();
     } else {
         // Mode B (live re-arm): arm the local DNS resolver to the persisted boot
         // mode BEFORE the IPC accept loop comes up, so a `set(enforcement_mode)`

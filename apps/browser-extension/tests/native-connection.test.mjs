@@ -244,6 +244,18 @@ test('an underscore in one NRR rule must not discard other browser assignments',
   }
 });
 
+test('mixed decisions must align with the same revision and cannot disagree about one name', () => {
+  const sites = { revision: 'r1', omitted: 1, primary: [],
+    secondary: [{ kind: 'exact', host: 'a.example' }, { kind: 'suffix', host: 'a.example' }],
+    secondary_decisions: ['secondary', 'secondary'] };
+  const read = change => readSecondaryPolicy({ version: 1, channel: 'secondary', language: { state: 'unknown' },
+    timezone: { state: 'unknown' }, site_rules: { ...sites, ...change } }).siteRules;
+  assert.deepEqual(read({}).secondaryDecisions, sites.secondary_decisions);
+  for (const change of [{ revision: null }, { explicit_domains: true }, { default_route: 'primary' },
+    { secondary_decisions: ['secondary'] }, { secondary_decisions: ['secondary', 'primary'] },
+    { secondary_decisions: ['other', 'other'] }]) assert.equal(read(change), undefined);
+});
+
 test('the browser accepts bounded rule summaries for both connections without exposing other fields', () => {
   const report = {
     version: 1, channel: 'secondary',

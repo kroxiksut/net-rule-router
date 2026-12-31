@@ -65,6 +65,51 @@ fn may_send(
 }
 
 #[test]
+fn cold_ipv6_bootstrap_preserves_reconnect_without_opening_primary_to_a_pinned_app() {
+    use crate::enforcement_planner::Ipv6Guard;
+
+    let server = "2001:db8:5252:33::53".parse().expect("server");
+    let lan = "2001:db8:5252:31::".parse().expect("LAN");
+    let mut escaped = Vec::new();
+    for (mode, policy) in [
+        ("sites", snap_block("Wi-Fi", "TAP")),
+        ("everything", snap_block_mode_b("Wi-Fi", "TAP")),
+    ] {
+        let filters = filters_with_links(
+            policy,
+            None,
+            secondary_app_book(),
+            Arc::new(crate::app_observation_lookup::AppObservationStore::new()),
+            Ipv6Guard::FiltersAndRoutes,
+            crate::killswitch_codegen::FailClosedExemptions {
+                bootstrap_server_ips_v6: vec![server],
+                local_subnets_v6: vec![(lan, 64)],
+                ..Default::default()
+            },
+        );
+        for protocol in [17, 6] {
+            let allowed = |app, ip| may_send(&filters, app, IpAddr::V6(ip), protocol, PRIMARY_LUID);
+            assert!(allowed(r"C:\Apps\vpn.exe", server), "VPN reconnect cut");
+            assert!(allowed(
+                PINNED_APP,
+                "2001:db8:5252:31::1".parse().expect("router")
+            ));
+            assert!(!allowed(
+                PINNED_APP,
+                "2001:db8:5252:33::52".parse().expect("peer")
+            ));
+            if allowed(PINNED_APP, server) {
+                escaped.push((mode, protocol));
+            }
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "IPv6 bootstrap /128 opened Primary to a pinned app: {escaped:?}"
+    );
+}
+
+#[test]
 fn strict_withdrawn_shared_ip_cannot_escape_to_primary() {
     use crate::enforcement_planner::Ipv6Guard;
 

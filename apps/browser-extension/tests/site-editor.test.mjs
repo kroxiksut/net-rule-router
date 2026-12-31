@@ -1,10 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { attachLanguageControls } from './options-dom.mjs';
 import * as sites from '../src/ui/site-list.js';
 import { decideSiteRegion } from '../src/site-region.js';
 
 const host = 'shop.example.org';
+
+test('time zone help names the selection for keeping the saved zone instead of suggesting a blank manual value', async () => {
+  for (const locale of ['en', 'ru']) {
+    const messages = JSON.parse(await readFile(new URL(`../src/_locales/${locale}/messages.json`, import.meta.url)));
+    assert.ok(messages.temporary_site_keep_timezone.message.includes(messages.temporary_site_keep_timezone_short.message));
+    assert.ok(messages.site_timezone_input_help.message.includes(messages.editor_reset_timezone.message));
+  }
+});
+
+test('the time zone selector cannot present the language actions in either locale', async () => {
+  const html = await readFile(new URL('../src/ui/options.html', import.meta.url), 'utf8');
+  const select = html.split('<select id="site-timezone-mode">')[1].split('</select>')[0];
+  for (const locale of ['en', 'ru']) {
+    const messages = JSON.parse(await readFile(new URL(`../src/_locales/${locale}/messages.json`, import.meta.url)));
+    for (const mode of ['inherit', 'manual']) {
+      const key = select.split(`value="${mode}"`)[1].match(/data-i18n="([^"]+)"/u)[1];
+      assert.match(messages[key].message, locale === 'ru' ? /пояс/iu : /time zone/iu);
+    }
+  }
+});
 const rules = {
   revision: 'v1', omitted: 0, defaultRoute: 'primary',
   primary: [{ kind: 'exact', host: 'login.example.org' }],
@@ -84,12 +105,17 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   const state = { revision: 3, pending: false, regionalEnabled: true,
     global: { languageMode: 'system', language: 'en' }, webRtc: { enabled: true, owned: true },
     profiles: [{ host, languageMode: 'inherit', includeSubdomains: false, timezone: 'Asia/Tokyo' }] };
-  t.mock.method(globalThis, 'setInterval', () => 1);
+  let poll;
+  t.mock.method(globalThis, 'setInterval', (callback, ms) => {
+    if (ms === 3000) poll = callback;
+    return 1;
+  });
   globalThis.document = {
     documentElement: { dataset: {} }, body: { dataset: { title: 'options_title' } },
     getElementById: node, querySelector: node, querySelectorAll: () => [], createElement: element, addEventListener(type, fn) { pageEvents[type] = fn; },
   };
   globalThis.location = { hash: '#site-profiles?host=' + host };
+  globalThis.window = { addEventListener(type, fn) { pageEvents[type] = fn; } };
   globalThis.localStorage = { getItem: () => null };
   globalThis.browser = {
     i18n: { getMessage: (key, value) => value ? key + ' ' + value : key, getUILanguage: () => 'en' },
@@ -116,7 +142,7 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     } },
   };
   t.after(() => {
-    for (const key of ['browser', 'document', 'location', 'localStorage', 'confirm']) delete globalThis[key];
+    for (const key of ['browser', 'document', 'window', 'location', 'localStorage', 'confirm']) delete globalThis[key];
   });
   await import('../src/ui/options.js');
   await new Promise(resolve => setImmediate(resolve));
@@ -141,6 +167,20 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   const description = () => row().children[0].children.map(item => item.textContent);
   const edit = () => row().children[1].events.click();
   const cancel = () => { if (!form.hidden) node('cancel-profile').events.click(); };
+  await t.test('changing the same options tab hash opens the temporary editor without losing an existing draft', async () => {
+    const target = 'held.example.org';
+    globalThis.location.hash = '#site-profiles?host=' + target + '&temporary=1';
+    pageEvents.hashchange?.();
+    assert.equal(form.hidden, false);
+    assert.equal(form.elements.host.value, target);
+    assert.equal(node('site-duration').value, '15');
+    node('site-timezone-value').value = 'Europe/Paris';
+    globalThis.location.hash = '#site-profiles?host=another.example.org';
+    pageEvents.hashchange?.();
+    assert.equal(form.elements.host.value, target);
+    assert.equal(node('site-timezone-value').value, 'Europe/Paris');
+  });
+  cancel();
   await t.test('an existing all-sites grant does not prompt again for a local exception', async () => {
     allSitesAllowed = true;
     pageEvents.added({ origins: ['*://*/*'] });
@@ -193,6 +233,21 @@ test('a popup link opens the saved time zone and saving both fields never drops 
   await t.test('a wildcard language never makes the zone look inherited by subdomains', () => {
     assert.ok(description().some(line => line.includes('list_manual') && line.includes('list_subdomains')));
     assert.ok(description().some(line => line.includes('Asia/Tokyo') && line.includes('list_exact')));
+  });
+  await t.test('saving a temporary time zone requests only the exact host and retains the permanent language', async () => {
+    grants.length = mutations.length = 0;
+    edit();
+    const duration = node('site-duration');
+    duration.value = '60';
+    duration.events.change();
+    form.elements.languageMode.value = 'inherit';
+    node('site-timezone-value').value = 'Europe/Paris';
+    await form.events.submit({ preventDefault() {} });
+    assert.deepEqual(grants, [{ origins: [`*://${host}/*`] }]);
+    assert.deepEqual(mutations, [{ type: 'setTemporarySiteException', host, durationMinutes: 60,
+      timezone: 'Europe/Paris', baseRevision: 3, confirmed: true }]);
+    assert.deepEqual(state.profiles, [{ host, languageMode: 'manual', language: 'ja',
+      includeSubdomains: true, timezone: 'Asia/Tokyo' }]);
   });
   await t.test('cancelling removal of all settings leaves the record and the draft intact', async () => {
     mutations.length = 0;
@@ -437,6 +492,19 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     assert.equal(node('notice').textContent, 'error_permission_denied');
     assert.deepEqual(mutations, []);
   });
+  await t.test('restoring inheritance from the site list removes a browser time zone even without a city', async () => {
+    globalThis.confirm = () => true;
+    mutations.length = grants.length = 0;
+    state.profiles = [{ host, languageMode: 'inherit', includeSubdomains: false, timezoneMode: 'system' }];
+    registrations.registeredHosts = [];
+    registrations.systemHosts = [host];
+    node('profile-filter').value = 'local';
+    pageEvents.visibilitychange();
+    await new Promise(resolve => setImmediate(resolve));
+    await row().children[2].events.click();
+    assert.deepEqual(mutations, [{ type: 'deleteSiteOverrides', host, baseRevision: state.revision, confirmed: true }]);
+    assert.deepEqual(grants, []);
+  });
   await t.test('a failed zone removal stays visible and can be retried after the profile disappeared', async () => {
     globalThis.confirm = () => true;
     mutations.length = 0;
@@ -451,6 +519,98 @@ test('a popup link opens the saved time zone and saving both fields never drops 
     await row().children[2].events.click();
     assert.equal(mutations[0]?.type, 'deleteSiteOverrides');
     assert.equal(mutations[0]?.host, host);
+    assert.deepEqual(grants, []);
+  });
+  async function expiryFixture(t, other) {
+    const { runtime } = browser;
+    const send = runtime.sendMessage;
+    t.after(() => { cancel(); runtime.sendMessage = send; });
+    const start = Date.UTC(2026, 11, 30, 12);
+    let now = start;
+    t.mock.method(Date, 'now', () => now);
+    const next = { ...state, revision: state.revision + 1, regionalEnabled: false, pending: false,
+      pendingWebRtc: false, pendingTimezones: [], profiles: [{ host, languageMode: 'manual', language: 'ja',
+        includeSubdomains: false, timezone: 'Asia/Tokyo' }],
+      temporarySiteExceptions: [{ host: other, startedAt: start, expiresAt: start + 900000, timezone: 'Europe/Berlin' }] };
+    runtime.sendMessage = async message => {
+      if (message.type === 'getIntegration') return { ok: true, integration: 'disconnected' };
+      if (message.type === 'getState') return { ok: true, integration: 'disconnected',
+        state: structuredClone(next), capabilities: { webRtc: true }, localTimezones: { available: true, registeredHosts: [host] } };
+      return send(message);
+    };
+    node('profile-filter').value = 'local';
+    await node('global-form').events.submit({ preventDefault() {} });
+    grants.length = mutations.length = 0;
+    const temporaryVisible = () => node('profile-list').children.some(item =>
+      item.children.some(button => button.textContent === 'temporary_site_end'));
+    assert.ok(temporaryVisible());
+    edit();
+    node('site-timezone-value').value = 'Europe/Paris';
+    node('global-language').value = 'unsaved';
+    return async (change, visibility = false) => {
+      now += 900001;
+      delete next.temporarySiteExceptions;
+      next.revision++;
+      change?.(next);
+      if (visibility) pageEvents.visibilitychange();
+      else await poll();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(node('site-timezone-value').value, 'Europe/Paris');
+      assert.equal(node('global-language').value, 'unsaved');
+      assert.deepEqual(grants, []);
+      assert.deepEqual(mutations, []);
+      return { next, temporaryVisible };
+    };
+  }
+  await t.test('an offline visible list drops an expired row without invalidating an unrelated draft', async t => {
+    const expire = await expiryFixture(t, 'elsewhere.example.org');
+    const { next, temporaryVisible } = await expire();
+    assert.equal(temporaryVisible(), false);
+    await form.events.submit({ preventDefault() {} });
+    assert.equal(mutations[0]?.type, 'saveProfile');
+    assert.equal(mutations[0].baseRevision, next.revision);
+    assert.equal(mutations[0].profile.timezone, 'Europe/Paris');
+  });
+  await t.test('coming back to a visible editor drops an expired row without adopting concurrent profile edits', async t => {
+    const expire = await expiryFixture(t, 'elsewhere.example.org');
+    const { temporaryVisible } = await expire(next => { next.profiles[0].language = 'de'; }, true);
+    assert.equal(temporaryVisible(), false);
+    await form.events.submit({ preventDefault() {} });
+    assert.equal(node('notice').textContent, 'error_conflict');
+    assert.deepEqual(mutations, []);
+    assert.deepEqual(grants, []);
+  });
+  await t.test('expiry on the edited site cannot silently renew an old exception', async t => {
+    const expire = await expiryFixture(t, host);
+    const { temporaryVisible } = await expire();
+    assert.equal(temporaryVisible(), false);
+    await form.events.submit({ preventDefault() {} });
+    assert.equal(node('notice').textContent, 'error_conflict');
+    assert.deepEqual(mutations, []);
+    assert.deepEqual(grants, []);
+  });
+  await t.test('returning to the list shows a browser time zone saved in a second options tab', async t => {
+    cancel();
+    const send = browser.runtime.sendMessage;
+    t.after(() => { cancel(); browser.runtime.sendMessage = send; });
+    const next = { ...state, revision: state.revision + 10, pendingTimezones: [], profiles: [] };
+    browser.runtime.sendMessage = async message => message.type === 'getState'
+      ? { ok: true, integration: 'disconnected', state: structuredClone(next), capabilities: { webRtc: true },
+        localTimezones: { available: true, registeredHosts: [], systemHosts: [host] } }
+      : send(message);
+    await node('global-form').events.submit({ preventDefault() {} });
+    mutations.length = grants.length = 0;
+    node('profile-filter').value = 'local';
+    node('global-language').value = 'unsaved';
+    next.revision++;
+    next.profiles = [{ host, languageMode: 'inherit', includeSubdomains: false, timezoneMode: 'system' }];
+    pageEvents.visibilitychange();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(row(), 'the site saved in another tab is missing');
+    edit();
+    assert.equal(node('site-timezone-mode').value, 'system');
+    assert.equal(node('global-language').value, 'unsaved');
+    assert.deepEqual(mutations, []);
     assert.deepEqual(grants, []);
   });
 });

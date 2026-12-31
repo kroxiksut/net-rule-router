@@ -769,6 +769,102 @@ mod tests {
         .expect("manifest")
     }
 
+    fn stable_restart_target(
+        conn: &Connection,
+    ) -> (ManagedPolicySnapshot, ManagedTransitionManifest) {
+        let journal = ManagedPolicyTransitionRepository::new(conn);
+        let before = ManagedPolicyRepository::new(conn).get().expect("before");
+        let BeginManagedPolicyTransition::Prepared(record) = journal
+            .prepare_bound(
+                &UserPrincipal::from_linux_uid(0),
+                &before,
+                &enabled(1001),
+                &manifest(),
+                [7; 32],
+                10,
+            )
+            .expect("prepare")
+        else {
+            panic!("expected prepared transition")
+        };
+        assert!(journal.mark_guarded(record.id, 11).expect("guard"));
+        assert!(journal.begin_apply(record.id, 12).expect("apply"));
+        assert!(journal.mark_verified(record.id, 13).expect("verify"));
+        assert!(journal.commit(record.id, 14).expect("commit"));
+        assert!(journal.finish(record.id).expect("retire"));
+        let pinned = journal
+            .stable_manifest(&record.proposed)
+            .expect("stable read")
+            .expect("retained plan");
+        (record.proposed, pinned)
+    }
+
+    #[test]
+    fn managed_restart_pin_blocks_other_writers_until_restore_returns() {
+        let (dir, conn) = migrated();
+        let (expected, pinned) = stable_restart_target(&conn);
+        let other = open_connection(&dir.path().join("state.db")).expect("second connection");
+        other
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let blocked = journal
+            .with_stable_restart_pin(&expected, &pinned, || {
+                matches!(
+                    Transaction::new_unchecked(&other, TransactionBehavior::Immediate),
+                    Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::DatabaseBusy
+                )
+            })
+            .expect("stable restart");
+        assert!(
+            blocked,
+            "another connection can replace the pinned generation"
+        );
+        Transaction::new_unchecked(&other, TransactionBehavior::Immediate)
+            .expect("writer resumes after restore")
+            .rollback()
+            .expect("rollback");
+    }
+
+    #[test]
+    fn managed_restart_pin_rejects_disabled_stale_pending_and_different_plans() {
+        use std::cell::Cell;
+
+        let (_dir, conn) = migrated();
+        let journal = ManagedPolicyTransitionRepository::new(&conn);
+        let before = ManagedPolicyRepository::new(&conn).get().expect("before");
+        let called = Cell::new(false);
+        let restore = || called.set(true);
+        assert!(journal
+            .with_stable_restart_pin(&before, &manifest(), restore)
+            .is_err());
+        let (expected, pinned) = stable_restart_target(&conn);
+        assert!(journal
+            .with_stable_restart_pin(&before, &pinned, restore)
+            .is_err());
+        assert!(journal
+            .with_stable_restart_pin(&expected, &manifest(), restore)
+            .is_err());
+        let BeginManagedPolicyTransition::Prepared(_) = journal
+            .prepare_bound(
+                &UserPrincipal::from_linux_uid(0),
+                &expected,
+                &enabled(1002),
+                &manifest(),
+                [8; 32],
+                15,
+            )
+            .expect("prepare another transition")
+        else {
+            panic!("expected pending transition")
+        };
+        assert!(journal
+            .with_stable_restart_pin(&expected, &pinned, restore)
+            .is_err());
+        assert!(!called.get(), "invalid target must never be restored");
+    }
+
     #[test]
     fn corrupted_manifest_cannot_be_replayed_or_advanced() {
         let (_dir, conn) = migrated();

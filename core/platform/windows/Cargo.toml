@@ -20,6 +20,10 @@ path = "src/lib.rs"
 # Default off — minimises attack surface.
 browser-stub = []
 lab-http-sys-doh = ["dep:base64", "windows/Win32_Networking_HttpServer"]
+lab-system-doh = ["lab-http-sys-doh"]
+lab-managed-doh = ["lab-system-doh"]
+# Make the first leaf short-lived to exercise the real renewal threshold.
+lab-doh-rehearsal = ["lab-managed-doh"]
 # Isolated Wintun observer fixture, excluded from release builds.
 lab-wintun-ingress = []
 

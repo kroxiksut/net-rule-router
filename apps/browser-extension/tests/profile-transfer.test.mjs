@@ -2,11 +2,32 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { access } from 'node:fs/promises';
 import { createController, emptyState } from '../src/controller.js';
+import { exportSiteExceptions, parseSiteExceptions, previewSiteExceptions } from '../src/profile-transfer.js';
 
 const existing = { host: 'shop.example.test', includeSubdomains: true, languageMode: 'manual', language: 'ja' };
 const incoming = { ...existing, includeSubdomains: false, language: 'es' };
 const added = { host: 'new.example.test', includeSubdomains: false, languageMode: 'system' };
 const file = profiles => JSON.stringify({ format: 'nrr-site-exceptions', version: 1, profiles });
+
+test('importing even identical values over a paused exception requires explicit replacement', () => {
+  const [row] = previewSiteExceptions([existing], [], [existing]);
+  assert.equal(row.status, 'conflict');
+  assert.equal(row.paused, true);
+  assert.equal(row.before.host, existing.host);
+});
+
+test('version 2 preserves a browser time zone without a synthetic IANA value, and still reads version 1', () => {
+  const saved = { host: 'browser-zone.example.test', includeSubdomains: false, languageMode: 'inherit', timezoneMode: 'system' };
+  const encoded = exportSiteExceptions([saved, existing]);
+  assert.equal(JSON.parse(encoded).version, 2);
+  assert.deepEqual(parseSiteExceptions(encoded), [saved, existing]);
+  assert.deepEqual(parseSiteExceptions(file([existing])), [existing]);
+  assert.throws(() => parseSiteExceptions(file([saved])), /import_invalid/);
+  for (const invalid of [{ ...saved, timezone: 'Asia/Tokyo' }, { ...saved, extendedTimezone: true }]) {
+    const text = JSON.stringify({ ...JSON.parse(encoded), profiles: [invalid] });
+    assert.throws(() => parseSiteExceptions(text), /import_invalid/);
+  }
+});
 
 test('both browser packages include the import modules used by the background and settings', async () => {
   for (const browser of ['chromium', 'firefox']) {
@@ -117,7 +138,7 @@ test('malformed, unsupported and duplicate-normalized records do not change stat
     '{', file([existing, { ...existing, host: 'SHOP.EXAMPLE.TEST.' }]), file([{ ...existing, privacy: true }]),
     file([{ ...existing, host: 'example.test/path' }]), file([{ ...existing, language: 'bad tag' }]),
     file([{ ...existing, languageMode: 'inherit' }]),
-    JSON.stringify({ ...JSON.parse(file([existing])), version: 2 }),
+    JSON.stringify({ ...JSON.parse(file([existing])), version: 3 }),
     '['.repeat(200) + ']'.repeat(200), ' '.repeat(65537),
   ]) {
     await assert.rejects(h.send({ type: 'previewSiteImport', text }), /import_(invalid|version|size)/, text.slice(0, 100));
