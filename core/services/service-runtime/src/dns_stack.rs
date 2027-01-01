@@ -84,6 +84,7 @@ pub struct DnsStackInputs {
     pub fake_ip_running: Option<Flag>,
     /// "Can the relay carry a scope host right now?"
     pub fake_ip_secondary_ready: Option<Flag>,
+    pub resolve_fake_ip_by_owner: bool,
     pub egress: Option<Arc<dyn crate::dns_egress::DnsEgressPolicy>>,
     pub auto_rules: Option<Arc<crate::auto_rules::AutoRulesEngine>>,
     /// "Is anyone signed in?" Absent leaves the arm ungated (test profiles).
@@ -690,6 +691,14 @@ fn build_dns_resolver_instance(
                 scope_gate,
             ));
         listener = listener.with_fake_ip(answerer);
+        if inputs.resolve_fake_ip_by_owner {
+            listener = listener.with_owner_resolved_fake_ip(Arc::new(
+                crate::dns_resolver::GatedFakeIpAnswerer::new(
+                    Arc::new(assembly.answerer()),
+                    Arc::clone(&running),
+                ),
+            ));
+        }
         // Under "everything" a host no rule names belongs to the tunnel, and
         // waits with it: no virtual address carries it out the main link.
         // Collateral rescue is live whenever the stack is: the collateral

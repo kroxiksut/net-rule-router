@@ -1342,6 +1342,45 @@ fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
         .filter(|event| event.kind == "tamper_alert_acknowledged" && event.result == "success")
         .count();
     assert_eq!(completed, 1);
+    let close = || StoredMutation {
+        kind: MutationKind::SecurityAlertResolve,
+        payload: serde_json::json!({"alert-id":"alt-rollback","verify-rollback-fingerprint":true}),
+        correlation_id: None,
+        issuer_sid: "S-1".into(),
+        caller_is_elevated: true,
+    };
+    let saved_anchor = store.load_rules_anchor().expect("read anchor");
+    let close_exec = executor(audit_dir.clone());
+    assert!(close_exec.rollback_close_verified("alt-rollback"));
+    let mut ordinary = close();
+    ordinary.caller_is_elevated = false;
+    assert!(matches!(
+        close_exec.execute(ordinary, "S-1"),
+        MutationOutcome::Failed(_)
+    ));
+    conn.lock()
+        .expect("database")
+        .execute(
+            "UPDATE revisions SET rules_json='{}' WHERE revision_id='rev-1'",
+            [],
+        )
+        .expect("change after preview");
+    assert!(matches!(
+        close_exec.execute(close(), "S-1"),
+        MutationOutcome::Failed(_)
+    ));
+    assert!(!close_exec.rollback_close_verified("alt-rollback"));
+    assert_eq!(
+        store.load_rules_anchor().expect("read anchor"),
+        saved_anchor
+    );
+    conn.lock()
+        .expect("database")
+        .execute(
+            "UPDATE revisions SET rules_json=?1 WHERE revision_id='rev-1'",
+            [&book],
+        )
+        .expect("restore confirmed rules");
     let mut second = alerts
         .find_by_id("alt-rollback")
         .expect("read alert")
@@ -1375,6 +1414,15 @@ fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
         .expect("read committed alert")
         .expect("committed alert");
     assert_eq!(committed.state, SecurityAlertState::Acknowledged);
+    // A second acknowledged incident with no completed review cannot borrow the
+    // first incident's receipt, even though the global rules record is identical.
+    assert!(!close_exec.rollback_close_verified(&second.alert_id));
+    let mut unverified = close();
+    unverified.payload["alert-id"] = serde_json::json!(&second.alert_id);
+    assert!(matches!(
+        close_exec.execute(unverified, "S-1"),
+        MutationOutcome::Failed(_)
+    ));
     assert!(!alerts
         .acknowledge_if_active(&second.alert_id, 999, "duplicate", 6)
         .expect("compare-and-set"));
@@ -1394,6 +1442,45 @@ fn ctl_ack_audit_failure_keeps_alert_open_and_retry_rechecks_rules() {
             .filter(|event| event.kind == "tamper_alert_acknowledged")
             .count(),
         1
+    );
+    // Refreshing the machine's signed record after a legitimate change must not
+    // replace the fingerprint that this particular administrator acknowledged.
+    let set_revision = |revision: &str| {
+        conn.lock()
+            .expect("database")
+            .execute(
+                "UPDATE revisions SET revision_id=?1 WHERE principal='S-1' AND status='active'",
+                [revision],
+            )
+            .expect("change revision");
+        coordinator
+            .re_record_rules_anchor()
+            .expect("refresh signed rules");
+    };
+    set_revision("rev-new");
+    assert!(!close_exec.rollback_close_verified("alt-rollback"));
+    assert!(matches!(
+        close_exec.execute(close(), "S-1"),
+        MutationOutcome::Failed(_)
+    ));
+    set_revision("rev-1");
+    let before_close = store.load_rules_anchor().expect("anchor");
+    assert!(matches!(
+        close_exec.execute(close(), "S-1"),
+        MutationOutcome::Completed(_)
+    ));
+    assert_eq!(store.load_rules_anchor().expect("anchor"), before_close);
+    assert!(matches!(
+        close_exec.execute(close(), "S-1"),
+        MutationOutcome::Failed(_)
+    ));
+    assert_eq!(
+        alerts
+            .find_by_id("alt-rollback")
+            .expect("read")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Resolved
     );
 }
 

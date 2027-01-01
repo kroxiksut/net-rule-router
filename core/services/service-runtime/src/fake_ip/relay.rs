@@ -94,6 +94,9 @@ pub enum FlowOwner {
 pub struct FlowOwnerContext {
     pub owner: FlowOwner,
     pub routing_principal: Option<String>,
+    pub multiple_users: bool,
+    /// A user socket identified by the OS, rather than a service carried for the routing user.
+    pub identified_user: bool,
 }
 
 /// Who opened a relayed flow. The relay's dial is the service's own traffic
@@ -110,6 +113,8 @@ pub trait FlowOwners: Send + Sync {
         FlowOwnerContext {
             owner: self.owner_of(client, destination, transport),
             routing_principal: None,
+            multiple_users: self.several_served(),
+            identified_user: false,
         }
     }
 
@@ -384,6 +389,7 @@ impl RelayCore {
                 route,
                 book_route,
                 owner: None,
+                verified_primary: false,
                 // Asked only of a tunnel flow: the one it constrains.
                 held_only_by_public_zone: route == RouteRole::Secondary
                     && self.routes.held_only_by_public_zone(&hostname),
@@ -458,6 +464,26 @@ impl RelayCore {
                     target.route =
                         self.unless_vpn_client(route, client, destination, principal, routing_user);
                 }
+            }
+            target.verified_primary = context.multiple_users
+                && context.identified_user
+                && principal.is_some()
+                && route == RouteRole::Primary
+                && target.route == RouteRole::Primary;
+            // A shared cache entry can originate from another SID. Use the
+            // dialer's principal-bound lookup for a named Secondary flow.
+            if self.resolve_at_dial
+                && context.multiple_users
+                && target.route == RouteRole::Secondary
+            {
+                if principal.is_none() {
+                    return Err(OwnerRefusal {
+                        hostname: target.hostname,
+                        reason: "owner-unknown",
+                    });
+                }
+                target.address = None;
+                target.fallbacks.clear();
             }
             target.held_only_by_public_zone = target.route == RouteRole::Secondary
                 && match principal.as_deref() {
@@ -1083,6 +1109,8 @@ mod tests {
             } else {
                 FlowOwner::RoutingUser
             },
+            multiple_users: second_user,
+            identified_user: false,
             routing_principal: Some(
                 if second_user {
                     "S-1-5-21-1"
@@ -1272,7 +1300,9 @@ mod tests {
 
     fn bootstrap_routing_context() -> FlowOwnerContext {
         FlowOwnerContext {
+            multiple_users: false,
             owner: FlowOwner::RoutingUser,
+            identified_user: false,
             routing_principal: Some(BOOTSTRAP_PRINCIPAL.into()),
         }
     }
@@ -1342,7 +1372,9 @@ mod tests {
     #[test]
     fn vpn_bootstrap_service_cannot_borrow_a_nonrouting_principals_confirmation() {
         let context = FlowOwnerContext {
+            multiple_users: true,
             owner: FlowOwner::Principal(BOOTSTRAP_PRINCIPAL.into()),
+            identified_user: false,
             routing_principal: Some("S-1-5-21-1".into()),
         };
         let target = vpn_bootstrap_with_context(
@@ -1396,7 +1428,9 @@ mod tests {
         owner.identity = Some(("S-1-5-21-1", BOOTSTRAP_CLIENT));
         owner.legacy_principal = "S-1-5-21-1";
         let context = FlowOwnerContext {
+            multiple_users: true,
             owner: FlowOwner::Principal(BOOTSTRAP_PRINCIPAL.into()),
+            identified_user: false,
             routing_principal: Some("S-1-5-21-1".into()),
         };
         let target = vpn_bootstrap_with_context(
@@ -1411,6 +1445,10 @@ mod tests {
     }
 
     impl FlowOwners for OwnersByPort {
+        fn several_served(&self) -> bool {
+            true
+        }
+
         fn owner_of(
             &self,
             client: SocketAddr,
@@ -1462,5 +1500,39 @@ mod tests {
 
         assert!(matches!(carried(50003), Err(OwnerRefusal { .. })));
         assert!(matches!(carried(50009), Err(OwnerRefusal { .. })));
+    }
+
+    #[test]
+    fn owner_flow_dns_resolves_secondary_after_identifying_its_owner() {
+        let (allocator, fake) = allocator_with("shared.example");
+        let mut relay = RelayCore::new(
+            allocator,
+            FakeIpScope::enabled(Vec::<String>::new()),
+            Arc::new(
+                StaticUpstreamResolver::new()
+                    .with("shared.example", &[ip("203.0.113.10"), ip("203.0.113.11")]),
+            ),
+            Arc::new(PerUserRoutes),
+        )
+        .with_dial_time_resolution(true);
+        relay.set_flow_owners(Arc::new(OwnersByPort));
+        let destination = SocketAddr::new(fake, 443);
+        let RelayDecision::Relay { target, .. } = relay.decide(&packet(destination, true)) else {
+            panic!("expected virtual destination");
+        };
+        let owned = relay
+            .for_owner(
+                target,
+                "10.0.0.2:50002".parse().expect("client"),
+                destination,
+                Some(FlowTransport::Tcp),
+            )
+            .expect("owner");
+        assert_eq!(owned.owner.as_deref(), Some("S-1-5-21-2"));
+        assert_eq!(owned.route, RouteRole::Secondary);
+        assert!(
+            owned.address.is_none() && owned.fallbacks.is_empty(),
+            "a shared cache answer cannot replace owner-bound DNS"
+        );
     }
 }

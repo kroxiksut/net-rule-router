@@ -226,12 +226,13 @@ pub fn secondary_seed_lookup(
                 });
             }
         }
-        crate::dns_resolver_ports::resolve_secondary_for_owner(
+        crate::dns_resolver_ports::resolve_secondary_for_owner_with_use(
             name,
             family,
             sid,
             Arc::clone(&source),
             &network_only,
+            crate::dns_resolver_ports::OwnerDnsUse::BackgroundSeed,
         )
     })
 }

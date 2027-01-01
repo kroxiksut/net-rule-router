@@ -28,7 +28,9 @@ What helps is a rule that sends that site through the additional connection: its
 
 ## What it needs
 
-The additional connection has to be selected and up. If it is unavailable — not connected yet, or dropped — lookups go through the main connection instead, so name resolution never stops working; your main provider sees those lookups until the additional connection is back. The one exception is a site that leak protection is holding while the additional connection is down: its name is not looked up over the main connection at all.
+Select and connect the additional connection. If it drops, lookups eligible for fallback can go through the main connection and become visible to your main provider. Leak protection withholds lookups for sites it is protecting.
+
+On Windows with [independent user rules and Fake-IP](several-users.md), the service looks up the real address on behalf of the user opening the connection. If that lookup requires the user's VPN and it is unavailable, the connection fails. Another signed-in user's working VPN cannot satisfy that requirement.
 
 The setting works with either routing method. It changes where NetRuleRouter asks, not how traffic is enforced, so it can be combined with per-site routing over virtual addresses (fake-IP) or used on its own.
 
@@ -38,9 +40,9 @@ With the setting off, the names in your rules for the additional connection go t
 
 With the setting on, all of NetRuleRouter's own lookups go through the additional connection to public resolvers: 1.1.1.1 (Cloudflare), 8.8.8.8 (Google) and 9.9.9.9 (Quad9). Those services see the names, instead of your main provider.
 
-If your main provider answers a name in your rules with an address that looks blocked, NetRuleRouter asks the public resolvers above about that one name again, so the rule still gets a real address. That second question takes the same way as the rest: through the additional connection where the two paragraphs above say so, over the main connection otherwise (a name in your rules for the main connection with the setting off, or any name while the additional connection is down).
+If your main provider answers a name in your rules with an address that looks blocked, NetRuleRouter can check that name with a public resolver. The policy for that lookup determines which connection the second question may use.
 
-A lookup the additional connection does not answer in time is tried again through it. Only when the additional connection stops answering altogether do lookups return to the main connection, so that names keep resolving; those lookups your main provider can see.
+A timeout on the additional connection can trigger a retry on that connection. A lookup may return to the main connection only when its policy allows fallback.
 
 ## What it does not do
 

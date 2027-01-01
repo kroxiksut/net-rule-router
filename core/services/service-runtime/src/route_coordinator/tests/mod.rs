@@ -83,7 +83,7 @@ fn ip_rule(id: &str, a: u8, b: u8, c: u8, d: u8) -> CanonicalRule {
 
 fn target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(10, 0, 0, 1),
+        gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
         gateway_v6: None,
         interface_index: 7,
     }

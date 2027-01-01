@@ -3659,6 +3659,9 @@
       "title-active": "Active security alert",
       "title-acknowledged": "Acknowledged alert",
       "action-acknowledge": "Acknowledge",
+      "close-verified": "Verify rules and close alert",
+      "closed-verified": "Rules matched. Alert closed.",
+      "checking-fingerprint": "Checking the acknowledged rules…",
       "action-acknowledge-confirm": "Mark this alert as acknowledged?",
       "no-active-alerts": "No active alerts",
       "unreadable": "The service could not read its security alerts, so this list may be incomplete or out of date.",
@@ -5128,6 +5131,7 @@
     "in-progress-tooltip": "Another operation is in progress. Wait for it to finish."
   },
   "errors": {
+    "rollback-close-unverified": "Cannot verify the rules accepted at acknowledgement. The alert remains open.",
     "rule-cap-exceeded": "Up to 9999 active rules are supported. This change would exceed the limit and was not applied.",
     "auto-rule-cap-exceeded": "Rules added by the app are limited to 2000, or to as many as your rule set already holds. This change would add more and was not applied.",
     "unsupported-rule-shape": "A rule limits an address to one application. That cannot be carried out yet, so the change was not applied. Remove the application or the address from that rule.",

@@ -455,6 +455,12 @@ pub const ALERTS_NONE: Key = key("diag.alert.no-active-alerts", "No active alert
 pub const ALERT_ACTIVE: Key = key("diag.alert.title-active", "Active security alert");
 pub const ALERT_ACKNOWLEDGED: Key = key("diag.alert.title-acknowledged", "Acknowledged alert");
 pub const ALERT_ACK: Key = key("diag.alert.action-acknowledge", "Acknowledge");
+pub const ROLLBACK_CLOSE: Key = key("diag.alert.close-verified", "Verify rules and close alert");
+pub const ROLLBACK_CLOSED: Key = key("diag.alert.closed-verified", "Rules matched. Alert closed.");
+pub const ROLLBACK_CHECKING: Key = key(
+    "diag.alert.checking-fingerprint",
+    "Checking the acknowledged rules…",
+);
 pub const ALERT_ACK_DONE: Key = key("diag.alert.ack-completed", "Security alert acknowledged.");
 pub const ALERT_ACK_FAILED: Key = key("diag.alert.ack-failed", "Failed to acknowledge alert: ");
 pub const ALERT_ACKING: Key = key("tui.diagnostics.acknowledging", "Acknowledging…");
@@ -936,6 +942,9 @@ pub const ALL: &[Key] = &[
     ALERT_ACTIVE,
     ALERT_ACKNOWLEDGED,
     ALERT_ACK,
+    ROLLBACK_CLOSE,
+    ROLLBACK_CLOSED,
+    ROLLBACK_CHECKING,
     ALERT_ACK_DONE,
     ALERT_ACK_FAILED,
     ALERT_ACKING,

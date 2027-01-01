@@ -642,7 +642,7 @@ pub(crate) fn derive_primary_target(
         });
     }
     best.map(|(_, _, gateway, interface_index)| SecondaryRouteTarget {
-        gateway,
+        gateway: Some(gateway),
         gateway_v6: derive_secondary_next_hop_v6(routes, interface_index).map(|gateway| {
             crate::route_codegen::Ipv6RouteHop::shared_index(gateway, interface_index)
         }),

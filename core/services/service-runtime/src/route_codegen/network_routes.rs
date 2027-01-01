@@ -214,28 +214,11 @@ const FULL_TUNNEL_SHARE: u128 = 16;
 /// private ranges is — only its private, shared and unique-local pieces are
 /// its own: the public ones are everybody's destinations.
 fn one_tunnels_networks(routes: &[RouteEntry], index: u32) -> Vec<IpBlock> {
-    let blocks: Vec<IpBlock> = routes
-        .iter()
-        .filter(|r| r.interface_index == index && is_foreign_any_table(r))
-        .filter_map(|r| IpBlock::new(r.destination, r.prefix_length))
-        .filter(|b| is_unicast(*b))
-        .collect();
-    let takes_the_internet = |v4: bool| {
-        let family = || blocks.iter().filter(move |b| b.network().is_ipv4() == v4);
-        if family().any(|b| wider_than_rule_allows(*b)) {
-            return true;
-        }
-        let public = family()
-            .filter(|b| !nrr_domain::ip_network_policy::is_private(**b))
-            .fold(0u128, |sum, b| sum.saturating_add(addresses_in(*b)));
-        let widest = addresses_in_prefix(nrr_domain::ip_network_policy::widest_rule_prefix(v4), v4);
-        public >= widest.saturating_mul(FULL_TUNNEL_SHARE)
-    };
-    let full_v4 = takes_the_internet(true);
-    let full_v6 = takes_the_internet(false);
+    let blocks = tunnel_blocks(routes, index);
+    let full_v4 = takes_the_internet(&blocks, true);
+    let full_v6 = takes_the_internet(&blocks, false);
     blocks
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|b| !wider_than_rule_allows(*b))
         .filter(|b| {
             let full = if b.network().is_ipv4() {
@@ -244,6 +227,72 @@ fn one_tunnels_networks(routes: &[RouteEntry], index: u32) -> Vec<IpBlock> {
                 full_v6
             };
             !full || nrr_domain::ip_network_policy::is_private(*b)
+        })
+        .collect()
+}
+
+fn tunnel_blocks(routes: &[RouteEntry], index: u32) -> Vec<IpBlock> {
+    routes
+        .iter()
+        .filter(|r| r.interface_index == index && is_foreign_any_table(r))
+        .filter_map(|r| IpBlock::new(r.destination, r.prefix_length))
+        .filter(|b| is_unicast(*b))
+        .collect()
+}
+
+fn takes_the_internet(blocks: &[IpBlock], v4: bool) -> bool {
+    let family = || blocks.iter().filter(move |b| b.network().is_ipv4() == v4);
+    if family().any(|b| wider_than_rule_allows(*b)) {
+        return true;
+    }
+    let public = family()
+        .filter(|b| !nrr_domain::ip_network_policy::is_private(**b))
+        .fold(0u128, |sum, b| sum.saturating_add(addresses_in(*b)));
+    let widest = addresses_in_prefix(nrr_domain::ip_network_policy::widest_rule_prefix(v4), v4);
+    public >= widest.saturating_mul(FULL_TUNNEL_SHARE)
+}
+
+/// Keep a split tunnel's on-link segments. A full tunnel's public forwarding
+/// prefixes carry the Internet. Its numbered segments, private subnets and
+/// separately advertised, more-specific destinations can be internal services.
+pub(crate) fn secondary_interiors(
+    routes: &[RouteEntry],
+    adapters: &[AdapterInfo],
+    index: u32,
+) -> Vec<nrr_domain::ipv4_network::Ipv4Network> {
+    let candidates = crate::route_reconciler::primary_local_subnets(routes, index);
+    let full = adapters
+        .iter()
+        .find(|a| a.index == index && !a.ipv4_addresses.is_empty())
+        .and_then(|adapter| {
+            let blocks = tunnel_blocks(routes, index);
+            takes_the_internet(&blocks, true).then(|| {
+                (
+                    attached_networks(routes, std::slice::from_ref(adapter)),
+                    BTreeSet::from_iter(blocks),
+                )
+            })
+        });
+    candidates
+        .into_iter()
+        .filter_map(|(network, prefix)| {
+            let block = IpBlock::new(IpAddr::V4(network), prefix)?;
+            if let Some((segments, routes)) = &full {
+                // A separate route inside an existing transit prefix can identify
+                // a corporate subnet even when the adapter uses a different address.
+                let more_specific = !wider_than_rule_allows(block)
+                    && routes.contains(&block)
+                    && (0..prefix)
+                        .filter_map(|p| IpBlock::new(block.network(), p))
+                        .any(|parent| routes.contains(&parent));
+                if !nrr_domain::ip_network_policy::is_private(block)
+                    && !segments.contains(&block)
+                    && !more_specific
+                {
+                    return None;
+                }
+            }
+            nrr_domain::ipv4_network::Ipv4Network::new(network, prefix)
         })
         .collect()
 }

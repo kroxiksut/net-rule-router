@@ -437,6 +437,15 @@ pub trait SystemDnsServersPort: Send + Sync {
         self.upstream_candidates_v4()
     }
 
+    /// The per-link IPv4 list when it is available within `budget`.
+    /// A source without a bounded snapshot returns no candidates.
+    fn upstream_candidates_v4_per_link_within(
+        &self,
+        _budget: Duration,
+    ) -> Vec<UpstreamDnsCandidate> {
+        Vec::new()
+    }
+
     /// The IPv6 twin of [`Self::upstream_candidates_v4_per_link`].
     fn upstream_candidates_v6_per_link(&self) -> Vec<UpstreamDnsServer> {
         self.upstream_candidates_v6()
@@ -481,6 +490,13 @@ impl<T: SystemDnsServersPort + ?Sized> SystemDnsServersPort for std::sync::Arc<T
 
     fn upstream_candidates_v4_per_link(&self) -> Vec<UpstreamDnsCandidate> {
         (**self).upstream_candidates_v4_per_link()
+    }
+
+    fn upstream_candidates_v4_per_link_within(
+        &self,
+        budget: Duration,
+    ) -> Vec<UpstreamDnsCandidate> {
+        (**self).upstream_candidates_v4_per_link_within(budget)
     }
 
     fn upstream_candidates_v6_per_link(&self) -> Vec<UpstreamDnsServer> {

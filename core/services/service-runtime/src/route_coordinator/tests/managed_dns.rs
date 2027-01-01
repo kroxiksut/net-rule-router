@@ -113,7 +113,7 @@ fn managed_fixture() -> ManagedRoutes {
     }
 }
 
-fn planned_ipv6() -> (ManagedRoutes, Arc<MockFqdnCacheLookup>) {
+fn unplanned_ipv6() -> (ManagedRoutes, Arc<MockFqdnCacheLookup>) {
     let mut setup = managed_fixture();
     setup.api.v6_index.store(91, Ordering::SeqCst);
     let mut gateway = setup.routes[1].clone();
@@ -135,12 +135,75 @@ fn planned_ipv6() -> (ManagedRoutes, Arc<MockFqdnCacheLookup>) {
         cache.clone(),
         Arc::new(|| false),
     );
-    cache.set_addresses(host, vec![setup.routes[1].destination]);
+    (setup, cache)
+}
+
+fn planned_ipv6() -> (ManagedRoutes, Arc<MockFqdnCacheLookup>) {
+    let (setup, cache) = unplanned_ipv6();
+    cache.set_addresses("protected.example", vec![setup.routes[1].destination]);
     setup
         .coord
         .recompute_active(&setup.users)
         .expect("merged plan");
     (setup, cache)
+}
+
+#[test]
+fn managed_dns_ipv6_secondary_recovers_without_an_ipv4_gateway() {
+    let (
+        ManagedRoutes {
+            api,
+            users,
+            coord,
+            routes,
+            ..
+        },
+        cache,
+    ) = unplanned_ipv6();
+    // Remove the gateway before the first pass so no cached IPv4 peer can help.
+    let mut adapters = api.get_adapter_infos().expect("adapters");
+    adapters[0].gateways.clear();
+    api.inner.set_adapter_infos(adapters);
+    let gateway = api.get_ip_forward_table().expect("IPv6 default")[0].clone();
+    let host = "protected.example";
+    let v4 = routes[0].destination;
+    let first = routes[1].destination;
+    let fresh = "2001:db8::9".parse::<IpAddr>().expect("new AAAA");
+    let check = |address: IpAddr, reachable: bool| {
+        let rows = api.get_ip_forward_table().expect("routes");
+        assert!(
+            !rows.iter().any(|r| r.destination == v4),
+            "an IPv6 peer cannot authorize an IPv4 host route"
+        );
+        if !reachable {
+            assert!(!rows.iter().any(|r| r.destination == address));
+            return;
+        }
+        assert!(
+            rows.iter().any(|r| r.destination == address
+                && r.prefix_length == 128
+                && r.interface_index == 91
+                && r.next_hop == gateway.next_hop),
+            "IPv6 host route for {address} must follow the independent IPv6 gateway"
+        );
+    };
+    cache.set_addresses(host, vec![v4, first]);
+    coord.recompute_active(&users).expect("cold start");
+    check(first, true);
+
+    let mut rows = api.get_ip_forward_table().expect("installed");
+    rows.retain(|r| r.destination == first);
+    api.inner.set_route_table(rows);
+    cache.set_addresses(host, vec![v4, first, fresh]);
+    coord.recompute_active(&users).expect("IPv6 path lost");
+    check(fresh, false);
+
+    let mut rows = api.get_ip_forward_table().expect("remaining routes");
+    rows.push(gateway.clone());
+    api.inner.set_route_table(rows);
+    coord.recompute_active(&users).expect("IPv6 path restored");
+    check(first, true);
+    check(fresh, true);
 }
 
 #[test]

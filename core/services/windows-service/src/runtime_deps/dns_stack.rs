@@ -39,6 +39,10 @@ pub(super) fn build_dns_resolver_factory(
         settings_conn: Arc::clone(settings_conn?),
         cache: Arc::clone(cache_store?),
         active_sid: Arc::clone(active_routing_sid?),
+        resolve_fake_ip_by_owner: route_coordinator.is_some()
+            && served_sids.is_some()
+            && fake_ip_secondary_ready.is_some()
+            && fail_closed_armed_for.is_some(),
         served_sids,
         recompute_hook: route_recompute_hook?.clone(),
         forced_recompute_hook: forced_recompute_hook.cloned(),
@@ -369,43 +373,59 @@ pub(super) fn build_fake_ip_stack_factory(
                 dns_coordinator.as_ref()?.resolve_secondary_dns_source(sid)
             });
         let lookup_source = Arc::clone(&secondary_source);
-        let names = Arc::new(
-            nrr_service_runtime::fake_ip::ConfirmedNameResolver::new(
-                build_hosts_bypass_resolver(
-                    Some(Arc::clone(&settings_conn)),
-                    Some(Arc::clone(&served_principals)),
-                    route_coordinator.as_ref().map(|coord| {
-                        build_dns_egress_policy(
-                            coord,
+        let scope = assembly.answerer();
+        let primary = route_coordinator.as_ref().map(|coordinator| {
+            Arc::new(nrr_service_runtime::fake_ip::OwnerPrimaryDns {
+                settings: Arc::clone(&settings_conn),
+                routes: Arc::clone(&routes),
+                served: Arc::clone(&served_principals),
+                coordinator: Arc::clone(coordinator),
+                servers: cached_system_dns(),
+                tunnel_source: Arc::clone(&secondary_source),
+                answerer: assembly.answerer(),
+            })
+        });
+        let names = nrr_service_runtime::fake_ip::ConfirmedNameResolver::new(
+            build_hosts_bypass_resolver(
+                Some(Arc::clone(&settings_conn)),
+                Some(Arc::clone(&served_principals)),
+                route_coordinator.as_ref().map(|coord| {
+                    build_dns_egress_policy(
+                        coord,
+                        Arc::clone(&active_sid),
+                        Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
+                            Arc::clone(&settings_conn),
                             Arc::clone(&active_sid),
-                            Some(nrr_service_runtime::dns_stack::egress_rule_hosts(
-                                Arc::clone(&settings_conn),
-                                Arc::clone(&active_sid),
-                                Some(Arc::clone(&served_principals)),
-                                paused.clone(),
-                            )),
-                        )
-                    }),
-                ),
-                Arc::clone(&cache),
-            )
-            .with_scoped_secondary(
-                secondary_source,
-                Arc::new(move |hostname, sid| {
-                    nrr_service_runtime::dns_resolver_ports::resolve_secondary_for_owner(
-                        hostname,
-                        nrr_platform_api::dns::AddressFamily::Ipv4,
-                        sid,
-                        Arc::clone(&lookup_source),
-                        &hosts,
+                            Some(Arc::clone(&served_principals)),
+                            paused.clone(),
+                        )),
                     )
                 }),
-            )
-            .with_policy_stamp(Arc::new(move || {
-                nrr_service_runtime::fake_ip::RouteSelector::policy_stamp(name_policy.as_ref())
-            })),
-        );
-        let dialer = Arc::new(dialer.with_name_resolver(names));
+            ),
+            Arc::clone(&cache),
+        )
+        .with_scoped_secondary(
+            secondary_source,
+            Arc::new(move |hostname, sid| {
+                nrr_service_runtime::dns_resolver_ports::resolve_secondary_for_owner(
+                    hostname,
+                    nrr_platform_api::dns::AddressFamily::Ipv4,
+                    sid,
+                    Arc::clone(&lookup_source),
+                    &hosts,
+                )
+                .filter(|record| scope.accepts_dial_answer(hostname, &record.addresses))
+            }),
+        )
+        .with_policy_stamp(Arc::new(move || {
+            nrr_service_runtime::fake_ip::RouteSelector::policy_stamp(name_policy.as_ref())
+        }));
+        let names = if let Some(primary) = primary {
+            names.with_scoped_primary(Arc::new(move |hostname, sid| primary.lookup(hostname, sid)))
+        } else {
+            names.with_scoped_primary(Arc::new(|_, _| Some(Vec::new())))
+        };
+        let dialer = Arc::new(dialer.with_name_resolver(Arc::new(names)));
         // VPN self-heal: notice a VPN client reaching its own server through the
         // relay (an extra hop that hides its real remote), exclude that server
         // from fake-IP, and flush DNS so the client reconnects directly. The

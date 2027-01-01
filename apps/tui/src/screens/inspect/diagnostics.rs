@@ -315,6 +315,8 @@ enum Ack {
     #[default]
     Idle,
     Working,
+    Closing,
+    Closed(Result<(), String>),
     /// Acknowledging trusts these rule sets: shown before the user agrees.
     Review {
         alert_id: String,
@@ -590,7 +592,13 @@ fn confirm(
     token: &str,
     alert_id: &str,
 ) -> (Result<(), String>, StatusRead) {
-    let recorded = submit(client, payload, false, Some(token))
+    let closing = payload.get("verify-rollback-fingerprint") == Some(&Value::Bool(true));
+    let kind = if closing {
+        MutationKind::SecurityAlertResolve
+    } else {
+        MutationKind::SecurityAlertAck
+    };
+    let recorded = submit_kind(client, kind, payload, false, Some(token))
         .and_then(|answer| {
             serde_json::from_value::<MutationConfirmResponse>(answer).map_err(bad_response)
         })
@@ -609,6 +617,7 @@ fn confirm(
         Err(slug) => Err(slug),
         Ok(Some(Outcome::Applied)) => Ok(()),
         Ok(Some(Outcome::Failed(code) | Outcome::Incomplete(code))) => Err(code),
+        Ok(None) if closing => Err("confirmation-result-unknown".to_owned()),
         Ok(None) => {
             let (status, code) = match &read.status {
                 Ok(status) => (status.clone(), ""),
@@ -630,7 +639,7 @@ fn finish_ack(app: &mut AppState, result: Result<(), String>, read: StatusRead) 
 }
 
 fn acknowledge(app: &mut AppState, alert: &AlertItem) {
-    if alert.state != "active" || matches!(app.inspect.diag.ack, Ack::Working) {
+    if alert.state != "active" || matches!(app.inspect.diag.ack, Ack::Working | Ack::Closing) {
         return;
     }
     // Alerts about another user's rules: only an administrator, who sees the
@@ -692,6 +701,53 @@ fn acknowledge_selected(app: &mut AppState) {
     if let Some(alert) = state.alerts.get(state.alert_pager.selected).cloned() {
         acknowledge(app, &alert);
     }
+}
+
+fn close_selected(app: &mut AppState) {
+    let state = &mut app.inspect.diag;
+    let Some(alert) = state.alerts.get(state.alert_pager.selected) else {
+        return;
+    };
+    if alert.kind != "rules_store_rolled_back"
+        || alert.state != "acknowledged"
+        || alert.alert_id == OTHER_PRINCIPAL_ALERT_ID
+        || matches!(state.ack, Ack::Working | Ack::Closing)
+    {
+        return;
+    }
+    let id = alert.alert_id.clone();
+    state.ack = Ack::Closing;
+    queue(app, move |client| {
+        let payload = json!({"alert-id":id,"verify-rollback-fingerprint":true});
+        let preview = submit_kind(
+            client,
+            MutationKind::SecurityAlertResolve,
+            payload.clone(),
+            true,
+            None,
+        )
+        .and_then(|v| {
+            if v.get("rollback-fingerprint-verified") != Some(&Value::Bool(true)) {
+                return Err("rollback-close-unverified".to_owned());
+            }
+            serde_json::from_value::<MutationDryRunResponse>(v).map_err(bad_response)
+        });
+        let (result, read) = match preview {
+            Ok(p) => confirm(client, payload, &p.confirmation_token, &id),
+            Err(e) => (
+                Err(if e == "precondition-failed" {
+                    "rollback-close-unverified".into()
+                } else {
+                    e
+                }),
+                read_status(client),
+            ),
+        };
+        Reply::new(move |app| {
+            app.inspect.diag.ack = Ack::Closed(result);
+            apply_status(&mut app.inspect.diag, read);
+        })
+    });
 }
 
 // ── Explain ──────────────────────────────────────────────────────────────────
@@ -1362,12 +1418,13 @@ impl Screen for DiagnosticsScreen {
 
 fn overview_key(app: &mut AppState, key: KeyEvent) -> bool {
     let offered = restart_offered(&app.inspect.diag);
-    if key.code == KeyCode::Char('a') && crate::screens::focus_list_first(app) {
+    if matches!(key.code, KeyCode::Char('a' | 'f')) && crate::screens::focus_list_first(app) {
         return true;
     }
     let state = &mut app.inspect.diag;
     match key.code {
         KeyCode::Char('a') => acknowledge_selected(app),
+        KeyCode::Char('f') => close_selected(app),
         KeyCode::Char('e') => state.typing = Some((Field::Explain, state.explain.input.clone())),
         KeyCode::Char('c' | 'v') => {
             let host = app.inspect.site.host().to_owned();
@@ -1398,7 +1455,7 @@ fn overview_line(app: &mut AppState, line: &str) -> bool {
     let offered = restart_offered(&app.inspect.diag);
     let state = &mut app.inspect.diag;
     match command(line) {
-        ("a", number) => {
+        (action @ ("a" | "f"), number) => {
             let Some(n) = number.trim().parse::<usize>().ok() else {
                 return false;
             };
@@ -1406,7 +1463,11 @@ fn overview_line(app: &mut AppState, line: &str) -> bool {
             match crate::screens::numbered_now(&state.printed_alerts, &now, n) {
                 crate::screens::Numbered::At(at) => {
                     state.alert_pager.selected = at;
-                    acknowledge_selected(app);
+                    if action == "f" {
+                        close_selected(app)
+                    } else {
+                        acknowledge_selected(app)
+                    }
                 }
                 crate::screens::Numbered::Gone => state.ack = Ack::Gone(n),
                 crate::screens::Numbered::NoSuch => return false,
@@ -1884,6 +1945,15 @@ fn alert_lines(state: &DiagState, texts: &Texts) -> Vec<ViewLine> {
         if alert.state == "active" && alert.alert_id != OTHER_PRINCIPAL_ALERT_ID {
             lines.push(ViewLine::text(format!("a: {}", texts.get(keys::ALERT_ACK))));
         }
+        if alert.state == "acknowledged"
+            && alert.kind == "rules_store_rolled_back"
+            && alert.alert_id != OTHER_PRINCIPAL_ALERT_ID
+        {
+            lines.push(ViewLine::text(format!(
+                "f: {}",
+                texts.get(keys::ROLLBACK_CLOSE)
+            )));
+        }
     }
     lines.extend(ack_lines(state, texts));
     lines
@@ -1917,6 +1987,9 @@ fn ack_lines(state: &DiagState, texts: &Texts) -> Vec<ViewLine> {
     match &state.ack {
         Ack::Idle => Vec::new(),
         Ack::Working => vec![ViewLine::text(texts.get(keys::ALERT_ACKING))],
+        Ack::Closing => vec![ViewLine::text(texts.get(keys::ROLLBACK_CHECKING))],
+        Ack::Closed(Ok(())) => vec![ViewLine::text(texts.get(keys::ROLLBACK_CLOSED))],
+        Ack::Closed(Err(code)) => vec![ViewLine::text(error_text(texts, code))],
         Ack::Gone(n) => vec![ViewLine::text(
             texts.fill(crate::keys::PLAIN_NUMBER_GONE, &[("n", n.to_string())]),
         )],

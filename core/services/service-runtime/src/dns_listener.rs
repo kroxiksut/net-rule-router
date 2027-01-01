@@ -385,6 +385,8 @@ pub struct DnsInterceptListener {
     /// Fake-IP — answers scope hosts with virtual addresses.
     /// The default no-op returns the real per-IP path for every host.
     fake_ip: Arc<dyn FakeIpAnswerer>,
+    /// The live relay can identify the socket owner and resolve on that owner's link.
+    owner_resolved_fake_ip: Option<Arc<dyn FakeIpAnswerer>>,
     /// Collateral rescue — a DIRECT host whose steered answer is STILL fully
     /// secondary-pinned (shared-CDN address the census committed to the
     /// secondary link) is answered with a virtual address while the fake-IP
@@ -517,6 +519,7 @@ impl DnsInterceptListener {
             resolver_port: 53,
             system_dns_probe: None,
             fake_ip: Arc::new(NoopFakeIpAnswerer),
+            owner_resolved_fake_ip: None,
             collateral_fake: Arc::new(NoopDirectFakeIp),
             companion_candidates: Arc::new(NoopCompanionCandidates),
             companion_rescue: Arc::new(NoopCompanionRescue),
@@ -607,6 +610,19 @@ impl DnsInterceptListener {
     pub fn with_fake_ip(mut self, fake_ip: Arc<dyn FakeIpAnswerer>) -> Self {
         self.fake_ip = fake_ip;
         self
+    }
+
+    #[must_use]
+    pub fn with_owner_resolved_fake_ip(mut self, answerer: Arc<dyn FakeIpAnswerer>) -> Self {
+        self.owner_resolved_fake_ip = Some(answerer);
+        self
+    }
+
+    fn multi_user_fake_ip(&self, scope: &ManagedDnsScope) -> Option<&dyn FakeIpAnswerer> {
+        let answerer = self.owner_resolved_fake_ip.as_deref()?;
+        (matches!(scope, ManagedDnsScope::Independent)
+            && self.oracle.served_principal_count().is_some_and(|n| n > 1))
+        .then_some(answerer)
     }
 
     /// Collateral rescue — answer a DIRECT host with a virtual address when its
@@ -1186,6 +1202,12 @@ impl DnsInterceptListener {
             self.upstream.as_ref()
         };
         if q.qtype == QTYPE_AAAA {
+            if self.multi_user_fake_ip(scope).is_some_and(|answerer| {
+                self.oracle.is_rule_host(&q.qname) && answerer.carries_on_v4(&q.qname)
+            }) {
+                return build_negative_response(query, RCODE_NOERROR, self.response_ttl)
+                    .map_or(ListenerAction::Drop, ListenerAction::Respond);
+            }
             return self.aaaa_action(query, &q.qname, lane_wait, budget, upstream);
         }
         if q.qtype != QTYPE_A {
@@ -1207,6 +1229,19 @@ impl DnsInterceptListener {
             return ListenerAction::ForwardFiltered;
         }
         if !self.same_dns_scope(scope) {
+            return self.withheld(query);
+        }
+        // The shared stub has no SID. A local lease carries only the name to
+        // the relay, where the client's socket identifies the policy and DNS link.
+        if let Some(answerer) = self.multi_user_fake_ip(scope) {
+            if !self.leak_guard.blocking_for_host(&q.qname) && (self.secondary_ipv4_ready)(&q.qname)
+            {
+                if let Some(lease) = answerer.fake_answer(&q.qname) {
+                    return build_a_response(query, &lease, self.response_ttl)
+                        .map_or(ListenerAction::Drop, ListenerAction::Respond);
+                }
+            }
+            self.unresolved.note_unresolved(&q.qname);
             return self.withheld(query);
         }
         // A stalled upstream must leave capacity for unrelated names.

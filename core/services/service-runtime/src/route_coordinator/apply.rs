@@ -60,12 +60,8 @@ impl SecondaryRouteCoordinator {
             // enumeration: the fake-IP answerer must never substitute an
             // address inside it.
             Some(link) => match table.as_ref() {
-                Ok(rows) => crate::secondary_subnets::global_secondary_subnets().publish(
-                    primary_local_subnets(rows, link.interface_index)
-                        .into_iter()
-                        .filter_map(|(net, prefix)| Ipv4Network::new(net, prefix))
-                        .collect(),
-                ),
+                Ok(rows) => crate::secondary_subnets::global_secondary_subnets()
+                    .publish(secondary_interiors(rows, &adapters, link.interface_index)),
                 // Names the failure itself.
                 Err(_) => self.publish_secondary_subnets(sid),
             },

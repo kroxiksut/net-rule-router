@@ -109,7 +109,9 @@ impl SecondaryRouteCoordinator {
                 "secondary",
                 None,
             );
-            let target = target.ok_or(Reason::TargetUnavailable)?;
+            let target = target
+                .filter(|t| t.gateway.is_some())
+                .ok_or(Reason::TargetUnavailable)?;
             let target = self
                 .gate_secondary_on_liveness(sid, Some(target))
                 .ok_or(Reason::LivenessRejected)?;
@@ -132,6 +134,39 @@ impl SecondaryRouteCoordinator {
                 "secondary DNS source availability changed");
         }
         result.ok()
+    }
+
+    /// A personal DNS lookup must use the configured Primary adapter itself.
+    /// A recovery alternative chosen when a binding is missing does not qualify.
+    pub fn resolve_primary_dns_source(
+        &self,
+        sid: &str,
+    ) -> Option<(std::num::NonZeroU32, Ipv4Addr)> {
+        let policy = self.route_source.load_for_sid(sid)?;
+        let binding = policy.primary.as_ref()?;
+        let links = self.api.get_adapter_infos().ok()?;
+        let mut matching = links.iter().filter(|link| {
+            binding_resolver::durable_adapter_binding_matches(link, &binding.stable_id)
+        });
+        let link = matching.next()?;
+        if matching.next().is_some() || !link.oper_status.is_up() {
+            return None;
+        }
+        let target = self.resolve_binding_target(
+            sid,
+            binding,
+            policy.secondary.as_ref(),
+            &links,
+            "primary",
+            None,
+        )?;
+        if target.interface_index != link.index {
+            return None;
+        }
+        Some((
+            std::num::NonZeroU32::new(link.index)?,
+            *link.ipv4_addresses.iter().find(|ip| !ip.is_unspecified())?,
+        ))
     }
 
     /// resolve the secondary (VPN)
@@ -202,6 +237,7 @@ impl SecondaryRouteCoordinator {
         let target = self
             .resolve_inner(sid, None, Some(infos.as_slice()))
             .secondary?;
+        target.gateway?;
         let info = crate::secondary_external_address::unambiguous_probe_adapter(
             &infos,
             target.interface_index,
@@ -265,6 +301,7 @@ impl SecondaryRouteCoordinator {
         };
         let source_of = |target: Option<SecondaryRouteTarget>| {
             target.and_then(|t| {
+                t.gateway?;
                 infos
                     .iter()
                     .find(|i| i.index == t.interface_index)
@@ -499,25 +536,26 @@ impl SecondaryRouteCoordinator {
                     &routes,
                 );
                 match derive_primary_target(&routes, sec.interface_index, &foreign_tunnels) {
-                    Some(derived) => {
+                    Some(
+                        derived @ SecondaryRouteTarget {
+                            gateway: Some(gateway),
+                            ..
+                        },
+                    ) => {
                         // The derive repeats on every resolve; only a change is news.
-                        if self.note_primary_derived_once(
-                            sid,
-                            derived.interface_index,
-                            derived.gateway,
-                        ) {
+                        if self.note_primary_derived_once(sid, derived.interface_index, gateway) {
                             tracing::info!(
                                 target: "nrr::route-coordinator",
                                 msg_key = "route-primary-derived",
                                 sid = %sid,
                                 ifindex = derived.interface_index,
-                                gateway = %derived.gateway,
+                                gateway = %gateway,
                                 "no primary adapter bound — derived the primary from the OS default route (unmatched traffic will egress the real link, not the tunnel)",
                             );
                         }
                         primary = Some(derived);
                     }
-                    None => {
+                    _ => {
                         tracing::warn!(
                             target: "nrr::route-coordinator",
                             msg_key = "route-no-primary-derivable",

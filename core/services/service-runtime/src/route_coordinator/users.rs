@@ -283,13 +283,11 @@ impl SecondaryRouteCoordinator {
                         &adapters,
                     ));
                     if let (Some(secondary), Ok(t)) = (plan.secondary, table.as_ref()) {
-                        interiors.extend(
-                            primary_local_subnets(t, secondary.interface_index)
-                                .into_iter()
-                                .filter_map(|(net, prefix)| {
-                                    nrr_domain::ipv4_network::Ipv4Network::new(net, prefix)
-                                }),
-                        );
+                        interiors.extend(secondary_interiors(
+                            t,
+                            &adapters,
+                            secondary.interface_index,
+                        ));
                     }
                     links.push((sid.clone(), plan.secondary));
                     if plan.hold {

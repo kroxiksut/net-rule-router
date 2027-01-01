@@ -228,7 +228,7 @@ impl MergedRouteView {
             .links
             .get(sid)
             .and_then(|target| match block.network() {
-                IpAddr::V4(_) => Some(target.interface_index),
+                IpAddr::V4(_) => target.gateway.map(|_| target.interface_index),
                 IpAddr::V6(_) => target.gateway_v6.map(|hop| hop.interface_index),
             });
         let foreign = |owner: &str, link: u32| owner != sid && Some(link) != own_link;
@@ -445,7 +445,7 @@ mod tests {
             vec![host(1, 11), host(2, 11)],
         ));
         let target = |interface_index| SecondaryRouteTarget {
-            gateway: Ipv4Addr::UNSPECIFIED,
+            gateway: Some(Ipv4Addr::UNSPECIFIED),
             gateway_v6: None,
             interface_index,
         };

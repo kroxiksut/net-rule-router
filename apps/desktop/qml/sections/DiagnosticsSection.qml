@@ -153,6 +153,34 @@ ScrollView {
         })
     }
 
+    function _closeVerifiedRollback(alertId) {
+        if (!root.bridgeAvailable)
+            return
+        var kind = "security-alert-resolve"
+        var payload = { "alert-id": String(alertId), "verify-rollback-fingerprint": true }
+        var request = nrrNativeBridge.rpcMutationSubmit(kind, payload, true, "")
+        root.rpc.registerRpcCallback(request, function(ok, preview, error) {
+            if (!ok || !preview || preview["rollback-fingerprint-verified"] !== true
+                    || !preview["confirmation-token"]) {
+                root.statusLine = !ok && error !== "precondition-failed" && error !== "precondition_failed"
+                    ? root.ipcErrorLabel(error) : root.tr("errors.rollback-close-unverified", "Cannot verify the rules accepted at acknowledgement. The alert remains open.")
+                return
+            }
+            var commit = nrrNativeBridge.rpcMutationSubmit(kind, payload, false, preview["confirmation-token"])
+            root.rpc.registerRpcCallback(commit, function(accepted, operation, code) {
+                if (!accepted) {
+                    root.statusLine = root.ipcErrorLabel(code)
+                    return
+                }
+                root.rpc.readMutationOutcome(operation, function(done) { done("confirmation-result-unknown") }, function(failure) {
+                    root.statusLine = failure ? root.ipcErrorLabel(failure)
+                        : root.tr("diag.alert.closed-verified", "Rules matched. Alert closed.")
+                    root.refreshDiagnosticsSnapshot()
+                })
+            })
+        })
+    }
+
     readonly property bool _auditChainBroken: !statusUnknown && securityStatus.auditChainOk === false
     readonly property bool _auditChainUnknown: statusUnknown
 
@@ -1124,6 +1152,13 @@ ScrollView {
                                         && modelData.alertId !== section.otherPrincipalAlertId
                                     text: root.tr("diag.alert.action-acknowledge", "Acknowledge")
                                     onClicked: section._acknowledgeAlert(modelData.alertId, modelData.kind)
+                                }
+                                ThemedButton {
+                                    theme: root.uiTheme
+                                    visible: modelData.state === "acknowledged" && modelData.kind === "rules_store_rolled_back"
+                                        && modelData.alertId !== section.otherPrincipalAlertId
+                                    text: root.tr("diag.alert.close-verified", "Verify rules and close alert")
+                                    onClicked: section._closeVerifiedRollback(modelData.alertId)
                                 }
                             }
                             Label {

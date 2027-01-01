@@ -778,6 +778,26 @@ impl MutationSubmitHandler {
         body: MutationSubmitRequest,
         ctx: &IpcRequestContext,
     ) -> HandlerOutcome {
+        let verified_close = body.payload.get("verify-rollback-fingerprint").is_some();
+        if verified_close {
+            if !ctx.caller_is_elevated {
+                return Err(IpcError::needs_administrator(
+                    "Administrator required to close a rollback alert",
+                ));
+            }
+            if body.mutation_kind != MutationKind::SecurityAlertResolve
+                || body.payload["verify-rollback-fingerprint"] != true
+                || !body.payload["alert-id"]
+                    .as_str()
+                    .is_some_and(|id| id.len() <= 1024 && self.executor.rollback_close_verified(id))
+            {
+                return Err(IpcError {
+                    code: IpcErrorCode::PreconditionFailed,
+                    message: "rollback-close-unverified".into(),
+                    diagnostics_id: None,
+                });
+            }
+        }
         // Preview the caller's effective rules and bind
         // the minted token to the caller's SID so it cannot be replayed
         // by a different principal on confirm.
@@ -834,11 +854,15 @@ impl MutationSubmitHandler {
             unverified_rows,
             audit_chain: self.executor.audit_chain_preview(body.mutation_kind),
         };
-        serde_json::to_value(resp).map_err(|e| IpcError {
+        let mut response = serde_json::to_value(resp).map_err(|e| IpcError {
             code: IpcErrorCode::Internal,
             message: format!("mutation.submit dry-run response serialisation failed: {e}"),
             diagnostics_id: None,
-        })
+        })?;
+        if verified_close {
+            response["rollback-fingerprint-verified"] = serde_json::Value::Bool(true);
+        }
+        Ok(response)
     }
 
     /// Class, target partition and token of a confirm. The token is spent

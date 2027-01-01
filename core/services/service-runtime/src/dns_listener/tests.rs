@@ -1548,6 +1548,56 @@ fn assert_no_unowned_cache_answer(served: Option<usize>) {
 }
 
 #[test]
+fn owner_flow_dns_answers_locally_before_the_flow_identifies_the_user() {
+    struct Virtual;
+    impl FakeIpAnswerer for Virtual {
+        fn fake_answer(&self, _: &str) -> Option<Vec<Ipv4Addr>> {
+            Some(vec![Ipv4Addr::new(198, 18, 0, 7)])
+        }
+        fn carries_on_v4(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    let listener = saturated_listener_for(&[], Some(2))
+        .with_owner_resolved_fake_ip(Arc::new(Virtual))
+        .with_secondary_ipv4_ready(|_| true);
+    let request = query("routed.example", QTYPE_A);
+    let expected = build_a_response(
+        &request,
+        &[Ipv4Addr::new(198, 18, 0, 7)],
+        listener.response_ttl,
+    )
+    .expect("virtual answer");
+    assert_eq!(
+        listener.answer_query(&request),
+        ListenerAction::Respond(expected)
+    );
+    assert_empty_response(
+        listener.answer_query(&query("routed.example", QTYPE_AAAA)),
+        RCODE_NOERROR,
+    );
+    let down = listener.with_secondary_ipv4_ready(|_| false);
+    assert_empty_response(down.answer_query(&request), RCODE_SERVFAIL);
+}
+
+#[test]
+fn owner_flow_dns_withholds_when_the_guard_holds_or_the_relay_is_off() {
+    let request = query("routed.example", QTYPE_A);
+    for blocking in [false, true] {
+        let mut listener = saturated_listener_for(&[Ipv4Addr::new(192, 0, 2, 1)], Some(2))
+            .with_owner_resolved_fake_ip(Arc::new(NoopFakeIpAnswerer))
+            .with_secondary_ipv4_ready(|_| true)
+            .with_leak_guard_posture(Arc::new(move || blocking));
+        if blocking {
+            // Panics on allocation: a held name cannot receive a lease.
+            listener = listener.with_owner_resolved_fake_ip(Arc::new(CarriesOnV4(true)));
+        }
+        assert_empty_response(listener.answer_query(&request), RCODE_SERVFAIL);
+    }
+}
+
+#[test]
 fn a_saturated_lane_never_answers_a_protected_name_from_another_users_cache() {
     assert_no_unowned_cache_answer(Some(2));
 }

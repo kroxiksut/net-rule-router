@@ -95,6 +95,9 @@ fn with_plan<T>(
     install(&actions)
 }
 
+use nrr_platform_windows::service_control::{
+    clear_startup_blocks, cover_startup, save_startup_blocks,
+};
 use nrr_platform_windows::win32_ffi::wfp_filter::StartupBlocks;
 use std::time::{Duration, Instant};
 
@@ -108,13 +111,25 @@ pub(super) struct DispatchProtection {
 
 impl DispatchProtection {
     pub fn prepare() -> Result<Self, String> {
+        // A direct SCM launch has no NRR caller to guard the data-tree walk.
+        // A saved deny-only plan is supplementary. Never trust it as the new
+        // policy or skip lockdown, key checks or the signed database read.
+        let saved = cover_startup().unwrap_or_else(|error| {
+            eprintln!("nrr-service: previous startup blocks unavailable: {error}");
+            None
+        });
         let started = Instant::now();
         crate::lock_down_data_tree()?;
         let lockdown = started.elapsed();
         let blocks =
             with_plan(|actions| StartupBlocks::install(actions).map_err(|e| e.to_string()))?;
+        drop(saved);
         Ok(Self { lockdown, blocks })
     }
+}
+
+pub(super) fn save_for_next_start() -> Result<(), String> {
+    with_plan(save_startup_blocks)
 }
 
 pub(super) fn arm(early: Option<DispatchProtection>) -> Result<(), String> {
@@ -132,6 +147,9 @@ pub(super) fn arm(early: Option<DispatchProtection>) -> Result<(), String> {
     })?;
     if let Some(guard) = early {
         guard.blocks.release().map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = clear_startup_blocks() {
+        eprintln!("nrr-service: cannot retire the previous startup plan: {error}");
     }
     Ok(())
 }

@@ -566,7 +566,7 @@ mod tests {
 
     fn target() -> SecondaryRouteTarget {
         SecondaryRouteTarget {
-            gateway: Ipv4Addr::new(10, 8, 0, 1),
+            gateway: Some(Ipv4Addr::new(10, 8, 0, 1)),
             gateway_v6: None,
             interface_index: 20,
         }

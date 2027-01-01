@@ -161,6 +161,28 @@ fn alert_lifecycle_raise_ack_resolve() {
     );
 }
 
+#[test]
+fn closing_a_legacy_rollback_alert_requires_its_acknowledged_fingerprint() {
+    let fx = build_fixture();
+    let mut alert = sample_alert("alt-legacy", SecurityAlertState::Acknowledged);
+    alert.kind = "rules_store_rolled_back".into();
+    alert.reason_code = "integrity.rules_store_rolled_back".into();
+    fx.repo.insert(&alert).expect("acknowledged alert");
+    let outcome = build_executor(&fx).execute(
+        submit_kind(MutationKind::SecurityAlertResolve, &alert.alert_id),
+        nrr_storage::BASELINE_PRINCIPAL,
+    );
+    assert!(matches!(outcome, MutationOutcome::Failed(_)));
+    assert_eq!(
+        fx.repo
+            .find_by_id(&alert.alert_id)
+            .expect("read")
+            .expect("alert")
+            .state,
+        SecurityAlertState::Acknowledged
+    );
+}
+
 /// Resolve on an already-resolved alert is illegal (`Resolved` is
 /// terminal). Executor refuses with `illegal-state-transition`.
 #[test]

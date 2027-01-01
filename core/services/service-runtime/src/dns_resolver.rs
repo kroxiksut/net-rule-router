@@ -251,6 +251,22 @@ pub type SecondarySubnetsFn =
     Arc<dyn Fn() -> Vec<nrr_domain::ipv4_network::Ipv4Network> + Send + Sync>;
 
 impl ScopedFakeIpAnswerer {
+    /// A lookup deferred until the relay knows the owner still observes the
+    /// address exclusions normally checked before issuing a virtual lease.
+    pub fn accepts_dial_answer(&self, hostname: &str, addresses: &[IpAddr]) -> bool {
+        let v4 = crate::dns_wire::only_v4(addresses);
+        let pool = self
+            .allocator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .config();
+        v4.len() == addresses.len()
+            && matches!(classify_answer(&v4), AnswerSanity::Clean)
+            && !addresses.iter().any(|ip| pool.contains(*ip))
+            && self.carries_on_v4(hostname)
+            && self.may_substitute(&v4)
+    }
+
     #[must_use]
     pub fn new(scope: FakeIpScope, allocator: Arc<Mutex<FakeIpAllocator>>) -> Self {
         Self {

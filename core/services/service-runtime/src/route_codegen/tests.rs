@@ -194,7 +194,7 @@ fn app_only_rule_skips_destinations_the_shared_address_policy_declined() {
 
 fn target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(10, 0, 0, 1),
+        gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
         gateway_v6: None,
         interface_index: 7,
     }
@@ -769,7 +769,7 @@ fn every_shape_the_codegen_emits_is_one_adoption_recognises() {
         ],
     );
     let primary = SecondaryRouteTarget {
-        gateway: ip(192, 168, 1, 1),
+        gateway: Some(ip(192, 168, 1, 1)),
         gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
             "2001:db8:ffff::1".parse().expect("literal"),
             12,
@@ -1220,7 +1220,7 @@ fn mode_a_with_primary_adds_counter_overlay_via_primary() {
         )], // foreign → secondary
     );
     let primary = SecondaryRouteTarget {
-        gateway: ip(192, 168, 1, 1),
+        gateway: Some(ip(192, 168, 1, 1)),
         gateway_v6: None,
         interface_index: 12,
     };
@@ -1283,7 +1283,7 @@ fn mode_b_owns_overlay_via_secondary_and_pulls_primary_exceptions() {
         vec![],
     );
     let primary = SecondaryRouteTarget {
-        gateway: ip(192, 168, 1, 1),
+        gateway: Some(ip(192, 168, 1, 1)),
         gateway_v6: None,
         interface_index: 12,
     };
@@ -1361,7 +1361,7 @@ fn dns_via_secondary_routes_pin_each_resolver_to_the_secondary() {
         // default route.
         assert_eq!(route.prefix_length, 32);
         assert_eq!(route.interface_index, target().interface_index);
-        assert_eq!(route.next_hop, target().gateway);
+        assert_eq!(route.next_hop, target().gateway.expect("IPv4 fixture"));
         assert!(route.is_ours);
     }
 }

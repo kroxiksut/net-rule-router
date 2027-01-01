@@ -661,7 +661,7 @@ fn a_host_inside_its_own_links_narrower_network_needs_no_host_route() {
 
 fn tunnel_target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(10, 8, 0, 1),
+        gateway: Some(Ipv4Addr::new(10, 8, 0, 1)),
         gateway_v6: None,
         interface_index: 7,
     }
@@ -669,7 +669,7 @@ fn tunnel_target() -> SecondaryRouteTarget {
 
 fn main_target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(192, 168, 1, 1),
+        gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
         gateway_v6: Some(crate::route_codegen::Ipv6RouteHop::shared_index(
             "fe80::1".parse().expect("v6"),
             12,
@@ -888,7 +888,7 @@ fn the_neutral_plan_lowers_to_the_windows_routes() {
         (Ipv4Addr::new(128, 0, 0, 0), 1),
     ];
     let lowered_target = |t: &SecondaryRouteTarget| RouteTarget {
-        gateway: t.gateway,
+        gateway: t.gateway.expect("IPv4 fixture"),
         gateway_v6: t
             .gateway_v6
             .map_or(std::net::Ipv6Addr::UNSPECIFIED, |hop| hop.gateway),
@@ -970,7 +970,7 @@ fn a_main_zone_host_inside_a_tunnel_network_takes_the_tunnel_in_every_mode() {
     );
     let apps = MockAppObservationLookup::new();
     let lowered = |t: &SecondaryRouteTarget| RouteTarget {
-        gateway: t.gateway,
+        gateway: t.gateway.expect("IPv4 fixture"),
         gateway_v6: t
             .gateway_v6
             .map_or(std::net::Ipv6Addr::UNSPECIFIED, |hop| hop.gateway),

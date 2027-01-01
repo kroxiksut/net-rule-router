@@ -115,7 +115,7 @@ fn resolver() -> MockAppPathResolver {
 
 fn target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(10, 88, 0, 1),
+        gateway: Some(Ipv4Addr::new(10, 88, 0, 1)),
         gateway_v6: None,
         interface_index: 42,
     }
@@ -1709,7 +1709,7 @@ const TOP_OF_PRIMARY_BAND: u64 = 0x0030_0000;
 
 fn primary_target() -> SecondaryRouteTarget {
     SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(192, 0, 2, 1),
+        gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
         gateway_v6: None,
         interface_index: 7,
     }
@@ -1784,7 +1784,10 @@ fn routed(
                 && r.next_hop == IpAddr::V4(gateway)
         })
     };
-    (via(target().gateway), via(primary_target().gateway))
+    (
+        target().gateway.is_some_and(via),
+        primary_target().gateway.is_some_and(via),
+    )
 }
 
 /// The same question of the neutral route plan.

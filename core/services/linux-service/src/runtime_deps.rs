@@ -325,6 +325,7 @@ pub(crate) fn build_runtime_deps(
                 fake_assembly: None,
                 fake_ip_running: None,
                 fake_ip_secondary_ready: None,
+                resolve_fake_ip_by_owner: false,
                 // The additional link's rule hosts are asked through the
                 // tunnel, so the provider cannot shape their answers.
                 egress: Some(nrr_service_runtime::dns_stack::stored_binding_egress_policy_with_activation(

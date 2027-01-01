@@ -361,6 +361,13 @@ impl SystemDnsServersPort for NetworkChangeCachedDnsServers {
         self.shared.lookup(None)
     }
 
+    fn upstream_candidates_v4_per_link_within(
+        &self,
+        budget: Duration,
+    ) -> Vec<UpstreamDnsCandidate> {
+        self.shared.lookup(Some(budget))
+    }
+
     fn upstream_candidates_v6_per_link(&self) -> Vec<UpstreamDnsServer> {
         self.shared.lookup_v6(None)
     }
@@ -629,6 +636,12 @@ mod tests {
                 .expect("cache");
         let plain = cache.upstream_candidates_v4();
         assert_eq!(plain, vec![UpstreamDnsCandidate::new(Some(9), shared)]);
+        assert!(
+            cache
+                .upstream_candidates_v4_per_link_within(Duration::from_millis(250))
+                .contains(&UpstreamDnsCandidate::new(Some(4), shared)),
+            "a bounded lookup for interface 4 must keep its DNS server even when interface 9 lists it first"
+        );
         assert_eq!(cache.upstream_candidates_v4_per_link().len(), 2);
         assert_eq!(inner.calls(), 1);
         cache.report_all_unreachable(&plain);

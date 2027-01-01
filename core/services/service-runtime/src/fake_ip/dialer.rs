@@ -91,6 +91,8 @@ pub struct UpstreamTarget {
     /// The served user whose links carry the flow, when it is not the
     /// routing user's.
     pub owner: Option<String>,
+    /// Allow a personal Primary DNS query only for an OS-attributed user socket.
+    pub verified_primary: bool,
     /// Every rule naming the host is a public top-level zone, so its private
     /// addresses are not dialled through the tunnel, however they are found.
     pub held_only_by_public_zone: bool,
@@ -108,6 +110,7 @@ impl UpstreamTarget {
             route,
             book_route: Some(route),
             owner: None,
+            verified_primary: false,
             held_only_by_public_zone: false,
         }
     }
@@ -137,6 +140,11 @@ pub trait RelayNameResolver: Send + Sync {
     /// Resolve for the flow's owner and selected route, when known.
     fn resolve_for(&self, hostname: &str, _owner: Option<&str>, _route: RouteRole) -> Vec<IpAddr> {
         self.resolve(hostname)
+    }
+
+    /// None means this platform has no separate provider. An empty answer is a refusal.
+    fn resolve_verified_primary(&self, _hostname: &str, _owner: &str) -> Option<Vec<IpAddr>> {
+        None
     }
 }
 
@@ -481,8 +489,21 @@ impl SystemRelayDialer {
 
     /// [`Self::dial_addresses`] before the tunnel's say: the target's own, or
     /// the ones looked up now.
-    fn candidate_addresses(&self, target: &UpstreamTarget) -> Result<Vec<SocketAddr>, RelayError> {
-        if let Some(address) = target.address {
+    pub(super) fn candidate_addresses(
+        &self,
+        target: &UpstreamTarget,
+    ) -> Result<Vec<SocketAddr>, RelayError> {
+        let started = Instant::now();
+        let personal = target
+            .owner
+            .as_deref()
+            .filter(|_| target.verified_primary)
+            .and_then(|sid| {
+                self.names
+                    .as_ref()?
+                    .resolve_verified_primary(&target.hostname, sid)
+            });
+        if let Some(address) = target.address.filter(|_| personal.is_none()) {
             let mut addresses = Vec::with_capacity(1 + target.fallbacks.len());
             addresses.push(address);
             addresses.extend(target.fallbacks.iter().copied());
@@ -494,9 +515,10 @@ impl SystemRelayDialer {
                 detail: format!("no address for {} and no resolver wired", target.hostname),
             });
         };
-        let started = Instant::now();
-        let addresses: Vec<SocketAddr> = names
-            .resolve_for(&target.hostname, target.owner.as_deref(), target.route)
+        let addresses: Vec<SocketAddr> = personal
+            .unwrap_or_else(|| {
+                names.resolve_for(&target.hostname, target.owner.as_deref(), target.route)
+            })
             .into_iter()
             .take(MAX_DIAL_ADDRESSES)
             .map(|ip| SocketAddr::new(ip, target.port))
@@ -1180,6 +1202,7 @@ mod tests {
             route: RouteRole::Primary,
             book_route: Some(RouteRole::Primary),
             owner: None,
+            verified_primary: false,
             held_only_by_public_zone: false,
         }
     }

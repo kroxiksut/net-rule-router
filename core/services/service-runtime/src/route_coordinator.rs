@@ -34,10 +34,9 @@ use crate::per_sid_orchestrator::{
     behavior_mode_for_codegen, PerSidBinding, PerSidPolicySnapshot, RoutePolicySource,
     RulesProvider,
 };
-use crate::route_codegen::SecondaryRouteTarget;
+use crate::route_codegen::{network_routes::secondary_interiors, SecondaryRouteTarget};
 use crate::route_reconciler::{
-    bootstrap_server_ips, exemptible_local_subnets, primary_local_subnets, RouteReconcileDelta,
-    SecondaryRouteReconciler,
+    bootstrap_server_ips, exemptible_local_subnets, RouteReconcileDelta, SecondaryRouteReconciler,
 };
 use crate::secondary_liveness::SecondaryLivenessTracker;
 

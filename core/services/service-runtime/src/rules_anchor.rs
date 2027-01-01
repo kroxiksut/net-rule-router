@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 mod ctl_review;
 pub(crate) use ctl_review::read_ctl_active_rules;
+mod rollback_receipt;
+use rollback_receipt::RollbackReceipt;
 
 /// A record larger than this is not one the service wrote.
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
@@ -54,6 +56,8 @@ pub struct AnchorRecord {
     /// A commit under way that may touch every principal.
     pub pending_all: bool,
     pub active: ActiveSet,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rollback_receipts: BTreeMap<String, RollbackReceipt>,
 }
 
 impl AnchorRecord {
@@ -407,6 +411,11 @@ impl RulesAnchor {
         let generation = state.record.as_ref().map_or(0, |r| r.generation);
         let mut record = AnchorRecord::of(found);
         record.generation = generation;
+        if let Some(previous) = &state.record {
+            record
+                .rollback_receipts
+                .clone_from(&previous.rollback_receipts);
+        }
         let previous = state.record.replace(record);
         let result = self.try_write(&mut state);
         if result.is_err() {

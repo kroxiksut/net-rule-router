@@ -52,11 +52,7 @@ the pair and the route the sites actually take.
   tunnel.
 - **On Linux** each person is routed by their own rules alone; two people may
   send the same site through different connections.
-- **On Windows** the computer has one route table. When two people send the
-  same address through different connections, the address stays with whoever
-  signed in first, and the other person is told which addresses are involved.
-  With leak protection on, those addresses are held back for them rather than
-  sent the wrong way.
+- **On Windows**, independent rules can send HTTPS for the same site over different connections when [Fake-IP](fake-ip.md) handles both connections. If two users need conflicting routes directly to the same real IP address, the shared route table gives priority to the person who signed in first. The other person is told which addresses are affected. Leak protection blocks their traffic to those addresses when enabled.
 - **When someone who signed in before you sends all their traffic through
   their VPN**, the traffic your rules do not route goes through it too, and
   the window, the tray and the terminal interface tell you so, naming the

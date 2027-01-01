@@ -135,6 +135,9 @@ pub enum MutationOutcome {
 /// router's mutation-queue slot for the duration of the call. Long-
 /// running work is fine; the queue serialises mutations by design.
 pub trait MutationExecutor: Send + Sync {
+    fn rollback_close_verified(&self, _alert_id: &str) -> bool {
+        false
+    }
     /// The complete active rule identities that a rollback acknowledgement accepts.
     /// An unavailable snapshot must never be treated as an empty rule book.
     fn ctl_security_rules_review(&self) -> Option<nrr_shared::ipc_payloads::CtlActiveRules> {

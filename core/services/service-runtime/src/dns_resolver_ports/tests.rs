@@ -1638,6 +1638,91 @@ fn scoped_secondary_resolves_a_and_aaaa_without_using_the_primary() {
 }
 
 #[test]
+fn cold_owner_relay_answer_arriving_after_one_second_stays_on_secondary() {
+    use crate::dns_egress::{ScopedSecondaryEgress, SecondarySource};
+    let secondary = spawn_fake_dns(|query| {
+        std::thread::sleep(Duration::from_millis(1400));
+        vec![build_a_response(query, &[ip(192, 0, 2, 1)], 60).expect("answer")]
+    });
+    let (primary, primary_addr) = listening_dns();
+    let policy = ScopedSecondaryEgress::new(
+        "alice".into(),
+        Arc::new(|owner| {
+            assert_eq!(owner, "alice");
+            Some(SecondarySource {
+                address: Ipv4Addr::LOCALHOST,
+                interface_index: NonZeroU32::MIN,
+            })
+        }),
+    )
+    .with_test_server(secondary);
+    let mut resolver = DirectUdpUpstreamResolver::for_owner(policy, OwnerDnsUse::Relay);
+    resolver.server = primary_addr;
+    resolver.pin_interface = |_, _, _| Ok(());
+    let result = resolver.resolve_bound_owner_query("cold.example", AddressFamily::Ipv4);
+    assert!(!heard_a_query(&primary), "owner DNS reached the primary");
+    assert_eq!(
+        result
+            .expect("late answer from the owner's secondary")
+            .addresses,
+        vec![ip(192, 0, 2, 1)]
+    );
+}
+
+#[test]
+fn owner_lookup_finishing_after_dns_deadline_must_not_send() {
+    use crate::dns_egress::{ScopedSecondaryEgress, SecondarySource};
+    use std::sync::atomic::AtomicBool;
+
+    let (secondary, secondary_addr) = listening_dns();
+    let (primary, primary_addr) = listening_dns();
+    let first = AtomicBool::new(true);
+    let policy = ScopedSecondaryEgress::new(
+        "alice".into(),
+        Arc::new(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Some(SecondarySource {
+                address: Ipv4Addr::LOCALHOST,
+                interface_index: NonZeroU32::MIN,
+            })
+        }),
+    )
+    .with_test_server(secondary_addr);
+    let mut resolver = DirectUdpUpstreamResolver::for_owner(policy, OwnerDnsUse::Relay);
+    resolver.server = primary_addr;
+    resolver.pin_interface = |_, _, _| Ok(());
+    let result = resolver.resolve_tunnel_only_within(
+        "late.example",
+        AddressFamily::Ipv4,
+        Duration::from_millis(50),
+    );
+    assert!(matches!(result, Err(ResolveError::Unavailable(_))));
+    assert!(!heard_a_query(&primary), "owner DNS reached the primary");
+    assert!(
+        !heard_a_query(&secondary),
+        "query went out after the whole-call deadline"
+    );
+}
+
+#[test]
+fn owner_flow_dns_honors_a_hosts_file_block_without_sending_the_name() {
+    let hosts = nrr_platform_api::hosts_file::StaticHostsFileReader::from_pairs([(
+        "blocked.example",
+        Ipv4Addr::UNSPECIFIED,
+    )]);
+    let answer = resolve_secondary_for_owner(
+        "blocked.example",
+        AddressFamily::Ipv4,
+        "alice",
+        Arc::new(|_| panic!("local block must finish before selecting a DNS source")),
+        &hosts,
+    );
+    assert!(answer.is_none());
+}
+
+#[test]
 fn scoped_secondary_preserves_routable_hosts_file_entries() {
     let hosts = nrr_platform_api::hosts_file::StaticHostsFileReader::from_pairs([(
         "example.com",

@@ -45,7 +45,8 @@ impl SecondaryRouteCoordinator {
     }
 
     pub fn secondary_local_networks(&self, sid: &str) -> Vec<Ipv4Network> {
-        let Some(secondary) = self.resolve(sid).secondary else {
+        let adapters = self.adapters_for_facts();
+        let Some(secondary) = self.resolve_inner(sid, None, Some(&adapters)).secondary else {
             return Vec::new();
         };
         let routes = match self.api.get_ip_forward_table() {
@@ -63,10 +64,7 @@ impl SecondaryRouteCoordinator {
                 return Vec::new();
             }
         };
-        primary_local_subnets(&routes, secondary.interface_index)
-            .into_iter()
-            .filter_map(|(net, prefix)| Ipv4Network::new(net, prefix))
-            .collect()
+        secondary_interiors(&routes, &adapters, secondary.interface_index)
     }
 
     /// The local networks this principal's kill-switch can discover on its own:
@@ -848,8 +846,23 @@ impl SecondaryRouteCoordinator {
         }
         self.publish_enforcement_status(sid, "ok", role, Vec::new());
         self.remember_mac_anchor(sid, role, binding, info);
+        // Resolve both families against the same table. An IPv6 peer is
+        // usable without an IPv4 gateway, but cannot authorize IPv4 routes.
+        let routes = self.routes_of(reading);
+        let gateway_v6 = routes.as_deref().and_then(|rows| {
+            if !rows.iter().any(|r| r.destination.is_ipv6()) {
+                return None;
+            }
+            let (interface_index, link) = self.ipv6_route_link(info.index)?;
+            let gateway = Self::independent_ipv6_gateway(rows, interface_index)?;
+            Some(crate::route_codegen::Ipv6RouteHop {
+                gateway,
+                interface_index,
+                link: Some(link),
+            })
+        });
         let gateway = match info.gateways.first().copied() {
-            Some(gw) => gw,
+            Some(gw) => Some(gw),
             None => {
                 // No classic adapter gateway. Common for OpenVPN / WireGuard
                 // TUN links, which install split-default routes via the tunnel
@@ -857,9 +870,9 @@ impl SecondaryRouteCoordinator {
                 // peer from the OS route table so our routes travel exactly like
                 // the link's own traffic, instead of tearing every route down
                 // when no next-hop can be derived.
-                let derived = self
-                    .routes_of(reading)
-                    .and_then(|t| derive_secondary_next_hop(&t, info.index));
+                let derived = routes
+                    .as_deref()
+                    .and_then(|t| derive_secondary_next_hop(t, info.index));
                 match derived {
                     Some(nh) => {
                         // Cached so routing survives whatever later strips the
@@ -877,7 +890,7 @@ impl SecondaryRouteCoordinator {
                                 "bound adapter exposes no gateway; derived tunnel next-hop from its catch-all routes",
                             );
                         }
-                        nh
+                        Some(nh)
                     }
                     None => {
                         // Derivation failed — typically because NetRuleRouter
@@ -900,8 +913,9 @@ impl SecondaryRouteCoordinator {
                                     next_hop = %nh,
                                     "no catch-all on interface (NetRuleRouter owns the table now) — using cached tunnel next-hop",
                                 );
-                                nh
+                                Some(nh)
                             }
+                            None if role == "secondary" && gateway_v6.is_some() => None,
                             None => {
                                 // Log BOTH the stored (possibly stale) binding
                                 // id AND the effective adapter we actually
@@ -950,21 +964,6 @@ impl SecondaryRouteCoordinator {
         // The binding resolved to a full route target — re-arm the
         // no-next-hop WARN latch for the next derivation outage.
         self.clear_no_next_hop(sid, role);
-        // The IPv6 next hop is derived, never cached: unlike the v4 one it is
-        // not what keeps the link usable, so a pass that cannot read the table
-        // simply names no v6 route rather than steering on a stale peer.
-        let gateway_v6 = self.routes_of(reading).and_then(|routes| {
-            if !routes.iter().any(|r| r.destination.is_ipv6()) {
-                return None;
-            }
-            let (interface_index, link) = self.ipv6_route_link(info.index)?;
-            let gateway = Self::independent_ipv6_gateway(&routes, interface_index)?;
-            Some(crate::route_codegen::Ipv6RouteHop {
-                gateway,
-                interface_index,
-                link: Some(link),
-            })
-        });
         Some(SecondaryRouteTarget {
             gateway,
             gateway_v6,

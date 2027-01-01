@@ -21,7 +21,9 @@ Background services of the computer itself follow the rules of the person who si
 
 ## Windows: one shared route table
 
-Windows keeps a single route table for the whole computer, so the rules of everyone signed in share it.
+With independent user rules and [Fake-IP](fake-ip.md) active, two people can open the same site over different connections. For example, one person's HTTPS connection can use Wi-Fi while the other's uses their VPN. Both programs can see the same virtual IPv4 address. When each program connects, NetRuleRouter identifies the owner of its TCP socket and uses that account's rules for the connection and real-address lookup. The virtual address alone cannot tell you which connection was used.
+
+For traffic routed directly to a real IP address, Windows uses one route table for the whole computer. The following cases describe that shared table.
 
 - When two users' rules send the **same address the same way**, nothing special happens.
 - When two users send **the same address through different connections**, the address stays with whoever signed in first, so their connections are never switched over by someone else signing in. The second user gets a notification listing the addresses involved. With leak protection on, those addresses are blocked for them rather than sent the wrong way; everything else in their rules works. When the first user signs out, the addresses follow the second user's rules.

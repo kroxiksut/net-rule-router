@@ -28,6 +28,8 @@ pub enum AuditEventKind {
     TamperAlertRaised,
     /// An administrator approved a rollback acknowledgement before its state changed.
     TamperAlertAcknowledgementPrepared,
+    /// Durable intent to close an acknowledged rollback after a fingerprint match.
+    TamperAlertResolutionPrepared,
     /// A user acknowledged a tamper alert.
     TamperAlertAcknowledged,
     /// A user marked a tamper alert resolved.
@@ -94,6 +96,7 @@ impl AuditEventKind {
             Self::RollbackCompleted => "rollback_completed",
             Self::TamperAlertRaised => "tamper_alert_raised",
             Self::TamperAlertAcknowledgementPrepared => "tamper_alert_acknowledgement_prepared",
+            Self::TamperAlertResolutionPrepared => "tamper_alert_resolution_prepared",
             Self::TamperAlertAcknowledged => "tamper_alert_acknowledged",
             Self::TamperAlertResolved => "tamper_alert_resolved",
             Self::IntegrityFailureDetected => "integrity_failure_detected",
@@ -126,6 +129,7 @@ impl AuditEventKind {
                 Some(Self::TamperAlertAcknowledgementPrepared)
             }
             "tamper_alert_acknowledged" => Some(Self::TamperAlertAcknowledged),
+            "tamper_alert_resolution_prepared" => Some(Self::TamperAlertResolutionPrepared),
             "tamper_alert_resolved" => Some(Self::TamperAlertResolved),
             "integrity_failure_detected" => Some(Self::IntegrityFailureDetected),
             "recovery_action_requested" => Some(Self::RecoveryActionRequested),
@@ -231,6 +235,7 @@ mod tests {
             AuditEventKind::RollbackCompleted,
             AuditEventKind::TamperAlertRaised,
             AuditEventKind::TamperAlertAcknowledgementPrepared,
+            AuditEventKind::TamperAlertResolutionPrepared,
             AuditEventKind::TamperAlertAcknowledged,
             AuditEventKind::TamperAlertResolved,
             AuditEventKind::IntegrityFailureDetected,

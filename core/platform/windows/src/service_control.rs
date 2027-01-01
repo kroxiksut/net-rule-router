@@ -35,6 +35,9 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+mod startup_cover;
+pub use startup_cover::{clear_startup_blocks, cover_startup, save_startup_blocks};
+
 /// Poll cadence while waiting for a state transition.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long an ended service process takes to read as stopped.
@@ -714,20 +717,7 @@ impl ServiceControlPort for WindowsServiceControl {
             status = service.query_status().map_err(map_service_error)?;
         }
         if matches!(step, StartStep::Request | StartStep::LetStopFinish) {
-            // An asked-for start outranks an earlier "stay stopped".
-            clear_stay_stopped();
-            if let Err(e) = service.start::<&str>(&[]) {
-                if !is_already_running(&e) {
-                    return Err(match map_service_error(e) {
-                        ServiceControlError::Mechanism { detail } => {
-                            ServiceControlError::Mechanism {
-                                detail: format!("start: {detail}"),
-                            }
-                        }
-                        other => other,
-                    });
-                }
-            }
+            startup_cover::request(&service)?;
         }
 
         // Poll so an elevated child can confirm the transition before it exits,

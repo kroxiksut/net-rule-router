@@ -65,6 +65,60 @@ fn luids(indexes: &[u32]) -> Vec<u64> {
     indexes.iter().map(|i| mock_luid_for_index(*i)).collect()
 }
 
+#[test]
+fn secondary_full_tunnel_does_not_make_public_doh_answers_interior() {
+    let (api, coord) = machine(named("eth", PRIMARY, "Ethernet", "Ethernet"));
+    let mut adapters = api.get_adapter_infos().expect("mock adapters");
+    let secondary = adapters
+        .iter_mut()
+        .find(|a| a.index == OURS)
+        .expect("secondary");
+    secondary.ipv4_addresses = vec![
+        Ipv4Addr::new(10, 88, 42, 215),
+        Ipv4Addr::new(198, 51, 100, 2),
+    ];
+    secondary.gateways = vec![Ipv4Addr::new(10, 88, 42, 1)];
+    api.set_adapter_infos(adapters);
+    let on_link = |dest, prefix| RouteEntry {
+        metric: 0,
+        ..route(dest, prefix, [0; 4], OURS)
+    };
+    let interior = [
+        on_link([10, 64, 0, 0], 10),
+        on_link([198, 51, 100, 0], 24),
+        on_link([100, 96, 0, 0], 16),
+    ];
+    let public = on_link([8, 216, 131, 0], 24);
+    let mut routes = interior.to_vec();
+    routes.push(public);
+    api.set_route_table(routes.clone());
+    let answer = Ipv4Addr::new(8, 216, 131, 99);
+    assert!(coord
+        .secondary_local_networks(SID)
+        .iter()
+        .any(|net| net.contains(answer)));
+    let mut routes = interior.to_vec();
+    routes.extend([
+        on_link([8, 0, 0, 0], 7),
+        on_link([64, 0, 0, 0], 2),
+        on_link([8, 125, 10, 0], 24),
+    ]);
+    api.set_route_table(routes);
+    let nets = coord.secondary_local_networks(SID);
+    for local in [[10, 117, 0, 1], [198, 51, 100, 12], [100, 96, 0, 12]] {
+        assert!(nets.iter().any(|net| net.contains(Ipv4Addr::from(local))));
+    }
+    assert!(
+        !nets.iter().any(|net| net.contains(answer)),
+        "a public transit destination is not a VPN interior"
+    );
+    assert!(
+        nets.iter()
+            .any(|net| net.contains(Ipv4Addr::new(8, 125, 10, 11))),
+        "a distinct, more-specific corporate prefix must stay on its real addresses"
+    );
+}
+
 /// A Linux PPPoE link is `ppp0` — a name the tunnel list must keep, since
 /// PPTP and a dial-up modem are `ppp0` too. Only its role can clear it.
 #[test]

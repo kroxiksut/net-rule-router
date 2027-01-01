@@ -569,6 +569,7 @@ fn run_scm_inner(
     // pings without complaint, so no batching needed.
     struct ScmController {
         handle: windows_service::service_control_handler::ServiceStatusHandle,
+        stop: StopToken,
         /// Bumped on every pending report. SCM reads a rising checkpoint as
         /// "still making progress"; a fixed one lets it decide we are wedged.
         checkpoint: std::sync::atomic::AtomicU32,
@@ -589,6 +590,16 @@ fn run_scm_inner(
         fn report(&self, state: ServiceRuntimeState) {
             self.journal.observe(state);
             let scm_state = scm_state_for(state);
+            // Publish before STOPPED: an immediate start must see the same
+            // signed app rules that the stopping service last accepted.
+            if scm_state == ServiceState::Stopped
+                && self.stop.stop_reason() == Some(StopReason::ServiceStop)
+                && !self.unasked_stop.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Err(error) = startup_apps::save_for_next_start() {
+                    eprintln!("nrr-service: could not prepare next startup blocks: {error}");
+                }
+            }
             let controls_accepted = match scm_state {
                 ServiceState::Running => running_controls(),
                 _ => ServiceControlAccept::empty(),
@@ -633,6 +644,7 @@ fn run_scm_inner(
 
     let controller = ScmController {
         handle: status_handle,
+        stop: stop.clone(),
         checkpoint: std::sync::atomic::AtomicU32::new(0),
         journal: LifecycleJournal::new(std::sync::Arc::new(WindowsEventLog::new())),
         unasked_stop,

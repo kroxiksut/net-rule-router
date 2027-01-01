@@ -2037,22 +2037,22 @@ fn slice5_routes_match_current_codegen() {
     );
 
     let sec = SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(10, 0, 0, 1),
+        gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
         gateway_v6: None,
         interface_index: 7,
     };
     let pri = SecondaryRouteTarget {
-        gateway: Ipv4Addr::new(192, 168, 1, 1),
+        gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
         gateway_v6: None,
         interface_index: 12,
     };
     let sec_target = RouteTarget {
-        gateway: sec.gateway,
+        gateway: sec.gateway.expect("IPv4 fixture"),
         gateway_v6: Ipv6Addr::UNSPECIFIED,
         interface_index: sec.interface_index,
     };
     let pri_target = RouteTarget {
-        gateway: pri.gateway,
+        gateway: pri.gateway.expect("IPv4 fixture"),
         gateway_v6: Ipv6Addr::UNSPECIFIED,
         interface_index: pri.interface_index,
     };

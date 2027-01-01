@@ -219,7 +219,8 @@ impl Ipv6RouteHop {
 /// pulling exception routes back off the tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecondaryRouteTarget {
-    pub gateway: Ipv4Addr,
+    /// None means no IPv4 path. Some(0.0.0.0) is a usable on-link path.
+    pub gateway: Option<Ipv4Addr>,
     /// The IPv6 next hop out of the same interface, when it has one.
     ///
     /// `None` means this link carries no IPv6 forwarding path, and it is what
@@ -690,7 +691,7 @@ pub fn generate_routes_with(
             match primary_target {
                 Some(pt) => {
                     for half in counter_overlay_for(tunnel_catch_alls) {
-                        out.routes.push(overlay_route(half, pt));
+                        out.routes.extend(overlay_route(half, pt));
                     }
                 }
                 None => out
@@ -703,9 +704,9 @@ pub fn generate_routes_with(
             let mut out = RouteCodegenOutput::default();
             // Own the split-default overlay → all traffic to the tunnel.
             out.routes
-                .push(overlay_route(OVERLAY_LOW, secondary_target));
+                .extend(overlay_route(OVERLAY_LOW, secondary_target));
             out.routes
-                .push(overlay_route(OVERLAY_HIGH, secondary_target));
+                .extend(overlay_route(OVERLAY_HIGH, secondary_target));
             // Carve primary-bound rules back onto the primary NIC as /32
             // exceptions. Reuse the host-route codegen, just aimed at primary.
             match primary_target {
@@ -836,6 +837,9 @@ pub fn dns_via_secondary_routes(
     servers: &[Ipv4Addr],
     target: &SecondaryRouteTarget,
 ) -> Vec<RouteEntry> {
+    let Some(gateway) = target.gateway else {
+        return Vec::new();
+    };
     servers
         .iter()
         .copied()
@@ -843,7 +847,7 @@ pub fn dns_via_secondary_routes(
         .map(|ip| RouteEntry {
             destination: IpAddr::V4(ip),
             prefix_length: 32,
-            next_hop: IpAddr::V4(target.gateway),
+            next_hop: IpAddr::V4(gateway),
             interface_index: target.interface_index,
             metric: SECONDARY_ROUTE_METRIC,
             is_ours: true,
@@ -853,16 +857,19 @@ pub fn dns_via_secondary_routes(
 }
 
 /// Build one overlay route (`0.0.0.0/1` or `128.0.0.0/1`) via `target`.
-fn overlay_route((dest, prefix): (Ipv4Addr, u8), target: &SecondaryRouteTarget) -> RouteEntry {
-    RouteEntry {
+fn overlay_route(
+    (dest, prefix): (Ipv4Addr, u8),
+    target: &SecondaryRouteTarget,
+) -> Option<RouteEntry> {
+    Some(RouteEntry {
         destination: IpAddr::V4(dest),
         prefix_length: prefix,
-        next_hop: IpAddr::V4(target.gateway),
+        next_hop: IpAddr::V4(target.gateway?),
         interface_index: target.interface_index,
         metric: SECONDARY_ROUTE_METRIC,
         is_ours: true,
         table: nrr_platform_api::RouteTableRef::Main,
-    }
+    })
 }
 
 /// Append a `/32` route for `ip` (deduped by destination, capped per
@@ -919,7 +926,7 @@ fn push_route(
 /// The next hop `target` offers for `ip`'s family, if it has one.
 fn next_hop_for(ip: IpAddr, target: &SecondaryRouteTarget) -> Option<(IpAddr, u32)> {
     match ip {
-        IpAddr::V4(_) => Some((IpAddr::V4(target.gateway), target.interface_index)),
+        IpAddr::V4(_) => Some((IpAddr::V4(target.gateway?), target.interface_index)),
         IpAddr::V6(_) => target
             .gateway_v6
             .map(|hop| (IpAddr::V6(hop.gateway), hop.interface_index)),

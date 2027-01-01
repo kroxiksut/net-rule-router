@@ -136,7 +136,7 @@ impl SecondaryRouteCoordinator {
     ) -> Vec<IpAddr> {
         let tunnel = resolution.secondary.map_or(0, |s| s.interface_index);
         let mut servers: Vec<IpAddr> =
-            bootstrap_server_ips(routes, tunnel, resolution.primary.map(|p| p.gateway))
+            bootstrap_server_ips(routes, tunnel, resolution.primary.and_then(|p| p.gateway))
                 .into_iter()
                 .map(IpAddr::V4)
                 .collect();

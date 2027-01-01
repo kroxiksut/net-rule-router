@@ -643,6 +643,29 @@ impl ActivationCoordinator {
         crate::rules_anchor::read_ctl_active_rules(&conn)
     }
 
+    pub(crate) fn remember_rollback_ack(
+        &self,
+        alert: &nrr_diagnostics::audit::alert::SecurityAlert,
+        expected: &nrr_shared::ipc_payloads::CtlActiveRules,
+        receipt: &nrr_diagnostics::audit::writer::AuditEventLocation,
+    ) -> Result<(), String> {
+        self.rules_anchor
+            .as_ref()
+            .ok_or("rules anchor unavailable")?
+            .remember_rollback_ack(&self.conn, alert, expected, receipt)
+    }
+
+    pub(crate) fn with_verified_rollback<T>(
+        &self,
+        alert: &nrr_diagnostics::audit::alert::SecurityAlert,
+        run: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.rules_anchor
+            .as_ref()
+            .ok_or("rules anchor unavailable")?
+            .with_verified_rollback(&self.conn, alert, run)
+    }
+
     pub(crate) fn re_record_reviewed_rules_anchor<T>(
         &self,
         expected: &nrr_shared::ipc_payloads::CtlActiveRules,

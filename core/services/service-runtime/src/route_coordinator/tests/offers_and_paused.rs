@@ -112,7 +112,7 @@ fn derive_primary_target_picks_lowest_metric_default_off_secondary() {
     ];
     let t = derive_primary_target(&routes, 78, &[]).expect("primary derived from OS default");
     assert_eq!(t.interface_index, 12);
-    assert_eq!(t.gateway, Ipv4Addr::new(192, 168, 1, 254));
+    assert_eq!(t.gateway, Some(Ipv4Addr::new(192, 168, 1, 254)));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn derive_primary_target_falls_back_to_on_link_default() {
     ];
     let t = derive_primary_target(&routes, 78, &[]).expect("on-link /0 is a primary");
     assert_eq!(t.interface_index, 15);
-    assert_eq!(t.gateway, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(t.gateway, Some(Ipv4Addr::UNSPECIFIED));
 }
 
 #[test]

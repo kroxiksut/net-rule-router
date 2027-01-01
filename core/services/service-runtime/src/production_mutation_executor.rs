@@ -749,11 +749,13 @@ impl ProductionMutationExecutor {
                 &stored.payload,
                 SecurityAlertState::Acknowledged,
                 principal,
+                stored.caller_is_elevated,
             ),
             MutationKind::SecurityAlertResolve => self.execute_alert_state_change(
                 &stored.payload,
                 SecurityAlertState::Resolved,
                 principal,
+                stored.caller_is_elevated,
             ),
             MutationKind::AuditChainRestart => {
                 self.execute_audit_chain_restart(&stored.payload, principal)
@@ -792,6 +794,22 @@ impl ProductionMutationExecutor {
 
 #[allow(deprecated)] // PresetExport / SettingsExport variants remain wire-stable
 impl MutationExecutor for ProductionMutationExecutor {
+    fn rollback_close_verified(&self, alert_id: &str) -> bool {
+        let Some(alert) = self
+            .alerts_repo
+            .as_ref()
+            .and_then(|r| r.find_by_id(alert_id).ok().flatten())
+        else {
+            return false;
+        };
+        self.audit_writer.is_some()
+            && alert.state == SecurityAlertState::Acknowledged
+            && alert.kind == "rules_store_rolled_back"
+            && self
+                .coordinator
+                .with_verified_rollback(&alert, |_| Ok(()))
+                .is_ok()
+    }
     fn ctl_security_rules_review(&self) -> Option<nrr_shared::ipc_payloads::CtlActiveRules> {
         self.coordinator.ctl_active_rules()
     }

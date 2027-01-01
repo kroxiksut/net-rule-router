@@ -53,16 +53,17 @@ impl SecondaryRouteCoordinator {
     ) -> Option<SecondaryRouteTarget> {
         match raw {
             Some(t)
-                if self
-                    .liveness
-                    .is_dead(t.interface_index, crate::boot_clock::BootInstant::now()) =>
+                if t.gateway.is_some()
+                    && self
+                        .liveness
+                        .is_dead(t.interface_index, crate::boot_clock::BootInstant::now()) =>
             {
                 tracing::warn!(
                     target: "nrr::route-coordinator",
                     msg_key = "route-secondary-liveness-dead",
                     sid = %sid,
                     ifindex = t.interface_index,
-                    next_hop = %t.gateway,
+                    next_hop = ?t.gateway,
                     window_secs = self.liveness.window_secs(),
                     "secondary tunnel next-hop UNREACHABLE for the whole liveness window — treating the secondary as DEAD (kill-switch fail-closed), even though the adapter is still Up+IPv4",
                 );
@@ -106,7 +107,11 @@ impl SecondaryRouteCoordinator {
                 "secondary",
                 None,
             ) {
-                Some(t) => {
+                Some(SecondaryRouteTarget {
+                    gateway: Some(gateway),
+                    interface_index,
+                    ..
+                }) => {
                     // A tunnel adapter that is recreated comes back under a NEW
                     // ifindex, and the liveness window is keyed by index. Left
                     // alone, the old index keeps whatever it had accumulated
@@ -119,26 +124,26 @@ impl SecondaryRouteCoordinator {
                         .probed_ifindex
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(sid.clone(), t.interface_index);
-                    if let Some(old) = replaced.filter(|old| *old != t.interface_index) {
+                        .insert(sid.clone(), interface_index);
+                    if let Some(old) = replaced.filter(|old| *old != interface_index) {
                         self.liveness.forget(old);
-                        self.liveness.forget(t.interface_index);
+                        self.liveness.forget(interface_index);
                     }
                     // A peerless tunnel (on-link forwarding) has no next-hop to
                     // echo; an echo to 0.0.0.0 would fail every time and declare
                     // a working link dead. Nothing is recorded, so the window
                     // stays empty and the gate stays open.
-                    if t.gateway.is_unspecified() || !probed_now.insert(t.interface_index) {
+                    if gateway.is_unspecified() || !probed_now.insert(interface_index) {
                         continue;
                     }
-                    let reachable = probe.is_reachable(t.gateway, LIVENESS_PROBE_TIMEOUT);
+                    let reachable = probe.is_reachable(gateway, LIVENESS_PROBE_TIMEOUT);
                     self.liveness.record(
-                        t.interface_index,
+                        interface_index,
                         reachable,
                         crate::boot_clock::BootInstant::now(),
                     );
                 }
-                None => {
+                _ => {
                     // The bound secondary is unprobeable right now (adapter
                     // down / no IPv4 / no next-hop — a VPN mid-reconnect).
                     // Whatever failing run was accumulating no longer measures

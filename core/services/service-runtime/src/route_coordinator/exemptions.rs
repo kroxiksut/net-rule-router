@@ -84,7 +84,7 @@ impl SecondaryRouteCoordinator {
                 return None;
             }
         };
-        let primary_gateway = resolution.primary.map(|p| p.gateway);
+        let primary_gateway = resolution.primary.and_then(|p| p.gateway);
         let observed = crate::route_reconciler::bootstrap_observation(
             &routes,
             secondary.interface_index,
@@ -380,7 +380,7 @@ impl SecondaryRouteCoordinator {
         // can cover it.
         let policy = self.route_source.load_for_sid(sid);
         let probe_target_ips = match resolution.secondary {
-            Some(t) => vec![t.gateway],
+            Some(t) => t.gateway,
             None => policy
                 .as_ref()
                 .and_then(|policy| {
@@ -395,8 +395,7 @@ impl SecondaryRouteCoordinator {
                         Some(reading),
                     )
                 })
-                .map(|t| vec![t.gateway])
-                .unwrap_or_default(),
+                .and_then(|t| t.gateway),
         };
         // A peerless tunnel forwards on-link; there is no probe target to exempt.
         let probe_target_ips: Vec<Ipv4Addr> = probe_target_ips

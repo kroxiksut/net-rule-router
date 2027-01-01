@@ -1443,6 +1443,9 @@ fn scoped_answerer_leaves_corporate_names_and_addresses_real() {
         .with_foreign_tunnels(cell);
     assert_eq!(answerer.fake_answer("rdg.corp.example"), None);
     assert!(!answerer.carries_on_v4("rdg.corp.example"));
+    assert!(!answerer.accepts_dial_answer("assistant.example", &[ip(192, 168, 78, 40).into()]));
+    assert!(!answerer.accepts_dial_answer("assistant.example", &[Ipv4Addr::LOCALHOST.into()]));
+    assert!(answerer.accepts_dial_answer("assistant.example", &[ip(8, 8, 8, 8).into()]));
     assert!(!answerer.may_substitute(&[ip(192, 168, 78, 40)]));
     assert!(answerer.may_substitute(&[ip(203, 0, 113, 40)]));
     assert!(answerer.fake_answer("assistant.example").is_some());

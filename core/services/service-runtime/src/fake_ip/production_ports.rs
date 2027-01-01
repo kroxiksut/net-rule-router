@@ -59,6 +59,7 @@ impl UpstreamAddressResolver for CacheUpstreamResolver {
 type NameMemoEntry = (Vec<IpAddr>, Instant, Duration);
 pub type ScopedSecondaryLookup =
     dyn Fn(&str, &str) -> Option<nrr_platform_api::dns::ResolvedRecord> + Send + Sync;
+pub type ScopedPrimaryLookup = dyn Fn(&str, &str) -> Option<Vec<IpAddr>> + Send + Sync;
 
 /// [`RelayNameResolver`] over the same confirmed resolver the rest of the
 /// service uses, with the answer written back to the FQDN cache.
@@ -73,6 +74,7 @@ pub struct ConfirmedNameResolver {
     memo: Mutex<HashMap<NameMemoKey, NameMemoEntry>>,
     policy_stamp: Arc<dyn Fn() -> u64 + Send + Sync>,
     scoped_secondary: Option<Arc<ScopedSecondaryLookup>>,
+    scoped_primary: Option<Arc<ScopedPrimaryLookup>>,
     secondary_source: Option<Arc<crate::dns_egress::PrincipalSourceLookup>>,
     scoped_principal_cache: bool,
 }
@@ -110,6 +112,7 @@ impl ConfirmedNameResolver {
             memo: Mutex::new(HashMap::new()),
             policy_stamp: Arc::new(|| 0),
             scoped_secondary: None,
+            scoped_primary: None,
             secondary_source: None,
             scoped_principal_cache: false,
         }
@@ -119,6 +122,12 @@ impl ConfirmedNameResolver {
     #[must_use]
     pub fn with_principal_cache(mut self) -> Self {
         self.scoped_principal_cache = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_scoped_primary(mut self, lookup: Arc<ScopedPrimaryLookup>) -> Self {
+        self.scoped_primary = Some(lookup);
         self
     }
 
@@ -165,6 +174,17 @@ impl ConfirmedNameResolver {
 }
 
 impl RelayNameResolver for ConfirmedNameResolver {
+    fn resolve_verified_primary(&self, hostname: &str, owner: &str) -> Option<Vec<IpAddr>> {
+        let lookup = self.scoped_primary.as_ref()?;
+        let stamp = (self.policy_stamp)();
+        let hostname = nrr_platform_api::dns::canonicalize_hostname(hostname);
+        let addresses = lookup(&hostname, owner)?;
+        Some(if (self.policy_stamp)() == stamp {
+            addresses
+        } else {
+            Vec::new()
+        })
+    }
     fn resolve(&self, hostname: &str) -> Vec<IpAddr> {
         if self.scoped_principal_cache {
             return Vec::new();
@@ -548,7 +568,7 @@ impl RuleBookRouteSelector {
         active_sid: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Self {
         Self {
-            books: crate::dns_resolver_ports::RememberedBooks::new(rules_provider),
+            books: crate::dns_resolver_ports::RememberedBooks::for_relay(rules_provider),
             active_sid,
             routing_user: RoutingUserStamp::new(ROUTING_USER_REREAD),
             paused: None,
@@ -578,6 +598,17 @@ impl RuleBookRouteSelector {
             return None;
         }
         self.books.book_of(principal)
+    }
+
+    /// A dial worker can reread the book before sending on Primary. The poll
+    /// loop uses the memo so other users do not wait for storage there.
+    pub(super) fn current_primary(&self, principal: &str, hostname: &str) -> bool {
+        if self.paused.as_ref().is_some_and(|p| p.contains(principal)) {
+            return true;
+        }
+        self.books
+            .read_current_book(principal)
+            .is_some_and(|book| route_in_book(Some(&book), hostname) == Some(RouteRole::Primary))
     }
 }
 
@@ -691,8 +722,10 @@ impl RouteSelector for RuleBookRouteSelector {
     }
 
     fn route_for_principal(&self, principal: &str, hostname: &str) -> Option<RouteRole> {
-        let snapshot = self.active_book_for(principal);
-        route_in_book(snapshot.as_ref().map(|s| &s.rule_book), hostname)
+        if self.paused.as_ref().is_some_and(|p| p.contains(principal)) {
+            return Some(RouteRole::Primary);
+        }
+        route_in_book(Some(&self.books.book_of(principal)?.rule_book), hostname)
     }
 
     fn held_only_by_public_zone(&self, hostname: &str) -> bool {
@@ -728,8 +761,14 @@ impl RouteSelector for RuleBookRouteSelector {
 
     fn book_for(&self, owner: Option<&str>) -> Box<dyn Fn(&str) -> Option<RouteRole> + '_> {
         let principal = owner.map(str::to_owned).or_else(|| (self.active_sid)());
-        let snapshot = principal.and_then(|p| self.active_book_for(&p));
-        Box::new(move |hostname| route_in_book(snapshot.as_ref().map(|s| &s.rule_book), hostname))
+        let Some(principal) = principal else {
+            return Box::new(|_| Some(RouteRole::Primary));
+        };
+        if self.paused.as_ref().is_some_and(|p| p.contains(&principal)) {
+            return Box::new(|_| Some(RouteRole::Primary));
+        }
+        let snapshot = self.books.book_of(&principal);
+        Box::new(move |hostname| route_in_book(Some(&snapshot.as_ref()?.rule_book), hostname))
     }
 }
 
@@ -785,9 +824,16 @@ impl FlowOwners for ServedFlowOwners {
     ) -> super::relay::FlowOwnerContext {
         let routing_principal = (self.routing)();
         let served = (self.served)();
+        let multiple_users = served.len() > 1;
+        let mut identified_user = false;
         let owner = (|| {
-            if served.len() < 2 {
-                return FlowOwner::RoutingUser;
+            if !multiple_users {
+                return match (served.first(), routing_principal.as_deref()) {
+                    (Some(sid), Some(current)) if sid.eq_ignore_ascii_case(current) => {
+                        FlowOwner::RoutingUser
+                    }
+                    _ => FlowOwner::Refused("owner-unknown"),
+                };
             }
             let Some(transport) = transport else {
                 return FlowOwner::Refused("owner-unreadable");
@@ -796,7 +842,13 @@ impl FlowOwners for ServedFlowOwners {
                 return FlowOwner::Refused("owner-unknown");
             };
             if is_service_account(&owner) {
-                return FlowOwner::RoutingUser;
+                return if routing_principal.as_ref().is_some_and(|routing| {
+                    served.iter().any(|sid| sid.eq_ignore_ascii_case(routing))
+                }) {
+                    FlowOwner::RoutingUser
+                } else {
+                    FlowOwner::Refused("owner-unknown")
+                };
             }
             let Some(principal) = served
                 .into_iter()
@@ -804,6 +856,7 @@ impl FlowOwners for ServedFlowOwners {
             else {
                 return FlowOwner::Refused("owner-not-served");
             };
+            identified_user = true;
             if routing_principal.as_deref() == Some(principal.as_str()) {
                 FlowOwner::RoutingUser
             } else {
@@ -813,6 +866,8 @@ impl FlowOwners for ServedFlowOwners {
         super::relay::FlowOwnerContext {
             owner,
             routing_principal,
+            multiple_users,
+            identified_user,
         }
     }
 
@@ -885,6 +940,54 @@ mod tests {
             Arc::new(move |hostname, _| scoped_dns.resolve(hostname, AddressFamily::Ipv4).ok()),
         );
         (dns, resolver, lookup)
+    }
+
+    #[test]
+    fn opposite_books_resolve_primary_without_the_shared_machine_or_the_other_users_dns() {
+        let (shared, mut resolver, lookup) = memo_fixture(60);
+        resolver.scoped_primary = Some(Arc::new(|_, owner| {
+            Some(if owner == "primary-user" {
+                vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]
+            } else {
+                Vec::new()
+            })
+        }));
+        let secondary =
+            resolver.resolve_for("same.example", Some("vpn-user"), RouteRole::Secondary);
+        let foreign = SocketAddr::new(secondary[0], 443);
+        let mut target = crate::fake_ip::dialer::UpstreamTarget::at(
+            "same.example".into(),
+            foreign,
+            RouteRole::Primary,
+        );
+        target.verified_primary = true;
+        target.owner = Some("primary-user".into());
+        let dialer =
+            crate::fake_ip::dialer::SystemRelayDialer::new().with_name_resolver(Arc::new(resolver));
+        let expected = vec![SocketAddr::from(([192, 0, 2, 99], 443))];
+        assert_eq!(
+            dialer
+                .candidate_addresses(&target)
+                .expect("cold lookup or warm foreign address"),
+            expected
+        );
+        target.address = None;
+        assert_eq!(
+            dialer.candidate_addresses(&target).expect("cold lookup"),
+            expected
+        );
+        target.address = Some(foreign);
+        target.owner = Some("unserved".into());
+        assert!(
+            dialer.candidate_addresses(&target).is_err(),
+            "a refused owner cannot reuse the other user's cached address"
+        );
+        assert_eq!(
+            shared.0.load(Ordering::SeqCst),
+            1,
+            "only the scoped Secondary fixture queries this server"
+        );
+        assert!(lookup.ips_for_hostname("same.example").is_empty());
     }
 
     #[test]
@@ -1157,6 +1260,32 @@ mod tests {
     struct FakeRules {
         primary: CanonicalRuleSet,
         secondary: CanonicalRuleSet,
+    }
+
+    #[test]
+    fn owner_flow_dns_distinguishes_a_missing_policy_from_an_unreadable_one() {
+        struct Books;
+        impl RulesProvider for Books {
+            fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
+                None
+            }
+
+            fn rules_read_for(&self, sid: &str) -> crate::per_sid_orchestrator::RulesRead {
+                use crate::per_sid_orchestrator::RulesRead;
+                match sid {
+                    "empty" => RulesRead::NoPolicy,
+                    _ => RulesRead::Unreadable("read failed".into()),
+                }
+            }
+        }
+        let routes = RuleBookRouteSelector::new(Arc::new(Books), Arc::new(|| None));
+        for (sid, expected) in [("empty", Some(RouteRole::Primary)), ("unreadable", None)] {
+            assert_eq!(
+                routes.route_for_principal(sid, "protected.example"),
+                expected
+            );
+            assert_eq!(routes.book_for(Some(sid))("protected.example"), expected);
+        }
     }
     impl RulesProvider for FakeRules {
         fn active_rules(&self) -> Option<ActiveRulesSnapshot> {
@@ -1492,6 +1621,9 @@ mod tests {
 
         let tcp = Some(FlowTransport::Tcp);
         assert_eq!(owners.owner_of(a, fake, tcp), FlowOwner::RoutingUser);
+        assert!(owners.context_for(a, fake, tcp).identified_user);
+        assert!(owners.context_for(b, fake, tcp).identified_user);
+        assert!(!owners.context_for(svc, fake, tcp).identified_user);
         assert_eq!(
             owners.owner_of(b, fake, tcp),
             FlowOwner::Principal("S-1-5-21-2".into())

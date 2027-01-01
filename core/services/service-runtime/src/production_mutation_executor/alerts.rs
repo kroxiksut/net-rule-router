@@ -68,6 +68,7 @@ impl ProductionMutationExecutor {
         payload: &serde_json::Value,
         target: SecurityAlertState,
         principal: &str,
+        elevated: bool,
     ) -> MutationOutcome {
         let parsed = match Self::parse_alert_payload(payload) {
             Ok(p) => p,
@@ -128,6 +129,18 @@ impl ProductionMutationExecutor {
         // Acknowledging a DB tamper / key-reset alert adopts exactly the rows
         // the dialog listed, and only those still holding the content shown.
         let rules_store = alert.kind == AuditEventKind::RulesStoreRolledBack.as_str();
+        if (rules_store && !elevated)
+            || (payload.get("verify-rollback-fingerprint").is_some()
+                && (!rules_store || target != SecurityAlertState::Resolved))
+        {
+            return MutationOutcome::Failed(alert_change_error(
+                "forbidden",
+                "Administrator review of the rollback alert required",
+            ));
+        }
+        if rules_store && target == SecurityAlertState::Resolved {
+            return self.close_verified_rollback(&alert, principal, now_ms);
+        }
         let adoption =
             if crate::tamper_bootstrap::is_blocking_alert_kind(&alert.kind) && !rules_store {
                 self.adopt_acknowledged_rows(&alert, parsed.adopt_rows.as_deref(), repo, now_ms)
@@ -150,8 +163,12 @@ impl ProductionMutationExecutor {
                 ),
             });
         }
-        if let Some(value) = payload.get("ctl-reviewed-active") {
-            let Ok(expected) = serde_json::from_value::<CtlActiveRules>(value.clone()) else {
+        if rules_store || payload.get("ctl-reviewed-active").is_some() {
+            let review = match payload.get("ctl-reviewed-active") {
+                Some(value) => serde_json::from_value::<CtlActiveRules>(value.clone()).ok(),
+                None => self.coordinator.ctl_active_rules(),
+            };
+            let Some(expected) = review else {
                 return MutationOutcome::Failed(alert_change_error(
                     "invalid-reviewed-rules",
                     "Reviewed rule identities are invalid",
@@ -173,14 +190,6 @@ impl ProductionMutationExecutor {
                 return MutationOutcome::Failed(error);
             }
         } else {
-            if rules_store {
-                if let Err(error) = self.coordinator.re_record_rules_anchor() {
-                    return MutationOutcome::Failed(alert_change_error(
-                        RULES_RECORD_NOT_SAVED,
-                        format!("alert {} stays open: {error}", parsed.alert_id),
-                    ));
-                }
-            }
             let recorded = match self.record_alert_state_change(&alert, target, principal, now_ms) {
                 Ok(location) => location,
                 Err(e) => return MutationOutcome::Failed(e),
@@ -263,7 +272,87 @@ impl ProductionMutationExecutor {
                 "Alert state committed but completion audit could not be recorded",
             )
         })?;
-        Ok(())
+        self.coordinator
+            .remember_rollback_ack(alert, expected, &receipt)
+            .map_err(|e| alert_change_error("confirmation-result-unknown", e))
+    }
+
+    fn close_verified_rollback(
+        &self,
+        alert: &SecurityAlert,
+        principal: &str,
+        now_ms: i64,
+    ) -> MutationOutcome {
+        if alert.state != SecurityAlertState::Acknowledged || self.audit_writer.is_none() {
+            return MutationOutcome::Failed(alert_change_error(
+                "rollback-close-unverified",
+                "An audited acknowledgement is required",
+            ));
+        }
+        let result = self.coordinator.with_verified_rollback(alert, |conn| {
+            let prepared = self
+                .record_alert_event(
+                    alert,
+                    principal,
+                    now_ms,
+                    AuditEventKind::TamperAlertResolutionPrepared,
+                    integrity::ALERT_RESOLVED,
+                    None,
+                )
+                .map_err(|e| e.message)?;
+            let sequence = |n: u64| i64::try_from(n).map_err(|e| e.to_string());
+            let rows = conn
+                .execute(
+                    "UPDATE security_alerts SET state='resolved', resolved_event_seq=?1, resolved_file=?2, updated_at=?3
+                     WHERE alert_id=?4 AND kind='rules_store_rolled_back' AND state='acknowledged'
+                     AND ack_file=?5 AND ack_event_seq=?6 AND raised_file=?7 AND raised_event_seq=?8",
+                    rusqlite::params![
+                        sequence(prepared.seq)?,
+                        prepared.file_name,
+                        now_ms,
+                        alert.alert_id,
+                        alert.ack_file,
+                        alert.ack_event_seq.map(sequence).transpose()?,
+                        alert.raised_file,
+                        sequence(alert.raised_event_seq)?,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if rows != 1 {
+                return Err("acknowledged alert changed".into());
+            }
+            Ok(prepared)
+        });
+        let prepared = match result {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return MutationOutcome::Failed(alert_change_error(
+                    "rollback-close-unverified",
+                    error,
+                ))
+            }
+        };
+        self.publish_alert_state_change();
+        if self
+            .record_alert_event(
+                alert,
+                principal,
+                now_ms,
+                AuditEventKind::TamperAlertResolved,
+                integrity::ALERT_RESOLVED,
+                Some(&prepared),
+            )
+            .is_err()
+        {
+            return MutationOutcome::Failed(alert_change_error(
+                "confirmation-result-unknown",
+                "Closure committed but completion audit unavailable",
+            ));
+        }
+        MutationOutcome::Completed(
+            serde_json::json!({"outcome":"alert-resolved","alert-id":alert.alert_id,
+            "previous-state":"acknowledged","new-state":"resolved","updated-at-ms":now_ms}),
+        )
     }
 
     fn publish_alert_state_change(&self) {
